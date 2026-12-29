@@ -1,18 +1,220 @@
-<a class="site-logo" href="https://github.com/KhronosGroup/MoltenVK" title="MoltenVK">
-	<img src="Docs/images/MoltenVK-Logo-Banner.png" alt="MoltenVK" style="width:256px;height:auto">
-</a>
+# YamVK (`distal-eng/YamVK`)
 
+Copyright (c) 2015-2026 [The Brenwill Workshop Ltd.](http://www.brenwill.com)  
+Copyright (c) 2026 distal-eng (AI-generated; see [NOTICE](NOTICE))
 
+**YamVK** (*"Yet Another MoltenVK"*) is an unofficial, Apple Silicon–focused (`Apple9+` GPU / hardware
+ray-tracing) fork of [**MoltenVK**](https://github.com/KhronosGroup/MoltenVK) (`v1.4.2` baseline) designed
+to run **modern Vulkan workloads** on macOS via Metal while working as a drop-in replacement for
+CrossOver's MoltenVK fork (`libMoltenVK.dylib`).
 
-MoltenVK
-========
+> **Disclaimer:** **YamVK** is an independent, unofficial community fork maintained by `distal-eng`; it is
+> not affiliated with, sponsored, or endorsed by The Khronos Group Inc. or The Brenwill Workshop Ltd., and
+> is not a conformant Vulkan® implementation. *Vulkan* is a registered trademark of The Khronos Group Inc.;
+> *MoltenVK* is a trademark of The Brenwill Workshop Ltd. / The Khronos Group Inc. Apple, macOS, iOS,
+> iPadOS, visionOS, Metal, and MetalFX are trademarks of Apple Inc.; all other product and company names
+> are trademarks of their respective holders.
 
-Copyright (c) 2015-2026 [The Brenwill Workshop Ltd.](http://www.brenwill.com)
+### YamVK Highlights
 
-[comment]: # "This document is written in Markdown (http://en.wikipedia.org/wiki/Markdown) format."
-[comment]: # "For best results, use a Markdown reader."
+- **Ray Tracing support** — hardware-accelerated `VK_KHR_ray_query`, `VK_KHR_ray_tracing_pipeline`,
+  `VK_KHR_acceleration_structure`, `VK_KHR_ray_tracing_maintenance1`, and `VK_KHR_pipeline_library` with
+  3-tier pipeline lowering and `Apple10+` native intersection function tables.
+- **MetalFX behind DLSS (similar to D3DMetal)** — native Apple `MetalFX` temporal & spatial upscaling
+  exposed behind Vulkan DLSS / NGX via the included independent Dual-API NGX provider (`dlss/`).
+- **Geometry shaders** — Vulkan `geometryShader` support compiled onto Metal compute & mesh stages (with
+  adjacency topologies, multi-stream outputs, provoking-vertex, and `VK_EXT_transform_feedback` stream-out).
+- **Mesh shaders** — full `VK_EXT_mesh_shader` task + mesh pipelines on Metal object & mesh stages,
+  including dual-range indirect command buffers and slabbed large-grid dispatch.
+- **Vulkan Descriptor Buffers (`VK_EXT_descriptor_buffer`)** — default-on hardware-accelerated
+  descriptor buffers with per-layout sampler isolation, 16-byte sized UBO/SSBO descriptors,
+  byte-extent inline uniform blocks, three-tier fast-path texel buffers, embedded immutable
+  samplers, push-descriptor coexistence, and element-major multi-planar YCbCr support.
+- **Native Metal 4 placement sparse resources & modern Vulkan features** — hardware `sparseBinding`
+  placement heaps, `VK_KHR_dynamic_rendering_local_read`, `VK_KHR_fragment_shader_barycentric`,
+  `VK_EXT_sampler_filter_minmax`, `samplerMipLodBias`, `shaderCullDistance`, `drawIndirectCount` up to
+  `2^20`, and `VK_EXT_image_view_min_lod` (`Apple11`).
+- **Major Apple Silicon TBDR, display, shader-compiler & pipeline-cache optimizations** — per-application
+  Seal-Once persistent `MTLBinaryArchive` caching (eliminating cross-process Metal shader-cache lock
+  contention), direct-to-display HDR10/HLG scanout with hardware FBC and `CAEDRMetadata` gating,
+  TBDR dynamic-rendering pass coalescing, framebuffer-fetch subpass fusion, large-UBO `constant` to
+  `const device` demotion, hybrid function-constant sampler specialization & guarded mip-0 `gather()`,
+  default-on untracked hazard tracking, and barrier/copy/compute coalescing.
+- **Lots and lots of other minor features, bug fixes, and performance optimizations** (see the complete
+  76-item extension and feature table below).
 
-![Build Status](https://github.com/KhronosGroup/MoltenVK/workflows/CI/badge.svg)
+### Why?
+
+- Mac gaming, especially on `M3` and later Apple Silicon chips, is held back mostly by software that has
+  not been written yet. I believe this is a case of *"if we build it, they will come"*, so I am making
+  this contribution to the Mac gaming community.
+- Upstream MoltenVK, as it stood at the inception of this project (summer 2026), was far from ready for
+  modern Vulkan workloads.
+- The arrival of frontier AI coding agents in 2026 made it possible for a strong engineer to actually pull
+  this off.
+
+### Goals
+
+- Support **DOOM: The Dark Ages** with the lowest possible translation overhead.
+- Work as a drop-in replacement for CrossOver's MoltenVK fork — this is why YamVK includes Geometry
+  Shaders support, implemented via Metal Mesh & Compute Shaders.
+- Build a high-quality and maximally performant Vulkan implementation for modern Vulkan games and apps.
+
+### Non-Goals
+
+- **Upstreaming anything.** Everything was built with strong engineering rigor and commits are structured
+  so upstream can benefit, but I cannot afford the time to pursue upstreaming.
+- **Further enabling DXVK, vkd3d-proton, and other non-Vulkan workloads.** While EzBench via DXVK was used
+  during geometry shader development, stacking translation layers brings very real performance compromises
+  that prevent users from getting the most out of their hardware.
+
+### Minimum System Requirements
+
+- **GPU:** `Apple9` GPU or later (Apple Silicon `M3` or `A17 Pro` chips and newer). Optimizations and
+  features added on top of upstream MoltenVK do not all include fallback paths for older GPU families
+  (`Apple7` M1, `Apple8` M2, or Intel Macs), so older GPUs are unsupported and may crash or fail pipeline
+  creation. (`Apple10` and `Apple11` hardware features are enabled conditionally at runtime.)
+- **OS:** `macOS`, `iOS`, `iPadOS`, or `visionOS` **27 or later** (required for Metal 4.1 / MSL 4.1
+  compiler and runtime APIs; prebuilt binaries target OS 27, OS 26 is unsupported, and **Xcode 27+** is
+  required to build from source).
+- **CrossOver Bottles:** Best performance can only be achieved with **ARM64 bottles** (while universal
+  `arm64` + `x86_64` binaries are provided for Rosetta compatibility, native ARM64 bottles avoid `x86_64`
+  translation overhead).
+
+### Primary Workloads
+
+Workloads used for development and testing:
+
+- **DOOM: The Dark Ages.** Looks and plays great; there should be no remaining visual artifacts.
+- **EzBench Particles benchmark.** Used extensively for Geometry Shader development.
+- **3DMark Solar Bay Extreme.** Renders the same as D3DMetal and should achieve similar scores.
+- **3DMark Steel Nomad.**
+- **GravityMark.** Used as a vertex-intensive benchmark and for developing Vulkan Mesh Shader support.
+- **Petafab** by Sebastian Aaltonen. The game you can't ignore if you claim you're targeting modern Vulkan
+  apps.
+
+### AI-Generated Codebase Disclosure
+
+**100% of the fork additions in YamVK were generated by AI coding agents.** The human maintainer
+(`distal-eng`) did not hand-write a single line of code. Every fork-authored line of C++ and
+Objective-C++ driver and shader-compiler logic, SPIR-V transformation passes, Metal shaders, and build
+configuration was produced by AI coding agents under human-defined goals, architectural review, debugging
+direction, and hardware/game QA — verified privately via an 80+-harness automated gate suite
+(`-Werror=thread-safety`, Metal 4.0+/4.1 AIR compilation, 1,400+ shader-compiler corpus tests,
+bare-Metal hardware probes, 2,000+ custom regression gates, and 30,000+ `VK-GL-CTS` cases) and
+multi-pass agentic code review. See [`NOTICE`](NOTICE) for licensing and AI-provenance terms
+(`Apache-2.0` with a `CC0-1.0` fallback).
+
+### Added & Changed Vulkan Extensions and Features
+
+| Extension / Feature | Change | Summary |
+|---|---|---|
+| `Apple Silicon Large-UBO Device Demotion` | Added | Demotes qualifying large Apple Silicon Uniform Block UBOs from the constant address space to read-only device memory to relieve 512-byte uniform register pressure and improve shader occupancy. |
+| `BuiltInPosition` | Changed | Enables default-on `MVK_CONFIG_FORCE_POSITION_INVARIANT` (`invariant` qualifier on vertex, geometry, and mesh `[[position]]` outputs, keyed in `pipelineCacheUUID`) alongside AGX infinite-`w` sanitization to eliminate depth-prepass invariance mismatch artifacts under fast math. |
+| `depthBounds` | Changed | Enables hardware depth-bounds testing on `Apple10+` GPUs with clamped bounds and adds opt-in no-op feature advertisement via `MVK_CONFIG_FORCE_DEPTH_BOUNDS` on `Apple9`. |
+| `drawIndirectCount` | Added | Enables Vulkan 1.2 `vkCmdDrawIndirectCount` and `vkCmdDrawIndexedIndirectCount` via GPU-clamped pooled and chunked Multi-ICB translation with render-pass prologue and secondary command-buffer hoisting. |
+| `geometryShader` | Added | Compiles Vulkan geometry shaders onto Metal compute and mesh stages via modular SPIR-V transform passes with instancing, multi-stream outputs, adjacency topologies, primitive restart, `LAST_VERTEX` provoking-vertex support, and spec-compliant limits. |
+| `maxComputeWorkGroupCount` | Changed | Raises the reported per-axis compute workgroup count limit to `0x3FFFFFFF` (`1,073,741,823`, non-power-of-two) for Vulkan compute dispatch limit conformance. |
+| `maxDrawIndirectCount` | Changed | Raises `maxDrawIndirectCount` to `1,048,576` (`2^20`) across direct, mesh, and chunked Multi-ICB indirect draws with GPU grid clamping and bounded command-pool sizing. |
+| `mipmapPrecisionBits` | Changed | Reports `mipmapPrecisionBits = 6` to match Apple Silicon hardware explicit-LOD sampling precision. |
+| `Native MetalFX Temporal Upscaling (Vulkan NGX/DLSS Bridge)` | Added | Bridges Vulkan DLSS/NGX upscaling onto native Apple MetalFX temporal and spatial scalers (with Catmull-Rom compute fallback) via an included independent Dual-API NGX provider under `dlss/` and default-on `MVK_CONFIG_METALFX_UPSCALE_ENABLED` on macOS and iOS. |
+| `occlusionQueryPrecise` | Changed | Fixes the `MVKVisibilityBuffer` fence-half wrap boundary check and guards occlusion query result reads against nil visibility buffers. |
+| `robustBufferAccess` | Changed | Enforces per-descriptor `spvDescMeta` bounds clamping, device-zero SSBO robust loads, and vertex-input bounds clamping behind permanent default-off opt-in `MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS`. |
+| `samplerMipLodBias` | Added | Emulates `VkSamplerCreateInfo::mipLodBias` in shaders on pre-`Apple10` GPUs with hybrid `[[function_constant]]` specialization behind default-on `MVK_CONFIG_EMULATE_SAMPLER_LOD_BIAS` and uses native `MTLSamplerDescriptor.lodBias` on `Apple10+`. |
+| `shaderBufferInt64Atomics` | Added | Lowers unused-result 64-bit unsigned min/max buffer atomics natively on `Apple9+` and emulates full 64-bit buffer atomics behind permanent default-off `MVK_CONFIG_EMULATE_INT64_ATOMICS` via a device-gated `simd_ballot`-coalesced lock table with `Apple11` forward-progress hints. |
+| `shaderCullDistance` | Added | Enables `shaderCullDistance` (`maxCullDistances = 8`) via a dedicated SPIR-V clip-plane saturation pass on vertex pipelines and per-primitive `CullPrimitiveEXT` culling on geometry and mesh pipelines. |
+| `shaderInt64` | Changed | Lowers 64-bit integer stage inputs and outputs across vertex, mesh, and fragment interfaces (`uint2`/`uint4` splitting, including `PerVertexKHR`) alongside 64-bit subgroup operations. |
+| `shaderSharedFloat32AtomicAdd` | Added | Enables native Metal 4.1 (`MSL 4.1`) threadgroup 32-bit float atomic addition alongside `uint`-bitcast threadgroup float load, store, and exchange lowering. |
+| `sparseBinding` | Changed | Implements native Metal 4 placement-sparse buffers and textures with exact 64 KiB physical sparse-alias scoping, occlusion-query flush on split, `MTLStageResourceState` barriers, coalesced `vkQueueBindSparse` mappings, and external-memory requirement reconciliation. |
+| `VK_EXT_buffer_device_address` | Changed | Shares the interval-tree `MVKAddressMap`, generation-checked pointer lookup table, packed `PhysicalStorageBuffer` pointer-escape canonicalization, and `__may_alias__` TBAA fixes with `VK_KHR_buffer_device_address`. |
+| `VK_EXT_calibrated_timestamps` | Changed | Propagates `VK_INCOMPLETE` from `vkGetPhysicalDeviceCalibrateableTimeDomainsEXT` on truncated output arrays, maps mesh/task/geometry render-pass timestamp stages conservatively, and defers `vkCmdCopyQueryPoolResults` timestamp writes until command-buffer completion. |
+| `VK_EXT_depth_clip_control` | Changed | Propagates `negativeOneToOne` clip-space depth-range fixup (`fixup_clipspace`) through `VK_EXT_mesh_shader` and Geometry-to-Mesh pipelines in addition to vertex pipelines. |
+| `VK_EXT_descriptor_buffer` | Added | Implements default-on hardware descriptor buffers (`MVK_CONFIG_ENABLE_DESCRIPTOR_BUFFER=1`) with per-layout sampler isolation, 16-byte sized UBO/SSBO descriptors, byte-extent inline uniform blocks, three-tier cached texel-view fast paths, embedded immutable samplers, push-descriptor coexistence, and element-major multi-planar YCbCr bindings. |
+| `VK_EXT_descriptor_indexing` | Changed | Extends Metal argument-buffer descriptor indexing with acceleration-structure update-after-bind descriptors, variable-count sizing, aliased combined image-samplers, `IOSurface` residency tracking, and six-stage aggregate limits. |
+| `VK_EXT_external_memory_metal` | Changed | Splits import and export memory handle-type flags, enforces `EXPORTABLE_BIT` strictly on export, hardens `vkGetMemoryMetalHandlePropertiesEXT` validation, fixes `MTLHEAP_BIT_EXT` import and imported `MTLTexture` retain lifetimes, and reconciles sparse dedicated-allocation requirements. |
+| `VK_EXT_hdr_metadata` | Changed | Gates `CAEDRMetadata` attachment via `MVK_CONFIG_HDR_METADATA_TONEMAPPING` (default `SDR_DISPLAY`) to preserve direct-to-display HDR10/HLG scanout without WindowServer HDR compositing, clears stale EDR metadata on recreate, and adds format-aware optical output scaling and `HLGMetadata` support. |
+| `VK_EXT_host_image_copy` | Changed | Fixes subresource `arrayPitch` initialization, placement-heap offset alignment, aliased self-copy hazards, packed depth-stencil transfer reporting, and `identicalMemoryLayout` queries. |
+| `VK_EXT_image_2d_view_of_3d` | Changed | Fixes `MVKImageViewPlane` Metal texture-view reuse across heap-aliased 2D-array views of 3D images and block-texel views so derived views are recycled rather than leaked per use. |
+| `VK_EXT_image_view_min_lod` | Added | Implements `VkImageViewMinLodCreateInfoEXT` via native `MTLTextureViewDescriptor.minLOD` clamping on `Apple11` GPUs. |
+| `VK_EXT_inline_uniform_block` | Changed | Hardens inline uniform block descriptor-pool allocation, reset accounting, and update-after-bind descriptor updates, and adds byte-extent inline uniform block lowering with load-pressure-gated `const device` promotion for descriptor buffers. |
+| `VK_EXT_load_store_op_none` | Changed | Translates `VK_ATTACHMENT_STORE_OP_NONE_EXT` and read-only depth/stencil attachments to `MTLStoreActionDontCare` on Apple Silicon TBDR hardware to elide redundant tile-memory store writebacks. |
+| `VK_EXT_mesh_shader` | Added | Implements task and mesh shader pipelines on Metal object and mesh stages (`MSL 4.0+`), including direct `metal::mesh` emission, threadgroup-shadow payload atomics, dual-range ICB indirect draws, secondary command-buffer hoisting, and slabbed large-grid dispatch. |
+| `VK_EXT_pipeline_creation_cache_control` | Changed | Adds `MTLBinaryArchive`-backed pipeline serialization (`MVKBinaryArchiveGate` reader-writer concurrency, async archive registration, lazy sampler TwinSlot archive persistence, and bounds-checked cache deserialization), a default-on per-application Seal-Once persistent Metal binary archive cache (`MVK_CONFIG_PERSISTENT_PIPELINE_CACHE`), non-macro specialized function-constant caching, bounded 64 MiB lazy SPIR-V retention, leaf device-lock narrowing, and overcommit worker queues. |
+| `VK_EXT_pipeline_robustness` | Changed | Always honors per-pipeline stage buffer bounds clamping and vertex-input stride/range clamping when requested via `VkPipelineRobustnessCreateInfo`, independent of `MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS`. |
+| `VK_EXT_primitive_topology_list_restart` | Changed | Decouples vertex primitive-restart state tracking from `MVK_USE_METAL_PRIVATE_API` and routes strip/fan restart indices through a multi-threadgroup SIMD scan-and-gather pass on geometry-emulated pipelines. |
+| `VK_EXT_provoking_vertex` | Changed | Propagates `VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT` flat-interpolation vertex selection into Geometry-to-Mesh lowered pipelines alongside adjacency topology support. |
+| `VK_EXT_robustness2` | Changed | Aligns `robustBufferAccess2` and `nullDescriptor` feature reporting strictly with hardware-verifiable Metal guarantees while retaining `robustImageAccess2` on Apple GPUs. |
+| `VK_EXT_sampler_filter_minmax` | Changed | Enables min/max sampler reduction on `Apple9` GPUs via default-on lazy-twin shader emulation (`MVK_CONFIG_EMULATE_SAMPLER_REDUCTION`) accelerated by hybrid `[[function_constant]]` specialization and a guarded mip-0 `gather()` fast path while executing natively via `MTLSamplerDescriptor.reductionMode` on `Apple10+`. |
+| `VK_EXT_scalar_block_layout` | Changed | Fixes nested scalar-layout struct and array repacking, non-value buffer and `Workgroup` array lowering, and `OpSpecConstantOp` array extraction in `SPIRV-Cross`. |
+| `VK_EXT_shader_demote_to_helper_invocation` | Changed | Fixes fragment helper-invocation demotion interactions with subgroup operations and discard-state tracking in generated MSL. |
+| `VK_EXT_subgroup_size_control` | Changed | Raises Apple Silicon `minSubgroupSize` to `32`, advertises compute, task, and mesh stages in `subgroupSupportedStages` and `requiredSubgroupSizeStages`, and hardens non-uniform ballot, shuffle, broadcast, and reduction lowering with `spvSgArg` CSE protection. |
+| `VK_EXT_transform_feedback` | Added | Implements stream-out capture, counter buffers, pause/resume, multi-stream geometry shader stream-out with GPU-indirect XFB compaction, `vkCmdDrawIndirectByteCountEXT`, and transform-feedback stream queries. |
+| `VK_EXT_vertex_attribute_divisor` | Changed | Fixes zero-divisor base-instance offset indexing across direct, indirect, and Geometry-to-Mesh draws alongside unaligned vertex attribute strides, wide formats, and guard buffer bindings. |
+| `VK_FORMAT_E5B9G9R9_UFLOAT_PACK32` | Changed | Enables bit-exact `VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT` for `RGB9E5Float` render targets on Apple Silicon and suppresses writes under alpha-only color write masks. |
+| `VK_KHR_16bit_storage` | Changed | Fixes 16-bit stage input/output interface width adaptation and 8-bit/16-bit `std140`/`std430` padded struct and array layout lowering in `SPIRV-Cross`. |
+| `VK_KHR_acceleration_structure` | Added | Implements hardware BLAS and TLAS builds, updates, GPU-timeline serialization, compacted-size queries, overlap-safe copies, vectorized `CopyVertices`, and `PreferFastIntersection` hints. |
+| `VK_KHR_buffer_device_address` | Changed | Replaces linear buffer GPU-address scans with an interval-tree `MVKAddressMap` and generation-checked lookup table, and fixes `PhysicalStorageBuffer` alignment packing, pointer-escape casts, and `__may_alias__` TBAA aliasing. |
+| `VK_KHR_calibrated_timestamps` | Changed | Propagates `VK_INCOMPLETE` from `vkGetPhysicalDeviceCalibrateableTimeDomainsKHR` on truncated output arrays, maps mesh/task/geometry render-pass timestamp stages conservatively, and defers `vkCmdCopyQueryPoolResults` timestamp writes until command-buffer completion. |
+| `VK_KHR_create_renderpass2` | Changed | Fuses compatible multi-subpass color input attachments onto native Metal framebuffer fetch, elides read-only depth/stencil `BY_REGION` barriers, and materializes on-demand memoryless attachments safely. |
+| `VK_KHR_deferred_host_operations` | Changed | Wires deferred-operation handle acceptance and synchronous `VK_OPERATION_NOT_DEFERRED_KHR` completion semantics into ray-tracing pipeline and acceleration-structure commands. |
+| `VK_KHR_descriptor_update_template` | Changed | Eliminates use-after-free hazards in pooled `vkCmdPushDescriptorSetWithTemplateKHR` commands by deep-copying `pNext` structures and retaining referenced handles until execution completes. |
+| `VK_KHR_driver_properties` | Changed | Reports `driverName = "YamVK"` and `driverInfo = "1.0 (MoltenVK 1.4.2 fork)"` while keeping `VK_DRIVER_ID_MOLTENVK` by default, and adds opt-in `MVK_CONFIG_SPOOF_*` device/driver identity and `MVK_CONFIG_SUPPRESS_DEVICE_LUID` overrides on app queries while keeping real Apple hardware IDs internally. |
+| `VK_KHR_dynamic_rendering` | Changed | Fixes unused/omitted attachment format hazards, elides empty attachmentless render-pass layers with a 64M-tile fail-closed guard, and coalesces compatible same-command-buffer sequential dynamic rendering passes on Apple Silicon TBDR. |
+| `VK_KHR_dynamic_rendering_local_read` | Changed | Executes dynamic rendering local-read passes natively via in-encoder Metal framebuffer fetch (`MSLFramebufferFetchSlotMap`, keyed in `pipelineCacheUUID`) with accurate sparse color-attachment count and output-mask tracking. |
+| `VK_KHR_fragment_shader_barycentric` | Changed | Lowers `PerVertexKHR` inputs natively via Metal 4 `vertex_value` (including 64-bit integer `uint2`/`uint4` splitting) and fixes `FragmentBarycentricKHR` interpolation across fragment, mesh, and geometry-emulated raster pipelines. |
+| `VK_KHR_load_store_op_none` | Changed | Translates `VK_ATTACHMENT_STORE_OP_NONE_KHR` and read-only depth/stencil attachments to `MTLStoreActionDontCare` on Apple Silicon TBDR hardware to eliminate wasted tile-memory store bandwidth. |
+| `VK_KHR_maintenance4` | Changed | Harmonizes unwritten and base-type-mismatched fragment shader `user(locnN)` inputs against previous-stage outputs via a dedicated SPIR-V bitcast and zero-constant pass so Metal PSO compilation succeeds. |
+| `VK_KHR_maintenance5` | Changed | Handles invalid inline `VkShaderModuleCreateInfo` pipeline-stage payloads via clean early exit alongside concurrent binary-archive hydration and bounded lazy SPIR-V retention. |
+| `VK_KHR_maintenance6` | Changed | Wires `vkCmdBindDescriptorSets2` dynamic buffer offsets and descriptor bindings across ray-tracing and mesh pipelines. |
+| `VK_KHR_pipeline_library` | Added | Adds ray-tracing pipeline library compilation, shader-group retention, and final pipeline linking. |
+| `VK_KHR_push_descriptor` | Changed | Retains pushed image, buffer, and acceleration-structure handles, deep-copies write `pNext` chains across pooled command-buffer recording, and lazily promotes overflowing non-RT push descriptor sets onto argument-buffer twins. |
+| `VK_KHR_ray_query` | Added | Implements inline `rayQueryEXT` hardware BVH traversal across compute, fragment, vertex, mesh, and ray-tracing stages with helper-function flag forwarding, stateless AABB culling, and software BVH fallback inside any-hit and intersection shaders. |
+| `VK_KHR_ray_tracing_maintenance1` | Added | Adds `rayTracingMaintenance1`, `vkCmdTraceRaysIndirect2KHR` indirect trace dispatch, `CullMaskKHR` builtin lowering, and acceleration-structure synchronization stages. |
+| `VK_KHR_ray_tracing_pipeline` | Added | Implements 3-tier structural ray-tracing pipeline lowering (per-CHIT outlining, acyclic callable monolithic inlining, hybrid hot-RayGen + VFT fallback with persistent RayGen telemetry, and pure VFT), hardware intersection function table dual-kind traversal, compact IFB, capture-safe VFT dispatch cleanup, RT dynamic offsets, and procedural AABBs. |
+| `VK_KHR_robustness2` | Changed | Synchronizes `KHR_robustness2` feature advertisement with `EXT_robustness2` so only hardware-backed robustness guarantees are exposed. |
+| `VK_KHR_shader_atomic_int64` | Added | Advertises `VK_KHR_shader_atomic_int64` behind permanent opt-in `MVK_CONFIG_EMULATE_INT64_ATOMICS`, isolating lock-table buffer and residency allocation strictly to devices enabling `shaderBufferInt64Atomics`. |
+| `VK_KHR_shader_draw_parameters` | Changed | Propagates `gl_DrawID` and `DrawIndex` across task, mesh, Geometry-to-Mesh, and pooled `MTLIndirectCommandBuffer` multi-draw indirect dispatches. |
+| `VK_KHR_shader_float_controls` | Changed | Fixes `SPIRV-Cross` MSL lowering of `OpFOrdNotEqual` so `NaN` operands evaluate to `false` per IEEE-754 and Vulkan float-controls semantics. |
+| `VK_KHR_shader_subgroup_extended_types` | Changed | Implements 64-bit integer and floating-point subgroup operations, dual-regime active-lane bitwise/min/max scans, dynamic-mask shuffles, and `±INF`-exact clustered `FMin`/`FMax` across compute, fragment, task, and mesh stages. |
+| `VK_KHR_swapchain` | Changed | Prioritizes Apple hardware-FBC Direct-scanout HDR formats (`BGR10A2Unorm` and `RGBA16Float`) ahead of `RGB10A2Unorm`, clears stale `CAMetalLayer` EDR state on recreate, and adds `MVK_CONFIG_PRESENT_STRICT`, default-on `MVK_CONFIG_PRESENT_LATE`, and `MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK` to prevent presentation reordering and drawable starvation. |
+| `VK_KHR_synchronization2` | Changed | Enables default-on `MTLHazardTrackingModeUntracked` resources, transitive `MTLFence` pruning, directional `TOP_OF_PIPE`/`BOTTOM_OF_PIPE` and blit-encoder barrier deferral, subsumed compute barrier and unbarriered inline `vkCmdCopyBuffer` membar elision, and inline compute coalescing. |
+| `VK_KHR_timeline_semaphore` | Changed | Hardens `MTLSharedEvent` timeline semaphore signaling, pre-scanned `vkWaitForFences` fast paths, sticky `VK_ERROR_DEVICE_LOST` waiter wakeups, and multi-batch queue submission ordering. |
+| `VK_KHR_variable_pointers` | Changed | Adds a fixed-point `StorageBuffer` pointer qualifier solver, packed `PhysicalStorageBuffer` pointer-escape canonicalization, and cross-storage-class `Volatile`/`Coherent` qualification in `SPIRV-Cross`. |
+| `VK_KHR_vertex_attribute_divisor` | Changed | Mirrors the zero-divisor indirect `firstInstance` and unaligned vertex stride fixes across the promoted `KHR` vertex-divisor path. |
+| `VK_KHR_vulkan_memory_model` | Changed | Lowers Vulkan Memory Model acquire, release, acquire-release, and sequentially consistent atomics and `OpMemoryBarrier` onto Metal `atomic_thread_fence` primitives alongside Apple Silicon AGX two-domain texture WAR/WAW fences. |
+| `VK_NV_mesh_shader` | Added | Conditionally advertises fail-safe NV mesh-shader entry points with zeroed feature bits when NVIDIA vendor and driver spoofing plus MetalFX upscaling are active so Streamline-enabled apps fall back cleanly onto `VK_EXT_mesh_shader`. |
+| `VK_NVX_binary_import` | Added | Conditionally exposes fail-safe Vulkan Streamline discovery entry points when NVIDIA vendor spoofing and MetalFX upscaling are enabled on MetalFX-capable devices. |
+| `VK_NVX_image_view_handle` | Added | Conditionally exposes fail-safe image-view handle query entry points alongside `VK_NVX_binary_import` for Vulkan Streamline device creation compatibility. |
+
+### How Do I Use This?
+
+1. **Option 1 — Official Prebuilt Binaries ([GitHub Releases](https://github.com/distal-eng/YamVK/releases)):**
+   Official release archives (`YamVK-<version>-macOS-universal.zip`, containing universal `arm64` + `x86_64`
+   `libMoltenVK.dylib`, `MoltenVK_icd.json`, and the `dlss/` NGX bridge `_nvngx.dll` / `nvngx.dll`)
+   are published alongside `SHA256SUMS.txt` on the [**GitHub Releases**](https://github.com/distal-eng/YamVK/releases)
+   page (git repositories remain source-only). Release binaries are built from the exact tagged commits and
+   **ad-hoc signed (`-`)** with no Apple Developer certificate or notarization:
+   - Only download binaries from official `distal-eng` GitHub Releases, and verify integrity with
+     `shasum -a 256 -c SHA256SUMS.txt`.
+   - Download via `curl -LO` or `gh release download` to avoid browser quarantine, or clear macOS Gatekeeper
+     quarantine after unzipping a browser download:
+     `xattr -dr com.apple.quarantine <extracted-dir>`.
+2. **Option 2 — Build from Source (Recommended with an AI Coding Agent):**
+   Open a local clone in your preferred AI coding agent (**Claude Code**, **Cursor**, **Codex**, etc.)
+   and have it drive the build and CrossOver setup:
+   - **In this repository:** Point your agent at the [Building **MoltenVK**](#building) instructions below and
+     [**`Docs/MoltenVK_Configuration_Parameters.md`**](Docs/MoltenVK_Configuration_Parameters.md) to fetch
+     dependencies (`./fetchDependencies --macos`) and build
+     `Package/Latest/MoltenVK/dylib/macOS/libMoltenVK.dylib` (`make macos`).
+   - **In the companion tooling repository ([`distal-eng/YamVK-Tools`](https://github.com/distal-eng/YamVK-Tools)):**
+     Clone the companion repo alongside this one for step-by-step **CrossOver build & deployment guides** (`Docs/`),
+     ready-to-run **AI agent skills** (`Docs/skills/build-and-push-to-crossover/`,
+     `Docs/skills/enable-game-with-yamvk/`), and per-game profiles, launch helpers (including the 3DMark Solar
+     Bay Extreme & Steel Nomad CLI runner), and Win64/ARM64 compatibility shims under `games/<game>/`.
+
+---
+
+## Upstream MoltenVK Documentation
 
 
 Table of Contents
