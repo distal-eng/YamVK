@@ -23,7 +23,16 @@
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
 #include "MVKBuffer.h"
+#include "MVKTestKnobs.h"
 
+static bool mvkOccupancyTestUntrackedScratchPools() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_UNTRACKED_SCRATCH_POOLS")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 #include "NSString+MoltenVK.h"
 #include "MTLRenderPipelineDescriptor+MoltenVK.h"
 #include <dlfcn.h>
@@ -703,7 +712,7 @@ MVKBuffer* MVKCommandResourceFactory::newMVKBuffer(MVKBufferDescriptorData& buff
     };
     // Invariant : internal scratch buffer pools suballocate across commands without
     // Vulkan barriers tracking individual scratch slices; keep forceTracked=true by default.
-    const bool forceTracked = !false;
+    const bool forceTracked = !mvkOccupancyTestUntrackedScratchPools();
     mvkLogOccupancyObs("scratch_pool kind=temp_buf hazard=%s\n", forceTracked ? "tracked" : "untracked");
     buffMem = _device->allocateMemory(&allocInfo, nullptr, forceTracked);
     mvkBuff->bindDeviceMemory(buffMem, 0);
@@ -1521,14 +1530,77 @@ kernel void cmdTraceRaysConvertDispatch(device MVKDispatchIndirectArguments* dst
 )";
 
 /**
- * Note: when using the embedded metallib, `newEmbeddedFunctionNamed` returns the
+ * MVK_RTPIPE_TEST_CLAMPED_DIVIDE=1 replaces the kernel's ceil-divide with `max(1u, src/tg)`, and
+ * MVK_RTPIPE_TEST_FLOOR_DIVIDE=1 with a plain `src/tg`. Both are diagnostic toggles for testing
+ * non-multiple indirect ray-tracing launch widths.
+ *
+ * When either toggle is active, compilation must bypass the embedded metallib since `newEmbeddedFunctionNamed` returns the
  * build-time compile of the UNMUTATED source, so an armed knob that took that path would be
  * inert and its arm silently green. Each replacement is checked for having actually applied.
  */
+#if MVK_ENABLE_TEST_KNOBS
+static bool mvkRTPipeTestClampedDivide() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_CLAMPED_DIVIDE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
+static bool mvkRTPipeTestFloorDivide() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_FLOOR_DIVIDE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
+// The three production ceil-divide statements, verbatim. Kept beside the source they mutate so a
+// reformat of the kernel breaks the LOOKUP (reported below) rather than the mutation's meaning.
+static NSString* const _MVKTraceRaysCeilStmts[3] = {
+	@"(src[0] + params.tgWidth  - 1) / params.tgWidth",
+	@"(src[1] + params.tgHeight - 1) / params.tgHeight",
+	@"(src[2] + params.tgDepth  - 1) / params.tgDepth",
+};
+static NSString* const _MVKTraceRaysClampedStmts[3] = {
+	@"max(1u, src[0] / params.tgWidth)",
+	@"max(1u, src[1] / params.tgHeight)",
+	@"max(1u, src[2] / params.tgDepth)",
+};
+static NSString* const _MVKTraceRaysFloorStmts[3] = {
+	@"(src[0] / params.tgWidth)",
+	@"(src[1] / params.tgHeight)",
+	@"(src[2] / params.tgDepth)",
+};
+#endif
 
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	NSString* convSrc = _MVKTraceRaysConvertShaderSource;
-	id<MTLFunction> mtlFunc = newEmbeddedFunctionNamed("cmdTraceRaysConvertDispatch");								// temp retain
+	bool mutated = false;
+#if MVK_ENABLE_TEST_KNOBS
+	bool clamped = mvkRTPipeTestClampedDivide();
+	bool floored = mvkRTPipeTestFloorDivide();
+	mutated = clamped || floored;
+	if (mutated) {
+		NSString* const* repl = clamped ? _MVKTraceRaysClampedStmts : _MVKTraceRaysFloorStmts;
+		for (uint32_t i = 0; i < 3; i++) {
+			NSString* was = convSrc;
+			convSrc = [convSrc stringByReplacingOccurrencesOfString: _MVKTraceRaysCeilStmts[i]
+														 withString: repl[i]];
+			if ([convSrc isEqualToString: was]) {
+				owner->reportError(VK_ERROR_INITIALIZATION_FAILED,
+								   "MVK_RTPIPE_TEST_%s_DIVIDE is armed but ceil-divide statement %u was not "
+								   "found in the trace-rays conversion kernel; the knob is INERT. Re-sync "
+								   "_MVKTraceRaysCeilStmts with the kernel text.",
+								   clamped ? "CLAMPED" : "FLOOR", i);
+			}
+		}
+	}
+#endif
+	// A mutated source must never resolve to the embedded (unmutated) build-time compile.
+	id<MTLFunction> mtlFunc = mutated
+		? nil
+		: newEmbeddedFunctionNamed("cmdTraceRaysConvertDispatch");								// temp retain
 	if ( !mtlFunc ) {
 		mtlFunc = newMTLFunction(convSrc,
 								 @"cmdTraceRaysConvertDispatch");								// temp retain
@@ -1643,7 +1715,7 @@ id<MTLFunction> MVKCommandResourceFactory::compileNoOpFragmentFromSource(NSStrin
 }
 
 id<MTLFunction> MVKCommandResourceFactory::newNoOpFragmentFunction() {
-	if (false) {
+	if (mvkMeshTestUncachedNoOpFrag()) {
 		// diagnostic slow arm (noop_fragment_uncached_vs_cached_compile):
 		// reproduce legacy per-pipeline MSL source compile strictly outside _noOpFragmentLock.
 		return compileNoOpFragmentFromSource(
@@ -1680,7 +1752,7 @@ id<MTLFunction> MVKCommandResourceFactory::newNoOpFragmentFunction() {
 id<MTLFunction> MVKCommandResourceFactory::newNoOpFragmentFunctionWithSampleMask(uint32_t effectiveSampleMask,
 																				 MVKVulkanAPIDeviceObject* owner) {
 	if (effectiveSampleMask == 0xFFFFFFFFu) {
-		if (false) {
+		if (mvkMeshTestUncachedNoOpFrag()) {
 			return compileNoOpFragmentFromSource(
 				@"#include <metal_stdlib>\n"
 				"using namespace metal;\n"
@@ -1690,7 +1762,7 @@ id<MTLFunction> MVKCommandResourceFactory::newNoOpFragmentFunctionWithSampleMask
 		}
 		return newNoOpFragmentFunction();
 	}
-	if (false) {
+	if (mvkMeshTestUncachedNoOpFrag()) {
 		@autoreleasepool {
 			NSString* src = [NSString stringWithFormat:
 				@"#include <metal_stdlib>\n"
@@ -1913,7 +1985,7 @@ void MVKCommandResourceFactory::initImageDeviceMemory() {
 		.memoryTypeIndex = _device->getVulkanMemoryTypeIndex(MTLStorageModePrivate),
 	};
 	// Invariant : internal transfer-image backing stays Tracked (forceTracked=true).
-	const bool forceTracked = !false;
+	const bool forceTracked = !mvkOccupancyTestUntrackedScratchPools();
 	mvkLogOccupancyObs("scratch_pool kind=transfer_img hazard=%s\n", forceTracked ? "tracked" : "untracked");
 	_transferImageMemory = _device->allocateMemory(&allocInfo, nullptr, forceTracked);
 }

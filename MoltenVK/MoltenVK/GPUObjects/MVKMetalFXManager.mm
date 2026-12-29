@@ -24,6 +24,7 @@
 #include "MVKImage.h"
 #include "MVKPixelFormats.h"
 #include "MVKQueue.h"
+#include "MVKTestKnobs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -427,6 +428,72 @@ static void mvkReleaseObjCList(id<MTLDevice> mtlDev, MVKSmallVector<id, 16>& obj
 #pragma mark -
 #pragma mark Collaborator 1: MVKMetalFXTelemetry
 
+#if MVK_ENABLE_TEST_KNOBS
+void MVKMetalFXTelemetry::emitIfArmed() {
+	if (!obsArmed) { return; }
+	if (_emitted.exchange(true, std::memory_order_acq_rel)) { return; }
+
+	char line[512];
+	int n = snprintf(
+		line, sizeof(line),
+		"MFXSTAT eval=%llu temporal=%llu spatial=%llu compute_fb=%llu zero_copy=%llu "
+		"proxy_fb=%llu scaler_creations=%llu cache_hits=%llu stale_rejects=%llu "
+		"fence_errors=%llu depth_swizzle_errors=%llu consume_misses=%llu\n",
+		(unsigned long long)evaluations.load(std::memory_order_relaxed),
+		(unsigned long long)temporalFrames.load(std::memory_order_relaxed),
+		(unsigned long long)spatialFrames.load(std::memory_order_relaxed),
+		(unsigned long long)computeFallbackFrames.load(std::memory_order_relaxed),
+		(unsigned long long)zeroCopyHits.load(std::memory_order_relaxed),
+		(unsigned long long)proxyFallbacks.load(std::memory_order_relaxed),
+		(unsigned long long)scalerCreations.load(std::memory_order_relaxed),
+		(unsigned long long)scalerCacheHits.load(std::memory_order_relaxed),
+		(unsigned long long)staleViewRejects.load(std::memory_order_relaxed),
+		(unsigned long long)unsignaledFenceErrors.load(std::memory_order_relaxed),
+		(unsigned long long)depthSwizzleErrors.load(std::memory_order_relaxed),
+		(unsigned long long)consumeBankMisses.load(std::memory_order_relaxed));
+	if (n <= 0) { return; }
+	size_t len = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1u);
+	fwrite(line, 1u, len, stderr);
+	fflush(stderr);
+}
+
+void MVKMetalFXTelemetry::emitPeriodicIfArmed(uint64_t ev, const MVKMetalFXPacket& pkt) const {
+	if (!obsArmed || ev < 256ULL || (ev % 256ULL) != 0ULL) { return; }
+
+	char line[512];
+	int n = snprintf(
+		line, sizeof(line),
+		"MFXSTAT eval=%llu temporal=%llu spatial=%llu compute_fb=%llu zero_copy=%llu "
+		"proxy_fb=%llu scaler_creations=%llu cache_hits=%llu stale_rejects=%llu "
+		"fence_errors=%llu depth_swizzle_errors=%llu consume_misses=%llu "
+		"in=%ux%u out=%ux%u jit=(%.3f,%.3f) mv=(%.2f,%.2f) flags=0x%x reset=%u\n",
+		(unsigned long long)ev,
+		(unsigned long long)temporalFrames.load(std::memory_order_relaxed),
+		(unsigned long long)spatialFrames.load(std::memory_order_relaxed),
+		(unsigned long long)computeFallbackFrames.load(std::memory_order_relaxed),
+		(unsigned long long)zeroCopyHits.load(std::memory_order_relaxed),
+		(unsigned long long)proxyFallbacks.load(std::memory_order_relaxed),
+		(unsigned long long)scalerCreations.load(std::memory_order_relaxed),
+		(unsigned long long)scalerCacheHits.load(std::memory_order_relaxed),
+		(unsigned long long)staleViewRejects.load(std::memory_order_relaxed),
+		(unsigned long long)unsignaledFenceErrors.load(std::memory_order_relaxed),
+		(unsigned long long)depthSwizzleErrors.load(std::memory_order_relaxed),
+		(unsigned long long)consumeBankMisses.load(std::memory_order_relaxed),
+		(unsigned)pkt.renderWidth,
+		(unsigned)pkt.renderHeight,
+		(unsigned)pkt.outputWidth,
+		(unsigned)pkt.outputHeight,
+		(double)pkt.jitterOffsetX,
+		(double)pkt.jitterOffsetY,
+		(double)pkt.mvScaleX,
+		(double)pkt.mvScaleY,
+		(unsigned)pkt.featureCreateFlags,
+		((pkt.packetFlags & MVK_METALFX_PKT_FLAG_RESET) != 0u) ? 1u : 0u);
+	if (n <= 0) { return; }
+	const size_t len = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1u);
+	(void)write(STDERR_FILENO, line, len);
+}
+#endif
 
 
 #pragma mark -
@@ -2396,10 +2463,10 @@ MVKMetalFXDeviceCaps MVKMetalFXManager::probeDeviceCaps(id<MTLDevice> mtlDevice)
 MVKMetalFXManager::MVKMetalFXManager(MVKDevice* device)
 	: MVKBaseDeviceObject(device)
 	, _caps(probeDeviceCaps(getMTLDevice()))
-	, _telemetry(false)
+	, _telemetry(mvkMetalFXTestObs())
 	, _viewRegistry(getMTLDevice(),
-	                device ? false : false,
-	                device ? false : false)
+	                device ? device->isMetalFXTestKeepDepthSwizzle() : false,
+	                device ? device->isMetalFXTestStaleViewToken() : false)
 	, _helperPipelines(getMTLDevice())
 	, _scratchPool(getMTLDevice(), device ? device->getLiveDeviceToken() : nullptr)
 	, _scalerCache(getMTLDevice(), _caps) {}
@@ -3178,7 +3245,7 @@ void MVKMetalFXManager::encodeUpscale(MVKCommandEncoder* cmdEncoder,
 	const float minAxisScale = std::min(reqScaleX, reqScaleY);
 	const float aspectDrift = (maxAxisScale > 0.0f) ? (std::fabs(reqScaleX - reqScaleY) / maxAxisScale) : 0.0f;
 
-	const bool forceSpatial = false;
+	const bool forceSpatial = _device->isMetalFXTestForceSpatialFallback();
 	const bool isHDR = (pkt.featureCreateFlags & MVK_NGX_DLSS_FLAG_IS_HDR) != 0u;
 	const bool mvLowRes = (pkt.featureCreateFlags & MVK_NGX_DLSS_FLAG_MV_LOW_RES) != 0u;
 	const bool mvJittered = (pkt.featureCreateFlags & MVK_NGX_DLSS_FLAG_MV_JITTERED) != 0u;

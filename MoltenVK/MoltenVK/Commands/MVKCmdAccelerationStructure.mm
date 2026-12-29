@@ -28,14 +28,79 @@
 #include "MVKBuffer.h"
 #include "MVKFoundation.h"
 #include "MVKQueryPool.h"
+#include "MVKTestKnobs.h"
 
 #include <Metal/Metal.h>
 #include <cstdio>
 #include <numeric>
 
+/**
+ * MVK_AS_TEST_NO_AABB_COMPACT=1 tells the AABB conditioning kernel the source array is ALREADY
+ * packed at kMVKMTLBoundingBoxStride, ignoring the app's declared stride — the diagnostic for
+ * acceleration-structure compaction. Every Vulkan AABB geometry is rewritten into a
+ * dedicated 24-byte-stride buffer, and the whole point of passing `aabbData.stride` to the kernel
+ * is that the SOURCE may be at any legal stride >= 24; a build that reads a 32-byte-strided array
+ * as if it were packed picks up each box's padding as the next box's coordinates.
+ *
+ * ⚠ THIS IS NOT THE INFLATION CLAUSE, and it deliberately leaves the 1-ULP conditioning alone.
+ * The inflation, NaN-inactive and denormal clauses of ray-tracing validation all turn on what Metal's bounding-box
+ * candidate test does with an edge-valued box — unmeasured on this hardware, and if Metal produces
+ * a candidate for a NaN box the correct driver rejects.
+ *
+ * ⚠ WHY NOT "BIND THE SOURCE STRIDE ON THE DESCRIPTOR" (the more obvious knob). That makes Metal
+ * read the PACKED destination buffer at a larger stride, i.e. off the end of an allocation sized
+ * aabbCount * 24 — an out-of-bounds GPU read whose result is a property of the temp-buffer pool,
+ * not of the compaction. Mis-telling the KERNEL keeps every access in bounds and makes the wrong
+ * box exactly computable from the fixture.
+ */
+static bool mvkASTestNoAabbCompact() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_NO_AABB_COMPACT");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+static bool mvkASTestUnpooledConditionCopy() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_UNPOOLED_CONDITION_COPY");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+static bool mvkASTestScalarCopyVertices() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_SCALAR_COPY_VERTICES");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+// diagnostic hook retaining convert/serialize MTLFences across builds/serializations in one CB.
+static bool mvkASTestReuseConvertFence() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_REUSE_CONVERT_FENCE");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
 // Lightweight non-TEST observation flag logging convert/serialize MTLFence pointers on update/wait.
 static void mvkASObsFence(const char* kind, id<MTLFence> fence) {
@@ -53,23 +118,35 @@ static inline NSUInteger mvkAlignByteOffsetGeneral(NSUInteger offset, NSUInteger
 }
 
 /*
- * which routed VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR through
- * `buildAccelerationStructure:`. Acceleration-structure build and refit requirements both
- * predict that this makes "the out-of-place arm ignore the source (wrong t or a Metal rejection)"
- * and "the in-place arm's scratch sizing break, because updateScratchSize < buildScratchSize".
- *
- * BOTH HALVES ARE FALSE ON APPLE SILICON (measured on Apple9 / macOS 26.x): in-place,
- * out-of-place and changed-transform all traced their exact post-refit values with the knob armed. A build from the same descriptor produces
- * the same geometry a refit does — the source only supplies topology — so no VALUE can separate
- * them; and Metal did not diagnose a build encoded against a 16-byte (updateScratchSize) scratch
- * where the build wants 576, which is the only other channel the design named. Green on both
- * sides is false coverage, so the knob was removed instead of registered.
- *
- * dispatch actually chooses, and it has observed fault-injection check.
+ * Note: on Apple Silicon, encoding a full build from the same descriptor produces identical
+ * geometry to a refit (the source supplies topology). Use `MVK_AS_TEST_REFIT_SRC_IS_DST`
+ * below to test incorrect refit source selection.
  */
 
+/**
+ * MVK_AS_TEST_REFIT_SRC_IS_DST=1 passes the DESTINATION structure where the refit's source
+ * belongs, ignoring `buildInfo.srcAccelerationStructure` — the diagnostic for the second half
+ * of refit source acceleration-structure lifetime, and the shape a
+ * copy-paste in this five-argument message actually takes.
+ *
+ * ⚠ It is deliberately invisible to an IN-PLACE refit, where src == dst by definition. That is
+ * what makes the pair attributable: the in-place arm is the control that shows a refit still works
+ * under the knob, and only the out-of-place arm — whose destination was never built — goes red.
+ */
+static bool mvkASTestRefitSrcIsDst() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_REFIT_SRC_IS_DST");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
 /**
+ * MVK_AS_TEST_SKIP_TABLE_WRITE=1 makes the instance-conversion kernel leave the destination's
  * inline header alone — no count word at [8, 12), no table words at [16, 16 + 4N) and no handle
  * words at [16 + 4N, 16 + 12N) — while still
  * converting the instance descriptors the Metal build consumes.
@@ -78,23 +155,222 @@ static inline NSUInteger mvkAlignByteOffsetGeneral(NSUInteger offset, NSUInteger
  * regression the arms exist to catch. A bottom-level or N = 0 build, whose dispatch does nothing
  * else, is skipped entirely under the knob.
  */
+// Diagnostic toggle (MVK_AS_TEST_NO_SRC_LENGTH_CLAMP=1): skip the instance-source length clamp below, so a
+// top-level build whose source VkBuffer holds fewer instances than its primitiveCount converts and
+// builds every instance it was asked for, reading past the source — the driver on the same
+// binary. Short-source header validation must FAIL under it (the header's [8,12) count reads the unclamped N).
+static bool mvkASTestNoSrcLengthClamp() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_NO_SRC_LENGTH_CLAMP");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+static bool mvkASTestSkipTableWrite() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_SKIP_TABLE_WRITE");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_TABLE_AT_ZERO=1 makes the instance-conversion kernel write 0 for every per-instance
+ * SBT-offset word of the table (the count word, the handle array and the descriptors are
+ * untouched — this knob is about the record offset, and zeroing the handle array here would
+ * silently disarm serialization's arms for an unrelated reason). The fault-injection check for
+ * regression arms a-d: every trace and every ray query then resolves record 0 / offset 0 instead
+ * of the instance's own instanceShaderBindingTableRecordOffset, so the arms' distinct-record
+ * markers collapse and must FAIL. Independent of MVK_AS_TEST_ADDR_ALIAS_FIRST, the second fault-injection check
+ * route (through the address rather than the table).
+ */
+static bool mvkASTestTableAtZero() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_TABLE_AT_ZERO");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_NULL_RANGE_ALIAS_FIRST=1 (internal architecture) points the device's
+ * NULL acceleration-structure range at the first top-level structure a build targets: its
+ * resource-ID word, 0 in production (Metal's null structure, a miss), becomes that structure's
+ * Metal resource ID. Every "null" descriptor then TRACES A REAL STRUCTURE, so the null-descriptor
+ * gates — regression in a ray-tracing pipeline, regression through a ray query — read a hit
+ * where the contract says miss, and fail BY VALUE.
+ * ⚠ THAT SHAPE IS THE POINT. The obvious fault-injection check, writing address 0 where the null range belongs,
+ * would make the shader load through address 0: a GPU fault, in the per-build net, on a machine
+ * that has panicked under exactly that. A refusal proof never arms a fault (rebuild plan rule 9).
+ */
+static bool mvkASTestNullRangeAliasFirst() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_NULL_RANGE_ALIAS_FIRST");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_ALWAYS_HEADER_DISPATCH=1 restores the Phase-3 behaviour in which EVERY build
+ * info encodes the convert kernel, a bottom-level build into a bottom-level-typed structure
+ * included — a compute pass whose only effect is `dstHeader[2] = 0`, a zero the host already wrote.
+ * MEASURED at +3 us of CPU encode (+15-20 %) and +7-10 % on the GPU timeline per build or refit
+ * The fault-injection check of header-dispatch validation, which reads the
+ * MVK_AS_TEST_CONVERT_OBS record below.
+ */
+static bool mvkASTestAlwaysHeaderDispatch() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_ALWAYS_HEADER_DISPATCH");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_CONVERT_OBS=1 prints one record per build info at encode time, on stderr:
+ *     ASCONV created=<type> build=<type> convert=<n> dispatch=<0|1>
+ * `created` is the destination's creation type and `build` the build's (0 TOP_LEVEL, 1 BOTTOM_LEVEL,
+ * 2 GENERIC, the Vulkan enum values), `convert` the instances the kernel converts, and `dispatch`
+ * whether the convert / header kernel was encoded for this build info. It is the driver-side
+ * counter that header-dispatch validation reads: the property — "no compute pass for a bottom-level-typed
+ * build" — has no other observable, because the pass it removes wrote a value that was already there.
+ */
+static bool mvkASTestConvertObs() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_CONVERT_OBS");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_COPY_NO_HEADER=1 skips the header-copy kernel after a clone / compact copy, so the
+ * destination keeps whatever [8, 16 + 12N) held (zero count, no table, no handles) while Metal's copy of the
+ * structure itself completes. The fault-injection check for acceleration-structure header validation (clone and compact).
+ */
+static bool mvkASTestCopyNoHeader() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_COPY_NO_HEADER");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_SERIAL_NO_RANGE=1 serializes Vulkan's header and the payload but NOT the driver's own
+ * inline range, and on deserialize writes no destination header at all. The fault-injection check for the
+ * serialization arms that read a per-instance SBT record back: Vulkan's format has nowhere to
+ * carry that table, so a deserialized top-level structure traces with a zero table and every
+ * instance resolves record 0.
+ */
+static bool mvkASTestSerialNoRange() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_SERIAL_NO_RANGE");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_SERIAL_NO_PAYLOAD=1 moves the header and the driver range but not the structure's
+ * byte image. The fault-injection check for every arm that TRACES a deserialized structure: the headers are all
+ * correct and the traversal data is absent, which is exactly test's discrimination
+ * control expressed as a knob — an arm that passes under this one was not reading the payload.
+ */
+static bool mvkASTestSerialNoPayload() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_SERIAL_NO_PAYLOAD");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_SERIAL_NO_REPOINT=1 takes the deserialized structure's handle array from the FORK
+ * RANGE that rode with the payload — the addresses the SOURCE referenced — instead of from
+ * Vulkan's header, which the application has rewritten to the new bottom-level addresses. The
+ * diagnostic toggle for handle re-pointing: a shallow re-serialization then lists the old
+ * addresses and `areAddressesTheSame(outAddrs, header)` fails, which is the one comparison
+ * VK-GL-CTS's RayTracingHeaderBottomAddressTestInstance makes.
+ */
+static bool mvkASTestSerialNoRepoint() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_SERIAL_NO_REPOINT");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_SERIAL_DEST_PAYLOAD=1 restores a REFUTED derivation: the deserialize kernel sizes the
+ * payload from the DESTINATION's heap footprint instead of from the image's own serializedSize.
+ * Vulkan requires only that the destination be at least `deserializedSize` (VU 03414), so an
+ * application may deserialize into a LARGER structure — and this then reads past the end of the
+ * application's buffer and puts the driver range's base past where it was written. Found by review,
+ * not by a red arm: the CTS creates its destination at exactly `deserializedSize` in both
+ * serialization groups, so no case in either reaches it. The fault-injection check for serialized-TLAS header validation's
+ * oversized-destination assertions.
+ */
+static bool mvkASTestSerialDestPayload() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] {
+        const char* s = getenv("MVK_AS_TEST_SERIAL_DEST_PAYLOAD");
+        return mvkTestKnobOn(s);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
 // The serialization flag word the two kernels read (MVKCommandResourceFactory.mm).
 static uint32_t mvkASSerialFlags() {
-    return (false    ? 1u : 0u)
-         | (false  ? 2u : 0u)
-         | (false  ? 4u : 0u)
-         | (false? 8u : 0u);
+    return (mvkASTestSerialNoRange()    ? 1u : 0u)
+         | (mvkASTestSerialNoPayload()  ? 2u : 0u)
+         | (mvkASTestSerialNoRepoint()  ? 4u : 0u)
+         | (mvkASTestSerialDestPayload()? 8u : 0u);
 }
 
 // The number of INSTANCES a structure's range can describe behind its 16-byte header — three
@@ -232,7 +508,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
             if (!entry.ranges.empty() && entry.ranges[0].primitiveCount > 0 &&
                 buildInfo.geometryCount == 1 &&
                 buildInfo.pGeometries[0].geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR &&
-                !false) {
+                !mvkASTestNoSrcLengthClamp()) {
                 const VkAccelerationStructureGeometryInstancesDataKHR& instData = buildInfo.pGeometries[0].geometry.instances;
                 MVKResolvedBufferRegion src = mvkDvc->resolveBufferDeviceAddress(instData.data.deviceAddress);
                 if (src) {
@@ -261,7 +537,8 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
         // structure created on a then-unbound buffer is written here at the latest).
         dstAccStruct->ensureHeaderWritten();
         // TEST ONLY (see the knob): the first top-level build's structure stands in for "null".
-        if (false && buildInfo.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+        if (mvkASTestNullRangeAliasFirst() && buildInfo.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+            mvkDvc->aliasNullAccelerationStructureRangeForTest(dstAccStruct->getMTLAccelerationStructure().gpuResourceID._impl);
         }
 
         uint32_t instanceCount = 0;			// the build's primitiveCount for a TLAS, 0 for a BLAS
@@ -292,7 +569,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
         if (convertCount > instanceCapacity) {
             mvkDvc->reportError(VK_ERROR_UNKNOWN, "vkCmdBuildAccelerationStructuresKHR(): a top-level build of %u instances targets an acceleration structure of %llu bytes, which holds %u instances behind its inline header; vkGetAccelerationStructureBuildSizesKHR reports 16 + 12 * maxInstanceCount. The table is clamped.", convertCount, (unsigned long long)dstAccStruct->getSize(), instanceCapacity);
         }
-        const bool skipHeader = false;
+        const bool skipHeader = mvkASTestSkipTableWrite();
         // a HEADER-ONLY dispatch (nothing to convert) exists to
         // write the count word, and for a destination CREATED bottom-level that word is invariantly
         // the zero ensureHeaderWritten() put there from the host: such a structure can only ever be
@@ -305,11 +582,11 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
         // buffers recorded out of execution order defeat any host-side memory of which role came
         // last — the reason gives for reading N on the GPU in the first place.
         const bool headerOnlyIsRedundant = dstAccStruct->getType() == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
-                                           !false;
+                                           !mvkASTestAlwaysHeaderDispatch();
         // Under the SKIP_TABLE_WRITE fault-injection check a dispatch that would only write the header has nothing
         // left to do; every other build still converts its instance descriptors.
         const bool encodeConvert = convertCount > 0 || !(skipHeader || headerOnlyIsRedundant);
-        if (false) {
+        if (mvkASTestConvertObs()) {
             fprintf(stderr, "ASCONV created=%d build=%d convert=%u dispatch=%d\n", (int)dstAccStruct->getType(),
                     (int)buildInfo.type, convertCount, encodeConvert ? 1 : 0);
         }
@@ -326,7 +603,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
                 arrayOfPointers,
                 std::min(convertCount, instanceCapacity),
                 instanceCapacity,
-                (skipHeader ? 1u : 0u) | (false ? 2u : 0u),
+                (skipHeader ? 1u : 0u) | (mvkASTestTableAtZero() ? 2u : 0u),
             };
             cmdEncoder->setComputeBytes(mtlConvertEncoder, &convertParams, sizeof(convertParams), 2);
             // The destination's RANGE, bound through the one accessor pair so the header
@@ -381,7 +658,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
                         const NSUInteger alignTo = (lcm16 <= 4096ull) ? (NSUInteger)lcm16 : stride;
                         const NSUInteger padMax = (alignTo > 1) ? (alignTo - 1) : 0;
                         const NSUInteger maxPrivateLen = cmdEncoder->getMetalFeatures().maxMTLBufferSize;
-                        const bool unpooled = false;
+                        const bool unpooled = mvkASTestUnpooledConditionCopy();
                         id<MTLBuffer> vertBuff = nil;
                         NSUInteger vertBuffBaseOfs = 0;
                         NSUInteger alignedVertOfs = 0;
@@ -427,7 +704,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
                             uint32_t dstResidual = (uint32_t)(alignedVertOfs - vertBuffBaseOfs);
                             const NSUInteger combinedAlign = (srcBaseOfs + srcResidual) | (vertBuffBaseOfs + dstResidual);
                             uint32_t wordMode;
-                            if (false) {
+                            if (mvkASTestScalarCopyVertices()) {
                                 wordMode = ((combinedAlign & 3u) == 0u) ? 1u : 0u;
                             } else if ((combinedAlign & 15u) == 0u) {
                                 wordMode = 3u;
@@ -500,7 +777,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
             const NSUInteger aabbAlign = 3u * std::max<NSUInteger>(8u, cmdEncoder->getMetalFeatures().mtlBufferAlignment);
             const NSUInteger padMax = (aabbAlign > 1) ? (aabbAlign - 1) : 0;
             const NSUInteger maxPrivateLen = cmdEncoder->getMetalFeatures().maxMTLBufferSize;
-            const bool unpooled = false;
+            const bool unpooled = mvkASTestUnpooledConditionCopy();
             id<MTLBuffer> condBuff = nil;
             NSUInteger condOfs = 0;
             if (!unpooled && padMax < maxPrivateLen && packedLen <= maxPrivateLen - padMax) {
@@ -537,7 +814,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
                                        src.offset + entry.ranges[g].primitiveOffset, 0);
             mtlComputeState.bindBuffer(mtlConvertEncoder, condBuff, condOfs, 1);
             struct { uint32_t srcStride, aabbCount; } conditionParams = {
-                false ? kMVKMTLBoundingBoxStride : (uint32_t)aabbData.stride,
+                mvkASTestNoAabbCompact() ? kMVKMTLBoundingBoxStride : (uint32_t)aabbData.stride,
                 aabbCount };
             cmdEncoder->setComputeBytes(mtlConvertEncoder, &conditionParams, sizeof(conditionParams), 2);
 
@@ -595,7 +872,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
             mvkASObsFence("convert", f);
             [accStructEncoder waitForFence: cmdEncoder->getAccelConvertMTLFence()];
         }
-        if ( !false ) { cmdEncoder->resetAccelConvertMTLFence(); }
+        if ( !mvkASTestReuseConvertFence() ) { cmdEncoder->resetAccelConvertMTLFence(); }
     }
 
     for (size_t entryIdx = 0; entryIdx < _buildInfos.size(); entryIdx++) {
@@ -669,7 +946,7 @@ void MVKCmdBuildAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
 
             case VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR: {
                 auto* mvkSrcAccStruct = (MVKAccelerationStructure*)buildInfo.srcAccelerationStructure;
-                [accStructEncoder refitAccelerationStructure: (false
+                [accStructEncoder refitAccelerationStructure: (mvkASTestRefitSrcIsDst()
                                                                ? dstAccStruct
                                                                : mvkSrcAccStruct->getMTLAccelerationStructure())
                                                   descriptor: descriptor
@@ -734,7 +1011,7 @@ void MVKCmdCopyAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
     // would race two command buffers recorded out of execution order. Both ranges are bound
     // (tracked) through the accessor pair, so Metal orders this against the builds that wrote
     // the source table and against every later reader of the destination.
-    if (false) { return; }
+    if (mvkASTestCopyNoHeader()) { return; }
     _srcAS->ensureHeaderWritten();
     _dstAS->ensureHeaderWritten();
     // DEFERRED, not dispatched here. The kernel needs a COMPUTE encoder while the copy above
@@ -765,6 +1042,24 @@ void MVKCmdCopyAccelerationStructure::encode(MVKCommandEncoder* cmdEncoder) {
 // 21-deep run the path-tracing frame actually records.
 static const size_t kMVKMaxPendingASHeaderCopies = 64;
 
+/**
+ * MVK_AS_TEST_COPY_NO_BATCH=1 flushes after every defer, reproducing the pre-batching shape
+ * exactly: one AS encoder and one compute encoder per copy, A,C,A,C,...
+ *
+ * It is the A/B ARM as well as the fault-injection check. Measuring the batch against an ARCHIVED dylib would
+ * confound the change with everything else that moved between builds and with build-to-build
+ * codegen noise; one binary under two env settings does not. Toggle it to A/B header copy batching
+ * to prove the batch is observable, and the encoder-journal A/B uses it to count the encoders
+ * each shape emits.
+ */
+static bool mvkASTestCopyNoBatch() {
+#if MVK_ENABLE_TEST_KNOBS
+    static const bool on = [] { return mvkTestKnobOn(getenv("MVK_AS_TEST_COPY_NO_BATCH")); }();
+    return on;
+#else
+    return false;
+#endif
+}
 
 
 void MVKCommandEncoder::deferASHeaderCopy(id<MTLBuffer> srcRangeBuff, NSUInteger srcRangeOfst,
@@ -776,6 +1071,7 @@ void MVKCommandEncoder::deferASHeaderCopy(id<MTLBuffer> srcRangeBuff, NSUInteger
     // O(1), every time. A per-defer dependency SCAN would be O(N^2) across a batch and would buy
     // nothing: serial dispatch inside the flushed encoder already orders a chained compaction and
     // a repeated destination (see MVKCommandEncoder::asHeaderBatchingIsSound). The cap bounds the
+    // list rather than the comparisons; MVK_AS_TEST_COPY_NO_BATCH is the A/B arm.
     //
     // ⚠ NEVER held across vkCmd* calls when encoding IMMEDIATELY (prefilled Metal command buffers).
     // The list keeps raw, unretained MTLBuffers. Under deferred encoding that is safe: the whole
@@ -786,7 +1082,7 @@ void MVKCommandEncoder::deferASHeaderCopy(id<MTLBuffer> srcRangeBuff, NSUInteger
     // LEGAL Vulkan, which would bind a released buffer. Found by the end-of-session review, not by
     // a gate: a lifetime window is guard-malloc territory. Flushing at once gives that mode
     // exactly the pre-batch shape.
-    if (false || _cmdBuffer->_immediateCmdEncoder || !asHeaderBatchingIsSound() ||
+    if (mvkASTestCopyNoBatch() || _cmdBuffer->_immediateCmdEncoder || !asHeaderBatchingIsSound() ||
         _pPendingASHeaderCopies->size() >= kMVKMaxPendingASHeaderCopies) { flushPendingASHeaderCopies(); }
 }
 
@@ -1004,7 +1300,7 @@ void MVKCmdCopyAccelerationStructureToMemory::encode(MVKCommandEncoder* cmdEncod
         mvkASObsFence("serialize", f);
         [mtlEnc waitForFence: f];
     }
-    if ( !false ) { cmdEncoder->resetAccelSerializeMTLFence(); }
+    if ( !mvkASTestReuseConvertFence() ) { cmdEncoder->resetAccelSerializeMTLFence(); }
     [mtlEnc useResource: staging.alias usage: MTLResourceUsageRead];
     id<MTLComputePipelineState> mtlState = cmdEncoder->getCommandEncodingPool()->getCmdSerializeAccelerationStructureMTLComputePipelineState();
     mtlComputeState.bindPipeline(mtlEnc, mtlState);
@@ -1082,7 +1378,7 @@ void MVKCmdCopyMemoryToAccelerationStructure::encode(MVKCommandEncoder* cmdEncod
         mvkASObsFence("serialize", f);
         [accStructEncoder waitForFence: f];
     }
-    if ( !false ) { cmdEncoder->resetAccelSerializeMTLFence(); }
+    if ( !mvkASTestReuseConvertFence() ) { cmdEncoder->resetAccelSerializeMTLFence(); }
     [accStructEncoder copyAccelerationStructure: staging.structure
                         toAccelerationStructure: _dstAS->getMTLAccelerationStructure()];
 }

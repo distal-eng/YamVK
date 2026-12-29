@@ -79,6 +79,7 @@ option(MVK_EXCLUDE_SPIRV_TOOLS "Exclude the SPIRV-Tools dependency. If excluded,
 option(MVK_EXCLUDE_CEREAL "Exclude the cereal dependency. If excluded, disables reading and writing pipeline caches." OFF)
 option(MVK_USE_METAL_PRIVATE_API "If enabled, MoltenVK will use private interfaces exposed by Metal to implement Vulkan features that are difficult to support otherwise." OFF)
 option(MVK_APPLE_SILICON_ONLY "Restrict build to Apple Silicon GPUs." ON)
+option(MVK_ENABLE_TEST_KNOBS "Enable diagnostic test knobs." OFF)
 option(MVK_ENABLE_THIN_LTO "Enable ThinLTO in Release builds." ON)
 
 option(MVK_BUILD_SHADER_CONVERTER_TOOL "If enabled, the MoltenVKShaderConverter executable will be built." OFF)

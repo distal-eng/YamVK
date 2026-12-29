@@ -30,6 +30,7 @@
 #include "MVKOSExtensions.h"
 #include "MVKCodec.h"
 #include "MVKMetalFXManager.h"
+#include "MVKTestKnobs.h"
 #include <atomic>
 #include <cstdio>
 #include <memory>
@@ -88,27 +89,118 @@ static void mvkImagePlaneObsFormatRP(std::string& dst, const char* what, const v
 									 id<MTLTexture> base, MTLPixelFormat pixFmt, bool isSwapchain,
 									 size_t nRetired, MTLPixelFormat viewPixFmt);
 
-// Image-view rotation & base-tracking fault-injection hooks are disabled in production builds.
+// MVK_IMGPLANE_TEST_NO_RECYCLE=1 disables the format-view recycle lookup in
+// MVKImagePlane::getMTLTexture(MTLPixelFormat), restoring the pre-fix "retire and rebuild"
+// behaviour EXACTLY.
+//
+// ⚠ THIS EXISTS SO THE GATE CAN PROVE ITS OWN FAULT-INJECTION, every run, instead of once on a
+// diagnostic build that nobody rebuilds later. The earlier revision shipped a first-cut
+// boundedness gate that PASSED on the very bug it was written for, and only a hand-built
+// diagnostic exposed that. A derivation count cannot distinguish "bounded" from "the probe
+// never reached the code", so both behaviors are checked: bounded with the lookup, and
+// unbounded WITHOUT it. Read once, like every other test knob here (getenv, not MVKConfig —
+// MVKConfig is not populated on this path in external loaders).
 static bool mvkImagePlaneNoRecycle() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noRecycle = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_NO_RECYCLE");
+		return mvkTestKnobOn(s);
+	}();
+	return noRecycle;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NO_RECYCLE=1 disables the _rotatedViews recycle scan in
+// MVKImageViewPlane::getMTLTexture(), so every base change derives a brand-new view.
+//
+// ⚠ THE SIBLING CACHE HAS HAD SUCH A KNOB previously; the class that carries the ACTUAL
+// v1.4.2 fix did not, and its two boundedness gates could therefore only prove that the record
+// channel was alive (derivations != 0), never that their thresholds still separate fixed from
+// broken. That distinction is not academic here: the diagnostic build those thresholds were
+// cut against no longer exists in any usable form — the R record shipped WITH the fix, so the
+// previous build emits no R records at all and reports "0 derive / 0 recycle" (measured
+// earlier). A knob is the only diagnostic that survives a rebuild.
 static bool mvkImageViewNoRecycle() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noRecycle = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NO_RECYCLE");
+		return mvkTestKnobOn(s);
+	}();
+	return noRecycle;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_INFER_BASE=1 restores upstream v1.4.2's four-step base INFERENCE at the top of
+// matchesMTLTextureViewBase(), in front of the recorded-base comparison that replaced it.
+//
+// ⚠ THIS IS THE MERGE-ERA DEFECT ITSELF, not an approximation of it. Upstream walks the cached
+// view's parentTexture/rootTexture chain, which for a 2D-view-of-3D or block-texel view is the
+// heap ALIAS texture and never the image's own — so all four steps miss on EVERY call, the
+// mismatch branch fires per USE rather than per rebase, and the view is rebuilt each time.
+// Armed alone it produces the churn shape (one derive, a recycle per use); armed together with
+// MVK_IMGVIEW_TEST_NO_RECYCLE it reproduces the shipped regression exactly (a derive per use),
+// which is the only arm covering the 512-derive leak that no threshold in the net had ever been
+// shown failing on. It is also the ONLY caller mvkGetRootMTLTexture()/mvkGetBaseMTLTexture()
+// have: without it they are dead code that warns on every build.
 static bool mvkImageViewInferBase() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool inferBase = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_INFER_BASE");
+		return mvkTestKnobOn(s);
+	}();
+	return inferBase;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NO_BASE_MATCH=1 forces matchesMTLTextureViewBase() to answer false without
+// looking at anything, so every resolve takes the mismatch branch.
+//
+// ⚠ NOT A DUPLICATE OF INFER_BASE. Inference is upstream's WRONG answer for one shape; this is
+// NO answer for any shape, which is what a gate over mid-life rebases needs: with the predicate
+// dead, the recycle lookup — not the predicate — is what still bounds _rotatedViews, and the
+// growth shows up as recycles rather than derivations (diagnostic checks assert
+// recycle == K for exactly this reason, and hard-errors on recycle == 0).
 static bool mvkImageViewNoBaseMatch() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noMatch = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NO_BASE_MATCH");
+		return mvkTestKnobOn(s);
+	}();
+	return noMatch;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NO_BASE_RETAIN=1 pushes the base into _rotatedViews UNRETAINED, while the
+// matching [pv.first release] stays in both free sites (sweepRotatedViews and
+// ~MVKImageViewPlane), reproducing the merge-era ownership hole.
+//
+// ⚠ THIS IS AN ARMED FOOT-GUN AND THAT IS THE POINT: nothing else in the net can show that the
+// [base retain] at the push site is load-bearing. This is the only ownership
+// claim that a single vkDestroyImageView cannot distinguish
+// runs with ONE entry and no guard malloc. Arm it and the first resolve after a rebase releases
+// the freed base from sweepRotatedViews() — the fault site moved there from the
+// predicate's mvkGetMTLTextureIOSurfaceID() deref, which no longer messages the recorded base.
 static bool mvkImageViewNoBaseRetain() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noRetain = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NO_BASE_RETAIN");
+		return mvkTestKnobOn(s);
+	}();
+	return noRetain;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NIL_BASE=<N> substitutes nil for the incoming base on every Nth call to
 // MVKImageViewPlane::getMTLTexture(), reproducing on demand what drawable-pool starvation does
 // in the field: MVKPresentableSwapchainImage::getMTLTexture() returns
 // getCAMetalDrawable().texture, and the vend's retry loop hands back nil when the pool is dry —
@@ -116,25 +208,52 @@ static bool mvkImageViewNoBaseRetain() {
 // the R-record shape checker rejects nil bases BY DESIGN, and this event is a substitution, not
 // a derivation), serving as the vacuity floor for nil-base checks.
 static int mvkImageViewNilBaseEveryN() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const int everyN = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NIL_BASE");
+		return (s && *s) ? atoi(s) : 0;
+	}();
+	return everyN;
+#else
 	return 0;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NIL_DISCARDS=1 restores the legacy response to a nil base: fall into
 // the mismatch branch, which drops the cached alias (releaseMTLTexture), fails the derive
 // (newMTLTextureFromBaseMTLTexture(nil) — log-only MVKAssert under NDEBUG), and returns nil to
 // the encoder. Diagnostic toggle for the guard below; nil-base fault-injection checks require
 // it and asserts the old failure shape comes back.
 static bool mvkImageViewNilBaseDiscards() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool discards = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NIL_DISCARDS");
+		return mvkTestKnobOn(s);
+	}();
+	return discards;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NO_SURF_EQUIV=1 disables the IOSurface-equivalence clause of
 // matchesMTLTextureViewBase() entirely, so only pointer equality can match. The diagnostic
 // for surface-equivalence checks: with the clause dead, every same-surface re-wrap becomes a
 // mismatch and derives once per rebase — which is what shows the arm's `derives == 2` (and its
 // `R hit` floor) still separate a working equivalence from a dead one on the dylib under test.
 static bool mvkImageViewNoSurfEquiv() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noEquiv = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NO_SURF_EQUIV");
+		return mvkTestKnobOn(s);
+	}();
+	return noEquiv;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NO_ROTATED_SWEEP=1 disables the non-swapchain release-at-detection sweep in
 // MVKImageViewPlane::getMTLTexture(), restoring the legacy park-forever behavior
 // exactly: one parked pair per rebase, both halves held until the VkImageView dies.
 //
@@ -144,9 +263,18 @@ static bool mvkImageViewNoSurfEquiv() {
 // would not even carry the same record shape. Sweep diagnostic checks require it and
 // asserts the OLD numbers (max nrot == K) come back.
 static bool mvkImageViewNoRotatedSweep() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noSweep = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NO_ROTATED_SWEEP");
+		return mvkTestKnobOn(s);
+	}();
+	return noSweep;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_FREE_ON_RELEASE=1 restores upstream v1.4.2's releaseMTLTexture() body, which
 // FREES the current view instead of merely dropping the alias to it.
 //
 // ⚠ THE ONLY diagnostic FOR THE FIX ITSELF. Restoring the free is a NO-OP for the dEQP
@@ -155,9 +283,18 @@ static bool mvkImageViewNoRotatedSweep() {
 // A swapchain drawable pool does rotate, so that is where it bites: the recycle lookup
 // hands back a view this function already freed, and ~MVKImageViewPlane then over-releases it.
 static bool mvkImageViewFreeOnRelease() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool freeOnRelease = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_FREE_ON_RELEASE");
+		return mvkTestKnobOn(s);
+	}();
+	return freeOnRelease;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_SKIP_PREDETACH_RELEASE=1 skips MVKSwapchainImage::destroy()'s pre-detach
 // release loop, so ~MVKImagePlane's own pass arrives with a NON-EMPTY view map and _device
 // already null.
 //
@@ -166,21 +303,40 @@ static bool mvkImageViewFreeOnRelease() {
 // so the guards are dead code that no gate can exercise. With this armed they are the only thing
 // between the destructor and the crash the guards were written for.
 static bool mvkImagePlaneSkipPreDetachRelease() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool skipRelease = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_SKIP_PREDETACH_RELEASE");
+		return mvkTestKnobOn(s);
+	}();
+	return skipRelease;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_NO_NULL_DEVICE_GUARD=1 restores the UNGUARDED body of
 // MVKImagePlane::releaseMTLTexture — the shape that crashed previously.
 //
 // ⚠ THIS IS THE diagnostic FOR THE NULL GUARDS, and without it they cannot be registered at
 // all: with the pre-detach release loop in place the destructor's second pass always arrives with
 // both containers empty, so the guards are never even evaluated against a null device and any
 // gate over them passes vacuously. Armed together with
+// MVK_IMGPLANE_TEST_SKIP_PREDETACH_RELEASE=1 it reproduces the original fault exactly: a
 // swapchain plane holding one format view, `_device` already nulled by detachSwapchain(), and an
 // unconditional dev->removeResidency()/live->remove() on top of it.
 static bool mvkImagePlaneNoNullDeviceGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_NO_NULL_DEVICE_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return noGuard;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_BASE_ONLY=1 drops the FORMAT conjunct from the retired-view recycle scan, so
 // the lookup matches on the base texture alone.
 //
 // ⚠ WHAT THAT BREAKS. _retiredMTLTextureViews is FLAT and holds every format this plane has ever
@@ -191,9 +347,18 @@ static bool mvkImagePlaneNoNullDeviceGuard() {
 // which is what the multi-format rotation test builds; one foreign format per plane (every other
 // arm) cannot tell a base-only predicate from a base+format one.
 static bool mvkImagePlaneBaseOnly() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool baseOnly = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_BASE_ONLY");
+		return mvkTestKnobOn(s);
+	}();
+	return baseOnly;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_LIVE_READD=1 makes the recycle path re-add the recycled view to the
 // live-resource set — the exact thing the comment at that call site forbids.
 //
 // ⚠ THE HARM IS SILENT AND IS NOT AT THIS CALL SITE. MVKLiveList is refcounted and remove()
@@ -203,9 +368,18 @@ static bool mvkImagePlaneBaseOnly() {
 // (live-resource invariant) catches the shape; this knob is what proves the RUNTIME gate can
 // see it once the ledger is forced on.
 static bool mvkImagePlaneLiveReadd() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool readd = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_LIVE_READD");
+		return mvkTestKnobOn(s);
+	}();
+	return readd;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_LOCK_BASE_FETCH=1 moves the base-texture fetch in
 // MVKImagePlane::getMTLTexture(MTLPixelFormat) back UNDER _image->_lock, which is where it sat
 // previously.
 //
@@ -220,44 +394,85 @@ static bool mvkImagePlaneLiveReadd() {
 // hangs (measured: no EDEADLK, no throw on this Darwin build), which is why its gate asserts a
 // TIMEOUT rather than an exit code.
 static bool mvkImagePlaneLockBaseFetch() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool lockFetch = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_LOCK_BASE_FETCH");
+		return mvkTestKnobOn(s);
+	}();
+	return lockFetch;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_NO_BINDING_GUARD=1 removes the emptiness check on
 // dvcMem->_imageMemoryBindings before its [0] is dereferenced.
 static bool mvkImagePlaneNoBindingGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_NO_BINDING_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return noGuard;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NO_HEAP_MEMTYPE_MASK IS RETIRED. It restored a narrowing of
 // getMemoryRequirements() that no longer exists: memoryTypeBits is now UNIFORM over the
 // (tiling, sparse, protected, transient) class, so the placement-heap image is OFFERED the
 // lazily-allocated type and ensureMTLHeap(true) backs it. The two knobs that replace it are
+// MVK_MEMTYPE_TEST_NO_UNIFORM_CLASS (restores both narrowings, the advertisement
+// diagnostic) and MVK_MEMTYPE_TEST_NO_HEAP_PROMOTE (keeps the wide advertisement and removes
 // the backing, preventing a null-heap fault). Leaving the old name behind
 // as a no-op would be worse than deleting it: a knob that can no longer reach the branch it names
 // is a diagnostic that passes for the wrong reason.
 
+// MVK_MEMTYPE_TEST_NO_UNIFORM_CLASS=1 restores BOTH narrowings of
 // MVKImage::getMemoryRequirements() on the SAME binary: the inherited INPUT_ATTACHMENT one and the
 // fork's own view-compatibility one. It is the red half of the memory-type-class test's 2x2 — the archived
 // builds fail similarly, while toggling this knob isolates the delta to this hunk rather than the
 // build. Setting it makes the driver violate the memoryTypeBits-per-class rule again, so it is a
 // test knob and nothing else.
 static bool mvkImageNoUniformMemTypeClass() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noUniform = [] {
+		const char* s = getenv("MVK_MEMTYPE_TEST_NO_UNIFORM_CLASS");
+		return mvkTestKnobOn(s);
+	}();
+	return noUniform;
+#else
 	return false;
+#endif
 }
 
+// Companion test knob, MVK_MEMTYPE_TEST_NO_HEAP_PROMOTE, lives in MVKDeviceMemory.mm beside the
 // promotion it suppresses — a knob read in a different file from the branch it steers is how a
 // diagnostic quietly stops matching its own comment.)
 
+// MVK_IMGVIEW_TEST_NO_HEAP_GUARD=1 removes the null-heap early return in
 // newMTLTextureFromBaseMTLTexture(), restoring the assert-and-fall-through shape that dereferenced
 // a null MVKImage::getHeapAllocation() under NDEBUG.
 static bool mvkImageViewNoHeapGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NO_HEAP_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return noGuard;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGVIEW_TEST_NO_ALIAS_PLACE_GUARD=1 removes the MTLHeap-contract REFUSAL that
 // MVKImageViewPlane:newMTLTextureFromBaseMTLTexture applies to the VIEW-ALIAS placement ,
 // so an offset whose alias runs past the end of the image's own allocation is handed to Metal
 // again — the exact pre-fix state.
 //
 // Note: it is not a fault injector, and that distinction matters here. The
+// MVK_IMGPLANE_TEST_HEAP_OFFSET_SKEW exists because no CONFORMING application can reach the base
 // placement's misalignment. This site needs no such help: a plain BC1 array image with
 // VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT reaches the violation through views that satisfy
 // every VU (VUID-VkImageViewCreateInfo-image-07072 / -09487 / -01583, validusage.json 1.4.350).
@@ -266,9 +481,18 @@ static bool mvkImageViewNoHeapGuard() {
 // SIGABRT under MTL_DEBUG_LAYER=1. This knob reproduces the failure on a single build:
 // it proves the arm's green comes from this hunk rather than from anything else on the build.
 static bool mvkImageViewNoAliasPlaceGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = [] {
+		const char* s = getenv("MVK_IMGVIEW_TEST_NO_ALIAS_PLACE_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return noGuard;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_HEAP_OFFSET_SKEW=<bytes> adds <bytes> to the placement offset that
 // MVKImagePlane::getMTLTexture() hands to [MTLHeap newTextureWithDescriptor:offset:]. It is the
 // INJECTOR for : on this machine every image shape the placement arm accepts is reported with
 // a VkMemoryRequirements::alignment that already equals Metal's heap alignment (measured, 15
@@ -279,9 +503,18 @@ static bool mvkImageViewNoAliasPlaceGuard() {
 // alignment will do; the gate passes 64, which misaligns both alignments this GPU reports (128 and
 // 16384). Zero, unset and unparseable all mean "no skew".
 static NSUInteger mvkImagePlaneHeapOffsetSkew() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const NSUInteger skew = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_HEAP_OFFSET_SKEW");
+		return s ? (NSUInteger)strtoull(s, nullptr, 0) : (NSUInteger)0;
+	}();
+	return skew;
+#else
 	return (NSUInteger)0;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_NO_HEAP_ALIGN_GUARD=1 removes the alignment REFUSAL in
 // MVKImagePlane::getMTLTexture()'s placement arm, so a misaligned offset is handed to Metal
 // instead of being declined. It exists to reach the SECOND guard: Metal then returns nil
 // (measured across 5/5 cells on both architectures, and the debug layer
@@ -291,9 +524,18 @@ static NSUInteger mvkImagePlaneHeapOffsetSkew() {
 // prior builds, a 16x16 RGBA8 image bound at offset 64 died with SIGSEGV inside the first
 // vkCmdCopyBufferToImage. Two knobs, two guards, one arm each.
 static bool mvkImagePlaneNoHeapAlignGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_NO_HEAP_ALIGN_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return noGuard;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_NO_HOSTSHADOW_GUARD=1 removes the linear-host-shadow REFUSAL in
 // MVKImagePlane:getMTLTexture's placement arm , so an OPTIMAL-tiled image bound to
 // HOST-VISIBLE memory is placed on that memory's heap again — the state in which its texture
 // storage IS the mapping, twiddled, and the two content-copy guards then skip the only step that
@@ -310,18 +552,36 @@ static bool mvkImagePlaneNoHeapAlignGuard() {
 // disagree — and the whole point of this fix is that the advertisement and
 // the behaviour cannot come apart.
 bool mvkImagePlaneNoHostShadowGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_NO_HOSTSHADOW_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return noGuard;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_NO_PREINIT_PUSH=1 removes the PREINITIALIZED push from
 // MVKImage:hostTransitionLayout , so a host write made through the memory mapping after
 // vkBindImageMemory has no delivery channel in the CTS's own call sequence and the image reads
 // back as whatever the bind-time push left in it. It is the INJECTOR for gate: it makes
 // the pre-fix cell reachable on the SAME build as the fix, which an previous build cannot do for
 // a record that ships WITH the fix.
 static bool mvkImagePlaneNoPreinitPush() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noPush = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_NO_PREINIT_PUSH");
+		return mvkTestKnobOn(s);
+	}();
+	return noPush;
+#else
 	return false;
+#endif
 }
 
+// MVK_IMGPLANE_TEST_OLD_PLACEMENT_RECURRENCE=1 restores the pre-fix arithmetic in
 // MVKImagePlane::initSubresources(): the Apple padding corner tile is added to the LEVEL
 // accumulator unconditionally, even when the padded per-layer total then exceeds
 // `layerSizeAndAlign.size` — the stride the very next line multiplies. It is the diagnostic toggle
@@ -334,7 +594,15 @@ static bool mvkImagePlaneNoPreinitPush() {
 // arithmetic on BOTH slices, including a SINGLE-LAYER BC1 image (by 128 bytes) and ordinary
 // uncompressed R8G8B8A8/R16G16 2D arrays with no view-compatibility flag at all (by 4,992).
 static bool mvkImagePlaneOldPlacementRecurrence() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool old = [] {
+		const char* s = getenv("MVK_IMGPLANE_TEST_OLD_PLACEMENT_RECURRENCE");
+		return mvkTestKnobOn(s);
+	}();
+	return old;
+#else
 	return false;
+#endif
 }
 
 #pragma mark -
@@ -496,6 +764,7 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
         // ⚠ WHAT IT COSTS, measured on this build by tests
         // Note: host-copy steering trades heap aliasing for safe host memory delivery.
         // The trade-off is stated
+        // rather than hidden. MVK_IMGPLANE_TEST_NO_HOSTSHADOW_GUARD=1 removes this refusal and is
         // how tests test reaches the failing cell on this same dylib.
         const bool needsLinearHostShadow =
             mvkIsAnyFlagEnabled(_image->getCombinedUsage(), VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
@@ -509,7 +778,7 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
             (dvcMem->_importsMetalTexture ||
              (mvkIsAnyFlagEnabled(dvcMem->getExportMemoryHandleTypes(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) &&
               dvcMem->isDedicatedOwnerImage(_image)))) {
-            if (dvcMem->_importsMetalTexture && false) {
+            if (dvcMem->_importsMetalTexture && MVKDeviceMemory::extMemTestNoImportExportSplit()) {
                 tex = dvcMem->_mtlTexture;
             } else {
                 @synchronized (_image->getMTLDevice()) { tex = [dvcMem->_mtlTexture retain]; }
@@ -839,6 +1108,7 @@ void MVKImagePlane::detachMTLTextureLocked(MVKDetachedPlaneTextures& out) {
 
 void MVKImagePlane::releaseDetachedMTLTextures(MVKDevice* dev, MVKDetachedPlaneTextures& out) {
     if (!out.baseTex && !out.retiredMemorylessTex && out.views.empty()) { return; }
+    // MVK_IMGPLANE_TEST_NO_NULL_DEVICE_GUARD=1 pretends the device is always there, which is what
     // this function assumed previously. Every `dev`/`live` test below then passes and the
     // dereference happens for real.
     const bool guardNulls = !mvkImagePlaneNoNullDeviceGuard();
@@ -913,7 +1183,7 @@ MTLTextureDescriptor* MVKImagePlane::newMTLTextureDescriptor() {
     // tests measured zero stale-contents hazard under Lossless placement aliasing.
     mtlTexDesc.allowGPUOptimizedContents = !_image->_is2DViewOn3DImageCompatible &&
                                            !_image->_isBlockTexelViewCompatible &&
-                                           !(_image->_isSparseAliased && !false);
+                                           !(_image->_isSparseAliased && !mvkSparseTestNoAliasCoherency());
 #if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
     if (_image->useDirectPlacementSparseTexture()) {
         if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
@@ -1476,7 +1746,7 @@ void MVKImagePlane::pullFromDeviceOnCompletion(MVKCommandEncoder* cmdEncoder,
 	MVKDevice* mvkDev = _image->_device;
 	MVKImage* mvkImg = _image;
 	MVKDeviceMemory* dvcMem = getMemoryBinding()->getDeviceMemory();
-	const bool skipRetain = false;
+	const bool skipRetain = MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
 	if ( !skipRetain ) {
 		mvkImg->retain();
 		if (dvcMem) { dvcMem->retain(); }
@@ -2055,6 +2325,8 @@ VkResult MVKImage::hostTransitionLayout(const VkHostImageLayoutTransitionInfo& t
 	// working — went 7008 -> 6624 Pass / 384 Fail on the very first full net. Every one of the 384
 	// was dEQP-VK.image.host_image_copy.optimal.image_to_image_{copy,memcpy}.*.preinitialized.*,
 	// and ATTRIBUTED BY KNOB rather than by reading the diff: the same 384 run 384/384 Pass under
+	// MVK_IMGPLANE_TEST_NO_PREINIT_PUSH=1 and 0/384 under
+	// MVK_DVCMEM_TEST_NO_UNALIASED_IMAGE_FLUSH=1, so it was this hunk alone.
 	//
 	// The mechanism, from vktImageHostImageCopyTests.cpp:1617-1652: with m_imageToImageCopy the
 	// test transitions its DESTINATION image UNDEFINED -> m_dstLayout, copies into it on the
@@ -2152,6 +2424,20 @@ void MVKImage::applyImageMemoryBarrier(MVKPipelineBarrier& barrier,
     }
 }
 
+// Diagnostic toggle: MVK_IMAGE_TEST_DS_HOST_TRANSFER_PRIVATE=1 keeps a depth/stencil format's
+// memory types Private even when the image is a host-transfer image, so the host-transfer removal
+// below empties the mask again exactly as it did before . Test knob only.
+static bool mvkImageTestDSHostTransferPrivate() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool dsPrivate = [] {
+		const char* s = getenv("MVK_IMAGE_TEST_DS_HOST_TRANSFER_PRIVATE");
+		return mvkTestKnobOn(s);
+	}();
+	return dsPrivate;
+#else
+	return false;
+#endif
+}
 
 VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements* pMemoryRequirements, uint8_t planeIndex) {
 	MVKPhysicalDevice* mvkPD = getPhysicalDevice();
@@ -2170,7 +2456,7 @@ VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements* pMemoryRequiremen
 	// keep the old answer: that is unmeasured, and Metal there requires Private depth textures.
 	const bool dsHostTransfer = _isDepthStencilAttachment && isAppleGPU() &&
 								mvkIsAnyFlagEnabled(combinedUsage, VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
-								!false;
+								!mvkImageTestDSHostTransferPrivate();
     pMemoryRequirements->memoryTypeBits = (_isDepthStencilAttachment && !dsHostTransfer)
                                           ? mvkPD->getPrivateMemoryTypes()
                                           : mvkPD->getAllMemoryTypes();
@@ -2222,6 +2508,7 @@ VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements* pMemoryRequiremen
 	// which is the load-bearing path for the target workloads' G-buffers — measured as the control
 	// cell in tests
 	//
+	// The diagnostic is MVK_MEMTYPE_TEST_NO_UNIFORM_CLASS=1, which puts BOTH old narrowings
 	// back on the same binary.
     if (!mvkIsAnyFlagEnabled(combinedUsage, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) {
         mvkDisableFlags(pMemoryRequirements->memoryTypeBits, mvkPD->getLazilyAllocatedMemoryTypes());
@@ -2258,6 +2545,7 @@ VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements* pMemoryRequiremen
 	// ⚠ SUBSUMES THIS BLOCK. The narrowing above is by CREATE FLAGS, which are outside the
 	// class the spec and CTS fix memoryTypeBits over, so it was the driver's own instance of the very
 	// defect the inherited INPUT_ATTACHMENT clause is. It survives ONLY as the diagnostic: with
+	// MVK_MEMTYPE_TEST_NO_UNIFORM_CLASS=1 the driver advertises exactly as it did previously,
 	// which is the red half of the memory-type-class test's 2x2 on the SAME binary. By default the type is now
 	// OFFERED and MVKDeviceMemory::ensureMTLHeap(true) — called from getMTLTexture()'s
 	// force-placement arm — BACKS it with a real Private placement heap, so getHeapAllocation() is
@@ -2687,7 +2975,7 @@ bool MVKImage::needsHostSyncOrPull(const MVKPipelineBarrier& barrier) {
 }
 
 bool MVKImage::requiresTrackedMetalResource(uint8_t planeIndex) const {
-	if (false) { return false; }
+	if (MVKDeviceMemory::occupancyTestBypassTrackedGuards()) { return false; }
 	if (!_isSwapchainImage && !_ioSurface && !_isOpaqueBufferSparse && !_exportsMetalObject) {
 		if (_importsMetalTexture && planeIndex < _planes.size()) {
 			if (id<MTLTexture> impPlaneTex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_acquire)) {
@@ -2742,7 +3030,7 @@ MTLHazardTrackingMode MVKImage::getMTLHazardTrackingMode(uint8_t planeIndex) {
 		}
 	}
 	if (_isSwapchainImage || _ioSurface || _importsMetalTexture || _isOpaqueBufferSparse) {
-		return false ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked;
+		return MVKDeviceMemory::occupancyTestBypassTrackedGuards() ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked;
 	}
 	if (requiresTrackedMetalResource(planeIndex)) {
 		return MTLHazardTrackingModeTracked;
@@ -2850,7 +3138,7 @@ bool MVKImage::shouldPromoteForMetalFXOutput(MTLPixelFormat mtlPixFmt) const {
 	}
 	if (!_device || !_device->getMVKConfig().metalFXUpscaleEnabled ||
 	    !_device->supportsApple7() ||
-	    false) {
+	    _device->isMetalFXTestDisableRTUsagePromote()) {
 		return false;
 	}
 	if (!mvkIsAnyFlagEnabled(getPixelFormats()->getCapabilities(mtlPixFmt), kMVKMTLFmtCapsColorAtt)) {
@@ -2919,7 +3207,7 @@ id<MTLTexture> MVKImage::newDedicatedExportMTLTexture(MVKDeviceMemory* dvcMem, b
 	const MTLCPUCacheMode cpuMode = dvcMem->getMTLCPUCacheMode();
 	const MTLHazardTrackingMode hazMode = dvcMem->_importsMetalTexture && dvcMem->_mtlTexture
 		? dvcMem->_mtlTexture.hazardTrackingMode
-		: (false ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked);
+		: (MVKDeviceMemory::occupancyTestBypassTrackedGuards() ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked);
 	const bool allowShaderDSResolve = (_arrayLayers > 1 ||
 									   (_device && _device->barriersUseFences() &&
 										(_device->shouldUseUntrackedMetalResources() || hazMode == MTLHazardTrackingModeUntracked)));
@@ -2951,7 +3239,7 @@ id<MTLTexture> MVKImage::newDedicatedExportMTLTexture(MVKDeviceMemory* dvcMem, b
 	desc.hazardTrackingMode = hazMode;
 	desc.allowGPUOptimizedContents = !_is2DViewOn3DImageCompatible &&
 									 !_isBlockTexelViewCompatible &&
-									 !(_isSparseAliased && !false);
+									 !(_isSparseAliased && !mvkSparseTestNoAliasCoherency());
 	id<MTLTexture> expTex = nil;
 	if (_isLinearForAtomics || usesLinearTexelBuf) {
 		if (dvcMem->ensureMTLBuffer() && dvcMem->getMTLBuffer()) {
@@ -3567,6 +3855,7 @@ void MVKSwapchainImage::destroy() {
 	// to drop residency and live-resource entries. Releasing here, while _device is still valid,
 	// is the only point at which that bookkeeping can happen correctly. Doing it after the detach
 	// crashed outright once a plane held any format view (see releaseMTLTexture()).
+	// MVK_IMGPLANE_TEST_SKIP_PREDETACH_RELEASE=1 skips this loop so the destructor's own pass
 	// reaches releaseMTLTexture() with a non-empty view map and a null _device — the state its
 	// null guards exist for, which no ordinary run produces.
 	unregisterMetalFXImage();
@@ -3608,9 +3897,21 @@ static void signal(MVKFence* fence) {
 	if (fence) { fence->signal(); }
 }
 
+// Diagnostic override: when set, deferred swapchain acquires skip
+// retainUnreadySignal(), reproducing the CPU-wait deadlock under concurrent sparse bind.
+static bool mvkSwapchainTestNoUnreadyAcquire() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noUnreadyAcquire = [] {
+		return mvkTestKnobOn(getenv("MVK_SWAPCHAIN_TEST_NO_UNREADY_ACQUIRE"));
+	}();
+	return noUnreadyAcquire;
+#else
+	return false;
+#endif
+}
 
 static void retainUnreadyBinarySignal(MVKSwapchainSignaler& signaler) {
-	if ( !false &&
+	if ( !mvkSwapchainTestNoUnreadyAcquire() &&
 		 signaler.semaphore &&
 		 signaler.semaphore->getSemaphoreType() == VK_SEMAPHORE_TYPE_BINARY ) {
 		signaler.semaphore->retainUnreadySignal();
@@ -3705,6 +4006,16 @@ static const char* mvkPresentObsPath();		// defined below, beside the P/C/D reco
 // is exactly what MVK_CLAMP_MAX_DRAWABLES=2 risks in-game
 // (layer-present contract failure mode), so the path must
 // not be first exercised on live glass. Parsed once; 0 = off = the shipped state.
+#if MVK_ENABLE_TEST_KNOBS
+static uint32_t mvkTestForcedNextDrawableNils() {
+	static const uint32_t n = [] {
+		const char* s = getenv("MVK_TEST_FORCE_NEXTDRAWABLE_NIL");
+		return s ? (uint32_t)strtoul(s, nullptr, 10) : 0u;
+	}();
+	return n;
+}
+static std::atomic<uint32_t> _mvkTestForcedNilsUsed{0};
+#endif
 
 // Vend stamp (MVK_VEND_STAMP=1, eligibility discriminator — vend-stamp design).
 // profiling proved the band storm's rewind depth is (surfaces in rotation) − 1 and frame-rate
@@ -3740,6 +4051,17 @@ static bool mvkVendStampEnabled() {
 // attempt so the SYNCING fallback below is the path taken. A synthetic CLI layer's
 // drawables always lock clean — measured 6/6 — so the fallback is unreachable in a gate
 // without forcing it, and the fallback is exactly the path the in-game leg runs on.
+static bool mvkTestVendStampForceSync() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_TEST_VEND_STAMP_FORCE_SYNC");
+		return s && s[0] == '1' && s[1] == '\0';
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // 64x16 px of alternating 8-px columns, solid white / solid black. High contrast and high
 // horizontal variance: trivially detectable in gray at any sane threshold by column-phase
@@ -3810,7 +4132,7 @@ static void mvkVendStampDrawable(id<CAMetalDrawable> mtlDrwbl, void* obsSwapchai
 			// path taken is tracked rather than re-derived.
 			IOSurfaceLockOptions lockOpts = kIOSurfaceLockAvoidSync;
 			uint64_t lockStart = mvkGetRuntimeNanoseconds();
-			lockRslt = false ? kIOReturnCannotLock
+			lockRslt = mvkTestVendStampForceSync() ? kIOReturnCannotLock
 												   : IOSurfaceLock(srf, lockOpts, NULL);
 			if (lockRslt == kIOReturnCannotLock) {
 				lockOpts = 0;
@@ -3986,7 +4308,15 @@ MVKVendDrawableResult MVKPresentableSwapchainImage::vendCAMetalDrawableUnlocked(
 		res.perfStartTime = mvkGetTimestamp();
 		for (uint32_t attemptIdx = 0; !res.drawable && attemptIdx < attemptCnt; attemptIdx++) {
 			res.attempts++;
+#if MVK_ENABLE_TEST_KNOBS
+			if (_mvkTestForcedNilsUsed.load(std::memory_order_relaxed) < mvkTestForcedNextDrawableNils()) {
+				_mvkTestForcedNilsUsed.fetch_add(1, std::memory_order_relaxed);		// pretend the pool was empty
+			} else {
+				res.drawable = [mtlLayer.nextDrawable retain];	// retained
+			}
+#else
 			res.drawable = [mtlLayer.nextDrawable retain];	// retained
+#endif
 			hasInvalidFormat = res.drawable && !res.drawable.texture.pixelFormat;
 			if (hasInvalidFormat) {
 				[res.drawable release];
@@ -4218,6 +4548,7 @@ struct MVKScopedPendingViewObs {
 	}
 };
 
+// RN record: one line per MVK_IMGVIEW_TEST_NIL_BASE substitution. Deliberately not an R
 // record — the R shape checker rejects nil bases by design (a nil base can never evidence a
 // derivation), and this event is a knob-driven substitution, not a cache transition. It exists
 // solely as the nil-base vacuity floor: without it, "no nil ever reached the resolve" and
@@ -4529,7 +4860,7 @@ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffe
 		mtlDrwbl = nil;
 	}
 
-	const bool skipRetain = false;
+	const bool skipRetain = MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
 	if ( !skipRetain ) { retain(); }
 	auto* fence = localPresentInfo.fence;
 	if (fence) { fence->retain(); }
@@ -4629,7 +4960,7 @@ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& pr
 	// dropped present — the fresh-layer shape on seq 1-4 of every swapchain), and a dropped
 	// s+1 leaves s still displayed, so it must NOT confirm a wait. Gate-only, the synthetic
 	// layer displays nothing at all, so the confirm path would otherwise ship untested.
-	bool displayed = (actualPresentTime != 0) || false;
+	bool displayed = (actualPresentTime != 0) || mvkTestVendHoldConfirmUndisplayed();
 
 	// If the presentation time is not available, use the current nanosecond runtime clock,
 	// which should be reasonably accurate (sub-ms) to the presentation time. The presentation
@@ -4894,6 +5225,7 @@ void MVKImageViewPlane::resolveMTLTexture(id<MTLTexture>* outTex, MTLResourceID*
 
     id<MTLTexture> base = _imageView->_image->getMTLTexture(_planeIndex);
 
+    // MVK_IMGVIEW_TEST_NIL_BASE=<N>: reproduce drawable-pool starvation on demand.
     if (int everyN = mvkImageViewNilBaseEveryN()) {
         static std::atomic<uint64_t> sNilBaseCalls{0};
         uint64_t nth = sNilBaseCalls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -5049,6 +5381,7 @@ uint64_t MVKImageViewPlane::getMTLTexelBufferGPUAddress() {
 //
 // Called under _imageView->_lock, after the new pair is published, keeping exactly `keepView`.
 // The per-pair release mirrors ~MVKImageViewPlane — including the UNCONDITIONAL [base release]:
+// under MVK_IMGVIEW_TEST_NO_BASE_RETAIN the push was unretained and this over-releases, which is
 // that crash gate's mechanism (the fault site moved here from the predicate's
 // mvkGetMTLTextureIOSurfaceID deref when the equivalence clause stopped messaging the recorded
 // base).
@@ -5094,6 +5427,7 @@ void MVKImageViewPlane::sweepRotatedViews(id<MTLTexture> keepView) {
 bool MVKImageViewPlane::matchesMTLTextureViewBase(id<MTLTexture> mtlTexture) {
     if (mvkImageViewNoBaseMatch()) { return false; }
 
+    // MVK_IMGVIEW_TEST_INFER_BASE=1 restores upstream's inference VERBATIM (the sole edit is the
     // atomic load of _mtlTexture, which upstream read as a plain field). Kept ahead of the
     // recorded-base comparison rather than instead of it, so the knob is a pure addition and the
     // shipped path below is byte-for-byte what it was.
@@ -5993,6 +6327,14 @@ MTLSamplerAddressMode MVKSampler::getMTLSamplerAddressMode(VkSamplerAddressMode 
 
 // Returns an Metal sampler descriptor constructed from the properties of this image.
 // It is the caller's responsibility to release the returned descriptor object.
+static bool mvkSamplerReductionTestKeepAniso() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool keep = mvkTestKnobOn(getenv("MVK_SAMPLERREDUCTION_TEST_KEEP_ANISO"));
+	return keep;
+#else
+	return false;
+#endif
+}
 
 MTLSamplerDescriptor* MVKSampler::newMTLSamplerDescriptor(const VkSamplerCreateInfo* pCreateInfo) {
 
@@ -6014,7 +6356,7 @@ MTLSamplerDescriptor* MVKSampler::newMTLSamplerDescriptor(const VkSamplerCreateI
 	}
 	mtlSampDesc.lodMinClamp = pCreateInfo->minLod;
 	mtlSampDesc.lodMaxClamp = pCreateInfo->maxLod;
-	const bool neutralizeAniso = !false && ((_record.y & 3u) != 0u) && pCreateInfo->anisotropyEnable;
+	const bool neutralizeAniso = !mvkSamplerReductionTestKeepAniso() && ((_record.y & 3u) != 0u) && pCreateInfo->anisotropyEnable;
 	mtlSampDesc.maxAnisotropy = (pCreateInfo->anisotropyEnable && !neutralizeAniso
 								 ? mvkClamp(pCreateInfo->maxAnisotropy, 1.0f, getDeviceProperties().limits.maxSamplerAnisotropy)
 								 : 1);

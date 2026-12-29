@@ -434,6 +434,10 @@
 		ACCE71570000000000000017 /* MVKAddressMap.h in Headers */ = {isa = PBXBuildFile; fileRef = ACCE71570000000000000015 /* MVKAddressMap.h */; };
 		ACCE71570000000000000018 /* MVKAddressMap.h in Headers */ = {isa = PBXBuildFile; fileRef = ACCE71570000000000000015 /* MVKAddressMap.h */; };
 		ACCE71570000000000000019 /* MVKAddressMap.h in Headers */ = {isa = PBXBuildFile; fileRef = ACCE71570000000000000015 /* MVKAddressMap.h */; };
+		B7E570000000000000000002 /* MVKTestKnobs.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E570000000000000000001 /* MVKTestKnobs.h */; };
+		B7E570000000000000000003 /* MVKTestKnobs.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E570000000000000000001 /* MVKTestKnobs.h */; };
+		B7E570000000000000000004 /* MVKTestKnobs.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E570000000000000000001 /* MVKTestKnobs.h */; };
+		B7E570000000000000000005 /* MVKTestKnobs.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E570000000000000000001 /* MVKTestKnobs.h */; };
 		B7E580000000000000000004 /* MVKMetalFXWire.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000001 /* MVKMetalFXWire.h */; };
 		B7E580000000000000000005 /* MVKMetalFXWire.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000001 /* MVKMetalFXWire.h */; };
 		B7E580000000000000000006 /* MVKMetalFXWire.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000001 /* MVKMetalFXWire.h */; };
@@ -827,6 +831,7 @@
 		ACCE7157000000000000000B /* MVKCmdAccelerationStructure.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKCmdAccelerationStructure.h; sourceTree = "<group>"; };
 		ACCE71570000000000000010 /* MVKCmdAccelerationStructure.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKCmdAccelerationStructure.mm; sourceTree = "<group>"; };
 		ACCE71570000000000000015 /* MVKAddressMap.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKAddressMap.h; sourceTree = "<group>"; };
+		B7E570000000000000000001 /* MVKTestKnobs.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKTestKnobs.h; sourceTree = "<group>"; };
 		B7E580000000000000000001 /* MVKMetalFXWire.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKMetalFXWire.h; sourceTree = "<group>"; };
 		B7E580000000000000000002 /* MVKMetalFXManager.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKMetalFXManager.h; sourceTree = "<group>"; };
 		B7E580000000000000000003 /* MVKMetalFXManager.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKMetalFXManager.mm; sourceTree = "<group>"; };
@@ -1080,6 +1085,7 @@
 				ACCE7157000000000000001A /* MVKAddressMap.cpp */,
 				A98149441FB6A3F7005F00B4 /* MVKFoundation.h */,
 				ACCE71570000000000000015 /* MVKAddressMap.h */,
+				B7E570000000000000000001 /* MVKTestKnobs.h */,
 				B7E580000000000000000001 /* MVKMetalFXWire.h */,
 				A9AB95292B3EDFCC00C4E967 /* MVKInflectionMap.h */,
 				AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */,
@@ -1264,6 +1270,7 @@
 				2FEA0A7624902F9F00EEF3AD /* MVKWatermarkTextureContent.h in Headers */,
 				2FEA0A7724902F9F00EEF3AD /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000016 /* MVKAddressMap.h in Headers */,
+				B7E570000000000000000002 /* MVKTestKnobs.h in Headers */,
 				B7E580000000000000000004 /* MVKMetalFXWire.h in Headers */,
 				B7E580000000000000000008 /* MVKMetalFXManager.h in Headers */,
 				A8C410000000000000000003 /* MVKPersistentBinaryArchiveCache.h in Headers */,
@@ -1356,6 +1363,7 @@
 				A98149631FB6A3F7005F00B4 /* MVKWatermarkTextureContent.h in Headers */,
 				A98149531FB6A3F7005F00B4 /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000017 /* MVKAddressMap.h in Headers */,
+				B7E570000000000000000003 /* MVKTestKnobs.h in Headers */,
 				B7E580000000000000000005 /* MVKMetalFXWire.h in Headers */,
 				B7E580000000000000000009 /* MVKMetalFXManager.h in Headers */,
 				A8C410000000000000000004 /* MVKPersistentBinaryArchiveCache.h in Headers */,
@@ -1441,6 +1449,7 @@
 				A98149641FB6A3F7005F00B4 /* MVKWatermarkTextureContent.h in Headers */,
 				A98149541FB6A3F7005F00B4 /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000018 /* MVKAddressMap.h in Headers */,
+				B7E570000000000000000004 /* MVKTestKnobs.h in Headers */,
 				B7E580000000000000000006 /* MVKMetalFXWire.h in Headers */,
 				B7E58000000000000000000A /* MVKMetalFXManager.h in Headers */,
 				A8C410000000000000000005 /* MVKPersistentBinaryArchiveCache.h in Headers */,
@@ -1551,6 +1560,7 @@
 				DCFD7F1A2A45BC6E007BBBF7 /* MVKWatermarkTextureContent.h in Headers */,
 				DCFD7F1B2A45BC6E007BBBF7 /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000019 /* MVKAddressMap.h in Headers */,
+				B7E570000000000000000005 /* MVKTestKnobs.h in Headers */,
 				B7E580000000000000000007 /* MVKMetalFXWire.h in Headers */,
 				B7E58000000000000000000B /* MVKMetalFXManager.h in Headers */,
 				A8C410000000000000000006 /* MVKPersistentBinaryArchiveCache.h in Headers */,

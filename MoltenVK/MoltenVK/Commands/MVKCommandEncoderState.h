@@ -166,6 +166,7 @@ struct MVKSamplerRecordGatherState {
 	MVKSamplerRecordSpecMemo specMemo;
 };
 
+/** Per-command-buffer counters for MVK_SAMPLER_TEST_OBS_GATHER (SRSTAT). */
 struct MVKSamplerRecordStats {
 	uint64_t scans = 0;
 	uint64_t hits = 0;
@@ -290,6 +291,7 @@ struct MVKVulkanCommonEncoderState {
 	void copyFrom(const MVKVulkanCommonEncoderState& other);
 	/**
 	 * Defined out-of-line rather than `= default` so that optional diagnostic poisoning
+	 * (`MVK_ENCSTATE_TEST_POISON_DESC_SETS`) has somewhere to live. The default-constructed
 	 * behaviour is unchanged: the NSDMI above still runs, and the body is a no-op with the knob
 	 * off. See MVKCommandEncoderState.mm.
 	 */
@@ -446,6 +448,7 @@ struct MVKMetalSharedCommandEncoderState {
  *
  * ⚠ It lives INSIDE the memset-reset region of both Metal encoder states on purpose: a fresh Metal
  * encoder starts with no key, so `pipeline != nullptr` means "a table went through THIS encoder",
+ * which is what keeps the MVK_VTXROBUST_TEST_STALE_TABLE fault-injection check from ever skipping the FIRST upload
  * of an encoder (that would leave the guard reading an unbound slot: a GPU fault, not a value).
  */
 struct MVKVertexBoundsKey {
@@ -879,3 +882,7 @@ private:
 };
 
 /** Test diagnostic knob skipping cold IOSurface-backed texture useResource emission. */
+bool mvkDescTestNoIOSurfaceUseResource();
+
+
+

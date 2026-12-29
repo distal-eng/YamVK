@@ -28,6 +28,7 @@
 #include "MVKPixelFormats.h"
 #include "MVKOSExtensions.h"
 #include "MVKAddressMap.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 #include <array>
 #include <string>
@@ -307,6 +308,11 @@ struct MVKDescriptorBufferDeviceState {
 	alignas(128) std::atomic<uint64_t> boundBuffers{0};
 	std::atomic<uint64_t> setOffsets{0};
 	std::atomic<uint64_t> descriptorWrites{0};
+#if MVK_ENABLE_TEST_KNOBS
+	std::atomic<uint64_t> texelL1Hits{0};
+	std::atomic<uint64_t> texelL2Hits{0};
+	std::atomic<uint64_t> texelL3Hits{0};
+#endif
 
 private:
 	// Leaf mutex & hash-indexed IOSurface maps isolated on a dedicated 128-byte cache line.
@@ -1071,6 +1077,9 @@ public:
 																 VkExternalMemoryHandleTypeFlagBits handleType,
 																 VkImageCreateFlags flags = 0) const;
 
+	/** Returns whether MVK_SPARSE_TEST_ALLOW_EXTERNAL_MEMORY=1 is armed (regression fault-injection check). */
+	bool sparseTestAllowsExternalMemory() const;
+
 	uint32_t getExternalResourceMemoryTypeBits(VkExternalMemoryHandleTypeFlagBits handleType, const void* handle) const;
 
 	/** Returns the amount of memory currently consumed by the GPU. */
@@ -1388,12 +1397,22 @@ public:
 	 */
 	uint32_t fenceHalfForOffset(uint32_t offset) const {
 		uint32_t idx = offset >= _halfSize ? 1 : 0;
+#if MVK_ENABLE_TEST_KNOBS
+		if (_faultLoHiBoundary && offset == _halfSize) { idx = 0; }	// gate self-test only
+#endif
 		return idx;
 	}
 	/**
 	 * Writes one line per visibility buffer created when the boundary self-test is armed —
 	 * `vizfence_selftest=<violations>:<slots>:<halfSlots>`.
 	 */
+#if MVK_ENABLE_TEST_KNOBS
+	void runFenceBoundarySelfTest() const;
+	/** Restores the pre-fix boundary, so the gate can prove it has fault-injection check. */
+	static bool _faultLoHiBoundary;
+#else
+	inline void runFenceBoundarySelfTest() const {}
+#endif
 	MVKVisibilityBuffer() = default;
 	MVKVisibilityBuffer(id<MTLDevice> device, NSUInteger size, uint32_t nameIdx);
 	MVKVisibilityBuffer(const MVKVisibilityBuffer&) = delete;
@@ -1442,6 +1461,12 @@ enum MVKEmergencyRegionRole {
 	kMVKEmergencyRegionRoleDedicated = 2,	/**< MVKCommandEncodingPool::_dedicatedMtlBufferAllocator. */
 	kMVKEmergencyRegionRoleCount     = 3,
 };
+
+/** MoltenVK : test knob (`MVK_SPARSE_TEST_LATCH_ALIAS_COUNT`) latching _sparseAliasedResourceCount >= 1 across resource destruction. */
+bool mvkSparseTestLatchAliasCount();
+
+/** MoltenVK : test knob (`MVK_SPARSE_TEST_UNSCOPED_ALIAS_BARRIER`) forcing unconditional CB splits whenever any sparse-aliased resource is live. */
+bool mvkSparseTestUnscopedAliasBarrier();
 
 class MVK_SCOPED_CAPABILITY MVKUniqueLock {
 public:
@@ -1791,6 +1816,15 @@ public:
 	/** Tell the GPU to be ready to use any of the GPU-addressable buffers. */
 	void encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage);
 
+#if MVK_ENABLE_TEST_KNOBS
+	bool isResidencyTestForceBDAUseResource() const { return _residencyTestForceBDAUseResource; }
+	bool isResidencyTestNoDeferredRelease() const { return _residencyTestNoDeferredRelease; }
+#else
+	constexpr bool isResidencyTestForceBDAUseResource() const { return false; }
+	constexpr bool isResidencyTestNoDeferredRelease() const { return false; }
+#endif
+	static bool mvkSyncTestSkipDeviceAsyncDrain();
+	static bool mvkSyncTestLatchAsyncDrain();
 	void noteASConditionAllocation(bool pooled);
 	void noteASCopyVerticesMode(uint32_t mode);
 
@@ -1848,6 +1882,7 @@ public:
 	 * leaked stack-blocker pointer: removeSemaphore() is mvkRemoveFirstOccurance(), a silent
 	 * no-op on an absent entry, so an unbalanced teardown changes this COUNT and nothing else.
 	 * Fence-wait diagnostics; emitted as the SITTERS record by mvkWaitForFences() under
+	 * MVK_SYNC_TEST_OBS_SITTERS.
 	 */
 	size_t getAwaitingSemaphoreCount() MVK_EXCLUDES(_sem4Lock);
 
@@ -2077,9 +2112,23 @@ public:
 	uint64_t getNullAccelerationStructureAddress() const { return _nullASRangeAddress; }
 	id<MTLBuffer> getNullAccelerationStructureMTLBuffer() const { return _nullASRangeMTLBuffer; }
 
+	/**
+	 * TEST ONLY — MVK_AS_TEST_NULL_RANGE_ALIAS_FIRST=1 (see MVKCmdAccelerationStructure.mm): points
+	 * the null range's resource-ID word at the first top-level structure built, so a "null"
+	 * descriptor HITS and the null-descriptor gates fail BY VALUE. First caller wins; a no-op
+	 * without the null range. The fault-injection check never fault the GPU, which a knob writing address 0 into
+	 * the slot would.
+	 */
+#if MVK_ENABLE_TEST_KNOBS
+	void aliasNullAccelerationStructureRangeForTest(uint64_t mtlResourceID);
+#else
+	inline void aliasNullAccelerationStructureRangeForTest(uint64_t) {}
+#endif
 
 	/**
 	 * MoltenVK : the device-owned emergency temp-buffer region for one allocator role,
+	 * or nil. Nil is a NORMAL answer, not an error: MVK_ALLOC_TEST_FAIL_EMERGENCY_REGION refuses
+	 * the allocation on purpose, and MVK_EMERGENCY_REGION_TEST_PER_POOL suppresses the
 	 * device-owned set entirely so each allocator allocates its own (single-binary
 	 * diagnostic toggle). Every caller must therefore nil-test the result
 	 * and fall back to the report-then-refuse path, which is exactly what
@@ -2124,23 +2173,82 @@ public:
 	void warnForcedDepthBoundsSkipped(float minBound, float maxBound);
 	void noteRayTracingPipelineCreated(MVKRTSWTraversalReason swReason, bool dualPassHW);
 
+	/**
+	 * MVK_RESIDENCY_TEST_OBS=1 emits one `RSTAT` line per flushResidencySet() call that gets past
+	 * the no-residency-set early return. The barrier stats idiom
+	 * (the corresponding implementation): stderr rather than the MVK log, so it survives
+	 * MVK_CONFIG_LOG_LEVEL=1 and lands in a runtime log.
+	 *
+	 * ⚠ THE RECORD IS THE (dirty, commit) PAIR, NOT A COMMIT COUNT, and the diagnostic contract's own
+	 * numeric oracle ("K updates across J submissions asserts commits == J") is wrong because of
+	 * it: the flush commits only when the dirty flag is set, so a submission with no intervening
+	 * mutation legitimately commits nothing. A gate written on the submission count would fail
+	 * green builds. The pair is what the batching actually promises.
+	 *
+	 * ⚠ Do not name the dirty flag's identifier in these comments. the residency policy invariant
+	 * reconciles every LINE of this file that mentions it against the tokens it found inside
+	 * makeResident / removeResidency / flushResidencySet, and an unaccounted-for prose mention
+	 * reads to it as a fourth writer.
+	 */
+	static bool mvkResidencyTestObsEnabled() {
+#if MVK_ENABLE_TEST_KNOBS
+		static const bool on = [] {
+			const char* s = getenv("MVK_RESIDENCY_TEST_OBS");
+			return mvkTestKnobOn(s);
+		}();
+		return on;
+#else
+		return false;
+#endif
+	}
 
 	/**
 	 * Forces flushResidencySet() to commit on EVERY command-buffer retrieval, ignoring the dirty
 	 * flag — the diagnostic for the half of the batching that is observable at runtime.
 	 */
+	static bool mvkResidencyTestNoDirtyCheck() {
+#if MVK_ENABLE_TEST_KNOBS
+		static const bool on = [] {
+			const char* s = getenv("MVK_RESIDENCY_TEST_NO_DIRTY_CHECK");
+			return mvkTestKnobOn(s);
+		}();
+		return on;
+#else
+		return false;
+#endif
+	}
 
 	/**
 	 * Makes MVKDevice::initQueues() skip creating `_residencySet` while leaving Metal argument
 	 * buffers ON, so `hasResidencySet()` answers false and MVKPipelineLayout::populateBindOperations
 	 * emits its `useResource` ops instead.
 	 */
+	static bool mvkResidencyTestNoSet() {
+#if MVK_ENABLE_TEST_KNOBS
+		static const bool on = [] {
+			const char* s = getenv("MVK_RESIDENCY_TEST_NO_SET");
+			return mvkTestKnobOn(s);
+		}();
+		return on;
+#else
+		return false;
+#endif
+	}
 
 	/**
 	 * Reserves the next RSTAT sequence number, or 0 when the record is not wanted. Called with
 	 * the residency lock HELD, so the numbering follows commit order even though the record is
 	 * printed after the unlock.
 	 */
+	static uint64_t mvkResidencyTestObsSeq() {
+#if MVK_ENABLE_TEST_KNOBS
+		if ( !mvkResidencyTestObsEnabled() ) { return 0; }
+		static std::atomic<uint64_t> seq{0};
+		return seq.fetch_add(1, std::memory_order_relaxed) + 1;
+#else
+		return 0;
+#endif
+	}
 
 	/**
 	 * Emits one RSTAT record, numbered by mvkResidencyTestObsSeq().
@@ -2152,6 +2260,10 @@ public:
 	 * one (SITTERS in MVKSync.mm, PCSTAT in MVKPipeline.mm) already emit outside any lock.
 	 * Keep this separation intact.
 	 */
+	static void mvkResidencyTestObs(uint64_t seqNum, bool wasDirty, bool didCommit) {
+		fprintf(stderr, "RSTAT flush=%llu dirty=%d commit=%d\n",
+				(unsigned long long)seqNum, wasDirty ? 1 : 0, didCommit ? 1 : 0);
+	}
 
 #if !MVK_XCODE_16
 	void makeResident(id allocation) MVK_EXCLUDES(_residencyCap) {}
@@ -2200,16 +2312,18 @@ public:
 		os_unfair_lock_lock(&_residencyLock);
 		_residencyCap.acquire();
 		bool wasDirty = _residencyDirty.load(std::memory_order_relaxed);
-		bool willCommit = wasDirty || false;
+		bool willCommit = wasDirty || mvkResidencyTestNoDirtyCheck();
 		if (willCommit) {
 			[_residencySet commit];
 			_residencyDirty.store(false, std::memory_order_release);
 		}
+		uint64_t obsSeq = mvkResidencyTestObsSeq();
 		_residencyCap.release();
 		os_unfair_lock_unlock(&_residencyLock);
 
 		// ⚠ OUTSIDE THE LOCK, ON PURPOSE. The record's stderr write can block on its
 		// reader; the sequence number above was taken under the lock so the ordering survives.
+		if (obsSeq) { mvkResidencyTestObs(obsSeq, wasDirty, willCommit); }
 #endif
 	}
 
@@ -2254,8 +2368,19 @@ public:
 #endif
 	}
 
+#if MVK_ENABLE_TEST_KNOBS
+	bool isResidencyForceSlowFlush() const {
+#if MVK_XCODE_16
+		return _residencyForceSlowFlush;
+#else
+		return false;
+#endif
+	}
+	bool shouldSkipHostSignalFlush() const { return _residencySkipHostSignalFlush; }
+#else
 	constexpr bool isResidencyForceSlowFlush() const { return false; }
 	constexpr bool shouldSkipHostSignalFlush() const { return false; }
+#endif
 
 	/**
 	 * True when the residency set exists AND Metal argument buffers are in use — the one
@@ -2282,11 +2407,13 @@ public:
 	 *     from an instance descriptor buffer, in EVERY argument-buffer mode. Measured: 64 BLAS builds, the TLAS build and a ray query recorded in one command
 	 *     buffer with the app's AS_BUILD -> ALL_COMMANDS barriers between them, no fences —
 	 *     the last-built instance misses (63/64) with argument buffers off, and with them on
+	 *     under MVK_RESIDENCY_TEST_NO_SET=1; ten iterations miss 9-10 of 10. With the fences
 	 *  the same run reads 64/64, 0 of 10 (acceleration-structure residency ordering).
 	 * Before every site spelled this `isUsingMetalArgumentBuffers && hasResidencySet`,
 	 * which was the same predicate while the set existed only under argument buffers; now the
 	 * set — and with it the fences — also exists for a device that enabled
 	 * VK_KHR_acceleration_structure (initQueues), so the conjunct is gone and the set alone
+	 * decides. MVK_RESIDENCY_TEST_NO_SET=1 removes both together, which is the gate's fault-injection check.
 	 */
 	bool barriersUseFences() {
 		return hasResidencySet();
@@ -2389,10 +2516,32 @@ public:
 	}
 
 	/** Diagnostic test hooks for queue-scoped fences and per-device barrier tests. */
+#if MVK_ENABLE_TEST_KNOBS
+	bool isBarrierTestGlobalFences() const { return _barrierTestGlobalFences; }
+	bool isBarrierTestSyncFences() const { return _barrierTestSyncFences; }
+	bool isBarrierTestFoldMeshToFragment() const { return _barrierTestFoldMeshToFragment; }
+	bool isTimestampTestForceStagePassFallback() const { return _timestampTestForceStagePassFallback; }
+#else
+	constexpr bool isBarrierTestGlobalFences() const { return false; }
+	constexpr bool isBarrierTestSyncFences() const { return false; }
+	constexpr bool isBarrierTestFoldMeshToFragment() const { return false; }
+	constexpr bool isTimestampTestForceStagePassFallback() const { return false; }
+#endif
 	bool isAtomic64LockFreeUnsafe() const { return _atomic64LockFreeUnsafe; }
 	bool disableIndirectCountICB() const { return _disableIndirectCountICB; }
 
 	/** Returns a shared global fence when global test fences are armed. */
+#if MVK_ENABLE_TEST_KNOBS
+	id<MTLFence> getTestGlobalFence(MVKBarrierStage stage, int index);
+
+	/** Synchronizes persistent barrier slots via device-global test state when global test fences are armed. */
+	void loadTestGlobalBarrierSlots(BarrierFenceSlots& dst);
+	void storeTestGlobalBarrierSlots(const BarrierFenceSlots& src);
+#else
+	inline id<MTLFence> getTestGlobalFence(MVKBarrierStage, int) { return nil; }
+	inline void loadTestGlobalBarrierSlots(BarrierFenceSlots&) {}
+	inline void storeTestGlobalBarrierSlots(const BarrierFenceSlots&) {}
+#endif
 
 	/**
 	 * The single fence chaining all encoders under MVK_CONFIG_FORCE_ENCODER_SERIALIZATION:
@@ -2543,7 +2692,7 @@ public:
 
 	/** Unregisters a Metal 4 placement-sparse aliased resource on this device. */
 	void unregisterSparseAliasedResource() {
-		if (!false) {
+		if (!mvkSparseTestLatchAliasCount()) {
 			uint32_t prev = _sparseAliasedResourceCount.fetch_sub(1, std::memory_order_acq_rel);
 			assert(prev > 0 && "MVKDevice::_sparseAliasedResourceCount underflow");
 			(void)prev;
@@ -2734,7 +2883,7 @@ public:
 	uint64_t nextSparseMemoryID() { return _nextSparseMemoryID.fetch_add(1, std::memory_order_relaxed); }
 	bool hasActiveSparsePhysicalAliases() const {
 		return (_activeSparsePhysicalAliasTileCount.load(std::memory_order_acquire) > 0u) ||
-			   (false && _latchedSparsePhysicalAlias.load(std::memory_order_acquire));
+			   (mvkSparseTestLatchAliasCount() && _latchedSparsePhysicalAlias.load(std::memory_order_acquire));
 	}
 	uint32_t getActiveSparsePhysicalAliasTileCount() const {
 		return _activeSparsePhysicalAliasTileCount.load(std::memory_order_acquire);
@@ -2848,6 +2997,45 @@ public:
 	void registerObjectMeshPipeline() { _objectMeshPipelineCount.fetch_add(1u, std::memory_order_release); }
 	void unregisterObjectMeshPipeline() { _objectMeshPipelineCount.fetch_sub(1u, std::memory_order_release); }
 	bool hasObjectMeshPipelines() const { return _objectMeshPipelineCount.load(std::memory_order_acquire) > 0u; }
+#if MVK_ENABLE_TEST_KNOBS
+	bool isOccupancyTestNoTransitiveFencePrune() const { return _occupancyTestNoTransitiveFencePrune; }
+	bool isOccupancyTestEagerObjectMeshWait() const { return _occupancyTestEagerObjectMeshWait; }
+	bool isTBDRTestNoStoreOpNoneElision() const { return (_tbdrTestKnobBits & (1u << 0)) != 0u; }
+	bool isTBDRTestNoRODSLayoutElision() const { return (_tbdrTestKnobBits & (1u << 1)) != 0u; }
+	bool isTBDRTestNoRPCoalesce() const { return (_tbdrTestKnobBits & (1u << 2)) != 0u; }
+	bool isTBDRTestAllowUnsafeGapBarrier() const { return (_tbdrTestKnobBits & (1u << 3)) != 0u; }
+	bool isFBFetchTestDisabled() const { return (_tbdrTestKnobBits & (1u << 4)) != 0u; }
+	bool isFBFetchTestNoByRegionElide() const { return (_tbdrTestKnobBits & (1u << 5)) != 0u; }
+	bool isFBFetchTestNoSlotRemap() const { return (_tbdrTestKnobBits & (1u << 6)) != 0u; }
+	bool isTBDRTestNoLowBWCoalesceCap() const { return (_tbdrTestKnobBits & (1u << 7)) != 0u; }
+	bool isBarConsTestNoSubsumedXStage() const { return (_barConsTestKnobBits & (1u << 0)) != 0u; }
+	bool isBarConsTestNoBlitDefer() const { return (_barConsTestKnobBits & (1u << 1)) != 0u; }
+	bool isBarConsTestLegacyZeroSrc() const { return (_barConsTestKnobBits & (1u << 2)) != 0u; }
+	bool isCopyTestForceInlineBarrier() const { return (_barConsTestKnobBits & (1u << 3)) != 0u; }
+	bool isSamplerTestPoisonCacheOnCap() const { return (_barConsTestKnobBits & (1u << 4)) != 0u; }
+	bool isUBOTestNoDeviceDemote() const { return (_barConsTestKnobBits & (1u << 5)) != 0u; }
+	bool isSamplerTestNoFCSpecialize() const { return (_barConsTestKnobBits & (1u << 6)) != 0u; }
+	bool isSamplerTestNoReduceGather() const { return (_barConsTestKnobBits & (1u << 7)) != 0u; }
+#else
+	constexpr bool isOccupancyTestNoTransitiveFencePrune() const { return false; }
+	constexpr bool isOccupancyTestEagerObjectMeshWait() const { return false; }
+	constexpr bool isTBDRTestNoStoreOpNoneElision() const { return false; }
+	constexpr bool isTBDRTestNoRODSLayoutElision() const { return false; }
+	constexpr bool isTBDRTestNoRPCoalesce() const { return false; }
+	constexpr bool isTBDRTestAllowUnsafeGapBarrier() const { return false; }
+	constexpr bool isFBFetchTestDisabled() const { return false; }
+	constexpr bool isFBFetchTestNoByRegionElide() const { return false; }
+	constexpr bool isFBFetchTestNoSlotRemap() const { return false; }
+	constexpr bool isTBDRTestNoLowBWCoalesceCap() const { return false; }
+	constexpr bool isBarConsTestNoSubsumedXStage() const { return false; }
+	constexpr bool isBarConsTestNoBlitDefer() const { return false; }
+	constexpr bool isBarConsTestLegacyZeroSrc() const { return false; }
+	constexpr bool isCopyTestForceInlineBarrier() const { return false; }
+	constexpr bool isSamplerTestPoisonCacheOnCap() const { return false; }
+	constexpr bool isUBOTestNoDeviceDemote() const { return false; }
+	constexpr bool isSamplerTestNoFCSpecialize() const { return false; }
+	constexpr bool isSamplerTestNoReduceGather() const { return false; }
+#endif
 	uint32_t getMaxCoalescedLowBWVertices() const { return _maxCoalescedLowBWVertices; }
 	bool exchangeWarnedLargeTBDRRenderPass() { return _warnedLargeTBDRRenderPass.exchange(true, std::memory_order_relaxed); }
 
@@ -2918,7 +3106,17 @@ protected:
 	bool _useInlineUniformBlockMeta = false;
 	bool _robustBufferAccessByDefault = false;	// see robustBufferAccessByDefault
 
+#if MVK_ENABLE_TEST_KNOBS
+	struct MVKTestGlobalBarrierState;
+	MVKTestGlobalBarrierState* _testGlobalBarrierState = nullptr;
+#endif
 	id<MTLFence> _encoderSerialFence = nil;
+#if MVK_ENABLE_TEST_KNOBS
+	bool _barrierTestGlobalFences = false;
+	bool _barrierTestSyncFences = false;
+	bool _barrierTestFoldMeshToFragment = false;
+	bool _timestampTestForceStagePassFallback = false;
+#endif
 	bool _atomic64LockFreeUnsafe = false;
 	bool _disableIndirectCountICB = false;
 
@@ -2979,6 +3177,9 @@ protected:
 	 */
 	id<MTLBuffer> _nullASRangeMTLBuffer = nil;
 	uint64_t _nullASRangeAddress = 0;
+#if MVK_ENABLE_TEST_KNOBS
+	std::atomic<bool> _nullASRangeAliased = false;	/**< Test-only: first caller wins. */
+#endif
 	/** MoltenVK : one emergency temp-buffer region per allocator role, device-lifetime. Any entry may be nil. */
 	id<MTLBuffer> _emergencyMTLBuffers[kMVKEmergencyRegionRoleCount] = { nil, nil, nil };
 	NSUInteger _emergencyRegionLength = 0;
@@ -2991,6 +3192,12 @@ protected:
 	id<MTLResidencySet> _residencySet = nil;
 	os_unfair_lock _residencyLock = OS_UNFAIR_LOCK_INIT;
 	std::atomic<bool> _residencyDirty{false};
+#if MVK_ENABLE_TEST_KNOBS
+	bool _residencyForceSlowFlush = false;
+#endif
+#endif
+#if MVK_ENABLE_TEST_KNOBS
+	bool _residencySkipHostSignalFlush = false;
 #endif
 	std::mutex _sparseLock;
 	dispatch_queue_t _sparseEventQueue MVK_GUARDED_BY(_sparseLock) = nullptr;
@@ -3056,6 +3263,10 @@ protected:
 	uint64_t _asyncDrainTargetEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	uint64_t _asyncDrainedEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	std::atomic<uint64_t> _asyncDrainCalls{0};
+#if MVK_ENABLE_TEST_KNOBS
+	bool _residencyTestForceBDAUseResource = false;
+	bool _residencyTestNoDeferredRelease = false;
+#endif
 	std::atomic<uint64_t> _bdaUseResourceCalls{0};
 	std::atomic<uint64_t> _bdaUseResourceBuffers{0};
 	std::atomic<uint64_t> _asConditionPooledCount{0};
@@ -3066,6 +3277,9 @@ protected:
 
 	std::shared_ptr<MVKGPUIntervalRecorder> _gpuIntervalRecorder;
 	bool _gpuIntervalObsArmed = false;
+#if MVK_ENABLE_TEST_KNOBS
+	bool _obsTestDropGPUIntervals = false;
+#endif
 
 	// MoltenVK : exact 64 KiB physical sparse-alias tracker state.
 	mutable std::mutex _sparseAliasLock MVK_ACQUIRED_AFTER(_sparseSubmitMutex);
@@ -3083,8 +3297,20 @@ protected:
 	std::atomic<uint32_t> _objectMeshPipelineCount{0};
 	// Set once when any cross-stage !GS->GS copy taints a GS direct-bind set.
 	std::atomic<bool> _hasAnyGSCopyTaintedSet{false};
+#if MVK_ENABLE_TEST_KNOBS
+	bool _occupancyTestNoTransitiveFencePrune = false;
+	bool _occupancyTestEagerObjectMeshWait = false;
+	// TBDR / framebuffer-fetch test knob bits snapshotted ONCE in MVKDevice::MVKDevice().
+	uint8_t _tbdrTestKnobBits = 0;
+#endif
 	// SoC-scaled low-BW coalescing vertex budget.
 	uint32_t _maxCoalescedLowBWVertices = 8192u;
+#if MVK_ENABLE_TEST_KNOBS
+	// Barrier-consolidation/copy/sampler/UBO test-knob bits snapshotted ONCE in MVKDevice::MVKDevice().
+	uint8_t _barConsTestKnobBits = 0;
+	// MetalFX boolean test knobs snapshotted ONCE in MVKDevice::MVKDevice().
+	uint8_t _metalFXTestKnobBits = 0;
+#endif
 	// Cached MTLGPUFamilyApple7 capability (uses trailing alignment padding before std::string; +0 B ABI).
 	bool _supportsApple7 = false;
 
@@ -3107,6 +3333,23 @@ protected:
 	std::atomic<uint32_t> _confirmedMetalFXSentinels{0};
 
 public:
+#if MVK_ENABLE_TEST_KNOBS
+	bool isMetalFXTestNoFenceBridge() const { return (_metalFXTestKnobBits & (1u << 0)) != 0u; }
+	bool isMetalFXTestUnsignaledFenceGuard() const { return (_metalFXTestKnobBits & (1u << 1)) != 0u; }
+	bool isMetalFXTestKeepDepthSwizzle() const { return (_metalFXTestKnobBits & (1u << 2)) != 0u; }
+	bool isMetalFXTestStaleViewToken() const { return (_metalFXTestKnobBits & (1u << 3)) != 0u; }
+	bool isMetalFXTestDisableRTUsagePromote() const { return (_metalFXTestKnobBits & (1u << 4)) != 0u; }
+	bool isMetalFXTestForceSpatialFallback() const { return (_metalFXTestKnobBits & (1u << 5)) != 0u; }
+	bool isMetalFXTestNoPostEventBarrier() const { return (_metalFXTestKnobBits & (1u << 6)) != 0u; }
+#else
+	constexpr bool isMetalFXTestNoFenceBridge() const { return false; }
+	constexpr bool isMetalFXTestUnsignaledFenceGuard() const { return false; }
+	constexpr bool isMetalFXTestKeepDepthSwizzle() const { return false; }
+	constexpr bool isMetalFXTestStaleViewToken() const { return false; }
+	constexpr bool isMetalFXTestDisableRTUsagePromote() const { return false; }
+	constexpr bool isMetalFXTestForceSpatialFallback() const { return false; }
+	constexpr bool isMetalFXTestNoPostEventBarrier() const { return false; }
+#endif
 	bool supportsApple7() const { return _supportsApple7; }
 
 	/** Returns the auxiliary per-device persistent Metal binary archive cache, or nullptr if disabled. */
@@ -3206,6 +3449,8 @@ bool mvkRobustBufferAccessForced();
  * out-of-bounds write lands (measured, 24 of 24 probes, `tests`).
  * That is what proves the gate has fault-injection check on this build rather than on some earlier one.
  */
+bool mvkRobustBufferAccessTestNoClamp();
+
 /**
  * MoltenVK : the pipeline-robustness arms' fault-injection knob — ignore every
  * VkPipelineRobustnessCreateInfo, pipeline-level and stage-level, and decide the buffer clamps and
@@ -3215,12 +3460,16 @@ bool mvkRobustBufferAccessForced();
  * again) and must make regression / regression read bounded again
  * (a DISABLED request on a robustBufferAccess device is ignored).
  */
+bool mvkRobustBufferAccessTestIgnorePipelineInfo();
+
 /**
  * MoltenVK : the descriptor-set layout's aux-index bound, fault-injection knob — plant an aux
  * index one past the layout's aux array on the first binding that owns a slot.  The layout pass
  * must REFUSE the layout (VK_ERROR_INITIALIZATION_FAILED) and writeAuxOffsets() must not store
  * through the planted index; regression auxoverflow` requires the refusal.
  */
+bool mvkDescMetaTestAuxIndexOverflow();
+
 /**
  * MoltenVK: fault-injection knob — write a partially-updated buffer
  * binding's metadata record at element 0 instead of at `dstArrayElement + i`, which is what the
@@ -3228,6 +3477,8 @@ bool mvkRobustBufferAccessForced();
  * a `vkUpdateDescriptorSets` that starts past element 0 then publishes its range as some other
  * element's, so the shader bounds the wrong descriptor.
  */
+bool mvkDescMetaTestNoElementOffset();
+
 /**
  * Diagnostic toggle: publishes `0xFFFFFFFF` as every descriptor's
  * `sizeBytes`, so every clamp predicate the converter emitted evaluates TRUE at run time while the
@@ -3247,6 +3498,8 @@ bool mvkRobustBufferAccessForced();
  * ⚠ It also makes `OpArrayLength` report a nonsense length, so it is a MEASUREMENT mode and never a
  *   correctness one; diagnostic verification refuses to run with it armed.
  */
+bool mvkRobustBufferAccessTestUnboundedSizes();
+
 /**
  * MoltenVK: fault-injection knob — restore the
  * predicate for "this binding carries a `spvDescMeta` record" and REFUSE the descriptor set layout
@@ -3270,30 +3523,75 @@ bool mvkRobustBufferAccessForced();
  *
  * ⚠ getenv, NOT getMVKConfig: the driver's instrument convention.
  */
+bool mvkDescMetaTestAuxIndexProxy();
+
 /**
+ * MoltenVK: diagnostic kill-switch (`MVK_SPARSE_TEST_DISABLE_PLACEMENT`).
  * Forces `supportsPlacementSparse = false` at capability init so native placement-sparse features,
  * properties, queue bits, and paths stay off on hardware that supports them.
  */
+bool mvkSparseTestDisablePlacement();
+
 /**
+ * MoltenVK: the regression UAT PTE flush fault-injection knob (`MVK_SPARSE_TEST_NO_RS_BARRIER`).
  * Skips the fresh `MTL4CommandBuffer` `MTLStageResourceState -> MTLStageAll` barrier after sparse updates,
  * reproducing OS 27.2.1 PTE retention where GPU reads/writes to an unmapped tile hit prior backing memory.
  */
+bool mvkSparseTestNoResourceStateBarrier();
+
 /**
+ * MoltenVK: the regression queue-sync fault-injection knob (`MVK_SPARSE_TEST_NO_SYNC_BRIDGE`).
  * Refuses `vkQueueBindSparse` when native placement sparse would rely on the cross-queue
  * `MTLCommandQueue <-> MTL4CommandQueue` `_sparseSyncEvent` bridge.
  */
+bool mvkSparseTestNoSyncBridge();
+
 /**
+ * MoltenVK: the regression VA-alias coherency fault-injection knob (`MVK_SPARSE_TEST_NO_ALIAS_COHERENCY`).
  * Disables the `MTLSharedEvent`-chained command-buffer split and `allowGPUOptimizedContents = NO`
  * override for `SPARSE_ALIASED_BIT` resources, reproducing the Apple Silicon virtual-address cache
  * aliasing hazard inside a single `VkCommandBuffer`.
  */
+bool mvkSparseTestNoAliasCoherency();
+
 /**
+ * MoltenVK: the regression multi-batch coalescing fault-injection knob (`MVK_SPARSE_TEST_NO_BATCH_COALESCE`).
  * Disables coalescing of consecutive semaphore-free `VkBindSparseInfo` batches and batched
  * `updateBufferMappings:/updateTextureMappings:` dispatch in `MVKQueue::bindSparse()`.
  */
+bool mvkSparseTestNoBatchCoalesce();
+
 /**
+ * MoltenVK: diagnostic override (`MVK_SPARSE_TEST_FORCE_WAIT_BLOCKED`) restoring the
  * pre-fix `!_waitSemaphores.empty()` wait-blocked classification on semaphore-waiting submissions.
  */
+bool mvkSparseTestForceWaitBlocked();
+
+/** MoltenVK : test knob (`MVK_OS27_TEST_FORCE_MIN_LOD`) forcing textureViewMinLOD on `< Apple11` OS 27+. */
+bool mvkOs27TestForceMinLod();
+
+/** MoltenVK : test knob (`MVK_OS27_TEST_NO_MSL41`) suppressing the OS 27.0+ MSL 4.1 upgrade back to MSL 4.0. */
+bool mvkOs27TestNoMSL41();
+
+/** MoltenVK : test knob (`MVK_OS27_TEST_NO_LOCAL_READ_FIX`) restoring pre-fix local-read attachment mask/location indexing. */
+bool mvkOs27TestNoLocalReadFix();
+
+/** MoltenVK: test knob (`MVK_BARYCENTRIC_TEST_FORCE_ADVERTISE`) forcing vertex_value<T> capability advertisement on `< Apple10` for diagnostic testing. */
+bool mvkBarycentricTestForceAdvertise();
+
+/** MoltenVK : test knob (`MVK_BARYCENTRIC_TEST_FORCE_UNSUPPORTED`) forcing VK_{KHR,NV}_fragment_shader_barycentric unsupported. */
+bool mvkBarycentricTestForceUnsupported();
+
+/** MoltenVK: test knob (`MVK_SAMPLER_TEST_COUPLE_REDUCTION_AND_BIAS`) forcing C14 coupled reduction+bias emission whenever any stage lowering mask is non-zero. */
+bool mvkSamplerTestCoupleReductionAndBias();
+
+/** MoltenVK: test knob (`MVK_SAMPLER_TEST_NO_REVISION_CACHE`) bypassing the descriptor-set revision fast-hit check in sampler-record gather. */
+bool mvkSamplerTestNoRevisionCache();
+
+/** MoltenVK: observation knob (`MVK_SAMPLER_TEST_OBS_GATHER`) emitting SRSTAT scans/hits/uploads telemetry to stderr on command encoder end. */
+bool mvkSamplerTestObsGather();
+
+
 #pragma mark -
 #pragma mark MVKDeviceTrackingMixin
 

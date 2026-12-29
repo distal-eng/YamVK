@@ -146,11 +146,136 @@ static bool mvkRTLaunchObs() {
 	return on;
 }
 
+/**
+ * The two halves of the post-trace compute-tracker invalidation, gated separately — separate gating for
+ * `rt-pipeline` ray-tracing validation, the ABI layout.
+ *
+ * MVK_RTPIPE_TEST_NO_STATE_INVALIDATE=1 skips the `InvalidBuffer()` writes that force the
+ * tracker to rebind Metal buffer slots 1 and (when telemetry is active) 2 — the slots
+ * the trace just filled with the visible-function table and optional 16-byte RayGen telemetry
+ * buffer. A following ordinary vkCmdDispatch in the SAME encoder then keeps whatever it had
+ * bound there and reads a function table or telemetry buffer.
+ *
+ * MVK_RTPIPE_TEST_NO_DESCSET_INVALIDATE=1 skips `_exists.descriptorSetData.reset()`, so the
+ * tracker still believes the descriptor-set argument buffers it bound at slots 0-7 are current
+ * after the trace overwrote slot 0 with the scheduler params.
+ *
+ * ⚠ TWO KNOBS, NOT ONE, BECAUSE ONE CANNOT ATTRIBUTE A FAILURE. The halves fail through different
+ * slots, and the descriptor half is reached from a SECOND site as well
+ * (MVKCmdAccelerationStructure.mm, after the convert-fence updateFence), so a single knob covering
+ * both would leave a red arm unable to say which invalidation had regressed.
+ *
+ * ⚠ NOTHING IN THE ESTATE CREATED THIS SHAPE before tests: no
+ * vkCmdDispatch follows a trace in typical workloads, and an encoder restart between the
+ * two commands re-binds everything and makes the arm vacuous. The probe asserts the
+ * no-restart precondition before it asserts anything else.
+ */
+static bool mvkRTPipeTestNoStateInvalidate() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_STATE_INVALIDATE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static bool mvkRTPipeTestNoDescSetInvalidate() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_DESCSET_INVALIDATE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * MVK_RTPIPE_TEST_NULL_PUSHDESC=1 restores the pre-fix treatment of a PUSH-DESCRIPTOR set in a
+ * trace-rays launch. A push-descriptor set has no
+ * VkDescriptorSet buffer of its own, so the loop below used to `continue` past it exactly as it
+ * does for an unbound set, leaving params.descriptorSets[dsIdx] at 0. The visible functions then
+ * dereference a NULL device pointer for every binding in that set. The fix stages the encoder
+ * state into a temp argument buffer; this knob takes the old `continue` instead.
+ *
+ * ⚠ THE CLAMP HALF OF ray-tracing validation IS NOT KNOBBED HERE, DELIBERATELY. `std::min(_pushDescArgBufData.size(),
+ * argBufSize)` only changes anything when the STAGING is longer than the layout, and
+ * MVKVulkanCommonEncoderState::ensurePushDescriptorArgBufSize grows and never shrinks, so the
+ * clamp fires only after a LARGER push-descriptor layout earlier in the same encoder. An
+ * under-push fixture makes the staging SHORTER and the knob would be a no-op on both sides —
+ * (not used on this path).
+ */
+static bool mvkRTPipeTestNullPushDesc() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NULL_PUSHDESC");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * diagnostic and differential-test knobs for planar 8B-stride compact IFB handle
+ * compaction (single-bank on single-kind, cache-dealiased dual-bank on dual-kind). `MVK_RTPIPE_TEST_NO_COMPACT_IFB`
+ * bypasses compaction (reproducing Apple9's 12-bit byte-stride wrap and Apple10's dual-kind +8 mask); NO beats FORCE.
+ * `MVK_CONFIG_FORCE_COMPACT_IFB` forces compaction when `hasCompactCandidate`
+ * and `usesIntersectionFunctionBuffer` hold, so hot paths pay 0 ns when unused while on-device
+ * parity suites and `VK_EXT_layer_settings` can toggle it cleanly per device.
+ */
+static bool mvkRTPipeTestNoCompactIFB() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_COMPACT_IFB");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * the launch threadgroup below one SIMD group.
+ *
+ * MVK_RTPIPE_TEST_TG_CAP_BELOW_SIMD=1 lowers the DRIVER'S VIEW of the scheduler PSO's
+ * maxTotalThreadsPerThreadgroup to half its threadExecutionWidth, a shape not observed here
+ * (previously via MVK_WIDTH_PROBE_FILE: the pipelinebench A/A2 schedulers report tew 32,
+ * cap 1024), so the clamp has a runtime arm at all. MVK_RTPIPE_TEST_OLD_TG_SHAPE=1 restores the legacy threadgroup shape formula under it: the
+ * 1D direct shape becomes tew * (cap / tew) = 0 wide. ⚠ Only that half has fault-injection check: the old 2D shape
+ * (tew x 1) exceeds the SIMULATED cap, but the real PSO's cap is 1024, so Metal accepts it.
+ * (the 2D formula above one SIMD group uses kMVKRTLaunchTgRows below, while under
+ * a below-SIMD cap its row count is min(4, max(cap / tew, 1)) = 1, so this 2D shape is still tew x 1.)
+ */
+static bool mvkRTPipeTestTgCapBelowSimd() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_TG_CAP_BELOW_SIMD");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static bool mvkRTPipeTestOldTgShape() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_OLD_TG_SHAPE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 /**
  *  the ROW COUNT of the default 2D/3D and indirect ray-tracing launch threadgroup,
@@ -159,9 +284,11 @@ static bool mvkRTLaunchObs() {
  *
  * MEASURED IN THE TITLE, NOT NATIVELY (earlier; notes "the
  * threadgroup shapes in production path-tracing workloads: high-resolution 2D raygen launches, ten
+ * launches on one dylib with MVK_RTPIPE_TEST_TG_SHAPE as the arm, 0 faults, each leg's shape proven
  * by its own journal. 32x4 read ~4-5 % and 32x1 ~3-4 % faster than a clean 32x32 default, 64x2 was
  * flat; the size of the win rests on one clean in-series default leg and is a candidate until a
  * same-series confirmation. No native bench can stand in: 16x1 read -12 % natively and +15 % in the
+ * title. `MVK_RTPIPE_TEST_TG_SHAPE=32x32` restores the pre-T3 default for an A/B leg (the knob's
  * semantics are unchanged). The 1D direct shape (tew * cap/tew wide) is NOT affected.
  */
 static constexpr NSUInteger kMVKRTLaunchTgRows = 4;
@@ -176,12 +303,35 @@ static constexpr NSUInteger kMVKRTLaunchTgRows = 4;
  * digits bound each side far above any threadgroup (the product is then held to the PSO's cap at
  * the use site) and keep the product inside NSUInteger. Returns false for anything else.
  */
+#if MVK_ENABLE_TEST_KNOBS
+static bool mvkParseWxH(const char* s, unsigned* pW, unsigned* pH) {
+	unsigned v[2] = { 0, 0 };
+	int side = 0, digits = 0;
+	for (const char* p = s; ; p++) {
+		if (*p >= '0' && *p <= '9') {
+			if (++digits > 5) { return false; }
+			v[side] = v[side] * 10u + (unsigned)(*p - '0');
+		} else if (*p == 'x' && side == 0 && digits) {
+			side = 1; digits = 0;
+		} else if (*p == 0 && side == 1 && digits) {
+			break;
+		} else {
+			return false;
+		}
+	}
+	if ( !v[0] || !v[1] ) { return false; }
+	*pW = v[0]; *pH = v[1];
+	return true;
+}
+#endif
 
 /**
+ * the threadgroup-shape lever: MVK_RTPIPE_TEST_TG_SHAPE=<W>x<H> launches every ray-tracing
  * pipeline trace with a W x H x 1 threadgroup instead of the default below. A MEASUREMENT arm for
  * field A/B legs, default off. The title's launch ran 32x32 under the pre-T3 default
  *the only other shape flown before T2, 16x1 through
  * TG_CAP_BELOW_SIMD, read -12 % natively and +15 % in the title, so only the title can judge a
+ * shape. `MVK_RTPIPE_TEST_TG_SHAPE=32x32` restores the pre-T3 2D default (kMVKRTLaunchTgRows).
  *
  * A VALUE knob, not a flag (knob registry invariant): "<W>x<H>" and nothing else
  * (mvkParseWxH). A malformed value, or a shape above the scheduler PSO's
@@ -195,11 +345,47 @@ static constexpr NSUInteger kMVKRTLaunchTgRows = 4;
  */
 struct MVKRTTgShapeKnob { MTLSize shape; bool malformed; char raw[32]; };
 static const MVKRTTgShapeKnob& mvkRTPipeTestTgShape() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const MVKRTTgShapeKnob knob = [] {
+		MVKRTTgShapeKnob k = { MTLSizeMake(0, 0, 0), false, {} };
+		const char* s = getenv("MVK_RTPIPE_TEST_TG_SHAPE");
+		unsigned w = 0, h = 0;
+		bool ok = (s && *s) ? mvkParseWxH(s, &w, &h) : false;
+		if (ok) { k.shape = MTLSizeMake(w, h, 1); }
+		else if (s && *s) { k.malformed = true; }
+		// The value as given, for the refusal message: ONE getenv site per knob.
+		if (s) { strlcpy(k.raw, s, sizeof(k.raw)); }
+		return k;
+	}();
+	return knob;
+#else
 	static const MVKRTTgShapeKnob kOff = { MTLSizeMake(0, 0, 0), false, {} };
 	return kOff;
+#endif
 }
 
+bool mvkRTPipeTestTgShapeArmed() {
+#if MVK_ENABLE_TEST_KNOBS
+	const auto& knob = mvkRTPipeTestTgShape();
+	return knob.shape.width != 0 || knob.malformed;
+#else
+	return false;
+#endif
+}
 
+static void mvkRTPipeTestTgShapeRefuse(const char* why, NSUInteger cap) {
+#if MVK_ENABLE_TEST_KNOBS
+	static std::atomic<bool> said(false);
+	if (said.exchange(true, std::memory_order_relaxed)) { return; }
+	MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_WARNING, "MVK_RTPIPE_TEST_TG_SHAPE='%s' %s "
+								 "(maxTotalThreadsPerThreadgroup %lu); ray-tracing launches keep their "
+								 "default threadgroup shape. Reported once.",
+								 mvkRTPipeTestTgShape().raw, why, (unsigned long)cap);
+#else
+	(void)why;
+	(void)cap;
+#endif
+}
 
 static void mvkNoteRTLaunch(uint32_t w, uint32_t h, uint32_t d, bool isIndirect) {
 	if ( !mvkRTLaunchObs() ) { return; }
@@ -261,7 +447,7 @@ static void bindRTDescriptorSetIOSurfaceResources(MVKCommandEncoder* cmdEncoder,
                                                   MVKCommandEncoderState& state,
                                                   id<MTLComputeCommandEncoder> mtlEncoder,
                                                   const MVKDescriptorSetSamplerRecords* sr) {
-	if (!cmdEncoder->getDevice()->hasResidencySet() || false) { return; }
+	if (!cmdEncoder->getDevice()->hasResidencySet() || mvkDescTestNoIOSurfaceUseResource()) { return; }
 
 	struct IOSurfSnapshot {
 		id<MTLTexture> tex;
@@ -369,7 +555,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	}
 
 	bool supportsApple10 = cmdEncoder->getPhysicalDevice()->getMTLDeviceCapabilities().supportsApple10;
-	bool apple10MaskActive = supportsApple10 || pipeline->usesApple10IFBMask64() || false;
+	bool apple10MaskActive = supportsApple10 || pipeline->usesApple10IFBMask64() || mvkRTPipeTestApple10IFBMask64();
 	bool unalignedDirectHitSBT = (indirectCommand2Address == 0) && !patchDirect && apple10MaskActive &&
 	                             (_hitSBT.deviceAddress != 0 && _hitSBT.size >= 32) &&
 	                             ((_hitSBT.deviceAddress & 63ull) != 0ull);
@@ -380,7 +566,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	                            (_hitSBT.stride >= compactMinStride || (compactAllStrides && _hitSBT.stride == 0)));
 	bool compactIFBNeeded = pipeline->usesIntersectionFunctionBuffer() &&
 	                        hasCompactCandidate &&
-	                        !false &&
+	                        !mvkRTPipeTestNoCompactIFB() &&
 	                        (compactAllStrides || !supportsApple10 || cmdEncoder->getMVKConfig().forceCompactIFB);
 	bool compactInd2 = compactIFBNeeded && indirectCommand2Address != 0;
 	bool compactDirect = compactIFBNeeded && indirectCommand2Address == 0;
@@ -430,13 +616,13 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	// any indirect conversion dispatch, which derives threadgroup counts from this shape.
 	NSUInteger tew = mtlPipelineState.threadExecutionWidth;
 	NSUInteger maxThreads = mtlPipelineState.maxTotalThreadsPerThreadgroup;
-	if (false) { maxThreads = std::min<NSUInteger>(maxThreads, std::max<NSUInteger>(tew / 2, 1)); }
+	if (mvkRTPipeTestTgCapBelowSimd()) { maxThreads = std::min<NSUInteger>(maxThreads, std::max<NSUInteger>(tew / 2, 1)); }
 	// Below one SIMD group the old shapes were 0 wide (1D) or over the cap (2D); the whole cap
 	// is then one row. At or above one SIMD group the 1D shape is exactly what it always was, and
 	// the 2D/3D/indirect shape is one SIMD group wide and at most kMVKRTLaunchTgRows rows tall
 	// (it was tew x maxThreads/tew, 32x32 here). Below one SIMD group the row count
 	// is max(maxThreads/tew, 1) = 1 under either formula, so both threadgroup shape arms read consistently.
-	MTLSize tgSize = (maxThreads < tew && !false)
+	MTLSize tgSize = (maxThreads < tew && !mvkRTPipeTestOldTgShape())
 		? MTLSizeMake(std::max<NSUInteger>(maxThreads, 1), 1, 1)
 		: (!launchSizeAddress && _height == 1 && _depth == 1)
 			? MTLSizeMake(std::min<NSUInteger>(maxThreads, tew * (maxThreads / tew)), 1, 1)
@@ -444,6 +630,13 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	// the threadgroup-shape lever (default off; see mvkRTPipeTestTgShape). Refused, never
 	// clamped, when the PSO cannot run it — against maxThreads, so it also honours the legacy threadgroup shape knob's
 	// simulated cap when both are armed.
+	const MVKRTTgShapeKnob& tgKnob = mvkRTPipeTestTgShape();
+	if (tgKnob.shape.width) {
+		if (tgKnob.shape.width * tgKnob.shape.height <= maxThreads) { tgSize = tgKnob.shape; }
+		else { mvkRTPipeTestTgShapeRefuse("is larger than the scheduler PSO can run", maxThreads); }
+	} else if (tgKnob.malformed) {
+		mvkRTPipeTestTgShapeRefuse("is not <W>x<H>", maxThreads);
+	}
 
 	// Long-command-buffer attribution: this encoder journals as "vkCmdDispatch" (see the note on the
 	// command use below), so say here that it holds an RT launch, how large, with which threadgroup
@@ -638,7 +831,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	for (uint32_t dsIdx = 0; dsIdx < dsCnt; dsIdx++) {
 		MVKDescriptorSet* mvkDS = vkRT._descriptorSets[dsIdx];
 		if ((int32_t)dsIdx == pushDSIdx && (!mvkDS || !mvkDS->gpuBufferObject)) {
-			if (false) { continue; }
+			if (mvkRTPipeTestNullPushDesc()) { continue; }
 			MVKDescriptorSetLayout* twin = layout->getDescriptorSetLayout(dsIdx)->argBufTwin();
 			if (!mvkDS && (!twin || twin->immutableSamplers().size() == 0)) { continue; }
 			// Staging shorter than the layout (or zero when only immutable samplers exist and no
@@ -673,7 +866,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 		[mtlEncoder useResource: mvkDS->gpuBufferObject usage: MTLResourceUsageRead];
 		checkRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, mvkDS);
 	}
-	if (boundDBIOSurfaceRT && cmdEncoder->getDevice()->hasResidencySet() && !false) [[unlikely]] {
+	if (boundDBIOSurfaceRT && cmdEncoder->getDevice()->hasResidencySet() && !mvkDescTestNoIOSurfaceUseResource()) [[unlikely]] {
 		MVKDevice* dev = cmdEncoder->getDevice();
 		auto* devState = dev->descriptorBufferState();
 		if (devState && devState->activeIOSurfaceCount.load(std::memory_order_acquire) != 0u) {
@@ -709,7 +902,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 		[mtlEncoder useResource: pcBuf->_mtlBuffer usage: MTLResourceUsageRead];
 	}
 
-	if (pipeline->needsDynamicOffsetBuffer() && !false) {
+	if (pipeline->needsDynamicOffsetBuffer() && !mvkRTPipeTestNoDynamicOffsets()) {
 		uint32_t dynCount = layout->getRTDynamicOffsetTotalCount();
 		if (dynCount > 0) {
 			const MVKMTLBufferAllocation* dynBuf = cmdEncoder->getTempMTLBuffer(dynCount * sizeof(uint32_t));
@@ -746,7 +939,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	params.atomic64LockTable = rtDev->getAtomic64LockTableAddress();
 	if (!rtDev->hasResidencySet()) {
 		if (id<MTLBuffer> atomic64LockBuf = MVKDeviceAtomic64BufferAccess::getLockTableMTLBuffer(rtDev)) {
-			if (!false) {
+			if (!mvkAtomic64TestNoLockBufUseResource()) {
 				[mtlEncoder useResource: atomic64LockBuf usage: MTLResourceUsageRead | MTLResourceUsageWrite];
 			}
 		}
@@ -791,7 +984,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	// dispatches at slots 0-7 were possibly clobbered; make the tracker rebind on the next compute
 	// dispatch.
 	// ⚠ THE TWO HALVES ARE SEPARATELY GATED — see the knobs above.
-	if ( !false ) {
+	if ( !mvkRTPipeTestNoStateInvalidate() ) {
 		if (vft) {
 			mtlState._exists.buffers.set(kMVKRTSchedulerBufferIndexVisibleFunctionTable);
 			mtlState._bindings.buffers[kMVKRTSchedulerBufferIndexVisibleFunctionTable] = MVKStageResourceBindings::InvalidBuffer();
@@ -801,7 +994,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 			mtlState._bindings.buffers[kMVKRTSchedulerBufferIndexRaygenTelemetry] = MVKStageResourceBindings::InvalidBuffer();
 		}
 	}
-	if ( !false ) {
+	if ( !mvkRTPipeTestNoDescSetInvalidate() ) {
 		mtlState._exists.descriptorSetData.reset();
 	}
 

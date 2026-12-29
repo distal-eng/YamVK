@@ -22,6 +22,7 @@
 #include "MVKDevice.h"
 #include "MVKMetalFXWire.h"
 #include "MVKSmallVector.h"
+#include "MVKTestKnobs.h"
 
 #import <Metal/Metal.h>
 #include <atomic>
@@ -64,6 +65,44 @@ struct MVKMetalFXDeviceCaps {
  */
 class MVKMetalFXTelemetry {
 public:
+#if MVK_ENABLE_TEST_KNOBS
+	explicit MVKMetalFXTelemetry(bool armed = false) : obsArmed(armed) {}
+
+	const bool obsArmed;
+	std::atomic<uint64_t> evaluations{0};
+	std::atomic<uint64_t> temporalFrames{0};
+	std::atomic<uint64_t> spatialFrames{0};
+	std::atomic<uint64_t> computeFallbackFrames{0};
+	std::atomic<uint64_t> zeroCopyHits{0};
+	std::atomic<uint64_t> proxyFallbacks{0};
+	std::atomic<uint64_t> scalerCreations{0};
+	std::atomic<uint64_t> scalerCacheHits{0};
+	std::atomic<uint64_t> staleViewRejects{0};
+	std::atomic<uint64_t> unsignaledFenceErrors{0};
+	std::atomic<uint64_t> depthSwizzleErrors{0};
+	std::atomic<uint64_t> consumeBankMisses{0};
+
+	inline uint64_t bumpEvaluations() {
+		return __builtin_expect(obsArmed, 0) ? (evaluations.fetch_add(1u, std::memory_order_relaxed) + 1u) : 0u;
+	}
+	inline void bumpTemporalFrames()        { if (__builtin_expect(obsArmed, 0)) { temporalFrames.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpSpatialFrames()         { if (__builtin_expect(obsArmed, 0)) { spatialFrames.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpComputeFallbackFrames() { if (__builtin_expect(obsArmed, 0)) { computeFallbackFrames.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpZeroCopyHits()          { if (__builtin_expect(obsArmed, 0)) { zeroCopyHits.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpProxyFallbacks()        { if (__builtin_expect(obsArmed, 0)) { proxyFallbacks.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpScalerCreations()       { if (__builtin_expect(obsArmed, 0)) { scalerCreations.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpScalerCacheHits()       { if (__builtin_expect(obsArmed, 0)) { scalerCacheHits.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpStaleViewRejects()      { if (__builtin_expect(obsArmed, 0)) { staleViewRejects.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpUnsignaledFenceErrors() { if (__builtin_expect(obsArmed, 0)) { unsignaledFenceErrors.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpDepthSwizzleErrors()    { if (__builtin_expect(obsArmed, 0)) { depthSwizzleErrors.fetch_add(1u, std::memory_order_relaxed); } }
+	inline void bumpConsumeBankMisses()     { if (__builtin_expect(obsArmed, 0)) { consumeBankMisses.fetch_add(1u, std::memory_order_relaxed); } }
+
+	void emitIfArmed();
+	void emitPeriodicIfArmed(uint64_t ev, const MVKMetalFXPacket& pkt) const;
+
+private:
+	std::atomic<bool> _emitted{false};
+#else
 	explicit constexpr MVKMetalFXTelemetry(bool = false) noexcept {}
 
 	constexpr uint64_t bumpEvaluations() const noexcept { return 0u; }
@@ -81,6 +120,7 @@ public:
 
 	constexpr void emitIfArmed() const noexcept {}
 	constexpr void emitPeriodicIfArmed(uint64_t, const MVKMetalFXPacket&) const noexcept {}
+#endif
 };
 
 

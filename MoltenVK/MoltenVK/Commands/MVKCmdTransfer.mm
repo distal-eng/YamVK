@@ -25,6 +25,7 @@
 #include "MVKBuffer.h"
 #include "MVKFramebuffer.h"
 #include "MVKRenderPass.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 #include <algorithm>
 #include <sys/mman.h>
@@ -42,9 +43,18 @@ static inline MTLSize mvkClampMTLSize(MTLSize size, MTLOrigin origin, MTLSize ma
 	return clamped;
 }
 
+// Note: diagnostic override disabling intra-transfer Copy -> Copy barriers.
+static bool mvkOccupancyTestNoIntraTransferBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_INTRA_TRANSFER_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 static inline void mvkEmitIntraTransferCopyBarrier(MVKCommandEncoder* cmdEncoder) {
-	if (!false && cmdEncoder->getDevice()->barriersUseFences()) {
+	if (!mvkOccupancyTestNoIntraTransferBarrier() && cmdEncoder->getDevice()->barriersUseFences()) {
 		cmdEncoder->endCurrentMetalEncoding();
 		cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
 	} else {
@@ -697,7 +707,7 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
                     mtlDepthAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
                     mtlStencilAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
                 }
-                if (didRawBlitPass && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+                if (didRawBlitPass && !mvkOccupancyTestNoIntraTransferBarrier() && cmdEncoder->getDevice()->barriersUseFences()) {
                     cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
                 }
                 const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();
@@ -996,7 +1006,7 @@ void MVKCmdResolveImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	// For each resolve slice, update the render pass descriptor for
 	// the texture level and slice and create a render encoder.
 	for (uint32_t sIdx = 0; sIdx < sliceCnt; sIdx++) {
-		if (sIdx > 0 && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+		if (sIdx > 0 && !mvkOccupancyTestNoIntraTransferBarrier() && cmdEncoder->getDevice()->barriersUseFences()) {
 			cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
 		}
 		MVKMetalResolveSlice& rslvSlice = mtlResolveSlices[sIdx];
@@ -1085,6 +1095,16 @@ VkResult MVKCmdCopyBuffer<N>::setContent(MVKCommandBuffer* cmdBuff,
     return VK_SUCCESS;
 }
 
+// Diagnostic override keeping Metal compute descriptor-set exists bits
+// across an inlined vkCmdCopyBuffer dispatch so the next app compute dispatch hits stale slots 0..2.
+static bool mvkCopyTestInlineKeepDescSetBits() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_COPY_TEST_INLINE_KEEP_DESCSET_BITS")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 typedef struct {
 	uint32_t srcWordOffset;
@@ -1224,7 +1244,7 @@ void MVKCmdCopyBuffer<N>::encode(MVKCommandEncoder* cmdEncoder) {
 								  threadsPerThreadgroup: MTLSizeMake(tgWidth, 1, 1)];
 				}
 			}
-			if ( !false ) {
+			if ( !mvkCopyTestInlineKeepDescSetBits() ) {
 				state._exists.descriptorSetData.clear(0);
 				state._exists.descriptorSetData.clear(1);
 				state._exists.descriptorSetData.clear(2);
@@ -2022,7 +2042,7 @@ void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
                                                      ? (_image->getLayerCount() - layerStart)
                                                      : layerCnt);
 
-                if (didRawClearPass && _image->getMTLHazardTrackingMode(planeIndex) == MTLHazardTrackingModeUntracked && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+                if (didRawClearPass && _image->getMTLHazardTrackingMode(planeIndex) == MTLHazardTrackingModeUntracked && !mvkOccupancyTestNoIntraTransferBarrier() && cmdEncoder->getDevice()->barriersUseFences()) {
                     cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
                 }
                 const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();
@@ -2049,7 +2069,7 @@ void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
                         mtlRPSADesc.slice = layer;
                     }
 
-                    if (didRawClearPass && _image->getMTLHazardTrackingMode(planeIndex) == MTLHazardTrackingModeUntracked && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+                    if (didRawClearPass && _image->getMTLHazardTrackingMode(planeIndex) == MTLHazardTrackingModeUntracked && !mvkOccupancyTestNoIntraTransferBarrier() && cmdEncoder->getDevice()->barriersUseFences()) {
                         cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
                     }
                     const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();

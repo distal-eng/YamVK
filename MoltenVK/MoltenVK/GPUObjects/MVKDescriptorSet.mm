@@ -28,6 +28,7 @@
 #include "MVKImage.h"
 #include "MVKMetalFXManager.h"
 #include "MVKOSExtensions.h"
+#include "MVKTestKnobs.h"
 #include <cstdio>
 #include <mutex>
 #include <sstream>
@@ -37,9 +38,20 @@ static constexpr uint32_t alignDescriptorOffset(uint32_t offset, uint32_t align)
 	return (offset + align - 1) & ~(align - 1);
 }
 
+static bool mvkDescMetaTestTruncate4GiB() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool trunc = [] {
+		const char* s = getenv("MVK_DESCMETA_TEST_TRUNCATE_4GIB");
+		return mvkTestKnobOn(s);
+	}();
+	return trunc;
+#else
+	return false;
+#endif
+}
 
 static inline uint32_t mvkClampByteSizeToUInt32(uint64_t bytes) {
-	if (false) {
+	if (mvkDescMetaTestTruncate4GiB()) {
 		return static_cast<uint32_t>(bytes);
 	}
 	return (bytes > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(bytes);
@@ -229,10 +241,25 @@ static bool needsAuxBuf(MVKDescriptorGPULayout layout) {
  * single-texel residual and `nullDescriptor`'s bit 31  — and both are gone, so a
  * record is carried only by the BUFFER classes and by an inline uniform block, for the clamps.
  *
+ * This survives as the fault-injection knob's vocabulary (`MVK_DESCMETA_TEST_AUXINDEX_PROXY`), which
  * reconstructs the pre-fix predicate to prove it was a bad proxy, so it must keep describing the
  * same set of types that predicate described.  Input attachments are excluded: they are Metal
  * framebuffer fetch (`DimSubpassData`), never a descriptor slot with a record.
  */
+#if MVK_ENABLE_TEST_KNOBS
+static bool isNullBitImageType(VkDescriptorType type) {
+	switch (type) {
+		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+		case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+			return true;
+		default:
+			return false;
+	}
+}
+#endif
 
 /**
  * an INLINE UNIFORM BLOCK needs a `spvDescMeta` record carrying its byte
@@ -460,6 +487,19 @@ static MVKDescriptorResourceCount perDescriptorResourceCount(VkDescriptorType ty
 	return count;
 }
 
+// Test knob, default off, read once per process: forces the legacy host-side
+// set->cpuBuffer mirror on Metal 3 + MTLResidencySet to compare resolve counts and buffer elision.
+static bool mvkDescTestForceMetal3CPUBuffer() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_DESC_TEST_FORCE_METAL3_CPU_BUFFER");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 static MVKDescriptorCPULayout pickCPULayout(
   VkDescriptorType type,
@@ -473,7 +513,7 @@ static MVKDescriptorCPULayout pickCPULayout(
 	if (!retainCPUForGSDirectBind &&
 	    argBuf == MVKArgumentBufferMode::Metal3 && dev->hasResidencySet() &&
 	    !mayDisableArgumentBuffers(dev) && dev->getPhysicalDevice()->getMetalFeatures()->nativeTextureSwizzle &&
-	    !false)
+	    !mvkDescTestForceMetal3CPUBuffer())
 		return MVKDescriptorCPULayout::None;
 	bool nativeTAtomic = dev->getPhysicalDevice()->getMetalFeatures()->nativeTextureAtomics;
 	bool nativeTextureSwizzle = dev->getPhysicalDevice()->getMetalFeatures()->nativeTextureSwizzle;
@@ -1036,7 +1076,7 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::CreateImpl(MVKDevice* device, co
 		!mvkIsAnyFlagEnabled(pCreateInfo->flags,
 		                     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT |
 		                     VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT) &&
-		!false;
+		!mvkGSTestDisableDirectBind();
 	// sets of this layout pre-fill their acceleration-structure slots (initDescriptorSet).
 	ret->_flags |= MVKFlagList<Flag>(Flag::HasAccelStruct, hasAccelStruct);
 	ret->_flags |= MVKFlagList<Flag>(Flag::HasIOSurfaceCandidateBindings, hasIOSurfCandidates);
@@ -1209,8 +1249,9 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::CreateImpl(MVKDevice* device, co
 		if (auxSlots) {
 			binding.auxIndex = auxOffset;
 			auxOffset += auxSlots;
+			// Diagnostic toggle (MVK_DESCMETA_TEST_AUXINDEX_OVERFLOW): plant an index one past the array on
 			// the first binding that owns a slot, so the bound below has a defect to catch.
-			if (false && !auxOverflowPlanted) {
+			if (mvkDescMetaTestAuxIndexOverflow() && !auxOverflowPlanted) {
 				binding.auxIndex = numAuxOffsets;
 				auxOverflowPlanted = true;
 			}
@@ -1230,6 +1271,18 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::CreateImpl(MVKDevice* device, co
 		} else {
 			binding.auxIndex = ~0u;
 		}
+#if MVK_ENABLE_TEST_KNOBS
+		if (mvkDescMetaTestAuxIndexProxy() && !needsAuxOffset(binding.gpuLayout) &&
+		    binding.hasImmutableSamplers() && binding.immSamplerIndex != ~0u &&
+		    isNullBitImageType(binding.descriptorType) &&
+		    binding.gpuLayout != MVKDescriptorGPULayout::None) {
+			ret->setConfigurationResult(device->reportError(VK_ERROR_INITIALIZATION_FAILED,
+				"MVK_DESCMETA_TEST_AUXINDEX_PROXY: binding %u (descriptor type %d) has NO spvDescMeta "
+				"record, and the legacy `auxIndex != ~0u` proxy claims it has one because that "
+				"field used to share storage with immSamplerIndex (= %u).",
+				binding.binding, (int)binding.descriptorType, binding.immSamplerIndex));
+		}
+#endif
 	}
 
 	if (layoutOverflow) {
@@ -1826,7 +1879,7 @@ struct MVKResolvedIOSurfTex {
 using MVKResolvedIOSurfTexList = MVKSmallVector<MVKResolvedIOSurfTex, 4>;
 
 static inline MVKDescriptorGPUMeta mvkBufferDescriptorMeta(uint32_t byteSize) {
-	return { false ? UINT32_MAX : byteSize, 0 };
+	return { mvkRobustBufferAccessTestUnboundedSizes() ? UINT32_MAX : byteSize, 0 };
 }
 
 static void writeArgBufMetal3Fixups(const MVKDescriptorSetLayout* layout, char* base, uint64_t gpuAddress,
@@ -2150,7 +2203,7 @@ static void writeDescriptorSetGPUBuffer(
 				// (`srcArrayElement * sizeof(...)`, below). Inherited defect, , gated by
 				// regression arm `elem`.
 				auto* meta = reinterpret_cast<MVKDescriptorGPUMeta*>(base + auxOffsets[binding.auxIndex]) +
-				             (false ? i : start + i);
+				             (mvkDescMetaTestNoElementOffset() ? i : start + i);
 				if (buf) {
 					enc.setBuffer(buf, info->offset);
 					uint32_t clampedSize = mvkClampDescriptorBufferByteSize(buf->getByteCount(), info->offset, info->range);
@@ -2173,7 +2226,7 @@ static void writeDescriptorSetGPUBuffer(
 					if (buf) {
 						enc.setBuffer(buf, info->offset);
 						uint32_t clampedSize = mvkClampDescriptorBufferByteSize(buf->getByteCount(), info->offset, info->range);
-						enc.setRawGPUAddress(static_cast<uint64_t>(false ? UINT32_MAX : clampedSize), 1);
+						enc.setRawGPUAddress(static_cast<uint64_t>(mvkRobustBufferAccessTestUnboundedSizes() ? UINT32_MAX : clampedSize), 1);
 					} else {
 						enc.setNullBuffer(0);
 						enc.setNullBuffer(1);
@@ -2627,16 +2680,38 @@ static inline void mvkApplySamplerRecordSlotUpdate(
 static std::atomic<uint64_t> sIOSurfReaderLocks{0};
 static std::atomic<uint64_t> sIOSurfWriterLocks{0};
 
+bool mvkDescTestIOSurfLockObs() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_DESC_TEST_IOSURF_LOCK_OBS");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool mvkDescTestForceIOSurfReaderLock() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_DESC_TEST_FORCE_IOSURF_READER_LOCK");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 void mvkRecordIOSurfReaderLockAcquired() {
-	if (__builtin_expect(false, 0)) {
+	if (__builtin_expect(mvkDescTestIOSurfLockObs(), 0)) {
 		sIOSurfReaderLocks.fetch_add(1, std::memory_order_relaxed);
 	}
 }
 
 void mvkRecordIOSurfWriterLockAcquired() {
-	if (__builtin_expect(false, 0)) {
+	if (__builtin_expect(mvkDescTestIOSurfLockObs(), 0)) {
 		sIOSurfWriterLocks.fetch_add(1, std::memory_order_relaxed);
 	}
 }
@@ -2703,7 +2778,7 @@ private:
 			if (blk->dynamicBindingCount == dynBindings && blk->recordCount == recCount) {
 				_freeBlocks[i] = _freeBlocks.back();
 				_freeBlocks.pop_back();
-				blk->ioSurfaceStageMask.store(false ? kMVKIOSurfForceReaderLockBit : 0u, std::memory_order_release);
+				blk->ioSurfaceStageMask.store(mvkDescTestForceIOSurfReaderLock() ? kMVKIOSurfForceReaderLockBit : 0u, std::memory_order_release);
 				blk->gsCopyTainted.store(0, std::memory_order_release);
 				blk->recordRevision.store(initialRevision, std::memory_order_release);
 				return blk;
@@ -2740,7 +2815,7 @@ private:
 				hdr->records[i].store(0, std::memory_order_relaxed);
 			}
 		}
-		if (false) {
+		if (mvkDescTestForceIOSurfReaderLock()) {
 			hdr->ioSurfaceStageMask.store(kMVKIOSurfForceReaderLockBit, std::memory_order_release);
 		}
 		hdr->recordRevision.store(initialRevision, std::memory_order_release);
@@ -3046,7 +3121,7 @@ static void upsertOrEraseIOSurfaceEntry(
 	void* pushAllocCtx)
 {
 	MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire);
-	const VkShaderStageFlags forceBit = false ? kMVKIOSurfForceReaderLockBit : 0u;
+	const VkShaderStageFlags forceBit = mvkDescTestForceIOSurfReaderLock() ? kMVKIOSurfForceReaderLockBit : 0u;
 	if (!newTex) {
 		if (!sr || sr->ioSurfaceCountHint.load(std::memory_order_acquire) == 0) {
 			return;
@@ -3400,7 +3475,7 @@ static void writeDescriptorSetBinding(
 	const bool gsMetal3IOSurfDedup = hasCPU &&
 	                                 layout->argBufMode() == MVKArgumentBufferMode::Metal3 &&
 	                                 layout->hasGeometryDirectBindBindings() &&
-	                                 !false &&
+	                                 !mvkDescTestForceMetal3CPUBuffer() &&
 	                                 (type == MVKDescriptorUpdateSourceType::Image || type == MVKDescriptorUpdateSourceType::ImageSampler);
 	if (hasCPU && !gsMetal3IOSurfDedup) {
 		char* cpuBuffer = set->cpuBuffer + binding->cpuOffset;
@@ -4395,7 +4470,7 @@ void mvkGetDescriptor(MVKDevice* device,
 				uint64_t effRange = (pAddrInfo->range == VK_WHOLE_SIZE)
 					? device->resolveDescriptorBufferRemainingSize(pAddrInfo->address)
 					: pAddrInfo->range;
-				uint32_t byteSize = false
+				uint32_t byteSize = mvkRobustBufferAccessTestUnboundedSizes()
 					? UINT32_MAX
 					: mvkClampByteSizeToUInt32(effRange);
 				bufDesc[0] = pAddrInfo->address;
@@ -4727,7 +4802,45 @@ void mvkWriteArgBufMetal3EmbeddedSamplers(const MVKDescriptorSetLayout* layout, 
 	writeArgBufMetal3Fixups(layout, static_cast<char*>(dst), 0, nullptr, 0);
 }
 
+/**
+ * MVK_AS_TEST_SKIP_PREFILL=1 leaves acceleration-structure slots at the zero the allocation memset
+ * gave them — the state, in which an unwritten slot now FAULTS where it used to miss. It
+ * is the fault-injection check of prefill header validation, which reads the MVK_AS_TEST_PREFILL_OBS record
+ * below and therefore needs no GPU work (a refusal proof must never arm a GPU fault in the net).
+ */
+static bool mvkASTestSkipPrefill() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_AS_TEST_SKIP_PREFILL");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_PREFILL_OBS=1 prints, for every set or push argument buffer whose layout has an
+ * acceleration-structure binding, what each such binding's FIRST and LAST slot hold once the
+ * pre-fill has run, beside the device's null range:
+ *     ASPREFILL kind=<set|push> binding=<n> count=<c> first=0x<hex> last=0x<hex> null=0x<hex>
+ * `count` is the set's own count for a variable-count binding, so `last` is the slot that proves
+ * the fill ran to the end of THIS set's array and not to the layout's maximum or to one element.
+ * On stderr, not the obs file: the gate that reads it runs natively, and the record must not
+ * depend on a second variable being delivered.
+ */
+static bool mvkASTestPrefillObs() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_AS_TEST_PREFILL_OBS");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 static void mvkASPrefillObsLog(const char* kind, const MVKDescriptorSetLayout* layout, const char* base,
                                uint32_t variableCount, uint64_t nullAS) {
@@ -4782,8 +4895,8 @@ void mvkFinalizePushDescriptorArgBuf(const MVKDescriptorSetLayout* twin, void* d
 	// unwritten slot ("a well-formed argument buffer of null resources", MVKCmdDispatch.mm).
 	if (twin->hasAccelStructBindings()) {
 		uint64_t nullAS = mvkNullAccelStructAddress(twin);
-		if ( !false ) { writeArgBufMetal3NullAccelStructs(twin, base, 0, nullAS, true); }
-		if (false) { mvkASPrefillObsLog("push", twin, base, 0, nullAS); }
+		if ( !mvkASTestSkipPrefill() ) { writeArgBufMetal3NullAccelStructs(twin, base, 0, nullAS, true); }
+		if (mvkASTestPrefillObs()) { mvkASPrefillObsLog("push", twin, base, 0, nullAS); }
 	}
 }
 
@@ -4844,6 +4957,7 @@ static uint64_t calcGroupSizeWithPaddingU64(uint64_t size, uint64_t groups, uint
 
 MVKDescriptorPool::MVKDescriptorPool(MVKDevice* device): MVKVulkanAPIDeviceObject(device) {}
 
+// MVK_DESCPOOL_TEST_NO_DATA_ALIGN=1 makes the per-set group alignment fall back to gpuAlign,
 // discarding the 16-byte raise an inline-uniform-block pool applies.
 //
 // ⚠ THE ASSERT THAT WOULD HAVE CAUGHT THIS IS DELETED IN RELEASE. MVKDescriptorSet.mm asserts the
@@ -4851,9 +4965,30 @@ MVKDescriptorPool::MVKDescriptorPool(MVKDevice* device): MVKVulkanAPIDeviceObjec
 // under-aligned pool is silent until a Metal constant buffer is bound at a bad offset. The DP
 // records below are the Release-visible form of that assert.
 static bool mvkDescPoolNoDataAlign() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noAlign = [] {
+		const char* s = getenv("MVK_DESCPOOL_TEST_NO_DATA_ALIGN");
+		return mvkTestKnobOn(s);
+	}();
+	return noAlign;
+#else
 	return false;
+#endif
 }
 
+// Diagnostic toggle: MVK_DESCPOOL_TEST_NO_IUB_AUX=1 restores the legacy pool budget that
+// omits inline uniform block aux offsets and aux-buffer record elements.
+static bool mvkDescPoolTestNoIUBAux() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noIUBAux = [] {
+		const char* s = getenv("MVK_DESCPOOL_TEST_NO_IUB_AUX");
+		return mvkTestKnobOn(s);
+	}();
+	return noIUBAux;
+#else
+	return false;
+#endif
+}
 
 // DP records: one per descriptor pool at creation, one per set at allocation. Off unless
 // MVK_PRESENT_OBS_FILE is set; they append, like every other obs record here.
@@ -4914,7 +5049,7 @@ MVKDescriptorPool* MVKDescriptorPool::Create(MVKDevice* device, const VkDescript
 	auto* iubPoolInfo = (inlineUniformSize || iubOverflow)
 		? mvkFindStructInChain<VkDescriptorPoolInlineUniformBlockCreateInfo>(pCreateInfo, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO)
 		: nullptr;
-	if (iubPoolInfo && !false) {
+	if (iubPoolInfo && !mvkDescPoolTestNoIUBAux()) {
 		const bool iubMeta = device->usesInlineUniformBlockMeta();
 		const VkDescriptorType iubType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
 		MVKDescriptorGPULayout iubGPU = pickGPULayout(iubType, 1, argBufMode, device);
@@ -4959,20 +5094,11 @@ MVKDescriptorPool* MVKDescriptorPool::Create(MVKDevice* device, const VkDescript
 		gpuSize = mvkAddCheckedU64(gpuSize, mvkMulCheckedU64(alignDescriptorOffset(maxGPUSize(MVKDescriptorGPULayout::Buffer, sizes), gpuAlign), pCreateInfo->maxSets, gpuOverflow), gpuOverflow);
 		// The aux buffer is sized relative to the number of total elements in a descriptor, rather than the number of bindings with aux buffers.
 		// ⚠ THE ELEMENT IS `MVKDescriptorGPUMeta`, 8 BYTES, and has been since widened it from
-		// a bare `uint32_t`. This site kept the old width, so every pool under-budgeted the aux area
-		// by half — masked until , because only BUFFER bindings claimed a record and the group
-		// padding absorbed the shortfall. With texel buffers claiming one too it ran out, and
-		// vkAllocateDescriptorSets started returning VK_ERROR_OUT_OF_POOL_MEMORY (MEASURED:
-		// dEQP-VK.subgroups.uniform_descriptor_indexing.{uniform,storage}_texel_buffer, 2 of the
-		// 3,381-case texel population). `alignof` follows the element for the same reason: the
-		// shader loads these as `uint2`, which wants 8.
-		//
-		// ⚠ Note'S GATE AWAY, and the reason is the sentence above. Only buffers
-		// claim a record again, so the group padding absorbs a half-width budget once more and the
-		// on this build, not assumed: the regression arm passed with the knob ARMED. A gate
-		// that cannot fail is not a gate, so the knob and its arm went rather than stay green for
-		// nothing. The width below is still the right one; it is simply no longer defended per build,
-		// and a future descriptor class that claims a record must bring the arm back with it.
+		// a bare `uint32_t`. Keeping the narrower width under-budgets the aux area by half
+		// (previously masked when only buffer bindings claimed a record and group padding
+		// absorbed the shortfall, surfacing as VK_ERROR_OUT_OF_POOL_MEMORY when additional
+		// descriptor classes claim metadata). `alignof` matches the element width because
+		// shaders load these entries as 8-byte-aligned `uint2` values.
 		const uint64_t metaBytes = mvkMulCheckedU64(numElem, sizeof(MVKDescriptorGPUMeta), gpuOverflow);
 		gpuSize = mvkAddCheckedU64(gpuSize, calcGroupSizeWithPaddingU64(metaBytes, pCreateInfo->maxSets, alignof(uint64_t), gpuAlign, gpuOverflow), gpuOverflow);
 	}
@@ -5102,7 +5228,7 @@ MVKDescriptorPool::~MVKDescriptorPool() {
 	[_gpuBufferObject release];
 	_samplerRecordArena.reset();
 	_gsCPUBufferArena.reset();
-	if (false) {
+	if (mvkDescTestIOSurfLockObs()) {
 		fprintf(stderr, "IOSURFLOCK reader_locks=%llu writer_locks=%llu\n",
 		        (unsigned long long)sIOSurfReaderLocks.exchange(0, std::memory_order_relaxed),
 		        (unsigned long long)sIOSurfWriterLocks.exchange(0, std::memory_order_relaxed));
@@ -5357,7 +5483,7 @@ VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, ui
 	// the bind op substitutes the null range's buffer for a null CPU slot (executeBindOp).
 	if (mvkDSL->hasAccelStructBindings() && set->gpuBuffer) {
 		uint64_t nullAS = mvkNullAccelStructAddress(mvkDSL);
-		if ( !false ) {
+		if ( !mvkASTestSkipPrefill() ) {
 			if (mvkDSL->argBufMode() == MVKArgumentBufferMode::Metal3) {
 				writeArgBufMetal3NullAccelStructs(mvkDSL, set->gpuBuffer, variableDescriptorCount, nullAS, false);
 			} else if (mvkDSL->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
@@ -5375,7 +5501,7 @@ VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, ui
 				}
 			}
 		}
-		if (false && mvkDSL->argBufMode() == MVKArgumentBufferMode::Metal3) {
+		if (mvkASTestPrefillObs() && mvkDSL->argBufMode() == MVKArgumentBufferMode::Metal3) {
 			mvkASPrefillObsLog("set", mvkDSL, set->gpuBuffer, variableDescriptorCount, nullAS);
 		}
 	}

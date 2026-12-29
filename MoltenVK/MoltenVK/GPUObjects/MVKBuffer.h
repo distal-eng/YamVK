@@ -119,7 +119,7 @@ public:
 	/** Returns whether any virtual tile of this buffer currently shares a 64 KiB physical tile with >= 1 other virtual tile. */
 	bool isActivelySparseAliased() const {
 		return (_activeSparseAliasOverlapTiles.load(std::memory_order_acquire) > 0u) ||
-			   (_registeredSparseAliased && false && _device && _device->hasActiveSparsePhysicalAliases());
+			   (_registeredSparseAliased && mvkSparseTestLatchAliasCount() && _device && _device->hasActiveSparsePhysicalAliases());
 	}
 
 	/** Returns whether this buffer was created with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (or descriptor-buffer address usage). */

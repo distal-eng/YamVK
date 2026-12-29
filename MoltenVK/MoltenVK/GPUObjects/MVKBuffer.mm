@@ -21,26 +21,59 @@
 #include "MVKDeviceMemory.h"
 #include "MVKCommandBuffer.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 
 using namespace std;
 
+/**
+ * MVK_BUFFER_TEST_NO_UNTRACK=1 skips `trackBufferAddress(this, false)` in detachMemory() — the
+ * diagnostic for testing ray-tracing validation. Every device-address buffer is entered into MVKDevice's
+ * MVKAddressMap on bind; a bind that is never matched by an untrack leaves the registry holding a
+ * range that points at a destroyed MVKBuffer, which resolveBufferDeviceAddress will hand back the
+ * moment Metal hands the same address to something else.
+ *
+ * The observable is the registry size rather than address reuse: whether a leaked range is
+ * hit again depends on Metal's allocator, whereas the entry-count invariant is exact.
+ * `MVK_ADDRMAP_TEST_OBS_SIZE` (MVKDevice.mm) exposes the live entry count.
+ */
+static bool mvkBufferTestNoUntrack() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_BUFFER_TEST_NO_UNTRACK");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_NO_HOSTVISIBLE_RESTRICT=1 restores the legacy memoryTypeBits — every memory
+ * type, the private one included — for a buffer created with
+ * VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, the diagnostic toggle for the host-visible requirement
+ * and the fault-injection check for acceleration-structure header validation, which reads the bits back
+ * through vkGetPhysicalDeviceMemoryProperties. The restriction is what guarantees the inline
+ * header's host write has a mapping; VU 01035 turns the reported bits into the app's obligation.
+ */
+static bool mvkASTestNoHostVisibleRestrict() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_AS_TEST_NO_HOSTVISIBLE_RESTRICT");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 /*
- * ⚠ A SECOND NOTE, MEASURED AND DELETED RATHER THAN REGISTERED:
- * detachMemory below. Device-address lifetime tracking requires that
- * the swap "makes every untrack a silent no-op, because trackBufferAddress recomputes the key via
- * getMTLBufferGPUAddress and a zero base early-returns (the corresponding implementation)".
- *
- * Note, previously: `getMTLBufferGPUAddress` (189-191) falls back to
- * `[getMTLBuffer() gpuAddress] + getMTLBufferOffset()` exactly when `_gpuAddress` is zero, and at
- * that point in detachMemory() `_deviceMemory` is still bound — the `MVKDeviceMemory::removeBuffer`
- * is the NEXT statement. The key therefore recomputes to the identical value and the removal
- * succeeds. The swapped build measured registry 0 -> 64 -> 0, byte-identical to the unswapped one.
- * A knob that is green on both sides is false coverage, so it was removed instead of registered.
- *
- * The ordering is still worth keeping as written — it is correct without depending on that
+ * Note: in detachMemory() below, untrack intentionally runs before clearing `_gpuAddress`.
+ * Even though getMTLBufferGPUAddress() can fall back to `[getMTLBuffer() gpuAddress] +
+ * getMTLBufferOffset()` while `_deviceMemory` is still bound, keeping untrack first avoids
+ * relying on that fallback. Use MVK_BUFFER_TEST_NO_UNTRACK to simulate a missing untrack.
  */
 
 
@@ -95,8 +128,9 @@ VkResult MVKBuffer::getMemoryRequirements(VkMemoryRequirements* pMemoryRequireme
 	// silicon (where the host-visible set is exactly the Shared type), no flush. VU 01035 binds
 	// the app to these bits, so a private-only binding is impossible for a conforming app.
 	// `_usage` is the merged usage (VkBufferUsageFlags2CreateInfo folded); nothing else about
+	// the buffer changes. Fault-injection: MVK_AS_TEST_NO_HOSTVISIBLE_RESTRICT restores the old bits.
 	if (mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) &&
-		!false) {
+		!mvkASTestNoHostVisibleRestrict()) {
 		pMemoryRequirements->memoryTypeBits &= getPhysicalDevice()->getHostVisibleMemoryTypes();
 	}
 	return VK_SUCCESS;
@@ -125,7 +159,7 @@ VkResult MVKBuffer::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOf
 		return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkBindBufferMemory(): Dedicated memory allocations require memoryOffset == 0 (got %llu).", (unsigned long long)memOffset);
 	}
 	if (_isAddressTracked.exchange(false, std::memory_order_acq_rel)) {
-		if ( !false ) { getDevice()->trackBufferAddress(this, false); }
+		if ( !mvkBufferTestNoUntrack() ) { getDevice()->trackBufferAddress(this, false); }
 	}
 	_gpuAddress.store(0, std::memory_order_release);
 	// Unconditionally synchronize on s_device_memory_destruction_lock.
@@ -222,7 +256,7 @@ bool MVKBuffer::overlaps(VkDeviceSize offset, VkDeviceSize size, VkDeviceSize &o
 #pragma mark Metal
 
 bool MVKBuffer::requiresTrackedMetalResource() const {
-	if (false) { return false; }
+	if (MVKDeviceMemory::occupancyTestBypassTrackedGuards()) { return false; }
 	if (!_exportsMetalObject && _deviceMemory) {
 		if (_deviceMemory->_importsMetalHeap && _deviceMemory->getMTLHeap()) {
 			return _deviceMemory->getMTLHeap().hazardTrackingMode != MTLHazardTrackingModeUntracked;
@@ -472,7 +506,7 @@ void MVKBuffer::detachMemory() {
 		}
 	}
 	if (_isAddressTracked.exchange(false, std::memory_order_acq_rel)) {
-		if ( !false ) { getDevice()->trackBufferAddress(this, false); }
+		if ( !mvkBufferTestNoUntrack() ) { getDevice()->trackBufferAddress(this, false); }
 	}
 	_gpuAddress.store(0, std::memory_order_release);
 	// Unconditionally synchronize on s_device_memory_destruction_lock before ~MVKBuffer/destroy()
@@ -502,7 +536,7 @@ void MVKBuffer::detachMemory() {
 		// Guard untrack with !mvkBufferTestNoUntrack() for address-map testing,
 		// and gate both on usesDeviceAddress() so transient non-BDA buffer destroys never flush DB L1/L2.
 		if (usesDeviceAddress()) {
-			if (!false) {
+			if (!mvkBufferTestNoUntrack()) {
 				_device->untrackAddressMapBackingBuffer(buf);
 			}
 			_device->purgeDescriptorBufferTexelViews(buf);

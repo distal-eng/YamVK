@@ -18,6 +18,7 @@
 
 // Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKMTLBufferAllocation.h"
+#include "MVKTestKnobs.h"
 #include <atomic>		// Emergency-region accounting counters
 #include <cstdio>
 
@@ -46,16 +47,42 @@ MVKMTLBufferAllocation* MVKMTLBufferAllocationPool::newObject() {
     return new MVKMTLBufferAllocation(this, _mtlBuffers.back().mtlBuffer, offset, _allocationLength, _mtlBuffers.size() - 1);
 }
 
+// Adds a new MTLBuffer to the buffer pool and resets the next offset to the start of it
+// Test knobs (getenv-once; registered in tests; the getenv
+// literal stays at the call site so static checks can inspect it — MVKFoundation.h).
+//   MVK_ALLOC_TEST_FAIL_POOL_MTLBUFFER=1  every pool MTLBuffer allocation is refused, as under
+//                                         memory pressure — the only way the branch below is
+//                                         reachable per build (a run without pressure is exactly
+//                                         when a live guard is also silent).
+//   MVK_ALLOC_TEST_NO_NIL_GUARD=1         restore legacy behavior (push {nil, 0}, reset the
+//                                         offset) so the gate can show the crash it prevents.
+static bool mvkAllocTestFailPoolMTLBuffer() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { const char* s = getenv("MVK_ALLOC_TEST_FAIL_POOL_MTLBUFFER"); return mvkTestKnobOn(s); }();
+	return on;
+#else
+	return false;
+#endif
+}
+static bool mvkAllocTestNoNilGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { const char* s = getenv("MVK_ALLOC_TEST_NO_NIL_GUARD"); return mvkTestKnobOn(s); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // Returns false, leaving the pool exactly as it was, when Metal refuses the allocation.
 // Note: this previously pushed {nil, 0}, called makeResident(nil), and set _nextOffset = 0 —
 // after which every later acquire dispensed a region of the nil buffer at a fresh offset,
 // getContents() returned (void*)_offset (pointer arithmetic on nil, not a message send), and the
 // pool was poisoned for the life of the VkCommandPool because nothing ever retried. The
+// MVK_ALLOC_TEST_FAIL_POOL_MTLBUFFER knob makes this branch reachable during diagnostic testing.
 bool MVKMTLBufferAllocationPool::addMTLBuffer() {
     MTLResourceOptions mbOpts = (_mtlStorageMode << MTLResourceStorageModeShift) | MTLResourceCPUCacheModeDefaultCache;
-    id<MTLBuffer> mtlBuff = false ? nil : [getMTLDevice() newBufferWithLength: _mtlBufferLength options: mbOpts];
-    if ( !mtlBuff && !false ) {
+    id<MTLBuffer> mtlBuff = mvkAllocTestFailPoolMTLBuffer() ? nil : [getMTLDevice() newBufferWithLength: _mtlBufferLength options: mbOpts];
+    if ( !mtlBuff && !mvkAllocTestNoNilGuard() ) {
         // Silent here on purpose: this runs under the pool's _lock on the thread-safe path, and a
         // blocking reportError under a lock violates the lock-I/O policy — static
         // call-graph inference does not reach this frame, so the rule is applied by hand. The
@@ -230,7 +257,35 @@ MVKMTLBufferAllocation* MVKMTLBufferAllocator::acquireMTLBufferRegion(NSUInteger
     return region;
 }
 
+// Test knob (getenv-once; registered in tests; the getenv
+// literal stays at the call site so the knob gates can harvest it — MVKFoundation.h).
+//   MVK_ALLOC_TEST_FAIL_EMERGENCY_REGION=1 the emergency region's own allocation is refused, so
+// the driver must fall back to the nullptr +
+//                                           report path and NOT to an untested third one. It is
+//                                           also what keeps this new allocation site's
+// nil guard load-bearing.
+static bool mvkAllocTestFailEmergencyRegion() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { const char* s = getenv("MVK_ALLOC_TEST_FAIL_EMERGENCY_REGION"); return mvkTestKnobOn(s); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// Test knob (getenv-once; registered in tests).
+//  MVK_EMERGENCY_REGION_TEST_PER_POOL=1  : restore PER-POOL ownership of the emergency regions
+//                                         on the same binary — the device creates none and each
+//                                         MVKMTLBufferAllocator allocates its own, exactly as
+//                                         for diagnostic A/B comparison on the same binary.
+bool mvkEmergencyRegionTestPerPool() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { const char* s = getenv("MVK_EMERGENCY_REGION_TEST_PER_POOL"); return mvkTestKnobOn(s); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 #pragma mark -
 #pragma mark Emergency regions
@@ -245,31 +300,9 @@ MVKMTLBufferAllocation* MVKMTLBufferAllocator::acquireMTLBufferRegion(NSUInteger
 static std::atomic<uint64_t> _mvkEmergencyRegionLive{0};
 static std::atomic<uint64_t> _mvkEmergencyRegionLiveBytes{0};
 
-// MVK_DEBUG_EMERGENCY_REGION_STATS=1 turns on one ERSTAT line per create/destroy, on the same
-// stderr channel used by refusal reports. It is deliberately not an
-// MVK_*TEST* knob: it changes no driver behavior, and
-// the *TEST* namespace is reserved for knobs that make
-// the driver MISBEHAVE ON PURPOSE, which this one cannot.
-//
-// ⚠ THE DISCRIMINATOR IS "CHANGES BEHAVIOUR", NOT "MERELY OBSERVES" — this comment used to end
-// "an observation knob has no business on that list", and the registry holds six literal local
-// observation-only AND *TEST*-named AND therefore denied, because they live in the regression
-// probe namespace rather than because observing implies registering. Derive them, never carry it:
-//  awk -F'\t' '!/^#/ && NF>1 && $1 ~ /_OBS/' tests | wc -l
-// -> read-only diagnostic counter.
-// the previous count of register names an older harvest could not see).
-//
-// ⚠ AND THE OVER-BROAD PRINCIPLE WAS THE ONLY DEFECT: the invariant it threatens is already
-// MVK_RESIDENCY_OBS in a scratch copy of the registry and running
-// diagnostic checks validate the name shape and call sites,
-// "no getenv(...) call site ... at all", "gate ... does not arm this knob", and the harvest's
-// "unregistered knob" on the still-*TEST*-named call site — and the verdict line reads
-// keeping its diagnostic namespace distinct from fault-injection toggles.
-// comment as licence to rename an *_TEST_OBS* knob out of the shape is stopped by the net.
-//
-// Keeping this knob outside the *TEST* namespace avoids interfering
-// interfere with diagnostic runs that arm it in the environment, which
-// is exactly why its three MVK_DEBUG_*_STATS siblings are not *TEST*-named either.
+// MVK_DEBUG_EMERGENCY_REGION_STATS=1 logs one ERSTAT line per create/destroy on stderr.
+// It is a read-only diagnostic counter and does not alter driver behavior, matching its
+// MVK_DEBUG_*_STATS siblings.
 static bool mvkEmergencyRegionStatsOn() {
 	static const bool on = [] { const char* s = getenv("MVK_DEBUG_EMERGENCY_REGION_STATS"); return mvkTestKnobOn(s); }();
 	return on;
@@ -333,13 +366,14 @@ static uint32_t mvkEmergencyRegionRole(bool isDedicated, MTLStorageMode mtlStora
 }
 
 // THE ONE ALLOCATION SITE, used by both owners. Keeping it single is not style: it is what makes
+// MVK_ALLOC_TEST_FAIL_EMERGENCY_REGION reach the hoisted allocation with no second call path to
 // arm, and what keeps the Metal factory nil-guard invariant looking at one MTLDevice buffer allocation
 // here instead of two. (⚠ That harness's site count is TEXTUAL over the driver trees, so the
 // literal token must never appear in a comment — its own header says so, and this comment is
 // worded around it.)
 static id<MTLBuffer> mvkNewEmergencyRegion(MVKDevice* device, uint32_t role, MTLStorageMode mtlStorageMode,
 										   bool ownedByPool, NSUInteger length) {
-	if (false) { return nil; }
+	if (mvkAllocTestFailEmergencyRegion()) { return nil; }
 	MTLResourceOptions embOpts = (mtlStorageMode << MTLResourceStorageModeShift) | MTLResourceCPUCacheModeDefaultCache;
 	id<MTLBuffer> mtlBuff = [device->getPhysicalDevice()->getMTLDevice() newBufferWithLength: length options: embOpts];	// retained
 	if (mtlBuff) {
@@ -372,7 +406,7 @@ void mvkCreateDeviceEmergencyRegions(MVKDevice* device, id<MTLBuffer>* pBuffers,
 	for (uint32_t role = 0; role < kMVKEmergencyRegionRoleCount; role++) { pBuffers[role] = nil; }
 	// The diagnostic: the device owns nothing and every allocator allocates its own, which is
 	// the shape. Returning length 0 is what makes the allocators take that path.
-	if (false) { return; }
+	if (mvkEmergencyRegionTestPerPool()) { return; }
 	NSUInteger length = std::max<NSUInteger>(kMVKEmergencyRegionLength,
 											 device->getPhysicalDevice()->getMetalFeatures()->mtlBufferAlignment);
 	for (uint32_t role = 0; role < kMVKEmergencyRegionRoleCount; role++) {
@@ -413,12 +447,14 @@ MVKMTLBufferAllocator::MVKMTLBufferAllocator(MVKDevice* device, NSUInteger maxRe
     uint32_t role = mvkEmergencyRegionRole(isDedicated, mtlStorageMode);
     _emergencyOwnRole = role;
     // ⚠ TWO CASES STILL ALLOCATE HERE, and BOTH are deliberate.
+    //   1. MVK_EMERGENCY_REGION_TEST_PER_POOL — the single-binary diagnostic, under which the
     //      device creates nothing and its getEmergencyRegionLength() is 0.
     //   2. A storage mode the role table does not carry. Today no such allocator is constructed
     //      (MVKCommandEncodingPool builds exactly Shared / Private / dedicated-Private), but the
     //      constructor is public and takes an arbitrary MTLStorageMode: silently handing such an
     //      allocator a Shared region when it asked for Managed would break "the region is in the
     //      allocator's OWN storage mode", which the getContents() half of the serve depends on.
+    // Both routes go through the SAME mvkNewEmergencyRegion(), so MVK_ALLOC_TEST_FAIL_EMERGENCY_REGION
     // reaches every one of them and there is still exactly one MTLDevice buffer allocation site.
     //
     // ⚠ A NIL DEVICE REGION IS NOT A REASON TO ALLOCATE ONE HERE. If the device asked for its

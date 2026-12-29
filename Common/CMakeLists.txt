@@ -85,4 +85,5 @@ target_compile_definitions(MoltenVK_Common PUBLIC
 )
 target_compile_definitions(MoltenVK_Common PUBLIC
     $<BUILD_INTERFACE:MVK_APPLE_SILICON_ONLY=$<BOOL:${MVK_APPLE_SILICON_ONLY}>>
+    $<BUILD_INTERFACE:MVK_ENABLE_TEST_KNOBS=$<BOOL:${MVK_ENABLE_TEST_KNOBS}>>
 )

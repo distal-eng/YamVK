@@ -20,6 +20,7 @@
 #include "MVKSync.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
+#include "MVKTestKnobs.h"
 #include <unistd.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
@@ -41,6 +42,7 @@ using namespace std;
 // All three are read once (getenv, not MVKConfig — MVKConfig is not populated on all paths
 // in external loaders) and are off in every unarmed process.
 
+// MVK_SYNC_TEST_OBS_SITTERS=1 makes mvkWaitForFences() emit one greppable record per SLOW-PATH
 // wait, on stderr (the barrier stats/RSTAT idiom: it survives MVK_CONFIG_LOG_LEVEL=1 and lands in a
 // runtime log):
 //
@@ -50,15 +52,39 @@ using namespace std;
 // registry balance (post == pre) are in the SAME record — the "how many pended" denominator is
 // not visible if the record is emitted from addSitter() instead. The instrument for both gates.
 static bool mvkSyncObsSitters() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool obs = [] {
+		const char* s = getenv("MVK_SYNC_TEST_OBS_SITTERS");
+		return mvkTestKnobOn(s);
+	}();
+	return obs;
+#else
 	return false;
+#endif
 }
 
 static bool mvkSyncAddSitterAlwaysTrue() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool always = [] {
+		const char* s = getenv("MVK_SYNC_TEST_ADDSITTER_ALWAYS_TRUE");
+		return mvkTestKnobOn(s);
+	}();
+	return always;
+#else
 	return false;
+#endif
 }
 
 static bool mvkSyncGatedUnhook() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool gated = [] {
+		const char* s = getenv("MVK_SYNC_TEST_GATED_UNHOOK");
+		return mvkTestKnobOn(s);
+	}();
+	return gated;
+#else
 	return false;
+#endif
 }
 
 
@@ -227,6 +253,35 @@ bool mvkJournalFindSignal(const void* mtlEvent, uint64_t value, uint64_t* outMs,
 #pragma mark -
 #pragma mark Presenting-thread accounting (T records)
 
+// Record prefix is 'F' (frame accounting). 'T' was the obvious choice and is ALREADY TAKEN by the
+// contents-set/transaction probe in MVKSwapchain.mm — the test suite caught the collision as two
+// "malformed T line" failures. Used prefixes: C D H L M N P PT Q R S T V W X X.d X.e X.f X.fs X.r X.w Y db.
+// Per-thread, so no lock and no contention: the presenting thread reads only its own buckets.
+// `frameStartNs` is the previous present ON THIS THREAD, which is what makes frame_ms the gap the
+// P records show rather than a global frame time — Some applications present from more than one thread.
+//
+// ⚠ And that is exactly why the per-thread fields cannot attribute a multi-threaded frame: the gameplay
+// swapchain is presented by a 14-thread round-robin pool, so one thread's frame_ms spans ~14 real
+// frames while its acct_ms counts one thread. The GLOBAL
+// counters below fix that: every accounted call also adds to a process-wide cumulative bucket
+// (one relaxed atomic add per blocking call — tens to hundreds per frame, nothing measurable),
+// and every F record prints the cumulative values. Differencing g_* between two consecutive
+// presents of the SAME swapchain (`sc=`, joined by the analyzer) yields all threads' blocking
+// inside that one frame — "accumulate globally, reset on the gameplay swapchain's present",
+// realised as a delta so no per-swapchain state, lock, or lifetime hook is needed.
+// Diagnostic hook restoring contested shared-cache-line global ldadd
+// in MVKApiScope instead of per-thread alignas(128) MVKApiThreadSlot records.
+static bool mvkSyncTestApiScopeGlobalLdadd() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_SYNC_TEST_APISCOPE_GLOBAL_LDADD");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 static const mach_timebase_info_data_t& mvkApiTimebase() {
 	static const mach_timebase_info_data_t tb = [] {
@@ -321,6 +376,7 @@ static inline MVKApiThreadSlot* mvkGetCurrentThreadApiSlot() {
 	}
 	return s;
 }
+// Shared global counters — touched ONLY under MVK_SYNC_TEST_APISCOPE_GLOBAL_LDADD=1 or after
 // _mvkApiSlotGuard has been destroyed during thread teardown.
 static std::atomic<uint64_t> _mvkApiAcctGlobalTicks[kMVKApiBucketCount];
 static std::atomic<uint64_t> _mvkApiAcctGlobalCalls{0};
@@ -344,7 +400,7 @@ static inline void mvkApiAccountTicks(MVKApiBucket bucket, uint64_t ticks) {
 	}
 	slot->frameTicks[bucket] += ticks;
 	slot->frameCalls++;
-	if (__builtin_expect(false, 0)) {
+	if (__builtin_expect(mvkSyncTestApiScopeGlobalLdadd(), 0)) {
 		_mvkApiAcctGlobalTicks[bucket].fetch_add(ticks, std::memory_order_relaxed);
 		_mvkApiAcctGlobalCalls.fetch_add(1, std::memory_order_relaxed);
 	} else {
@@ -392,7 +448,7 @@ void mvkApiAccountEmitPresent(const void* swapchain) {
 	uint64_t gTicks[kMVKApiBucketCount] = {};
 	uint64_t gCalls = 0;
 	size_t gSlots = 0;
-	if (!false) {
+	if (!mvkSyncTestApiScopeGlobalLdadd()) {
 		for (MVKApiThreadSlot* s = _mvkApiSlotHead.load(std::memory_order_acquire); s != nullptr; s = s->next) {
 			gSlots++;
 			for (int i = 0; i < kMVKApiBucketCount; i++) {
@@ -471,9 +527,18 @@ MVKSemaphoreSingleQueue::~MVKSemaphoreSingleQueue() = default;
 #pragma mark -
 #pragma mark MVKSemaphoreMTLEvent
 
+// diagnostic hook restoring encode-time binary MTLEvent value allocation.
+static bool mvkSyncTestLazyBinaryEventValue() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_SYNC_TEST_LAZY_BINARY_EVENT_VALUE")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 uint64_t MVKSemaphoreMTLEvent::reserveSignalToken() {
-	if (false) { return 0; }
+	if (mvkSyncTestLazyBinaryEventValue()) { return 0; }
 	uint64_t cur = _tokenState.load(std::memory_order_relaxed);
 	for (;;) {
 		uint64_t tok = cur >> 1;
@@ -486,7 +551,7 @@ uint64_t MVKSemaphoreMTLEvent::reserveSignalToken() {
 }
 
 uint64_t MVKSemaphoreMTLEvent::reserveWaitToken() {
-	if (false) { return 0; }
+	if (mvkSyncTestLazyBinaryEventValue()) { return 0; }
 	uint64_t cur = _tokenState.load(std::memory_order_relaxed);
 	for (;;) {
 		uint64_t tok = cur >> 1;
@@ -499,14 +564,14 @@ uint64_t MVKSemaphoreMTLEvent::reserveWaitToken() {
 
 void MVKSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
 	if (mtlCmdBuff) {
-		uint64_t tok = value ? value : (false ? _mtlEventValue++ : reserveWaitToken());
+		uint64_t tok = value ? value : (mvkSyncTestLazyBinaryEventValue() ? _mtlEventValue++ : reserveWaitToken());
 		[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: tok];
 	}
 }
 
 void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
 	if (mtlCmdBuff) {
-		uint64_t tok = value ? value : (false ? _mtlEventValue.load() : reserveSignalToken());
+		uint64_t tok = value ? value : (mvkSyncTestLazyBinaryEventValue() ? _mtlEventValue.load() : reserveSignalToken());
 		[mtlCmdBuff encodeSignalEvent: _mtlEvent value: tok];
 		mvkJournalRecordSignal((__bridge const void*)_mtlEvent, tok, 'G', (__bridge const void*)mtlCmdBuff);
 	}
@@ -516,7 +581,7 @@ void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_
 void MVKSemaphoreMTLEvent::encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {
 	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
 		if (mtl4Queue) {
-			uint64_t tok = value ? value : (false ? _mtlEventValue++ : reserveWaitToken());
+			uint64_t tok = value ? value : (mvkSyncTestLazyBinaryEventValue() ? _mtlEventValue++ : reserveWaitToken());
 			[mtl4Queue waitForEvent: _mtlEvent value: tok];
 		}
 	}
@@ -525,7 +590,7 @@ void MVKSemaphoreMTLEvent::encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue, uint64
 void MVKSemaphoreMTLEvent::encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {
 	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
 		if (mtl4Queue) {
-			uint64_t tok = value ? value : (false ? _mtlEventValue.load() : reserveSignalToken());
+			uint64_t tok = value ? value : (mvkSyncTestLazyBinaryEventValue() ? _mtlEventValue.load() : reserveSignalToken());
 			[mtl4Queue signalEvent: _mtlEvent value: tok];
 			mvkJournalRecordSignal((__bridge const void*)_mtlEvent, tok, 'G', (__bridge const void*)mtl4Queue);
 		}
@@ -534,7 +599,7 @@ void MVKSemaphoreMTLEvent::encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue, uint
 #endif
 
 uint64_t MVKSemaphoreMTLEvent::deferSignal() {
-	return false ? _mtlEventValue.load() : reserveSignalToken();
+	return mvkSyncTestLazyBinaryEventValue() ? _mtlEventValue.load() : reserveSignalToken();
 }
 
 void MVKSemaphoreMTLEvent::encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t deferToken) {
@@ -549,7 +614,7 @@ MVKSemaphoreJournalInfo MVKSemaphoreMTLEvent::getJournalInfo(uint64_t value) {
 	// encodeWait() waits on the PRE-increment value, so report _mtlEventValue / reserved token.
 	MVKSemaphoreJournalInfo info;
 	info.mtlEvent = (__bridge const void*)_mtlEvent;
-	info.value = false
+	info.value = mvkSyncTestLazyBinaryEventValue()
 		? _mtlEventValue.load()
 		: (value ? value : (_tokenState.load(std::memory_order_acquire) >> 1));
 	info.kind = 'B';
@@ -640,7 +705,30 @@ MVKSemaphoreEmulated::MVKSemaphoreEmulated(MVKDevice* device,
 #pragma mark -
 #pragma mark MVKTimelineSemaphoreMTLEvent
 
+// Diagnostic hook skipping host-signal residency flushes.
+bool mvkResidencyTestSkipHostSignalFlush() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RESIDENCY_TEST_SKIP_HOST_SIGNAL_FLUSH");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static bool mvkSyncTestLegacyEventEncode() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_SYNC_TEST_LEGACY_EVENT_ENCODE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // Nil mtlCmdBuff will do nothing.
 void MVKTimelineSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
@@ -783,6 +871,18 @@ MVKTimelineSemaphoreMTLEvent::~MVKTimelineSemaphoreMTLEvent() {
 #pragma mark -
 #pragma mark MVKFence
 
+// diagnostic hook restoring legacy WAIT-ANY lost wakeup in mvkWaitForFences.
+static bool mvkSyncTestLegacyWaitAnySitter() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_SYNC_TEST_LEGACY_WAIT_ANY_SITTER");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 bool MVKFence::addSitter(MVKFenceSitter* fenceSitter, bool* outAlreadySignaled) {
 	lock_guard<mutex> lock(_lock);
@@ -1033,8 +1133,8 @@ MVKEventNative::MVKEventNative(MVKDevice* device,
 							   const VkImportMetalSharedEventInfoEXT* pImportInfo) :
 	MVKEvent(device, pCreateInfo, pExportInfo, pImportInfo) {
 
-	_legacyEventEncode = false;
-	_skipHostSignalFlush = false;
+	_legacyEventEncode = mvkSyncTestLegacyEventEncode();
+	_skipHostSignalFlush = mvkResidencyTestSkipHostSignalFlush();
 	const bool hasImport = (pImportInfo && pImportInfo->mtlSharedEvent);
 	const bool hasExport = (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT);
 	_isExternallyShared.store(hasImport || hasExport, std::memory_order_relaxed);
@@ -1153,7 +1253,7 @@ VkResult mvkWaitForFences(MVKDevice* device,
 	const bool obsSitters = mvkSyncObsSitters();
 	const size_t preSem4s = obsSitters ? device->getAwaitingSemaphoreCount() : 0;
 	VkResult rslt = VK_SUCCESS;
-	const bool legacyWaitAnySitter = false;
+	const bool legacyWaitAnySitter = mvkSyncTestLegacyWaitAnySitter();
 	bool alreadySignaled = false;
 	MVKFenceSitter fenceSitter(waitAll, legacyWaitAnySitter);
 	MVKSmallVector<MVKFence*, 8> addedFences;

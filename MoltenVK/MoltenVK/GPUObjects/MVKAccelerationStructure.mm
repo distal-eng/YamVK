@@ -23,6 +23,7 @@
 #include "MVKDevice.h"
 #include "MVKBuffer.h"
 #include "MVKAccelerationStructure.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 
 #include <Metal/Metal.h>
@@ -44,11 +45,41 @@ static inline const VkAccelerationStructureGeometryKHR* mvkGetGeometry(const VkA
 	return buildInfo.pGeometries ? &buildInfo.pGeometries[index] : buildInfo.ppGeometries[index];
 }
 
+/**
+ * MVK_AS_TEST_SHAPEKEY_CONST=1 collapses mvkASShapeKey() to a constant, so EVERY rebuild of an
+ * acceleration structure reuses whatever descriptor object graph that structure last cached —
+ * the diagnostic for testing sentinel: what a shape-key collision costs.
+ *
+ * ⚠ WHY A CONSTANT AND NOT `return key | 1;` (THE LITERAL PRE-FIX LINE). previously:
+ * the `| 1` collision is UNREACHABLE on Apple Metal. It only merges two shapes that differ in
+ * their LAST geometry's type, and AGX applies the FIRST geometry descriptor's class to every
+ * geometry in a MTLPrimitiveAccelerationStructureDescriptor — a mixed triangle/bounding-box
+ * primitive structure faults inside `-[MTLDevice accelerationStructureSizesWithDescriptor:]`
+ * before any of our code runs. Enumerated over every
+ * Metal-buildable shape up to 32 geometries, `| 1` produces ZERO collisions, so a knob
+ * restoring it would be green on both sides. The constant reproduces the same MECHANISM —
+ * a cached graph reused for a build whose classes differ — on shapes Metal will build.
+ * The `| 1` ALGEBRA is gated separately, on the real source text, by
+ * Static invariants verify this constraint.
+ */
+static bool mvkASTestShapeKeyConst() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_AS_TEST_SHAPEKEY_CONST");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 /**
+ * MVK_AS_TEST_ADDR_ALIAS_FIRST=1 makes every acceleration structure report the FIRST structure's
  * device address as its own — the diagnostic for testing ray-tracing validation, which is not "is the address
  * well-formed" but "does the address IDENTIFY this structure".
  *
+ * ⚠ Unlike a bitwise XOR (which corrupts the address), XOR corrupts the
  * address, and the vertex-alignment test already fails under a corrupt address (it reads the address into an
  * instance struct and demands the ray hit), so an XOR knob re-breaks what an existing gate catches
  * and buys a call site rather than coverage. Aliasing keeps every address INDIVIDUALLY well-formed
@@ -64,9 +95,28 @@ static inline const VkAccelerationStructureGeometryKHR* mvkGetGeometry(const VkA
  * The mechanism moved from the resource ID to the address and keeps its fault-injection check — re-measured by
  * the `identity` fail_gate on every build.
  */
+static uint64_t mvkASTestAddrAliasFirst(uint64_t address, VkAccelerationStructureTypeKHR type) {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_AS_TEST_ADDR_ALIAS_FIRST");
+		return mvkTestKnobOn(s);
+	}();
+	if ( !on ) { return address; }
+	static std::atomic<uint64_t> firstBottom { 0 };
+	static std::atomic<uint64_t> firstTop { 0 };
+	std::atomic<uint64_t>& first = (type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) ? firstBottom : firstTop;
+	uint64_t expected = 0;
+	first.compare_exchange_strong(expected, address);
+	return first.load();
+#else
+	(void)type;
+	return address;
+#endif
+}
 
 /*
  * ⚠ THREE KNOBS WERE RETIRED HERE WITH THE MECHANISM THEY ARMED (inline-header layout):
+ * MVK_AS_TEST_SBT_NO_DOUBLING, MVK_AS_TEST_FREE_SBT_ON_GROW and MVK_AS_TEST_OBS_RETIRED armed the
  * per-TLAS side table of instance SBT offsets — its doubling growth, its retire-not-free rule
  * and the ASSBT observation record (diagnostic check, the heavy path-tracing workloads Invalid Resource fix). The
  * table now lives INSIDE the acceleration structure's own Vulkan range, at +16 behind the inline
@@ -76,7 +126,48 @@ static inline const VkAccelerationStructureGeometryKHR* mvkGetGeometry(const VkA
  * the table now; the AS SBT-growth test and its three gates were retired with the knobs.
  */
 
+/**
+ * MVK_AS_TEST_HEADER_VERSION_ZERO=1 writes headerVersion 0 instead of kMVKASHeaderVersion into
+ * [12, 16) of every acceleration structure's range — the fault-injection check for acceleration-structure header validation, which reads
+ * the host-written header words back through the app's own mapping. The version word is the one
+ * a future reader must refuse a layout it does not know by, so a build that stops writing
+ * it must read red rather than "the bytes happened to be right".
+ */
+static bool mvkASTestHeaderVersionZero() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_AS_TEST_HEADER_VERSION_ZERO");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * MVK_AS_TEST_HEADER_AT_CREATE=1 writes the header words at vkCreateAccelerationStructureKHR — the
+ * shape the landing first shipped and the one CTS refutes: dEQP-VK.ray_tracing_pipeline.misc.
+ * reuse_creation_buffer_{top,bottom} build a structure in a buffer, then CREATE a second structure
+ * over the same range without building it and expect the first one to keep working ("the creation
+ * operation is supposed to avoid touching the buffer", vktRayTracingMiscTests.cpp). A header
+ * written at creation overwrites the live structure's resource ID with the unbuilt one's, and the
+ * next trace resolves the wrong structure (previously: both cases Fail, "Unexpected value
+ * found in buffer: 0"). So the words are written by the first BUILD / COPY that targets the range
+ * , never by creation, and creation-header validation pins that with a poisoned range this knob
+ * must overwrite.
+ */
+static bool mvkASTestHeaderAtCreate() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_AS_TEST_HEADER_AT_CREATE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // Returns a key identifying the Metal descriptor *object graph* a build info needs:
 // the descriptor classes and their count, nothing about the data bound to them.
@@ -105,7 +196,7 @@ static inline const VkAccelerationStructureGeometryKHR* mvkGetGeometry(const VkA
 // static checks over the hash function across type sequences
 // every type sequence. Do not read the absence of a runtime gate here as an absence of one.
 static uint64_t mvkASShapeKey(const VkAccelerationStructureBuildGeometryInfoKHR& buildInfo) {
-	if (false) { return 1; }
+	if (mvkASTestShapeKeyConst()) { return 1; }
 	uint64_t key = 0x9E3779B97F4A7C15ull ^ (uint64_t)buildInfo.type;
 	key = (key * 31) + buildInfo.geometryCount;
 	if (buildInfo.type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) {
@@ -438,7 +529,7 @@ MVKAccelerationStructure::MVKAccelerationStructure(MVKDevice* device,
 	// one's range without building it and expect the live one to keep tracing — a header written
 	// here overwrote its resource ID. The fault-injection knob below
 	// restores the refuted shape so creation-header validation can prove its poisoned range stays intact.
-	if (false) { ensureHeaderWritten(); }
+	if (mvkASTestHeaderAtCreate()) { ensureHeaderWritten(); }
 }
 
 MVKAccelerationStructure::~MVKAccelerationStructure() {
@@ -468,7 +559,7 @@ uint64_t MVKAccelerationStructure::getDeviceAddress() {
 	// folds getMTLBufferOffset(), the device-memory offset of a non-heap binding — the offset
 	// the discarded series dropped at three GPU-side sites by hand-adding _bufferOffset to a
 	// bare [mtlBuffer gpuAddress]. Nothing here re-derives it.
-	address = _buffer->getMTLBufferGPUAddress() + _bufferOffset;
+	address = mvkASTestAddrAliasFirst(_buffer->getMTLBufferGPUAddress() + _bufferOffset, _type);
 	// No header write here either: an address is arithmetic on the range, and a structure whose
 	// address is taken before it is built (a BLAS referenced by a TLAS instance) is built before
 	// that reference is consumed — its own build writes the words the convert kernel then reads.
@@ -538,7 +629,7 @@ void MVKAccelerationStructure::ensureHeaderWritten() {
 
 			uint64_t rid = _accelerationStructure.gpuResourceID._impl;
 			uint32_t instanceCount = 0;
-			uint32_t version = false ? 0u : kMVKASHeaderVersion;
+			uint32_t version = mvkASTestHeaderVersionZero() ? 0u : kMVKASHeaderVersion;
 			memcpy(header, &rid, sizeof(rid));
 			memcpy(header + kMVKASHeaderInstanceCountOffset, &instanceCount, sizeof(instanceCount));
 			memcpy(header + kMVKASHeaderVersionOffset, &version, sizeof(version));

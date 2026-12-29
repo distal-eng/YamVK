@@ -20,6 +20,7 @@
 #pragma once
 
 #include "MVKPipeline.h"
+#include "MVKTestKnobs.h"
 
 #include <atomic>
 #include <cstdint>
@@ -176,7 +177,12 @@ public:
 	void enqueueRecordMesh(MVKPersistDomain domain, MTLMeshRenderPipelineDescriptor* desc, uint64_t observedSealEpoch);
 	void enqueueRecordCompute(MVKPersistDomain domain, MTLComputePipelineDescriptor* desc, uint64_t observedSealEpoch);
 
+#if MVK_ENABLE_TEST_KNOBS
+	/** Records an application VkPipelineCache hit for test-only observability logs. */
+	void noteAppHit(MVKPersistDomain domain);
+#else
 	void noteAppHit(MVKPersistDomain) {}
+#endif
 
 	/**
 	 * Performs bounded shutdown drain (flushing pending unsealed deltas and warm LRU updates

@@ -84,6 +84,7 @@ static constexpr uint32_t kMVKASHeaderWordsPerInstance = 3;
  * MVKDevice::getNullAccelerationStructureAddress()): the 16-byte header — resource ID 0, instance
  * count 0, the header version — and twelve zero table words. Production reads only the first 8
  * bytes (a structure that cannot be hit never reaches the hit-record formula); the table words
+ * exist for MVK_AS_TEST_NULL_RANGE_ALIAS_FIRST, which makes the null range HIT, so that the
  * `vk_tlas + 16 + 4 * instance_id` read that follows indexes zeros and not a neighbour's bytes.
  */
 static constexpr VkDeviceSize kMVKNullASRangeLength = kMVKASHeaderSize + 4 * 12;

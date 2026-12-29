@@ -22,6 +22,7 @@
 #include "MVKCommandBuffer.h"
 #include "MVKCommandEncodingPool.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 
 #include <cassert>
@@ -505,6 +506,15 @@ bool MVKRenderSubpass::hasAnyInputAttachmentOverlap() {
 	return false;
 }
 
+// Note: diagnostic override disabling explicit fenced MSAA depth/stencil resolve pass.
+static bool mvkOccupancyTestNoUntrackedDSResolvePass() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_UNTRACKED_DS_RESOLVE_PASS")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 static NSUInteger mvkGetTextureSliceCount(id<MTLTexture> tex) {
 	if (!tex) { return 0u; }
@@ -555,7 +565,7 @@ bool MVKRenderSubpass::isShaderDSResolveRequired(MVKImageView* msaaView, MVKImag
 
 	// Trigger A: AGXMetal executes MTLStoreAction*MultisampleResolve on Untracked
 	// MSAA/resolve depth/stencil attachments via an un-fenced post-pass.
-	if (!false &&
+	if (!mvkOccupancyTestNoUntrackedDSResolvePass() &&
 		_renderPass->getDevice()->barriersUseFences() &&
 		(msaaView->getImage()->getMTLHazardTrackingMode() == MTLHazardTrackingModeUntracked ||
 		 rslvView->getImage()->getMTLHazardTrackingMode() == MTLHazardTrackingModeUntracked)) {
@@ -655,6 +665,15 @@ bool MVKRenderSubpass::hasUnresolvableAttachments(MVKCommandEncoder* cmdEncoder,
 	return false;
 }
 
+// Note: diagnostic hook disabling Compute subpass-resolve barrier after Fragment MSAA writes.
+static bool mvkOccupancyTestNoResolveComputeBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_RESOLVE_COMPUTE_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 struct MVKResolveColorImageParams {
 	uint32_t offsetX;
@@ -690,7 +709,7 @@ void MVKRenderSubpass::resolveUnresolvableAttachments(MVKCommandEncoder* cmdEnco
 				if ( !mvkAreAllFlagsEnabled(pixFmts->getCapabilities(raImgView->getMTLPixelFormat()), kMVKMTLFmtCapsResolve) ) {
 					if (!didResolveBarrier) {
 						didResolveBarrier = true;
-						const bool noResolveBarrier = false;
+						const bool noResolveBarrier = mvkOccupancyTestNoResolveComputeBarrier();
 						mvkLogOccupancyObs("resolve_compute_barrier=%d\n", noResolveBarrier ? 0 : 1);
 						if (!noResolveBarrier && cmdEncoder->getDevice()->barriersUseFences()) {
 							cmdEncoder->endCurrentMetalEncoding();
@@ -784,7 +803,7 @@ void MVKRenderSubpass::resolveUnresolvableAttachments(MVKCommandEncoder* cmdEnco
 	VkRect2D rect = cmdEncoder->clipToRenderArea({ {0, 0}, fbExtent });
 	if (rect.extent.width == 0 || rect.extent.height == 0) { return; }
 
-	const bool noResolveBarrier = false;
+	const bool noResolveBarrier = mvkOccupancyTestNoResolveComputeBarrier();
 	mvkLogOccupancyObs("resolve_ds_barrier=%d\n", noResolveBarrier ? 0 : 1);
 	cmdEncoder->endCurrentMetalEncoding();
 	if (!noResolveBarrier && cmdEncoder->getDevice()->barriersUseFences()) {
@@ -1100,7 +1119,7 @@ static size_t getRemappedColorSlotCount(size_t baseCnt,
 bool MVKRenderSubpass::isChangingColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs,
 														  const MVKArrayRef<MVKImageView*> attachments) {
 
-	size_t slotCnt = getRemappedColorSlotCount(_colorAttachments.size(), colorAttLocs, !false);
+	size_t slotCnt = getRemappedColorSlotCount(_colorAttachments.size(), colorAttLocs, !mvkOs27TestNoLocalReadFix());
 
 	MVKSmallVector<VkAttachmentReference2, kMVKDefaultAttachmentCount> colorAtts;
 	colorAtts.assign(_colorAttachments.begin(), _colorAttachments.end());
@@ -1124,7 +1143,7 @@ bool MVKRenderSubpass::isChangingColorAttachmentLocations(const MVKArrayRef<uint
 void MVKRenderSubpass::updateColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs,
 													  const MVKArrayRef<MVKImageView*> attachments) {
 	recordDynamicColorAttachmentLocations(colorAttLocs);
-	size_t slotCnt = getRemappedColorSlotCount(_dynamicOrigColorAttCount, colorAttLocs, !false);
+	size_t slotCnt = getRemappedColorSlotCount(_dynamicOrigColorAttCount, colorAttLocs, !mvkOs27TestNoLocalReadFix());
 	_colorAttachments.resize(slotCnt, _unusedAttachment);
 	_resolveAttachments.resize(slotCnt, _unusedAttachment);
 	updateColorAttachmentLocations(colorAttLocs, attachments, _colorAttachments.contents(), _resolveAttachments.contents());
@@ -1146,7 +1165,7 @@ void MVKRenderSubpass::applyDynamicColorAttachmentSlotMode(bool attIdxMode, cons
 		updateColorAttachmentLocations(identityLocs.contents(), attachments, _colorAttachments.contents(), _resolveAttachments.contents());
 		_renderPass->linkAttachments();
 	} else if (_hasSavedDynamicColorAttLocs) {
-		size_t slotCnt = getRemappedColorSlotCount(_dynamicOrigColorAttCount, _savedDynamicColorAttLocs.contents(), !false);
+		size_t slotCnt = getRemappedColorSlotCount(_dynamicOrigColorAttCount, _savedDynamicColorAttLocs.contents(), !mvkOs27TestNoLocalReadFix());
 		_colorAttachments.resize(slotCnt, _unusedAttachment);
 		_resolveAttachments.resize(slotCnt, _unusedAttachment);
 		updateColorAttachmentLocations(_savedDynamicColorAttLocs.contents(), attachments, _colorAttachments.contents(), _resolveAttachments.contents());
@@ -1170,8 +1189,8 @@ bool MVKRenderSubpass::computeCanUseDynamicLocalReadAttIdxMode() const {
 	MVKDevice* device = _renderPass ? _renderPass->getDevice() : nullptr;
 	if (!_isDynamicRendering || !device) { return false; }
 	if (!device->getPhysicalDevice()->supportsFramebufferFetchSubpasses() ||
-		false ||
-		false) {
+		device->isFBFetchTestDisabled() ||
+		mvkOs27TestNoLocalReadFix()) {
 		return false;
 	}
 	if (isMultiview()) { return false; }
@@ -1796,17 +1815,17 @@ MTLStoreAction MVKAttachmentDescription::getMTLStoreAction(MVKRenderSubpass* sub
 			: mvkIsReadOnlyAttachmentLayout(subpass->getDepthStencilLayout(isStencil), isStencil);
 		const char* elideKind = nullptr;
 		if (storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
-			!false) {
+			!cmdEncoder->getDevice()->isTBDRTestNoStoreOpNoneElision()) {
 			elideKind = "none";
 		} else if (isDepthOrStencilAspect &&
 				   storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
 				   isReadOnlyDSLayout &&
 				   !cmdEncoder->didClearDSAspectInPass(isStencil) &&
-				   !false) {
+				   !cmdEncoder->getDevice()->isTBDRTestNoRODSLayoutElision()) {
 			elideKind = "ro_layout";
 		}
 		if (elideKind) {
-			if (__builtin_expect(false, 0)) {
+			if (__builtin_expect(mvkTBDRTestObsTBDR(), 0)) {
 				const char aspectCh = isStencil ? 'S' : (isDepthOrStencilAspect ? 'D' : 'C');
 				fprintf(stderr, "TBDR_STORE_ELIDE kind=%s aspect=%c\n", elideKind, aspectCh);
 				fflush(stderr);
@@ -1986,12 +2005,12 @@ static bool mvkSubpassDependencyNeedsSparseAliasSplit(const MVKSubpassDependency
 	MVKDevice* mvkDvc = cmdEncoder->getDevice();
 	MVKCommandEncodingContext* ctx = cmdEncoder->_pEncodingContext;
 	const bool conservativePendingWait = mvkDvc && ctx && ctx->submissionHasPendingWait && mvkDvc->hasSparseAliasedResources();
-	const bool canHitSparseAlias = mvkDvc && !false &&
+	const bool canHitSparseAlias = mvkDvc && !mvkSparseTestNoAliasCoherency() &&
 								   (mvkDvc->hasActiveSparsePhysicalAliases() ||
 									conservativePendingWait ||
-									(false && mvkDvc->hasSparseAliasedResources()));
+									(mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()));
 	if (!canHitSparseAlias) { return false; }
-	if (false && mvkDvc->hasSparseAliasedResources()) { return true; }
+	if (mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()) { return true; }
 	constexpr VkAccessFlags2 kMVKSubpassReadOnlyAccessMask =
 		VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
 		VK_ACCESS_2_INDEX_READ_BIT |
@@ -2040,10 +2059,10 @@ bool MVKRenderPass::hasInternalSparseAliasRiskForGroup(MVKCommandEncoder* cmdEnc
 	MVKDevice* mvkDvc = cmdEncoder->getDevice();
 	MVKCommandEncodingContext* ctx = cmdEncoder->_pEncodingContext;
 	const bool conservativePendingWait = mvkDvc && ctx && ctx->submissionHasPendingWait && mvkDvc->hasSparseAliasedResources();
-	const bool canHitSparseAlias = mvkDvc && !false &&
+	const bool canHitSparseAlias = mvkDvc && !mvkSparseTestNoAliasCoherency() &&
 								   (mvkDvc->hasActiveSparsePhysicalAliases() ||
 									conservativePendingWait ||
-									(false && mvkDvc->hasSparseAliasedResources()));
+									(mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()));
 	if (!canHitSparseAlias) { return false; }
 	for (const auto& spDep : _subpassDependencies) {
 		if (spDep.srcSubpass != VK_SUBPASS_EXTERNAL &&
@@ -2280,7 +2299,7 @@ void MVKRenderPass::initSingletonFusedSubpassGroups() {
 }
 
 static inline void mvkLogFBFetchReject(uint32_t firstSp, uint32_t candSp, const char* reason) {
-	if (__builtin_expect(false, 0)) {
+	if (__builtin_expect(mvkFBFetchTestObsFBFetch(), 0)) {
 		fprintf(stderr, "FBFETCH_REJECT first=%u cand=%u reason=%s\n", firstSp, candSp, reason);
 		fflush(stderr);
 	}
@@ -2292,7 +2311,7 @@ void MVKRenderPass::planFusedSubpassGroups() {
 		_subpasses[0].isDynamicRendering() ||
 		!_device ||
 		!_device->getPhysicalDevice()->supportsFramebufferFetchSubpasses() ||
-		false) {
+		_device->isFBFetchTestDisabled()) {
 		initSingletonFusedSubpassGroups();
 		return;
 	}
@@ -2300,7 +2319,7 @@ void MVKRenderPass::planFusedSubpassGroups() {
 	MVKPixelFormats* pixFmts = getPixelFormats();
 	const auto gpuCaps = getPhysicalDevice()->getMTLDeviceCapabilities();
 	const uint32_t maxColorTileBytes = gpuCaps.supportsApple9 ? 128u : 32u;
-	const bool noSlotRemap = false;
+	const bool noSlotRemap = _device->isFBFetchTestNoSlotRemap();
 
 	constexpr VkPipelineStageFlags2 kMVKFBFetchRenderStages =
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
@@ -2911,7 +2930,7 @@ void MVKRenderPass::planFusedSubpassGroups() {
 			}
 		}
 
-		if (group.usesFramebufferFetch && __builtin_expect(false, 0)) {
+		if (group.usesFramebufferFetch && __builtin_expect(mvkFBFetchTestObsFBFetch(), 0)) {
 			fprintf(stderr, "FBFETCH_GROUP first=%u last=%u span=%u slots=%u tileBytes=%u roD=%u roS=%u dsIn=%u\n",
 					group.firstSubpass, group.lastSubpass,
 					group.lastSubpass - group.firstSubpass + 1u,
@@ -2925,7 +2944,7 @@ void MVKRenderPass::planFusedSubpassGroups() {
 		firstSp = group.lastSubpass + 1u;
 	}
 
-	if (_subpasses.size() > 1u && __builtin_expect(false, 0)) {
+	if (_subpasses.size() > 1u && __builtin_expect(mvkFBFetchTestObsFBFetch(), 0)) {
 		fprintf(stderr, "FBFETCH_RP_INFO subpasses=%zu attachments=%zu deps=%zu groups=%zu\n",
 				_subpasses.size(), _attachments.size(), _subpassDependencies.size(), _fusedSubpassGroups.size());
 		for (size_t aIdx = 0; aIdx < _attachments.size(); ++aIdx) {

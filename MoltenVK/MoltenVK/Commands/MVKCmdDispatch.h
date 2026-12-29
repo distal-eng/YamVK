@@ -162,5 +162,8 @@ protected:
 };
 
 /**
+ * Returns true when MVK_RTPIPE_TEST_TG_SHAPE was armed at process start, so RT scheduler PSO
  * creation leaves maxTotalThreadsPerThreadgroup uncapped (allowing shapes such as 32x32).
  */
+bool mvkRTPipeTestTgShapeArmed();
+

@@ -86,6 +86,7 @@ MTLTessellationPartitionMode mvkMTLTessellationPartitionModeFromSpvExecutionMode
 #define mvkMTLTessellationPartitionModeFromSpvExecutionMode(spvMode) mvkMTLTessellationPartitionModeFromSpvExecutionModeInObj(spvMode, this)
 
 class MVKDevice;
+bool mvkBarrierTestFoldMeshToFragment();
 uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags, const MVKDevice* device, bool* outOmittedObjectMesh = nullptr);
 
 /**

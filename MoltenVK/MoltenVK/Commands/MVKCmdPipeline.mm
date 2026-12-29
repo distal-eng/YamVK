@@ -26,13 +26,82 @@
 #include "MVKAccelerationStructure.h"
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 
 
+// Test-only diagnostic knob for image-barrier consolidation. Forces the barrier-elision predicate
+// TRUE, i.e. restores the pre-fork behaviour in which an Image barrier is as consolidation-
+// eligible as a Memory or Buffer one. predicate exists because a VkImageMemoryBarrier may carry a
+// layout transition, which an in-encoder memoryBarrierWithScope: cannot perform, so it is the
+// last predicate still gating the xstage path. With this armed, inelig[type] stops being
+// reported at all (reportBarrierStats prints a predicate only when its counter is non-zero),
+// which is what the gate's knob-ON arm asserts. Default off; never set it outside the gate.
+// diagnostic hook blocking Image barrier consolidation (predicate) so regression fails.
+static bool mvkBarConsTestBlockImageBarriers() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_BARCONS_TEST_BLOCK_IMAGE_BARRIERS");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// diagnostic hook forcing the Compute dst-stage bit so consolidateComputeBarrier emits
+// memoryBarrierWithScope even when no barrier targets Compute.
+static bool mvkBarConsTestForceDstScope() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_BARCONS_TEST_FORCE_DST_SCOPE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// diagnostic hook restoring the narrow shader-write -> shader-read renderpass restart predicate.
+static bool mvkCmdBarTestLegacyInPassRestart() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_CMDBAR_TEST_LEGACY_INPASS_RESTART");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// diagnostic hook skipping execution-only / unlabeled-WAR in-render-pass restarts.
+static bool mvkCmdBarTestSkipExecWarRestart() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_CMDBAR_TEST_SKIP_EXEC_WAR_RESTART");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// diagnostic hook restoring legacy consolidated barrier scope narrowing across heap-aliased resources.
+static bool mvkBarConsTestNarrowHeapAliasScope() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_BARCONS_TEST_NARROW_HEAP_ALIAS_SCOPE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // Shared pipeline-barrier stage mapping helpers (used identically by both
 // provablyConsolidatesIntoOpenCompute() and MVKCmdPipelineBarrier::encode()).
@@ -134,8 +203,8 @@ static inline bool mvkBarrierCoversSparseAlias(const MVKPipelineBarrier& b,
 											   bool assumeMemoryTouched = false,
 											   bool assumeUnsplitRPWrite = false,
 											   bool hasBoundDB = false) {
-	if (!mvkDvc || false) { return false; }
-	if (false && mvkDvc->hasSparseAliasedResources()) { return true; }
+	if (!mvkDvc || mvkSparseTestNoAliasCoherency()) { return false; }
+	if (mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()) { return true; }
 	const bool conservativePendingWait = mvkSparseAliasNeedsConservativeCheck(mvkDvc, ctx);
 	if (!mvkDvc->hasActiveSparsePhysicalAliases() && !conservativePendingWait) { return false; }
 	constexpr VkAccessFlags2 kMVKReadOnlyAccessMask =
@@ -209,8 +278,8 @@ bool MVKCmdPipelineBarrierBase::canAbsorbZeroSourceGapBarrier(const MVKCommandEn
 	const MVKCommandEncodingContext* ctx = cmdEncoder->getEncodingContext();
 	if (!mvkDvc || !ctx) { return false; }
 
-	const bool allowUnsafe = false;
-	if (!allowUnsafe && false) { return false; }
+	const bool allowUnsafe = mvkDvc->isTBDRTestAllowUnsafeGapBarrier();
+	if (!allowUnsafe && mvkDvc->isBarConsTestLegacyZeroSrc()) { return false; }
 
 	// Fast-reject non-zero-source (RAW/WAR) or HOST-synced barriers BEFORE touching P1 attachments
 	// or sparse-alias queries — every RAW/WAR barrier in a failed lookahead storm exits here in O(1).
@@ -238,8 +307,8 @@ bool MVKCmdPipelineBarrierBase::canAbsorbZeroSourceGapBarrier(const MVKCommandEn
 	MVKImage* activeAttImgs[kMVKMaxColorAttachmentCount + 2];
 	uint32_t activeAttCnt = 0;
 	bool anyActiveAttSparseAliased = false;
-	const bool checkSparse = !false;
-	if (checkSparse && false && mvkDvc->hasSparseAliasedResources()) {
+	const bool checkSparse = !mvkSparseTestNoAliasCoherency();
+	if (checkSparse && mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()) {
 		return false;
 	}
 	const bool activeSparseAlias = checkSparse &&
@@ -355,15 +424,15 @@ bool MVKCmdPipelineBarrier<N>::provablyConsolidatesIntoOpenCompute(MVKCommandEnc
 	MVKDevice* mvkDvc = cmdEncoder->getDevice();
 	if (!mvkDvc || !mvkDvc->barriersUseFences() || mvkDvc->getEncoderSerialFence()) { return false; }
 	// Dry-run match of predicate + skipZeroSrcBarrier + sparse-alias exclusion (zero stats/state mutation).
-	const bool e7 = false
-		? !false
+	const bool e7 = MVKCommandEncoder::barConsTestE7PerCB()
+		? !cmdEncoder->hasUnfencedPriorCompute()
 		: mvkAreAllFlagsEnabled(cmdEncoder->_pEncodingContext->fenceSlots.updateDirtyBits, 1 << kMVKBarrierStageCompute);
 	if (!e7) { return false; }
-	const bool checkSparse = !false;
-	if (checkSparse && false && mvkDvc->hasSparseAliasedResources()) { return false; }
+	const bool checkSparse = !mvkSparseTestNoAliasCoherency();
+	if (checkSparse && mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()) { return false; }
 	const bool activeSparseAlias = checkSparse &&
 		(mvkDvc->hasActiveSparsePhysicalAliases() || mvkSparseAliasNeedsConservativeCheck(mvkDvc, cmdEncoder->_pEncodingContext));
-	const bool legacyZeroSrc = false;
+	const bool legacyZeroSrc = mvkDvc->isBarConsTestLegacyZeroSrc();
 	const size_t barCount = _barriers.size();
 	uint64_t totalSrcStages = 0;
 	uint64_t totalDstStages = 0;
@@ -378,7 +447,7 @@ bool MVKCmdPipelineBarrier<N>::provablyConsolidatesIntoOpenCompute(MVKCommandEnc
 		}
 		if (b.type != MVKPipelineBarrier::None && b.type != MVKPipelineBarrier::Memory &&
 			b.type != MVKPipelineBarrier::Buffer &&
-			(b.type != MVKPipelineBarrier::Image || false)) {
+			(b.type != MVKPipelineBarrier::Image || mvkBarConsTestBlockImageBarriers())) {
 			return false;
 		}
 		if (activeSparseAlias) {
@@ -405,13 +474,13 @@ bool MVKCmdPipelineBarrier<N>::provablyConsolidatesIntoOpenCompute(MVKCommandEnc
 	// Pre-open sound Subsumed-XStage check — never inspect encoderSubsumedSlots[Compute]
 	// before encodeBarrierWaits(); admit only when every non-Compute producer has zero live slots.
 	if (cmdEncoder->getMVKConfig().consolidateComputeBarriers != VK_FALSE &&
-	    !false) {
+	    !mvkDvc->isBarConsTestNoSubsumedXStage()) {
 		constexpr uint64_t kInEncSrc = (1ull << kMVKBarrierStageCompute);
 		const bool targetsComputeOrCopy =
 			MVKCommandEncoder::subsumedXStageTargetsComputeOrCopy(totalSrcStages & kInEncSrc, totalDstStages, dstBySrc);
 		const bool copyGuardOk =
 			((totalSrcStages & (1ull << kMVKBarrierStageCopy)) == 0ull) ||
-			!false;
+			!MVKCommandEncoder::mvkBarConsTestSplitInlineCopy();
 		if (targetsComputeOrCopy && copyGuardOk) {
 			const auto& fs = cmdEncoder->_pEncodingContext->fenceSlots;
 			bool allOtherUnsignaled = true;
@@ -500,12 +569,12 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 
 	const bool wasInRenderPass = (cmdEncoder->_mtlRenderEncoder != nil);
 	bool hasSparseAliasBarrier = false;
-	if (!false) {
+	if (!mvkSparseTestNoAliasCoherency()) {
 		MVKDevice* mvkDvc = cmdEncoder->getDevice();
 		MVKCommandEncodingContext* ctx = cmdEncoder->_pEncodingContext;
 		const bool canHitSparseAlias = mvkDvc->hasActiveSparsePhysicalAliases() ||
 									   mvkSparseAliasNeedsConservativeCheck(mvkDvc, ctx);
-		if (false && mvkDvc->hasSparseAliasedResources()) {
+		if (mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()) {
 			hasSparseAliasBarrier = true;
 		} else if (canHitSparseAlias) {
 			const bool hasBoundDB = cmdEncoder->hasBoundDescriptorBuffers();
@@ -527,7 +596,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 		const size_t barCount = _barriers.size();
 		const bool instrumented = (!forceSplitForSparseAlias && cmdEncoder->barrierConsolidationInstrumented());
 		const bool scanDeferFacts = (!forceSplitForSparseAlias && (instrumented || cmdEncoder->hasLiveBlitEncoder()));
-		const bool legacyZeroSrc = false;
+		const bool legacyZeroSrc = mvkDvc->isBarConsTestLegacyZeroSrc();
 
 		MVKSmallVector<uint64_t, N> srcStagesCache;
 		MVKSmallVector<uint64_t, N> dstStagesCache;
@@ -566,7 +635,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 			if (scanDeferFacts) {
 				if (b.type != MVKPipelineBarrier::None && b.type != MVKPipelineBarrier::Memory &&
 					b.type != MVKPipelineBarrier::Buffer &&
-					(b.type != MVKPipelineBarrier::Image || false)) { typesEligible = false; }
+					(b.type != MVKPipelineBarrier::Image || mvkBarConsTestBlockImageBarriers())) { typesEligible = false; }
 			}
 		}
 
@@ -609,9 +678,9 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				// reaches its encoder through endCurrentMetalEncoding(), which synthesizes the
 				// matrix setBarrier() from the masks accumulated here — no path to a consumer
 				// skips the synthesis, because Metal allows one active encoder per CB.
-				const bool narrowTest = false;
+				const bool narrowTest = mvkBarConsTestNarrowHeapAliasScope();
 				const bool concurrentWiden = cmdEncoder->liveComputeEncoderIsConcurrent() &&
-											 !false &&
+											 !MVKCommandEncoder::concurrentTestNoScopeWidening() &&
 											 !narrowTest;
 				MTLBarrierScope scope = concurrentWiden ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures) : MTLBarrierScope(0);
 				uint64_t srcStages = 0;
@@ -662,7 +731,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				// scope at all must still order, so fall back to the full non-render scope.
 				scope &= (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
 				if (scope == MTLBarrierScope(0)) { scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures; }
-				if (false) {
+				if (mvkBarConsTestForceDstScope()) {
 					dstStages |= (1ull << kMVKBarrierStageCompute);
 					for (int s = 0; s < kMVKBarrierStageCount; ++s) {
 						if (dstBySrc[s] != 0u) {
@@ -699,8 +768,9 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 						coversCompute = true;
 					}
 				}
+				// Pre- predicate bookkeeping, read only under MVK_BARCONS_TEST_E7_PER_CB. The shipped predicate is the
 				// Compute stage's fence dirty bit, which setBarrier() above sets for every Compute source.
-				if (coversCompute && false) { (void)0; }
+				if (coversCompute && MVKCommandEncoder::barConsTestE7PerCB()) { cmdEncoder->noteLegacyComputeBarrier(); }
 			}
 		}
 	}
@@ -737,7 +807,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				? cmdEncoder->isInDynamicLocalReadAttIdxMode()
 				: curSubpass->getFusedSubpassGroup().usesFramebufferFetch);
 		const bool byRegionFlagSet = mvkIsAnyFlagEnabled(_dependencyFlags, VK_DEPENDENCY_BY_REGION_BIT);
-		const bool noByRegionElideKnob = false;
+		const bool noByRegionElideKnob = cmdEncoder->getDevice()->isFBFetchTestNoByRegionElide();
 		auto& activeAtts = cmdEncoder->getAttachments();
 
 		auto canElideFBFetchColorByRegionBarrier = [&](size_t barIdx, const MVKPipelineBarrier& b, const char** outReason) -> bool {
@@ -830,9 +900,9 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 
 		auto canElideReadOnlyDSByRegionBarrier = [&](const MVKPipelineBarrier& b, const char** outReason) -> bool {
 			if (!curSubpass) { *outReason = "no_subpass"; return false; }
-			if (false) { *outReason = "fbfetch_disabled"; return false; }
+			if (cmdEncoder->getDevice()->isFBFetchTestDisabled()) { *outReason = "fbfetch_disabled"; return false; }
 			if (noByRegionElideKnob) { *outReason = "no_by_region_knob"; return false; }
-			if (false) { *outReason = "legacy_inpass_knob"; return false; }
+			if (mvkCmdBarTestLegacyInPassRestart()) { *outReason = "legacy_inpass_knob"; return false; }
 			if (hasSparseAliasBarrier) { *outReason = "sparse_alias"; return false; }
 			if (!byRegionFlagSet) { *outReason = "no_by_region_bit"; return false; }
 			if (b.type != MVKPipelineBarrier::Memory) { *outReason = "non_memory"; return false; }
@@ -929,7 +999,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				obsRejectReason = effRejectReason;
 				break;
 			}
-			if (false) {
+			if (mvkCmdBarTestLegacyInPassRestart()) {
 				// Diagnostic narrow check: only Memory/Image shader-write -> shader-read.
 				if ((b.type == MVKPipelineBarrier::Memory || b.type == MVKPipelineBarrier::Image) &&
 					mvkIsAnyFlagEnabled(b.srcAccessMask, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) &&
@@ -1010,7 +1080,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 					(b.srcAccessMask != 0 && !hasWriteInSrc && (b.srcAccessMask & ~kMVKInRenderPassReadAccessMask) == 0) &&
 					(b.dstAccessMask != 0 && !hasWriteInDst && (b.dstAccessMask & ~kMVKInRenderPassReadAccessMask) == 0);
 				const bool hasExecOrWarHazard =
-					hasActiveSrcStage && hasActiveDstStage && !isPureReadToRead && !false;
+					hasActiveSrcStage && hasActiveDstStage && !isPureReadToRead && !mvkCmdBarTestSkipExecWarRestart();
 				if ((b.type != MVKPipelineBarrier::None && hasLabeledDataHazard) || hasExecOrWarHazard) {
 					needsRenderpassRestart = true;
 					obsRejectReason = effRejectReason;
@@ -1030,12 +1100,12 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 		if (!needsRenderpassRestart) {
 			if (elidedRODSCount > 0u) {
 				cmdEncoder->noteElidedRODSBarrierInPass();
-				if (__builtin_expect(false, 0)) {
+				if (__builtin_expect(mvkFBFetchTestObsFBFetch(), 0)) {
 					fprintf(stderr, "FBFETCH_BYREGION elided=1 reason=ok_ro_ds_rar\n");
 					fflush(stderr);
 				}
 			}
-			if (elidedColorCount > 0u && __builtin_expect(false, 0)) {
+			if (elidedColorCount > 0u && __builtin_expect(mvkFBFetchTestObsFBFetch(), 0)) {
 				fprintf(stderr, "FBFETCH_BYREGION elided=1 reason=%s\n", firstElidedColorReason);
 				fflush(stderr);
 			}
@@ -1043,11 +1113,11 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				cmdEncoder->latchPendingRODSChainGuard();
 			}
 		}
-		if (needsRenderpassRestart && inFBFetchEncoder && __builtin_expect(false, 0)) {
+		if (needsRenderpassRestart && inFBFetchEncoder && __builtin_expect(mvkFBFetchTestObsFBFetch(), 0)) {
 			fprintf(stderr, "FBFETCH_BYREGION elided=0 reason=%s\n", obsRejectReason ? obsRejectReason : "restart");
 			fflush(stderr);
 		}
-		if (needsRenderpassRestart && __builtin_expect(false, 0)) {
+		if (needsRenderpassRestart && __builtin_expect(mvkFBFetchTestObsFBFetch(), 0)) {
 			static std::atomic<uint32_t> sObsInPassBarrierCount{0};
 			if (sObsInPassBarrierCount.fetch_add(1u, std::memory_order_relaxed) < 32u) {
 				const uint32_t spIdx = curSubpass ? curSubpass->getSubpassIndex() : 0u;
@@ -1069,8 +1139,9 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 			// the fence matrix above is skipped while a render encoder is open, so record the barrier HERE,
 			// in the required order (close, record, open): the closing render encoder rotates and updates its Vertex and
 			// Fragment fences, setBarrier() points the restarted encoder's waits at those slots, and its own close
+			// in beginMetalRenderPass is then a nil walk. Before (and under MVK_SELFDEP_TEST_NO_RESTART_BARRIER)
 			// the restarted encoder waited slots this pass never wrote. A dynamic-rendering barrier takes this path too.
-			if (cmdEncoder->getDevice()->barriersUseFences() && !false) {
+			if (cmdEncoder->getDevice()->barriersUseFences() && !MVKCommandEncoder::selfDepTestNoRestartBarrier()) {
 				MVKDevice* mvkDvc = cmdEncoder->getDevice();
 				cmdEncoder->endCurrentMetalEncoding();	// render encoder (+ any occlusion accumulate) closes HERE: V/F rotate + update + deferred drain
 				for (auto& b : _barriers) {
@@ -1089,7 +1160,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				cmdEncoder->splitMTLCommandBufferForSparseAlias();
 			}
 			cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);	// its own close is now a nil walk
-		} else if (cmdEncoder->getDevice()->barriersUseFences() && !false) {
+		} else if (cmdEncoder->getDevice()->barriersUseFences() && !MVKCommandEncoder::selfDepTestNoRestartBarrier()) {
 			// Defer unsplit in-pass barrier pairs so a subsequent mid-pass helper restart
 			// (restartInternalMetalRenderPass) replays them after closing the prior render encoder.
 			MVKDevice* mvkDvc = cmdEncoder->getDevice();
@@ -1776,6 +1847,15 @@ void MVKCmdResetEvent::encode(MVKCommandEncoder* cmdEncoder) {
 }
 
 
+// Note: diagnostic hook disabling fence barrier emission inside MVKCmdWaitEvents.
+static bool mvkOccupancyTestNoEventBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_EVENT_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 #pragma mark -
 #pragma mark MVKCmdWaitEvents
@@ -1867,11 +1947,11 @@ void MVKCmdWaitEvents<N>::encode(MVKCommandEncoder* cmdEncoder) {
 		cmdEncoder->journalEventWait(mvkEvt);	// Before the encode: a set event encodes no wait.
 		mvkEvt->encodeWait(cmdEncoder->_mtlCmdBuffer);
 	}
-	const bool noEventBarrier = false;
+	const bool noEventBarrier = mvkOccupancyTestNoEventBarrier();
 	size_t barrierEmitCnt = ((_srcStageMask || _dstStageMask) ? 1u : 0u) + _barriers.size();
 	mvkLogOccupancyObs("event_barrier emitted=%d count=%zu\n", noEventBarrier ? 0 : 1, barrierEmitCnt);
 	MVKDevice* mvkDvc = cmdEncoder->getDevice();
-	const bool legacyZeroSrc = false;
+	const bool legacyZeroSrc = mvkDvc->isBarConsTestLegacyZeroSrc();
 	if (!noEventBarrier && (_srcStageMask || _dstStageMask)) {
 		bool anyNonZeroSrcAccess = false;
 		bool anyNonZeroDstAccess = false;
@@ -1894,11 +1974,11 @@ void MVKCmdWaitEvents<N>::encode(MVKCommandEncoder* cmdEncoder) {
 		}
 	}
 	MVKCommandUse cmdUse = kMVKCommandUsePipelineBarrier;
-	const bool checkSparseAlias = !false &&
+	const bool checkSparseAlias = !mvkSparseTestNoAliasCoherency() &&
 								  (mvkDvc->hasActiveSparsePhysicalAliases() ||
 								   mvkSparseAliasNeedsConservativeCheck(mvkDvc, cmdEncoder->_pEncodingContext) ||
-								   (false && mvkDvc->hasSparseAliasedResources()));
-	bool hasSparseAliasedTarget = checkSparseAlias && false && mvkDvc->hasSparseAliasedResources();
+								   (mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources()));
+	bool hasSparseAliasedTarget = checkSparseAlias && mvkSparseTestUnscopedAliasBarrier() && mvkDvc->hasSparseAliasedResources();
 	const bool hasBoundDB = cmdEncoder->hasBoundDescriptorBuffers();
 	for (size_t i = 0; i < _barriers.size(); ++i) {
 		auto& b = _barriers[i];

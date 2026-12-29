@@ -51,6 +51,9 @@ struct MVKMetalFXScratchEntry;
 typedef uint64_t MVKMTLCommandBufferID;
 
 /** MoltenVK: diagnostic override disabling un-waited same-stage fence slot rotation. */
+bool mvkOccupancyTestNoUnwaitedSlotRotation();
+
+
 #pragma mark -
 #pragma mark MVKCommandEncodingContext
 
@@ -353,6 +356,7 @@ struct MVKEncoderJournalEntry {
 	 * X.d dispatches of this entry were encoded BEFORE the launch — the X.d lines print first, so
 	 * without it the order inside a shared encoder would be lost. tg is the threadgroup shape the
 	 * launch was dispatched with (the X.r line's `tg=`), known on the indirect path too: it is what
+	 * proves a field leg flew the MVK_RTPIPE_TEST_TG_SHAPE arm it asked for.
 	 */
 	struct RTLaunch {
 		static constexpr uint32_t kMaxRaygen = 4;
@@ -1054,7 +1058,8 @@ public:
 	bool _renderPassFailed = false;
 	// CL0 hole [26..27]: bitmask of bind points (0=gfx, 1=cmp, 2=rt) with >= 1 active DB set (+0 B).
 	uint8_t _dbBoundBindPointMask = 0;
-	bool shouldSkipOOMPass() const { return _oomSkipRestOfPass && !false; }
+	static bool mvkAllocTestNoOOMSkip();
+	bool shouldSkipOOMPass() const { return _oomSkipRestOfPass && !mvkAllocTestNoOOMSkip(); }
 	bool shouldSkipOOMOrFailedRenderPass() const { return shouldSkipOOMPass() || _renderPassFailed; }
 	void handleFailedMetalRenderPass(MVKCommandUse cmdUse, const char* reason,
 									 uint32_t rtW, uint32_t rtH, uint32_t rtLayers,
@@ -1288,9 +1293,15 @@ public:
 	/** Returns the active sampler-lowering variant slot for the current graphics draw. */
 	MVKSamplerLoweringSlot drawSamplerLoweringSlot() const { return _drawSamplerLoweringSlot; }
 
+	/** Returns per-command-buffer sampler-record gather/upload counters (for MVK_SAMPLER_TEST_OBS_GATHER). */
 	MVKSamplerRecordStats& getSamplerRecordStats() { return _samplerRecordStats; }
 
 	/** Returns latched revision-cache bypass flag for this encode pass. */
+#if MVK_ENABLE_TEST_KNOBS
+	bool samplerTestNoRevisionCache() const { return _samplerTestNoRevisionCache; }
+#else
+	constexpr bool samplerTestNoRevisionCache() const { return false; }
+#endif
 
 	/** Returns the graphics pipeline. */
 	MVKGraphicsPipeline* getGraphicsPipeline() { return getVkGraphics()._pipeline; }
@@ -1665,8 +1676,11 @@ public:
 	void noteBarrierSrcMask(uint64_t srcStageMask);
 
 	/**
+	 * The predicate, kept only as the MVK_BARCONS_TEST_E7_PER_CB diagnostic: the
 	 * legacy split path's compute->compute setBarrier() cleared the per-command-buffer flag.
 	 */
+	void noteLegacyComputeBarrier() { _unfencedPriorCompute = false; }
+	bool hasUnfencedPriorCompute() const { return _unfencedPriorCompute; }
 
 	/**
 	 * The consolidation itself: emit the scoped memory barrier into the live compute
@@ -1741,22 +1755,38 @@ public:
 	/**
 	 * MoltenVK : whether a MoltenVK-internal producer->consumer pair in the live compute encoder must be
 	 * ordered by an explicit memoryBarrierWithScope: — true in a concurrent encoder. The indirect ray-tracing
+	 * launch-size conversion and the MVK_PRODUCER_OBS_FILE sampler ask it. MVK_TEST_CONCURRENT_NO_INTERNAL_BARRIERS
 	 * makes it false (the fault-injection check of diagnostic).
 	 */
-	bool needsInternalComputeBarrier() { return liveComputeEncoderIsConcurrent() && !false; }
+	bool needsInternalComputeBarrier() { return liveComputeEncoderIsConcurrent() && !concurrentTestNoInternalBarriers(); }
 
-	/*
+	/** MVK_TEST_CONCURRENT_NO_INTERNAL_BARRIERS (default off): drop the internal barriers above. getenv, read once. */
+	static bool concurrentTestNoInternalBarriers();
+
+	/** MVK_TEST_CONCURRENT_NO_SCOPE_WIDENING (default off): keep the derived scope of a consolidated app barrier in a
 	 *  concurrent encoder instead of widening it to Buffers|Textures. getenv, read once. */
-	/*
+	static bool concurrentTestNoScopeWidening();
+
+	/** MVK_BARCONS_TEST_E7_PER_CB (default off, the fault-injection check): predicate predicate reads the per-command-buffer
 	 *  _unfencedPriorCompute instead of the Compute stage's fence dirty bit. getenv, read once. */
-	/*
+	static bool barConsTestE7PerCB();
+
+	/** MVK_SPDEP_TEST_LATE_CLOSE (default off, the fault-injection check): setSubpass closes only the render encoder before the
 	 *  subpass-dependency barriers, as before . getenv, read once. */
-	/*
+	static bool spdepTestLateClose();
+
+	/** MVK_BARCONS_TEST_REUSE_LAST_STAGE (default off, the fault-injection check): a reused compute or blit encoder updates at close
 	 *  only the barrier stage of its LAST use, as before . getenv, read once. */
-	/*
+	static bool reuseTestLastStage();
+
+	/** MVK_SELFDEP_TEST_NO_RESTART_BARRIER (default off, the fault-injection check): an in-pass barrier that restarts the Metal render
 	 *  pass records no fence-matrix barrier, as before . getenv, read once. */
-	/*
+	static bool selfDepTestNoRestartBarrier();
+
+	/** MVK_PREFILL_TEST_NO_HANDOFF (default off, the fault-injection check): a prefilled command buffer, and a live one committed
 	 *  ahead of a prefilled one, end with no fence handoff to index 0, as before . getenv, read once. */
+	static bool prefillTestNoHandoff();
+
 	/** Whether MVK_DEBUG_BARRIER_STATS is armed. Read via getenv, never getMVKConfig(). */
 	static bool barrierStatsEnabled();
 
@@ -2051,6 +2081,8 @@ public:
 												   bool subpassHasInputOverlap, uint32_t depth,
 												   MVKCommand* coalescedEndCmd = nullptr,
 												   uint32_t inGroupNextSubpassRemaining = 0u);
+    static bool occupancyTestUint8StageCopy();
+    static bool occupancyTestSerializeRestartFragment();
     void encodeSparseResourceStateBarrier(id<MTLCommandEncoder> mtlEnc, uint32_t kindIdx);
     void beginRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MVKBarrierStage stage = kMVKBarrierStageCopy);
     void endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc = nil, MVKBarrierStage stage = kMVKBarrierStageCopy);
@@ -2151,7 +2183,11 @@ public:
 	MVKSamplerRecordStats _samplerRecordStats = {};
 
 	/** Latched once per beginEncoding() to avoid per-draw getenv() in gatherSamplerRecords. */
+#if MVK_ENABLE_TEST_KNOBS
+	bool _samplerTestNoRevisionCache = false;
+#else
 	[[maybe_unused]] uint8_t _samplerTestNoRevisionCachePad = 0;
+#endif
 
 #pragma mark Construction
 
@@ -2285,6 +2321,7 @@ protected:
 	void encodeCommandsImpl(MVKCommand* command);
 	void encodeGPUCounterSample(MVKGPUCounterQueryPool* mvkQryPool, uint32_t sampleIndex, MVKCounterSamplingFlags samplingPoints);
 	void encodeTimestampStageCounterSamples();
+	bool timestampTestForceStagePassFallback() const { return _device->isTimestampTestForceStagePassFallback(); }
 	MTLRenderStages getPreFragmentMTLRenderStages() const {
 		return getPhysicalDevice()->supportsMeshShaders()
 			? (MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)
@@ -2352,7 +2389,8 @@ protected:
 	MVKSmallVector<ConsumedTimestampSample, 8> _consumedLookAheadTimestamps;
 	bool _mtlRenderEncoderHasVertexWork = false;
 	bool _mtlRenderEncoderHasObjectMeshWork = false;
-	bool _reservedComputeBarrierPad = false;
+	// The predicate, kept only as the MVK_BARCONS_TEST_E7_PER_CB diagnostic (packed in 2B alignment hole before _encoderWaitedStagesMask -> +0 B).
+	bool _unfencedPriorCompute = false;
 	uint32_t _encoderWaitedStagesMask = 0;
 	uint32_t _encoderVertexWaitedStagesMask = 0;
 	uint32_t _encoderObjectMeshWaitedStagesMask = 0;
@@ -2644,6 +2682,11 @@ public:
 	bool canConsolidateInlinedCopyBarrier(uint64_t totalSrcStages) const;
 	bool canCoalesceASConvertIntoLiveCompute() const;
 	id<MTLComputeCommandEncoder> getCoalescedOrNewASConvertEncoder();
+	static bool mvkICBTestNoInlinePrepBarrier();
+	static bool mvkCopyTestNoInlineBarrier();
+	static bool mvkBarConsTestSplitInlineCopy();
+	static bool mvkASTestNoInlineConvertBarrier();
+	static bool mvkQueryTestNoInlineResetBarrier();
 };
 
 static_assert(sizeof(MVKCommandEncoder::MVKHoistedCountDraw) == 96 &&
@@ -2696,3 +2739,5 @@ NSString* mvkMTLComputeCommandEncoderLabel(MVKCommandUse cmdUse);
 /** Returns a name, suitable for use as a MTLAccelerationStructureCommandEncoder label, based on the MVKCommandUse. */
 NSString* mvkMTLAccelerationStructureCommandEncoderLabel(MVKCommandUse cmdUse);
 
+/** Returns true when MVK_TIMESTAMP_TEST_FORCE_STAGE_PASS_FALLBACK=1 is set at device creation. */
+bool mvkTimestampTestForceStagePassFallback();

@@ -21,6 +21,7 @@
 
 #include "MVKCommandResourceFactory.h"
 #include "MVKMTLBufferAllocation.h"
+#include "MVKTestKnobs.h"
 #include <unordered_map>
 #include <vector>
 #include <mutex>
@@ -41,7 +42,7 @@ inline bool mvkICBPoolSupportsRayTracing(const MVKPhysicalDeviceMetalFeatures& m
 		if (@available(macOS 13.0, iOS 16.0, visionOS 1.0, *)) { return true; }
 		return false;
 	}();
-	return mtlFeats.accelerationStructures && kOSHasICBRayTracing && !false;
+	return mtlFeats.accelerationStructures && kOSHasICBRayTracing && !mvkICBTestNoRayTracingFlag();
 #else
 	(void)mtlFeats;
 	return false;

@@ -742,6 +742,20 @@ static bool mvkPersistWriteManifestAtomic(int appDirFd, const MVKPersistManifest
 	return true;
 }
 
+#if MVK_ENABLE_TEST_KNOBS
+// Emits one structured observability record line to the configured obs file strictly outside all locks.
+static void mvkPersistEmitObsRecord(const std::string& obsPath, const std::string& line) {
+	if (obsPath.empty() || line.empty()) { return; }
+	int fd = -1;
+	do {
+		fd = open(obsPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	} while (fd < 0 && errno == EINTR);
+	if (fd >= 0) {
+		(void)mvkPersistWriteAllFd(fd, line.data(), line.size());
+		close(fd);
+	}
+}
+#endif
 
 
 #pragma mark -
@@ -819,6 +833,10 @@ struct MVKPersistentBinaryArchiveCache::State {
 	std::string appDirName;
 	uint8_t pipelineCacheUUID[16] = {};
 	uint8_t compatDigest[32] = {};
+#if MVK_ENABLE_TEST_KNOBS
+	bool skipSha256 = false;
+	bool noShardIsolation = false;
+#endif
 
 	// Single-flight hydration synchronization (unlocked across sequential hydrateFromDisk).
 	std::mutex hydrationLock;
@@ -859,6 +877,19 @@ struct MVKPersistentBinaryArchiveCache::State {
 	std::atomic<int64_t> hydratedIndexMtime{0};
 	std::atomic<uint64_t> lastManifestLruClock{0};
 
+#if MVK_ENABLE_TEST_KNOBS
+	std::string obsFilePath;
+	std::atomic<uint64_t> obsAppHits{0};
+	std::atomic<uint64_t> obsDevHits{0};
+	std::atomic<uint64_t> obsDevMisses{0};
+	std::atomic<uint64_t> obsGenRecorded{0};
+	std::atomic<uint64_t> obsRTRecorded{0};
+	std::atomic<uint64_t> obsHydratedGen{0};
+	std::atomic<uint64_t> obsHydratedRT{0};
+	std::atomic<uint64_t> obsSealedGen{0};
+	std::atomic<uint64_t> obsSealedRT{0};
+	std::atomic<uint64_t> obsCorruptRefused{0};
+#endif
 
 	~State();
 };
@@ -1102,6 +1133,11 @@ static std::shared_ptr<MVKPersistShardClone> mvkPersistLoadVerifiedShardClone(
 	if (srcFd < 0) {
 		// ENOENT: concurrent sibling eviction — silently skip without flagging corruption.
 		// Non-ENOENT (e.g. ELOOP on planted symlink shard or EISDIR) counts as a corrupt refusal.
+#if MVK_ENABLE_TEST_KNOBS
+		if (errno != ENOENT) {
+			st->obsCorruptRefused.fetch_add(1u, std::memory_order_relaxed);
+		}
+#endif
 		return nullptr;
 	}
 
@@ -1113,6 +1149,9 @@ static std::shared_ptr<MVKPersistShardClone> mvkPersistLoadVerifiedShardClone(
 		ino_t ino = srcSt.st_ino;
 		bool hadReg = S_ISREG(srcSt.st_mode);
 		close(srcFd);
+#if MVK_ENABLE_TEST_KNOBS
+		st->obsCorruptRefused.fetch_add(1u, std::memory_order_relaxed);
+#endif
 		if (hadReg && srcSt.st_uid == myUid) {
 			mvkPersistQuarantineCorruptShard(st->appDirFd, shardName.c_str(), dev, ino);
 		}
@@ -1159,7 +1198,11 @@ static std::shared_ptr<MVKPersistShardClone> mvkPersistLoadVerifiedShardClone(
 	}
 	(void)fchmod(cloneFd, 0400);
 
+#if MVK_ENABLE_TEST_KNOBS
+	const bool verifySha256 = !st->skipSha256;
+#else
 	constexpr bool verifySha256 = true;
+#endif
 	if (verifySha256) {
 		uint8_t actualSha[CC_SHA256_DIGEST_LENGTH] = {};
 		uint64_t hashedBytes = 0;
@@ -1169,6 +1212,9 @@ static std::shared_ptr<MVKPersistShardClone> mvkPersistLoadVerifiedShardClone(
 		if (!hashOk) {
 			close(cloneFd);
 			(void)unlinkat(sessDirFd, cloneName, 0);
+#if MVK_ENABLE_TEST_KNOBS
+			st->obsCorruptRefused.fetch_add(1u, std::memory_order_relaxed);
+#endif
 			mvkPersistQuarantineCorruptShard(st->appDirFd, shardName.c_str(), srcDev, srcIno);
 			return nullptr;
 		}
@@ -1830,6 +1876,10 @@ static void mvkPersistSealAndPublishDomainOnIOQueue(
 		st->hydratedIndexMtime.store(nowTs, std::memory_order_release);
 		st->lastManifestLruClock.store(manifest.lruClock, std::memory_order_release);
 		mvkPersistSweepUnreferencedShardsInAppDir(st->appDirFd, manifest);
+#if MVK_ENABLE_TEST_KNOBS
+		if (domain == MVKPersistDomain::General) { st->obsSealedGen.fetch_add(1u, std::memory_order_relaxed); }
+		else                                     { st->obsSealedRT.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 	}
 
 	flock(idxLockFd, LOCK_UN);
@@ -2179,6 +2229,10 @@ static void mvkPersistExecuteRecordJobOnIOQueue(const std::shared_ptr<MVKPersist
 
 	if (!added) { return; }
 
+#if MVK_ENABLE_TEST_KNOBS
+	if (job->domain == MVKPersistDomain::General) { st->obsGenRecorded.fetch_add(1u, std::memory_order_relaxed); }
+	else                                          { st->obsRTRecorded.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 
 	const uint32_t threshold = (job->domain == MVKPersistDomain::General)
 		? kMVKPersistSealThresholdGeneral
@@ -2203,7 +2257,16 @@ static void mvkPersistExecuteRecordJobOnIOQueue(const std::shared_ptr<MVKPersist
 
 static void mvkPersistComputeCompatDigest(MVKDevice* device,
 										  const uint8_t pipelineCacheUUID[VK_UUID_SIZE],
+#if MVK_ENABLE_TEST_KNOBS
+										  bool noShardIsolation,
+#endif
 										  uint8_t outDigest[32]) {
+#if MVK_ENABLE_TEST_KNOBS
+	if (noShardIsolation) {
+		memset(outDigest, 0, 32u);
+		return;
+	}
+#endif
 
 	CC_SHA256_CTX ctx;
 	CC_SHA256_Init(&ctx);
@@ -2274,6 +2337,20 @@ static void mvkPersistComputeCompatDigest(MVKDevice* device,
 	mvkPersistSha256UpdateU8(ctx, mvkAtomic64LockFreeUnsafe() ? 1u : 0u);
 
 	// 4. Test-knob isolation so codegen-altering test arms never poison shipping shards.
+#if MVK_ENABLE_TEST_KNOBS
+	uint32_t knobBits = 0;
+	if (mvkRobustBufferAccessForced())        { knobBits |= (1u << 0); }
+	if (mvkRobustBufferAccessTestNoClamp())   { knobBits |= (1u << 1); }
+	if (mvkGSTestUseInputTopologyRaster())    { knobBits |= (1u << 2); }
+	if (mvkGSTestDisableDirectBind())         { knobBits |= (1u << 3); }
+	if (mvkMeshTestNilNoOpFrag())             { knobBits |= (1u << 4); }
+	if (mvkSamplerTestNoFCSpecialize())       { knobBits |= (1u << 5); }
+	if (mvkSamplerTestNoReduceGather())       { knobBits |= (1u << 6); }
+	if (mvkUBOTestNoDeviceDemote())           { knobBits |= (1u << 7); }
+	if (mvkSamplerTestPoisonCacheOnCap())     { knobBits |= (1u << 8); }
+	if (mvkPipeCacheTestFailGeneralAdd())     { knobBits |= (1u << 9); }
+	mvkPersistSha256UpdateU32(ctx, knobBits);
+#endif
 
 	CC_SHA256_Final(outDigest, &ctx);
 }
@@ -2328,12 +2405,28 @@ MVKPersistentBinaryArchiveCache* MVKPersistentBinaryArchiveCache::createIfEnable
 	st->cacheRootPath = std::move(cacheRootPath);
 	memcpy(st->pipelineCacheUUID, pipelineCacheUUID, VK_UUID_SIZE);
 
+#if MVK_ENABLE_TEST_KNOBS
+	st->skipSha256 = mvkBinArchTestSkipSha256();
+	st->noShardIsolation = mvkBinArchTestNoShardIsolation();
+	if (const char* obs = mvkPersistentCacheObsFile()) {
+		st->obsFilePath.assign(obs);
+	}
+	mvkPersistComputeCompatDigest(device, pipelineCacheUUID, st->noShardIsolation, st->compatDigest);
+	if (st->noShardIsolation) {
+		st->appDirName = "shared_unisolated";
+	} else {
+		const MVKAppCacheIdentity& appId = device->getInstance()->getAppCacheIdentity();
+		std::string compatHash16 = mvkPersistHexEncode(st->compatDigest, 8u);
+		st->appDirName = appId.appSlug + "_" + appId.appHash16 + "_" + compatHash16;
+	}
+#else
 	mvkPersistComputeCompatDigest(device, pipelineCacheUUID, st->compatDigest);
 	{
 		const MVKAppCacheIdentity& appId = device->getInstance()->getAppCacheIdentity();
 		std::string compatHash16 = mvkPersistHexEncode(st->compatDigest, 8u);
 		st->appDirName = appId.appSlug + "_" + appId.appHash16 + "_" + compatHash16;
 	}
+#endif
 
 	return new MVKPersistentBinaryArchiveCache(std::move(st));
 }
@@ -2416,6 +2509,9 @@ void MVKPersistentBinaryArchiveCache::ensureHydratedOnce() {
 	bool corruptManifest = false;
 	bool hasManifest = mvkReadManifest(appFd, st->pipelineCacheUUID, st->compatDigest, manifest, idxMtime, corruptManifest);
 	if (corruptManifest) {
+#if MVK_ENABLE_TEST_KNOBS
+		st->obsCorruptRefused.fetch_add(1u, std::memory_order_relaxed);
+#endif
 	}
 	if (!hasManifest || (manifest.generalCount == 0 && manifest.rtCount == 0)) {
 		return;
@@ -2452,6 +2548,10 @@ void MVKPersistentBinaryArchiveCache::ensureHydratedOnce() {
 	}
 
 	const size_t totalLoaded = loadedShards[0].size() + loadedShards[1].size();
+#if MVK_ENABLE_TEST_KNOBS
+	st->obsHydratedGen.store(loadedShards[0].size(), std::memory_order_relaxed);
+	st->obsHydratedRT.store(loadedShards[1].size(), std::memory_order_relaxed);
+#endif
 
 	// Step 10: Build & publish immutable snapshots under leaf State::lock.
 	std::shared_ptr<const MVKImmutableShardSnapshot> newSnaps[2];
@@ -2561,7 +2661,7 @@ MVKPersistentBinaryArchiveCache::DomainSnapshot MVKPersistentBinaryArchiveCache:
 		[MTLCaptureManager sharedCaptureManager].isCapturing) {
 		return out;
 	}
-	if (domain == MVKPersistDomain::General && false) {
+	if (domain == MVKPersistDomain::General && mvkPipeCacheTestFailGeneralAdd()) {
 		return out;
 	}
 
@@ -2617,6 +2717,9 @@ id<MTLRenderPipelineState> MVKPersistentBinaryArchiveCache::probeRenderPipeline(
 			desc.binaryArchives = nil;
 			if (hitPS) {
 				snap.immutableShards->anyHit.store(true, std::memory_order_relaxed);
+#if MVK_ENABLE_TEST_KNOBS
+				if (snap.state) { snap.state->obsDevHits.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 				return hitPS;
 			}
 		}
@@ -2637,11 +2740,17 @@ id<MTLRenderPipelineState> MVKPersistentBinaryArchiveCache::probeRenderPipeline(
 				desc.binaryArchives = nil;
 			}
 			if (hitPS) {
+#if MVK_ENABLE_TEST_KNOBS
+				if (snap.state) { snap.state->obsDevHits.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 				return hitPS;
 			}
 		}
 	}
 
+#if MVK_ENABLE_TEST_KNOBS
+	if (snap.state) { snap.state->obsDevMisses.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 	return nil;
 }
 
@@ -2669,6 +2778,9 @@ id<MTLRenderPipelineState> MVKPersistentBinaryArchiveCache::probeMeshPipeline(
 				desc.binaryArchives = nil;
 				if (hitPS) {
 					snap.immutableShards->anyHit.store(true, std::memory_order_relaxed);
+#if MVK_ENABLE_TEST_KNOBS
+					if (snap.state) { snap.state->obsDevHits.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 					return hitPS;
 				}
 			}
@@ -2689,12 +2801,18 @@ id<MTLRenderPipelineState> MVKPersistentBinaryArchiveCache::probeMeshPipeline(
 					desc.binaryArchives = nil;
 				}
 				if (hitPS) {
+#if MVK_ENABLE_TEST_KNOBS
+					if (snap.state) { snap.state->obsDevHits.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 					return hitPS;
 				}
 			}
 		}
 	}
 
+#if MVK_ENABLE_TEST_KNOBS
+	if (snap.state) { snap.state->obsDevMisses.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 	return nil;
 }
 
@@ -2721,6 +2839,9 @@ id<MTLComputePipelineState> MVKPersistentBinaryArchiveCache::probeComputePipelin
 			desc.binaryArchives = nil;
 			if (hitPS) {
 				snap.immutableShards->anyHit.store(true, std::memory_order_relaxed);
+#if MVK_ENABLE_TEST_KNOBS
+				if (snap.state) { snap.state->obsDevHits.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 				return hitPS;
 			}
 		}
@@ -2741,11 +2862,17 @@ id<MTLComputePipelineState> MVKPersistentBinaryArchiveCache::probeComputePipelin
 				desc.binaryArchives = nil;
 			}
 			if (hitPS) {
+#if MVK_ENABLE_TEST_KNOBS
+				if (snap.state) { snap.state->obsDevHits.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 				return hitPS;
 			}
 		}
 	}
 
+#if MVK_ENABLE_TEST_KNOBS
+	if (snap.state) { snap.state->obsDevMisses.fetch_add(1u, std::memory_order_relaxed); }
+#endif
 	return nil;
 }
 
@@ -2766,7 +2893,7 @@ static void mvkPersistEnqueueRecordImpl(const std::shared_ptr<MVKPersistentBinar
 		st->writeDisabled.load(std::memory_order_acquire) ||
 		st->shuttingDown.load(std::memory_order_acquire) ||
 		st->underMemoryPressure.load(std::memory_order_acquire) ||
-		(domain == MVKPersistDomain::General && false) ||
+		(domain == MVKPersistDomain::General && mvkPipeCacheTestFailGeneralAdd()) ||
 		[MTLCaptureManager sharedCaptureManager].isCapturing) {
 		@autoreleasepool {
 			@synchronized (st->mtlDevice) {
@@ -2804,7 +2931,7 @@ void MVKPersistentBinaryArchiveCache::enqueueRecordRender(MVKPersistDomain domai
 		_state->writeDisabled.load(std::memory_order_acquire) ||
 		_state->shuttingDown.load(std::memory_order_acquire) ||
 		_state->underMemoryPressure.load(std::memory_order_acquire) ||
-		(domain == MVKPersistDomain::General && false) ||
+		(domain == MVKPersistDomain::General && mvkPipeCacheTestFailGeneralAdd()) ||
 		[MTLCaptureManager sharedCaptureManager].isCapturing) {
 		return;
 	}
@@ -2822,7 +2949,7 @@ void MVKPersistentBinaryArchiveCache::enqueueRecordMesh(MVKPersistDomain domain,
 		_state->writeDisabled.load(std::memory_order_acquire) ||
 		_state->shuttingDown.load(std::memory_order_acquire) ||
 		_state->underMemoryPressure.load(std::memory_order_acquire) ||
-		(domain == MVKPersistDomain::General && false) ||
+		(domain == MVKPersistDomain::General && mvkPipeCacheTestFailGeneralAdd()) ||
 		[MTLCaptureManager sharedCaptureManager].isCapturing) {
 		return;
 	}
@@ -2842,7 +2969,7 @@ void MVKPersistentBinaryArchiveCache::enqueueRecordCompute(MVKPersistDomain doma
 		_state->writeDisabled.load(std::memory_order_acquire) ||
 		_state->shuttingDown.load(std::memory_order_acquire) ||
 		_state->underMemoryPressure.load(std::memory_order_acquire) ||
-		(domain == MVKPersistDomain::General && false) ||
+		(domain == MVKPersistDomain::General && mvkPipeCacheTestFailGeneralAdd()) ||
 		[MTLCaptureManager sharedCaptureManager].isCapturing) {
 		return;
 	}
@@ -2852,6 +2979,13 @@ void MVKPersistentBinaryArchiveCache::enqueueRecordCompute(MVKPersistDomain doma
 	mvkPersistEnqueueRecordImpl(_state, domain, MVKPersistRecordKind::Compute, copy, observedSealEpoch);
 }
 
+#if MVK_ENABLE_TEST_KNOBS
+void MVKPersistentBinaryArchiveCache::noteAppHit(MVKPersistDomain) {
+	if (_state) {
+		_state->obsAppHits.fetch_add(1u, std::memory_order_relaxed);
+	}
+}
+#endif
 
 void MVKPersistentBinaryArchiveCache::shutdownAndDestroy() {
 	auto st = std::move(_state);
@@ -2962,6 +3096,34 @@ void MVKPersistentBinaryArchiveCache::shutdownAndDestroy() {
 			}
 		}
 
+#if MVK_ENABLE_TEST_KNOBS
+		if (!st->obsFilePath.empty()) {
+			char line[512];
+			int n = snprintf(
+				line, sizeof(line),
+				"PERSIST app_hit=%llu dev_hit=%llu dev_miss=%llu gen_rec=%llu rt_rec=%llu "
+				"hydrated_gen=%llu hydrated_rt=%llu sealed_gen=%llu sealed_rt=%llu "
+				"corrupt_refused=%llu write_disabled=%d app_dir=%s\n",
+				static_cast<unsigned long long>(st->obsAppHits.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsDevHits.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsDevMisses.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsGenRecorded.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsRTRecorded.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsHydratedGen.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsHydratedRT.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsSealedGen.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsSealedRT.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(st->obsCorruptRefused.load(std::memory_order_relaxed)),
+				st->writeDisabled.load(std::memory_order_acquire) ? 1 : 0,
+				st->appDirName.c_str());
+			if (n > 0) {
+				size_t len = static_cast<size_t>(std::min(n, static_cast<int>(sizeof(line) - 1u)));
+				std::string rec(line, len);
+				if (rec.empty() || rec.back() != '\n') { rec.push_back('\n'); }
+				mvkPersistEmitObsRecord(st->obsFilePath, rec);
+			}
+		}
+#endif
 	}
 	delete this;
 }

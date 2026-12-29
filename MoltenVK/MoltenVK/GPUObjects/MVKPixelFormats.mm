@@ -20,6 +20,7 @@
 #include "MVKPixelFormats.h"
 #include "MVKDevice.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include <string>
 
 using namespace std;
@@ -1642,6 +1643,22 @@ typedef enum : VkFormatFeatureFlags2 {
                                            VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR),
 } MVKVkFormatFeatureFlags;
 
+// Sets the VkFormatProperties (optimal/linear/buffer) for the Vulkan format.
+// Diagnostic toggle: MVK_PIXFMT_TEST_PACKED_DS_HOST_TRANSFER=1 keeps advertising
+// HOST_IMAGE_TRANSFER for a packed depth/stencil Metal format, which setFormatProperties() withdraws.
+// regression dshostcopy then runs the depth-aspect host copy through such an image, and it must
+// come back wrong. Test knob only.
+static bool mvkPixFmtTestPackedDSHostTransfer() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool keep = [] {
+		const char* s = getenv("MVK_PIXFMT_TEST_PACKED_DS_HOST_TRANSFER");
+		return mvkTestKnobOn(s);
+	}();
+	return keep;
+#else
+	return false;
+#endif
+}
 
 void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLDeviceCapabilities& gpuCaps) {
 
@@ -1696,7 +1713,7 @@ void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLD
 	// formats from "SAMPLED_IMAGE implies HOST_IMAGE_TRANSFER" (the CTS query test checks only
 	// non-D/S formats), so the capability is withdrawn rather than advertised broken.
 	if (isDepthFormat(vkDesc.mtlPixelFormat) && isStencilFormat(vkDesc.mtlPixelFormat) &&
-		!false) {
+		!mvkPixFmtTestPackedDSHostTransfer()) {
 		mvkDisableFlags(vkProps.optimalTilingFeatures, VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
 	}
 

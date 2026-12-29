@@ -694,6 +694,8 @@ protected:
 #pragma mark -
 #pragma mark MVKEventNative
 
+bool mvkResidencyTestSkipHostSignalFlush();
+
 /** An MVKEvent that uses native MTLSharedEvent to provide VkEvent functionality. */
 class MVKEventNative : public MVKEvent {
 

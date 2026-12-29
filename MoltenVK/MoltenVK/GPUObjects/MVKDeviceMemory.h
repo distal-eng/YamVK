@@ -188,6 +188,12 @@ public:
 	MTLHazardTrackingMode getMTLHazardTrackingMode(MTLStorageMode effectiveStorageMode) const;
 	MTLHazardTrackingMode getMTLHazardTrackingMode() const { return getMTLHazardTrackingMode(_mtlStorageMode.load(std::memory_order_acquire)); }
 
+	/** Returns true when MVK_OCCUPANCY_TEST_BYPASS_TRACKED_GUARDS=1 is armed (regression fault-injection check). */
+	static bool occupancyTestBypassTrackedGuards();
+
+	/** Returns true when MVK_EXTMEM_TEST_NO_IMPORT_EXPORT_SPLIT=1 is armed (regression fault-injection check). */
+	static bool extMemTestNoImportExportSplit();
+
 	/** Returns the Metal resource options used by this memory allocation. */
 	MTLResourceOptions getMTLResourceOptions() const {
 		MTLStorageMode storageMode = _mtlStorageMode.load(std::memory_order_acquire);

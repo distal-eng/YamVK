@@ -20,6 +20,7 @@
 #include "MVKShaderModule.h"
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include <MoltenVKShaderConverter/SPIRVReflection.h>
 #include <atomic>
 #include <sys/stat.h>
@@ -65,10 +66,84 @@ const char* mvkShaderDumpDir() {
 	return dir ? dir->c_str() : nullptr;
 }
 
+/**
+ * MVK_MEMSEM_TEST_NO_FENCES=1 converts EVERY shader with the converter's `memory_model_fences` OFF —
+ * Legacy emission, in which the ordering half of SPIR-V memory semantics (Release / Acquire /
+ * AcquireRelease / SequentiallyConsistent on atomics, MakeTexelAvailable / MakeTexelVisible on image
+ * operands) is dropped and every atomic is a bare memory_order_relaxed call.
+ *
+ * ⚠ THIS IS A CONFORMANCE DEFECT ON PURPOSE, AND IT IS THE ONLY WAY THE GATE CAN HAVE FAULT-INJECTION. Image
+ * message passing races inside one dispatch without the fences — measured on the CTS kernel
+ * memory_model.write_after_read.ext.u32.coherent.atomic_atomic.atomicrmw.queuefamily.payload_local.
+ * image.guard_local.image.comp, and in bare Metal.
+ * regression `memsem` reads the MSL this knob makes the driver emit and requires it to be the
+ * default emission with exactly the fence lines removed.
+ *
+ * ⚠ IT CHANGES THE SHADER CACHE KEY, by design: `memory_model_fences` is archived with the rest of
+ * CompilerMSL::Options (mvkValidateCerealArchiveSize requires every member to be), so a pipeline
+ * compiled under this knob can never be served to a run without it.
+ *
+ * ⚠ NEVER ON IN A SHIPPING RUN.
+ */
+static bool mvkMemsemTestNoFences() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_MEMSEM_TEST_NO_FENCES");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static bool mvkSamplerTestUncachedTwinConvert() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_SAMPLER_TEST_UNCACHED_TWIN_CONVERT");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static bool mvkSpecCompTestHoldDevLock() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool hold = [] {
+		const char* e = getenv("MVK_SPECCOMP_TEST_HOLD_DEV_LOCK");
+		return mvkTestKnobOn(e);
+	}();
+	return hold;
+#else
+	return false;
+#endif
+}
 
+static bool mvkSpecCompTestNoHydrateLock() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noLock = [] {
+		const char* e = getenv("MVK_SPECCOMP_TEST_NO_HYDRATE_LOCK");
+		return mvkTestKnobOn(e);
+	}();
+	return noLock;
+#else
+	return false;
+#endif
+}
 
+static bool mvkSpecCompTestNoFCCacheControl() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noFC = [] {
+		const char* e = getenv("MVK_SPECCOMP_TEST_NO_FC_CACHE_CONTROL");
+		return mvkTestKnobOn(e);
+	}();
+	return noFC;
+#else
+	return false;
+#endif
+}
 
 static constexpr size_t kMaxTwinCachedShaderLibraries = 8;
 
@@ -482,9 +557,9 @@ MVKMTLFunction MVKShaderLibrary::getMTLFunction(const VkSpecializationInfo* pSpe
 
 	if (pOutMTLLib) { *pOutMTLLib = lib; }
 
-	const bool holdDevLock = false;
-	const bool noHydrateLock = false;
-	const bool noFCCacheControl = false;
+	const bool holdDevLock = mvkSpecCompTestHoldDevLock();
+	const bool noHydrateLock = mvkSpecCompTestNoHydrateLock();
+	const bool noFCCacheControl = mvkSpecCompTestNoFCCacheControl();
 	const char* epCStr = (entryPointNameOverride && *entryPointNameOverride)
 		? entryPointNameOverride
 		: _shaderConversionResultInfo.entryPoint.mtlFunctionName.c_str();
@@ -1922,6 +1997,10 @@ static bool prepareCachedShaderDumpPath(const SPIRVToMSLConversionConfiguration*
 										size_t codeHash,
 										const char*& outDumpDir,
 										std::string& outPath) {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noCachedDump = [] { return mvkTestKnobOn(getenv("MVK_SHADERDUMP_TEST_NO_CACHED_DUMP")); }();
+	if (noCachedDump) { return false; }
+#endif
 	const char* dumpDir = mvkShaderDumpDir();
 	if (!dumpDir || !*dumpDir) { return false; }
 
@@ -1978,6 +2057,7 @@ void MVKShaderModule::dumpCachedShaderLibrary(MVKShaderLibrary* mvkLib,
 	// Skipped when the file already exists — convert() wrote it this process, or an earlier hit
 	// did — so it costs one access() per lookup while armed and one cached-pointer test when not.
 	// The header line tells a reader which of the two sources a given file came from.
+	// fault-injection check for regression: MVK_SHADERDUMP_TEST_NO_CACHED_DUMP=1 restores the
 	// conversion-only dump, under which a cache hit writes nothing.
 	const char* dumpDir = nullptr;
 	std::string path;
@@ -1994,7 +2074,7 @@ void MVKShaderModule::prepareShaderConfig(SPIRVToMSLConversionConfiguration* pSh
 	// conversion passes through (graphics, compute, ray tracing, and the geometry / mesh paths) sets
 	// the option explicitly BEFORE the cache lookups below, so the knob that turns it off reaches every
 	// stage and is part of every cache key.
-	pShaderConfig->options.mslOptions.memory_model_fences = !false;
+	pShaderConfig->options.mslOptions.memory_model_fences = !mvkMemsemTestNoFences();
 
 	// Spec constants that size IO-interface arrays bake the flattened stage-in/out struct's
 	// member COUNT into the MSL text, so their values are part of conversion identity
@@ -2200,7 +2280,7 @@ MVKMTLFunction MVKShaderModule::getTwinMTLFunction(SPIRVToMSLConversionConfigura
 		}
 	}
 
-	if (false) {
+	if (mvkSamplerTestUncachedTwinConvert()) {
 		mvkRecordTwinLibObs("uncached", false, false);
 		return getUncachedMTLFunction(pShaderConfig, pSpecializationInfo, nullptr, pOutMTLLib, pOutBaseFCValues);
 	}
@@ -2927,7 +3007,7 @@ id<MTLFunction> MVKFunctionSpecializer::newMTLFunction(id<MTLLibrary> mtlLibrary
 	// strictly after _completionLock releases, so no reportError(), stderr/file I/O, or reentrant
 	// VkDebugUtilsMessengerEXT callback ever runs under _completionLock.
 	id<MTLDevice> mtlDev = _mtlDevice;
-	const bool holdDevLock = false;
+	const bool holdDevLock = mvkSpecCompTestHoldDevLock();
 	MTLFunctionConstantValues* cvCopy = [constantValues copy];
 	MVKDeferredCompileDiagnostics localDiag;
 	MVKDeferredCompileDiagnostics* pActiveDiag = pDeferredDiag ? pDeferredDiag : &localDiag;

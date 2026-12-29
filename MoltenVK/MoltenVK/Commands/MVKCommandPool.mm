@@ -23,11 +23,41 @@
 #include "MVKQueue.h"
 #include "MVKDeviceMemory.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 
 using namespace std;
 
+// Diagnostic toggle: MVK_CMDPOOL_TEST_KEEP_ENCODING_POOL=1 restores the legacy behavior, in
+// which neither vkResetCommandPool(RELEASE_RESOURCES) nor vkTrimCommandPool released anything the
+// encoding pool holds. Test knob only.
+static bool mvkCmdPoolTestKeepEncodingPool() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool keep = [] {
+		const char* s = getenv("MVK_CMDPOOL_TEST_KEEP_ENCODING_POOL");
+		return mvkTestKnobOn(s);
+	}();
+	return keep;
+#else
+	return false;
+#endif
+}
 
+// Diagnostic toggle: MVK_CMDPOOL_TEST_FULL_CLEAR=1 restores the legacy behavior, in which a
+// releasing reset also threw away every cached pipeline state and depth-stencil state the encoding
+// pool holds, so the next clear, blit or indirect-draw conversion on the pool compiled it again.
+// Test knob only.
+static bool mvkCmdPoolTestFullClear() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool full = [] {
+		const char* s = getenv("MVK_CMDPOOL_TEST_FULL_CLEAR");
+		return mvkTestKnobOn(s);
+	}();
+	return full;
+#else
+	return false;
+#endif
+}
 
 #pragma mark -
 #pragma mark MVKCommandPool
@@ -55,8 +85,8 @@ VkResult MVKCommandPool::reset(VkCommandPoolResetFlags flags) {
 		// Throwing them away made every releasing reset cost the pool's next clear, blit,
 		// resolve and indirect-draw conversion a fresh compile each. A title that resets this way
 		// per frame shows up in the performance statistics as the count of this tracker.
-		if ( !false ) {
-			if (false) { _commandEncodingPool.clear(); }
+		if ( !mvkCmdPoolTestKeepEncodingPool() ) {
+			if (mvkCmdPoolTestFullClear()) { _commandEncodingPool.clear(); }
 			else { _commandEncodingPool.releaseMemoryBearingResources(); }
 		}
 		addPerformanceInterval(getPerformanceStats().device.commandPoolReleasingResets, startTime);
@@ -112,7 +142,7 @@ void MVKCommandPool::trim() {
 
 void MVKCommandPool::trimUnused() {
 	trim();
-	if ( !false ) {
+	if ( !mvkCmdPoolTestKeepEncodingPool() ) {
 		_commandEncodingPool.releaseFreeDrawICBs();
 		_commandEncodingPool.trimUnusedBuffers();
 	}

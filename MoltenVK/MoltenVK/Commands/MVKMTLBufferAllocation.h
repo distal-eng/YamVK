@@ -50,6 +50,8 @@ static const NSUInteger kMVKEmergencyRegionLength = 64 * KIBI;
  * The load-bearing property is that the region is obtained while memory is still available and
  * not under the pressure that is refusing pool buffers.
  *
+ * Entries are left nil when Metal refuses, when MVK_ALLOC_TEST_FAIL_EMERGENCY_REGION is armed, or
+ * when MVK_EMERGENCY_REGION_TEST_PER_POOL is armed (in which case NOTHING is created here and each
  * allocator allocates its own, restoring the shape on the same binary). `*pLength` is 0 in
  * the last case. It lives here rather than in MVKDevice.mm so that the getenv-once knob statics,
  * the two accounting atomics and the one newBufferWithLength site stay in one file.
@@ -60,9 +62,13 @@ void mvkCreateDeviceEmergencyRegions(MVKDevice* device, id<MTLBuffer>* pBuffers,
 void mvkDestroyDeviceEmergencyRegions(MVKDevice* device, id<MTLBuffer>* pBuffers, NSUInteger length);
 
 /**
+ * MVK_EMERGENCY_REGION_TEST_PER_POOL, getenv-once. Restores per-pool ownership
  * of the emergency regions on the same binary for diagnostic comparison.
  * diagnostic toggle -- a previous build is no control for behavior that shipped with the fix.
  */
+bool mvkEmergencyRegionTestPerPool();
+
+
 #pragma mark -
 #pragma mark MVKMTLBufferAllocation
 
@@ -216,11 +222,13 @@ protected:
 
 	// the emergency region, obtained by a DIRECT MTLDevice buffer allocation — while memory
 	// is still available — and NOT through MVKMTLBufferAllocationPool::addMTLBuffer(),
+	// which is the one function MVK_ALLOC_TEST_FAIL_POOL_MTLBUFFER intercepts. Both properties are
 	// load-bearing: the region survives the pressure that is refusing pool buffers, and that one
 	// knob therefore produces the pre-fix crash and the post-fix survive in the SAME gate arm.
 	//
 	// the MTLBuffer is now owned by the MVKDevice and BORROWED here, so N command pools cost
 	// one region set instead of N. `_ownedEmergencyMTLBuffer` is non-nil ONLY in the two cases
+	// where this allocator had to allocate its own — MVK_EMERGENCY_REGION_TEST_PER_POOL (the
 	// diagnostic) and a storage mode the device's role table does not carry — and it is the
 	// only one this destructor may release. `_emergencyAlloc` stays per-allocator either way: its
 	// `_pool` must be one of THIS allocator's region pools, because

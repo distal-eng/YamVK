@@ -172,6 +172,7 @@ public:
     /**
      * The number of entries currently in the map. Thread-safe.
      *
+     * Exists for MVK_ADDRMAP_TEST_OBS_SIZE (see ray-tracing validation): the registry-size invariant — every
      * tracked buffer address is untracked again — needs the count to be readable from outside
      * the driver. Not on any hot path.
      */

@@ -25,6 +25,7 @@
 #include "MVKDescriptorSet.h"
 #include "MVKQueryPool.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include "MVKCmdDraw.h"
 #include "MVKCmdPipeline.h"
 #include "MVKCmdQueries.h"
@@ -62,6 +63,7 @@ void MVKCommandEncodingContext::syncFences(MVKDevice *device, id<MTLCommandBuffe
 	if (!device->hasResidencySet() || !mvkQueue) return;
 
 	// Synchronize all live stage slots (1..63) to canonical slot 0 for prefilled CB handoff
+	// (and when MVK_BARRIER_TEST_SYNC_FENCES=1 restores per-submission slot-0 handoff).
 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
 		uint64_t liveMask = fenceSlots.unionLiveSlotsForProducer(i) & ~1ull;
 		if (!liveMask) continue;
@@ -300,7 +302,7 @@ void MVKCommandBuffer::flushImmediateCmdEncoder() {
         _immediateCmdEncoder->endEncoding();
 		// hand the fence slots this prefilled command buffer updated off to index 0, as checkDeferredEncoding
 		// does, before its encoding context is deleted; a later command buffer waits only index 0.
-		if (_prefilledMTLCmdBuffer && getDevice()->barriersUseFences() && !false) {
+		if (_prefilledMTLCmdBuffer && getDevice()->barriersUseFences() && !MVKCommandEncoder::prefillTestNoHandoff()) {
 			_immediateCmdEncodingContext->syncFences(getDevice(), _prefilledMTLCmdBuffer);
 		}
 		_prefillFaultSummary = _immediateCmdEncodingContext->takeFaultSummary();
@@ -402,7 +404,7 @@ void MVKCommandBuffer::checkDeferredEncoding() {
 			// barriersUseFences, not isUsingMetalArgumentBuffers: since the fence
 			// matrix also runs, argument buffers or not, on a device that enabled
 			// VK_KHR_acceleration_structure, and its cross-command-buffer handoff must run with it.
-			if (getDevice()->barriersUseFences() && !false) {
+			if (getDevice()->barriersUseFences() && !MVKCommandEncoder::prefillTestNoHandoff()) {
 				encodingContext.syncFences(getDevice(), _prefilledMTLCmdBuffer);
 			}
 			_prefillFaultSummary = encodingContext.takeFaultSummary();
@@ -516,7 +518,7 @@ void MVKCommandBuffer::addCommand(MVKCommand* command) {
                 }
                 if (!_immediateCmdEncoder && !_isSecondary && _lastEndedDynamicRenderingCmd) {
                     if (!command->isPipelineBarrier() ||
-                        (!false &&
+                        (!_device->isTBDRTestAllowUnsafeGapBarrier() &&
                          !static_cast<const MVKCmdPipelineBarrierBase*>(command)->hasOnlyZeroSourceBarriers())) {
                         _lastEndedDynamicRenderingCmd = nullptr;
                         _lastEndedDynamicRenderingEndCmdCount = 0;
@@ -847,6 +849,9 @@ void MVKCommandEncoder::beginEncoding(id<MTLCommandBuffer> mtlCmdBuff,
 	_countObsMax = nullptr;
 	_argObs = nullptr;
 	_samplerRecordStats = {};
+#if MVK_ENABLE_TEST_KNOBS
+	_samplerTestNoRevisionCache = mvkSamplerTestNoRevisionCache();
+#endif
 	_drawSamplerLoweringSlot = MVKSamplerLoweringSlot::Primary;
 	_rtCompactIFBBuf = nullptr;
 	_rtCompactIFBLastEncoder = nil;
@@ -1073,6 +1078,21 @@ void MVKCommandEncoder::encodeCommands(MVKCommand* command) {
 	}
 }
 
+// Test knob (getenv-once; registered in tests; the getenv
+// literal stays at the call site so the knob gates can harvest it — MVKFoundation.h).
+//  MVK_ALLOC_TEST_NO_OOM_SKIP=1 disables the pass-scoped encode skip, so the refused-allocation
+//                                 run encodes its draws against the shared emergency region and
+//                                 renders. This is the fault-injection check for the skip: without it, a gate
+//                                 asserting "nothing was drawn" cannot tell the skip from an
+//                                 accident of the fixture.
+bool MVKCommandEncoder::mvkAllocTestNoOOMSkip() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { const char* s = getenv("MVK_ALLOC_TEST_NO_OOM_SKIP"); return mvkTestKnobOn(s); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 void MVKCommandEncoder::encodeCommandsImpl(MVKCommand* command) {
     while(command) {
@@ -1172,7 +1192,7 @@ void MVKCommandEncoder::endEncoding() {
 	_accelSerializeMTLFence = nil;
 	_accelConvertMTLFence = nil;
 	_stageCountersMTLFence = nil;
-	if ((_samplerRecordStats.scans + _samplerRecordStats.hits) > 0 && false) {
+	if ((_samplerRecordStats.scans + _samplerRecordStats.hits) > 0 && mvkSamplerTestObsGather()) {
 		fprintf(stderr, "SRSTAT scans=%llu hits=%llu uploads=%llu\n",
 				(unsigned long long)_samplerRecordStats.scans,
 				(unsigned long long)_samplerRecordStats.hits,
@@ -1447,7 +1467,7 @@ uint32_t MVKCommandEncoder::planCoalescedDynamicRenderingChain(const MVKCmdBegin
 	static constexpr uint64_t kMVKCoalesceHighBWTrafficBytes           = 24ull * 1024ull * 1024ull;
 	static constexpr uint32_t kMVKMaxCoalescedPassCommandsLowBWIndirect = 256u;
 
-	if (false ||
+	if (_device->isTBDRTestNoRPCoalesce() ||
 		!getMetalFeatures().tileBasedDeferredRendering ||
 		_cmdBuffer->_immediateCmdEncoder != nullptr ||
 		_isEncodingSecondary ||
@@ -1556,7 +1576,7 @@ uint32_t MVKCommandEncoder::planCoalescedDynamicRenderingChain(const MVKCmdBegin
 	// consolidated barrier guards (METAL-CR1-M1: covers rotated slots in wait/waitExtra!).
 	bool hasExclusiveObjMeshNonRenderWait = false;
 	bool hasExclusiveVertNonRenderWait = false;
-	const bool checkAsyncGuards = getDevice()->barriersUseFences() && !false;
+	const bool checkAsyncGuards = getDevice()->barriersUseFences() && !mvkTBDRTestNoAsyncOverlapGuard();
 	if (checkAsyncGuards && _pEncodingContext) {
 		static constexpr MVKBarrierStage kNonRenderProds[3] = {
 			kMVKBarrierStageCompute,
@@ -1594,7 +1614,7 @@ uint32_t MVKCommandEncoder::planCoalescedDynamicRenderingChain(const MVKCmdBegin
 	bool chainHasClearAtts = (p1Flags & kMVKDynamicPassRecHasClearAttachments) != 0u;
 	uint64_t cumVerts = p1->getPassVertexEstimate();
 	const uint64_t maxLowBWVerts = _device->getMaxCoalescedLowBWVertices();
-	const bool bypassLowBWCap = false;
+	const bool bypassLowBWCap = _device->isTBDRTestNoLowBWCoalesceCap();
 	const uint64_t areaPixels =
 		std::min<uint64_t>(r1.renderArea.extent.width, 65536u) *
 		std::min<uint64_t>(r1.renderArea.extent.height, 65536u) *
@@ -1680,11 +1700,11 @@ uint32_t MVKCommandEncoder::planCoalescedDynamicRenderingChain(const MVKCmdBegin
 							   img->getMTLStorageMode() == MTLStorageModePrivate &&
 							   att.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR);
 		if (att.storeOp == VK_ATTACHMENT_STORE_OP_NONE) {
-			return !(canElide && !false);
+			return !(canElide && !_device->isTBDRTestNoStoreOpNoneElision());
 		}
 		if (att.storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
 			return !(isDS && canElide && !encoderHasClearAtts &&
-					 !false &&
+					 !_device->isTBDRTestNoRODSLayoutElision() &&
 					 mvkIsReadOnlyAttachmentLayout(att.imageLayout, isStencil));
 		}
 		return true;
@@ -2002,7 +2022,7 @@ void MVKCommandEncoder::beginRendering(MVKCommand* rendCmd, const VkRenderingInf
 				_pEncodingContext->rpCoalesce.anyHoistCandidate = anyHoistCandidate;
 				_pEncodingContext->rpCoalesce.disableEndTimestampLookAhead = disableEndTS;
 			}
-			if (__builtin_expect(false, 0)) {
+			if (__builtin_expect(mvkTBDRTestObsTBDR(), 0)) {
 				fprintf(stderr, "TBDR_RP_COALESCE count=%u\n", coalescedCount);
 				fflush(stderr);
 			}
@@ -2087,6 +2107,7 @@ void MVKCommandEncoder::beginNextSubpass(MVKCommand* subpassCmd, VkSubpassConten
 // Sets the current render subpass to the subpass with the specified index. Closes EVERY open encoder before the
 // subpass-dependency barriers: setBarrier() runs only after every encoder whose stage it names has closed, because
 // the updateFence and the fence-slot rotation are encoded at close (upstream 8a1c2d71 dropped this order).
+// MVK_SPDEP_TEST_LATE_CLOSE restores the render-only close for diagnostic testing.
 void MVKCommandEncoder::encodeFusedNextSubpass(MVKCommand* subpassCmd,
 											   VkSubpassContents subpassContents,
 											   uint32_t subpassIndex) {
@@ -2167,7 +2188,7 @@ void MVKCommandEncoder::setSubpass(MVKCommand* subpassCmd,
 	encodeStoreActions();
 	setInUnfusedSubpassEncoder(false);
 	markSubpassModeNeedsSync();
-	if (false) {
+	if (spdepTestLateClose()) {
 		endMetalRenderEncoding(true);
 	} else {
 		endMetalRenderEncoding(true);
@@ -2302,7 +2323,7 @@ static MVKBarrierStage commandUseToBarrierStage(MVKCommandUse use) {
 	case kMVKCommandUseDrawIndirectConvertBuffers:   return kMVKBarrierStageVertex; /**< vkCmdDrawIndirect* convert indirect buffers. */
 	case kMVKCommandUseCopyQueryPoolResults:         return kMVKBarrierStageCopy; /**< vkCmdCopyQueryPoolResults. */
 	case kMVKCommandUseAccumOcclusionQuery:          return kMVKBarrierStageNone; /**< Any command terminating a Metal render pass with active visibility buffer. */
-	case kMVKCommandConvertUint8Indices:             return false ? kMVKBarrierStageCopy : kMVKBarrierStageVertex; /**< Converting a Uint8 index buffer to Uint16. */
+	case kMVKCommandConvertUint8Indices:             return MVKCommandEncoder::occupancyTestUint8StageCopy() ? kMVKBarrierStageCopy : kMVKBarrierStageVertex; /**< Converting a Uint8 index buffer to Uint16. */
 	case kMVKCommandUseRecordGPUCounterSample:       return kMVKBarrierStageNone; /**< Any command triggering the recording of a GPU counter sample. */
 	case kMVKCommandUseBuildAccelerationStructureConvertBuffers: return kMVKBarrierStageAccelerationStructure; /**< Convert VkAccelerationStructureInstanceKHR arrays for a TLAS build. */
 	case kMVKCommandUseBuildAccelerationStructure:               return kMVKBarrierStageAccelerationStructure; /**< vkCmdBuildAccelerationStructuresKHR. */
@@ -2363,6 +2384,14 @@ static bool mvkOccupancyObsArmed() {
 	return armed;
 }
 
+bool mvkOccupancyTestNoUnwaitedSlotRotation() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_UNWAITED_SLOT_ROTATION")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages beforeStages) {
 	if (!getDevice()->barriersUseFences()) return;
@@ -2375,7 +2404,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEn
 	auto& fs = _pEncodingContext->fenceSlots;
 	const int origSelfWait = fs.wait[stage][stage];
 	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
-	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	const uint32_t coveredByMid = getDevice()->isOccupancyTestNoTransitiveFencePrune() ? 0u : fs.computeTransitiveCoveredMask(stage);
 	uint32_t elidedMask = 0u, waitedMask = 0u;
 	for (int i = 0; i < kMVKBarrierStageCount; i++) {
 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
@@ -2423,7 +2452,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEn
 		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
 	}
 	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
-	if (fs.needsSlotRotation(stage, false)) {
+	if (fs.needsSlotRotation(stage, mvkOccupancyTestNoUnwaitedSlotRotation())) {
 		bool needsPreWait = false;
 		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
 		if (needsPreWait) {
@@ -2442,7 +2471,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLComputeCommandE
 	auto& fs = _pEncodingContext->fenceSlots;
 	const int origSelfWait = fs.wait[stage][stage];
 	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
-	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	const uint32_t coveredByMid = getDevice()->isOccupancyTestNoTransitiveFencePrune() ? 0u : fs.computeTransitiveCoveredMask(stage);
 	uint32_t elidedMask = 0u, waitedMask = 0u;
 	for (int i = 0; i < kMVKBarrierStageCount; i++) {
 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
@@ -2486,7 +2515,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLComputeCommandE
 		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
 	}
 	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
-	if (fs.needsSlotRotation(stage, false)) {
+	if (fs.needsSlotRotation(stage, mvkOccupancyTestNoUnwaitedSlotRotation())) {
 		bool needsPreWait = false;
 		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
 		if (needsPreWait) {
@@ -2505,7 +2534,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEnco
 	auto& fs = _pEncodingContext->fenceSlots;
 	const int origSelfWait = fs.wait[stage][stage];
 	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
-	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	const uint32_t coveredByMid = getDevice()->isOccupancyTestNoTransitiveFencePrune() ? 0u : fs.computeTransitiveCoveredMask(stage);
 	uint32_t elidedMask = 0u, waitedMask = 0u;
 	for (int i = 0; i < kMVKBarrierStageCount; i++) {
 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
@@ -2549,7 +2578,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEnco
 		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
 	}
 	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
-	if (fs.needsSlotRotation(stage, false)) {
+	if (fs.needsSlotRotation(stage, mvkOccupancyTestNoUnwaitedSlotRotation())) {
 		bool needsPreWait = false;
 		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
 		if (needsPreWait) {
@@ -2568,7 +2597,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLAccelerationStr
 	auto& fs = _pEncodingContext->fenceSlots;
 	const int origSelfWait = fs.wait[stage][stage];
 	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
-	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	const uint32_t coveredByMid = getDevice()->isOccupancyTestNoTransitiveFencePrune() ? 0u : fs.computeTransitiveCoveredMask(stage);
 	uint32_t elidedMask = 0u, waitedMask = 0u;
 	for (int i = 0; i < kMVKBarrierStageCount; i++) {
 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
@@ -2612,7 +2641,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLAccelerationStr
 		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
 	}
 	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
-	if (fs.needsSlotRotation(stage, false)) {
+	if (fs.needsSlotRotation(stage, mvkOccupancyTestNoUnwaitedSlotRotation())) {
 		bool needsPreWait = false;
 		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
 		if (needsPreWait) {
@@ -2685,7 +2714,7 @@ void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLAccelerationS
 id<MTLFence> MVKCommandEncoder::getBarrierStageFence(MVKBarrierStage stage) {
 	MVKQueue* mvkQueue = _pEncodingContext->mvkQueue;
 	if ( !mvkQueue ) return nil;
-	const int slot = _pEncodingContext->acquireBarrierUpdateSlot(stage, false);
+	const int slot = _pEncodingContext->acquireBarrierUpdateSlot(stage, mvkOccupancyTestNoUnwaitedSlotRotation());
 	return mvkQueue->getFence(stage, slot);
 }
 
@@ -2772,13 +2801,13 @@ void MVKCommandEncoder::consolidateComputeBarrier(MTLBarrierScope scope, uint64_
 	}
 	const bool emitScopeBarrier = (srcStages != 0) && mvkIsAnyFlagEnabled(dstStages, 1ull << kMVKBarrierStageCompute);
 	if (emitScopeBarrier) {
-		if (liveComputeEncoderIsConcurrent() && !false) {
+		if (liveComputeEncoderIsConcurrent() && !concurrentTestNoScopeWidening()) {
 			scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
 		}
 		[_mtlComputeEncoder memoryBarrierWithScope: scope];
 		_pendingInEncoderCopyBarrierScope &= ~static_cast<uint8_t>(scope);
 	} else if (srcStages != 0 && mvkIsAnyFlagEnabled(dstStages, 1ull << kMVKBarrierStageCopy)) {
-		const MTLBarrierScope copyScope = (_mtlComputeEncoderIsConcurrent && !false)
+		const MTLBarrierScope copyScope = (_mtlComputeEncoderIsConcurrent && !concurrentTestNoScopeWidening())
 			? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
 			: scope;
 		_pendingInEncoderCopyBarrierScope |= static_cast<uint8_t>(copyScope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures));
@@ -2833,7 +2862,7 @@ bool MVKCommandEncoder::evalComputeBarrierConsolidation(bool typesEligible,
 		/* noSerialF  */ !_device->getEncoderSerialFence(),
 		/* hasCompute */ _mtlComputeEncoder != nil,
 		/* isCompute  */ commandUseToBarrierStage(_mtlComputeEncoderUse) == kMVKBarrierStageCompute,
-		(mvkAreAllFlagsEnabled(_pEncodingContext->fenceSlots.updateDirtyBits, 1 << kMVKBarrierStageCompute)),
+		/* fencedPrev */ (barConsTestE7PerCB() ? !_unfencedPriorCompute : mvkAreAllFlagsEnabled(_pEncodingContext->fenceSlots.updateDirtyBits, 1 << kMVKBarrierStageCompute)),
 		/* typesOK    */ typesEligible,
 		/* srcCompute */ srcAllCompute,
 		/* hostFree   */ hostFree,
@@ -2898,7 +2927,7 @@ bool MVKCommandEncoder::evalComputeBarrierConsolidation(bool typesEligible,
 	// producers releasing only to graphics/AS stages still split promptly.
 	const uint64_t inEncSrc = inEncoderComputeBarrierSrcMask();
 	if (getMVKConfig().consolidateComputeBarriers != VK_FALSE &&
-	    !false) {
+	    !_device->isBarConsTestNoSubsumedXStage()) {
 		const bool targetsComputeOrCopy =
 			subsumedXStageTargetsComputeOrCopy(inEncSrc & totalSrcStages, totalDstStages, dstBySrc);
 		if (targetsComputeOrCopy && areXStageSourcesSubsumedByLiveCompute(totalSrcStages, dstBySrc)) {
@@ -2956,11 +2985,19 @@ void MVKCommandEncoder::reportBarrierStats() {
 	fprintf(stderr, "%s\n", line);
 }
 
+static bool mvkOccupancyTestNoRawRenderBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_RAW_RENDER_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 void MVKCommandEncoder::encodeSparseResourceStateBarrier(id<MTLCommandEncoder> activeEnc, uint32_t kindIdx) {
 #if MVK_XCODE_26 && !MVK_OS_SIMULATOR
 	if (activeEnc && _device->getPhysicalDevice()->getMetalFeatures()->placementSparse &&
-		!false) {
+		!mvkSparseTestNoResourceStateBarrier()) {
 		uint64_t rsEpoch = _device->getSparseResourceStateEpoch();
 		if (rsEpoch > 0 && _pEncodingContext && _pEncodingContext->mvkQueue &&
 			_pEncodingContext->mvkQueue->consumeSparseResourceStateBarrier(kindIdx, rsEpoch)) {
@@ -2979,7 +3016,7 @@ void MVKCommandEncoder::encodeSparseResourceStateBarrier(id<MTLCommandEncoder> a
 
 void MVKCommandEncoder::beginRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MVKBarrierStage stage) {
 	if (!mtlRendEnc) { return; }
-	const bool noRaw = false;
+	const bool noRaw = mvkOccupancyTestNoRawRenderBarrier();
 	mvkLogOccupancyObs("raw_render_barrier=%d\n", noRaw ? 0 : 1);
 	if (noRaw) { return; }
 	encodeSparseResourceStateBarrier(mtlRendEnc, 0);
@@ -2998,8 +3035,8 @@ void MVKCommandEncoder::endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtl
 			sb.endOfVertexSampleIndex = MTLCounterDontSample;
 		}
 	}
-	if (!mtlRendEnc || false) { return; }
-	if (_cmdBuffer->_hasStageCounterTimestampCommand && false) {
+	if (!mtlRendEnc || mvkOccupancyTestNoRawRenderBarrier()) { return; }
+	if (_cmdBuffer->_hasStageCounterTimestampCommand && timestampTestForceStagePassFallback()) {
 		if (id<MTLFence> f = getStageCountersMTLFence()) {
 			[mtlRendEnc updateFence: f afterStages: MTLRenderStageFragment];
 			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
@@ -3101,7 +3138,7 @@ void MVKCommandEncoder::encodeBarrierUpdates() {
 	// a reused encoder updates the fence of EVERY stage it served, not only its last use's; a barrier
 	// from an earlier use's stage otherwise waits a slot nothing updates. REUSE_LAST_STAGE restores.
 	if (_mtlComputeEncoder) {
-		uint32_t m = false ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask;
+		uint32_t m = reuseTestLastStage() ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask;
 		_encoderWaitedStagesMask &= ~m;
 		for (int s = 0; s < kMVKBarrierStageCount; s++) {
 			if ((m >> s) & 1u) {
@@ -3111,7 +3148,7 @@ void MVKCommandEncoder::encodeBarrierUpdates() {
 	}
 
 	if (_mtlBlitEncoder) {
-		uint32_t m = false ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask;
+		uint32_t m = reuseTestLastStage() ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask;
 		_encoderWaitedStagesMask &= ~m;
 		for (int s = 0; s < kMVKBarrierStageCount; s++) {
 			if ((m >> s) & 1u) {
@@ -3134,10 +3171,20 @@ void MVKCommandEncoder::encodeBarrierUpdates() {
 }
 
 
+// Test knob (getenv-once; registered in tests).
+//  MVK_RP_TEST_NO_ATTACHMENTLESS_LAYER_ELISION=1 disable attachmentless layer/empty-pass elision.
+static bool mvkRPTestNoAttachmentlessLayerElision() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_RP_TEST_NO_ATTACHMENTLESS_LAYER_ELISION")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 MVKCommandEncoder::MVKAttachmentlessPassDrawInfo
 MVKCommandEncoder::analyzeSubpassDrawsForAttachmentlessPass(MVKCommandUse cmdUse) {
-	if (false) { return { true, true }; }
+	if (mvkRPTestNoAttachmentlessLayerElision()) { return { true, true }; }
 	MVKRenderSubpass* subpass = getSubpass();
 	if (_cmdBuffer->_immediateCmdEncoder != nullptr ||
 		_isEncodingSecondary ||
@@ -3208,6 +3255,16 @@ void MVKCommandEncoder::handleFailedMetalRenderPass(MVKCommandUse cmdUse, const 
 	abortCoalescedRenderPassChain(false);
 }
 
+// Test knob (getenv-once; registered in tests).
+//   MVK_RP_TEST_FORCE_NIL_RENDER_ENCODER=1  one-shot simulated nil renderCommandEncoderWithDescriptor:.
+static bool mvkRPTestForceNilRenderEncoder() {
+#if MVK_ENABLE_TEST_KNOBS
+	static std::atomic<bool> armed{ mvkTestKnobOn(getenv("MVK_RP_TEST_FORCE_NIL_RENDER_ENCODER")) };
+	return armed.exchange(false, std::memory_order_acq_rel);
+#else
+	return false;
+#endif
+}
 
 void MVKCommandEncoder::handleFailedAuxRenderPass(MVKCommandUse cmdUse, const char* reason) {
 	if (_pEncodingContext) {
@@ -3220,6 +3277,16 @@ void MVKCommandEncoder::handleFailedAuxRenderPass(MVKCommandUse cmdUse, const ch
 	noteEncodingOutOfMemory();
 }
 
+// Test knob (getenv-once; registered in tests).
+//  MVK_RP_TEST_NO_TILE_VOLUME_GUARD=1 disable TBDR 64M-tile fail-closed guard.
+static bool mvkRPTestNoTileVolumeGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_RP_TEST_NO_TILE_VOLUME_GUARD")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // Creates _mtlRenderEncoder and marks cached render state as dirty so it will be set into the _mtlRenderEncoder.
 void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEndTimestampLookAhead) {
@@ -3356,7 +3423,7 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEnd
 	const uint64_t tiles32 = ((uint64_t(rtW) + 31ull) >> 5) * ((uint64_t(rtH) + 31ull) >> 5) * effectiveLayers;
 	static constexpr uint64_t kMVKWarnTBDRRenderPassTiles = 16ull * 1024ull * 1024ull;
 	static constexpr uint64_t kMVKMaxTBDRRenderPassTiles  = 64ull * 1024ull * 1024ull;
-	if (getMetalFeatures().tileBasedDeferredRendering && effectiveLayers > 1ull && !false) {
+	if (getMetalFeatures().tileBasedDeferredRendering && effectiveLayers > 1ull && !mvkRPTestNoTileVolumeGuard()) {
 		if (tiles32 > kMVKMaxTBDRRenderPassTiles) {
 			rpFlags |= kMVKPeakRPFailClosedTBDR;
 			handleFailedMetalRenderPass(cmdUse, "TBDR tile volume exceeds Apple Silicon limit",
@@ -3398,11 +3465,11 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEnd
 	// subpass nor the device can execute Object/Mesh or GS->Mesh draws.
 	{
 		bool mayHaveObjectMesh = false;
-		if (false || _cmdBuffer->_immediateCmdEncoder) {
+		if (getDevice()->isOccupancyTestEagerObjectMeshWait() || _cmdBuffer->_immediateCmdEncoder) {
 			mayHaveObjectMesh = true;
 		} else if (getDevice()->hasObjectMeshPipelines()) {
 			auto scanChainForObjectMesh = [&](MVKCommand* start, MVKCommand* coalescedEndCmd, uint32_t remInGroupNextSp = 0u) -> bool {
-				const bool noSecWalk = false;
+				const bool noSecWalk = mvkHoistTestNoSecondaryWalk();
 				for (MVKCommand* scan = start; scan; scan = scan->_next) {
 					MVKCommandKind k = scan->getKind();
 					if (k == kMVKCommandKindNextSubpass) {
@@ -3439,7 +3506,7 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEnd
 			if (curGP && curGP->isAnyMeshRasterPipeline()) {
 				mayHaveObjectMesh = true;
 			} else if (_isEncodingSecondary) {
-				if (false || _remainingSecondaryCBsMayHaveObjectMesh) {
+				if (mvkHoistTestNoSecondaryWalk() || _remainingSecondaryCBsMayHaveObjectMesh) {
 					mayHaveObjectMesh = true;
 				} else {
 					MVKCommand* outer = getOuterPrimaryEncodeCmd();
@@ -3515,7 +3582,7 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEnd
 		return;
 	}
 
-	if (false) {
+	if (mvkRPTestForceNilRenderEncoder()) {
 		_mtlRenderEncoder = nil;
 	} else {
 		_mtlRenderEncoder = [_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
@@ -3541,7 +3608,8 @@ void MVKCommandEncoder::setInternalRestartBarriers(uint64_t helperSrcMask) {
 	const uint64_t dstAllRender = (1ull << kMVKBarrierStageVertex) |
 	                              (1ull << kMVKBarrierStageObjectMesh) |
 	                              (1ull << kMVKBarrierStageFragment);
-	if (false) {
+	if (occupancyTestSerializeRestartFragment()) {
+		// diagnostic hook (MVK_OCCUPANCY_TEST_SERIALIZE_RESTART_FRAGMENT=1):
 		// restore Cartesian (V|OM|F|helper)->(V|OM|F) barrier that serializes Fragment -> V/OM.
 		setBarrier(dstAllRender | helperSrcMask, dstAllRender);
 	} else {
@@ -3565,11 +3633,11 @@ void MVKCommandEncoder::restartInternalMetalRenderPass() {
 	if (getDevice()->barriersUseFences()) {
 		uint64_t helperSrcMask = 0;
 		if (_mtlComputeEncoder) {
-			helperSrcMask |= false ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask;
+			helperSrcMask |= reuseTestLastStage() ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask;
 		}
 		if (_mtlBlitEncoder) {
 			helperSrcMask |= (1ull << kMVKBarrierStageCopy) |
-			                 (false ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask);
+			                 (reuseTestLastStage() ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask);
 		}
 		endCurrentMetalEncoding();
 		setInternalRestartBarriers(helperSrcMask);
@@ -4012,7 +4080,7 @@ void MVKCommandEncoder::endMetalRenderEncoding(bool isSubpassEnd) {
 
 	clearRODSPassState();
 
-	if (_cmdBuffer->_hasStageCounterTimestampCommand && false) {
+	if (_cmdBuffer->_hasStageCounterTimestampCommand && timestampTestForceStagePassFallback()) {
 		if (id<MTLFence> f = getStageCountersMTLFence()) {
 			[_mtlRenderEncoder updateFence: f afterStages: MTLRenderStageFragment];
 			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
@@ -4032,7 +4100,7 @@ void MVKCommandEncoder::endMetalRenderEncoding(bool isSubpassEnd) {
 		// Drain deferred unsplit in-pass barrier pairs right after encodeBarrierUpdates
 		// closes the render encoder so mid-pass compute/blit helpers, vkCmdWaitEvents, barrier
 		// restarts, and restartInternalMetalRenderPass() all see the exact wait matrix.
-		if (getDevice()->barriersUseFences() && !false) {
+		if (getDevice()->barriersUseFences() && !selfDepTestNoRestartBarrier()) {
 			drainDeferredInPassBarrierPairs();
 		} else {
 			clearDeferredInPassBarrierPairs();
@@ -4064,11 +4132,13 @@ void MVKCommandEncoder::endCurrentMetalEncoding() {
 	// endMetalRenderEncoding() are mutually re-entrant; clearing the pending masks as they
 	// are applied makes the synthesis idempotent under that re-entry.
 	if (flushPendingBarriers()) {
-	} else if (false && _mtlComputeEncoder &&
+		if (barConsTestE7PerCB()) { _unfencedPriorCompute = false; }	// Per-CB unfenced flag, kept only under MVK_BARCONS_TEST_E7_PER_CB
+	} else if (barConsTestE7PerCB() && _mtlComputeEncoder &&
 			   commandUseToBarrierStage(_mtlComputeEncoderUse) == kMVKBarrierStageCompute) {
+		_unfencedPriorCompute = true;		// Per-CB unfenced flag, read only under MVK_BARCONS_TEST_E7_PER_CB
 	}
 
-	if (_mtlComputeEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && false) {
+	if (_mtlComputeEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && timestampTestForceStagePassFallback()) {
 		if (id<MTLFence> f = getStageCountersMTLFence()) {
 			[_mtlComputeEncoder updateFence: f];
 			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
@@ -4092,7 +4162,7 @@ void MVKCommandEncoder::endCurrentMetalEncoding() {
 	_computeEncoderRelabeledForInlineReset = false;
 	_pendingInEncoderCopyBarrierScope = 0;
 
-	if (_mtlBlitEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && false) {
+	if (_mtlBlitEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && timestampTestForceStagePassFallback()) {
 		if (id<MTLFence> f = getStageCountersMTLFence()) {
 			[_mtlBlitEncoder updateFence: f];
 			_stageCountersSignaler = kMVKStageCountersSignalerBlit;
@@ -4104,7 +4174,7 @@ void MVKCommandEncoder::endCurrentMetalEncoding() {
     _mtlBlitEncoderUse = kMVKCommandUseNone;
 	_mtlBlitEncoderStageMask = 0;
     
-	if (_mtlAccelerationStructureEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && false) {
+	if (_mtlAccelerationStructureEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && timestampTestForceStagePassFallback()) {
 		if (id<MTLFence> f = getStageCountersMTLFence()) {
 			[_mtlAccelerationStructureEncoder updateFence: f];
 			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
@@ -4125,17 +4195,61 @@ void MVKCommandEncoder::endCurrentMetalEncoding() {
 	flushLateArgObservations(false);
 }
 
+// test knob disabling concurrent compute encoders for AS-convert (ICB-prep knobs live in MVKTestKnobs.h).
+static bool mvkASTestSerialConvert() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_AS_TEST_SERIAL_CONVERT")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKCommandEncoder::mvkICBTestNoInlinePrepBarrier() {
+	return ::mvkICBTestNoInlinePrepBarrierKnob();
+}
 
+bool MVKCommandEncoder::mvkCopyTestNoInlineBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_COPY_TEST_NO_INLINE_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKCommandEncoder::mvkBarConsTestSplitInlineCopy() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_BARCONS_TEST_SPLIT_INLINE_COPY")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKCommandEncoder::mvkASTestNoInlineConvertBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_AS_TEST_NO_INLINE_CONVERT_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKCommandEncoder::mvkQueryTestNoInlineResetBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_QUERY_TEST_NO_INLINE_RESET_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 bool MVKCommandEncoder::hasPendingStageTimestamps() const {
 	return !_timestampStageCounterQueries.empty() ||
 		   !_pendingStartTimestamps.empty() ||
 		   !_consumedLookAheadTimestamps.empty() ||
-		   (_cmdBuffer->_hasStageCounterTimestampCommand && false);
+		   (_cmdBuffer->_hasStageCounterTimestampCommand && timestampTestForceStagePassFallback());
 }
 
 bool MVKCommandEncoder::canCoalesceIndirectPrepIntoLiveCompute() const {
@@ -4145,7 +4259,7 @@ bool MVKCommandEncoder::canCoalesceIndirectPrepIntoLiveCompute() const {
 		   _mtlComputeEncoderUse == kMVKCommandUseDispatch &&
 		   !hasPendingStageTimestamps() &&
 		   _device->getEncoderSerialFence() == nil &&
-		   !false;
+		   !reuseTestLastStage();
 }
 
 id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareCoalescedIndirectCountPrep() {
@@ -4157,7 +4271,7 @@ id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareCoalescedIndirectCountPre
 	_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(kMVKCommandUseIndirectCountPrep));
 	journalEncoder('C', kMVKCommandUseIndirectCountPrep);
 	const bool hasPendingVertexTarget = hasPendingBarrierDstStage(kMVKBarrierStageVertex);
-	const bool emitMemBar = (_mtlComputeEncoderIsConcurrent || hasPendingVertexTarget) && !false;
+	const bool emitMemBar = (_mtlComputeEncoderIsConcurrent || hasPendingVertexTarget) && !mvkICBTestNoInlinePrepBarrier();
 	if (emitMemBar) {
 		const MTLBarrierScope scope = hasPendingVertexTarget
 			? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
@@ -4188,7 +4302,7 @@ bool MVKCommandEncoder::canInlineComputeQueryReset(size_t byteCount) const {
 		   _mtlComputeEncoderUse == kMVKCommandUseDispatch &&
 		   !hasPendingStageTimestamps() &&
 		   _device->getEncoderSerialFence() == nil &&
-		   !false;
+		   !reuseTestLastStage();
 }
 
 id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareInlineComputeQueryReset() {
@@ -4202,7 +4316,7 @@ id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareInlineComputeQueryReset()
 		: MTLBarrierScopeBuffers;
 	const bool emitMemBar = (_computeEncoderHasInlinedQueryReset || _computeEncoderHasInlinedCopy ||
 							 _mtlComputeEncoderIsConcurrent || hasPendingCopyTarget) &&
-							!false;
+							!mvkQueryTestNoInlineResetBarrier();
 	if (emitMemBar) {
 		[_mtlComputeEncoder memoryBarrierWithScope: scope];
 		_pendingInEncoderCopyBarrierScope &= ~static_cast<uint8_t>(scope);
@@ -4238,7 +4352,7 @@ bool MVKCommandEncoder::canInlineComputeCopyBuffer() const {
 		   _mtlComputeEncoderUse == kMVKCommandUseDispatch &&
 		   !hasPendingStageTimestamps() &&
 		   _device->getEncoderSerialFence() == nil &&
-		   !false;
+		   !reuseTestLastStage();
 }
 
 id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareInlineComputeCopyBuffer() {
@@ -4248,8 +4362,8 @@ id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareInlineComputeCopyBuffer()
 	}
 	const uint8_t pendingScopeBits = _pendingInEncoderCopyBarrierScope;
 	const bool hasPendingCopyTarget = hasPendingBarrierDstStage(kMVKBarrierStageCopy);
-	const bool forceBarrier = false;
-	const bool emitMemBar = (pendingScopeBits != 0u || (forceBarrier && _mtlComputeEncoderIsConcurrent)) && !false;
+	const bool forceBarrier = _device->isCopyTestForceInlineBarrier();
+	const bool emitMemBar = (pendingScopeBits != 0u || (forceBarrier && _mtlComputeEncoderIsConcurrent)) && !mvkCopyTestNoInlineBarrier();
 	const MTLBarrierScope scope = (pendingScopeBits != 0u)
 		? static_cast<MTLBarrierScope>(pendingScopeBits)
 		: (hasPendingCopyTarget ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures) : MTLBarrierScopeBuffers);
@@ -4280,7 +4394,7 @@ id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareInlineComputeCopyBuffer()
 uint64_t MVKCommandEncoder::inEncoderComputeBarrierSrcMask() const {
 	const bool inlinedCopyEligible =
 		(_computeEncoderHasInlinedCopy || _computeEncoderHasInlinedQueryReset) &&
-		!false &&
+		!mvkBarConsTestSplitInlineCopy() &&
 		_pEncodingContext &&
 		mvkAreAllFlagsEnabled(_pEncodingContext->fenceSlots.updateDirtyBits, 1u << kMVKBarrierStageCopy);
 	return (1ull << kMVKBarrierStageCompute) | (inlinedCopyEligible ? (1ull << kMVKBarrierStageCopy) : 0ull);
@@ -4302,9 +4416,9 @@ bool MVKCommandEncoder::canDeferBlitEncoderBarrier(bool typesEligible, bool host
 												   const uint8_t dstBySrc[kMVKBarrierStageCount]) const {
 	if (!_mtlBlitEncoder || !_pEncodingContext) { return false; }
 	if (!getDevice()->barriersUseFences() || _device->getEncoderSerialFence()) { return false; }
-	if (false) { return false; }
+	if (_device->isBarConsTestNoBlitDefer()) { return false; }
 	if (!hostFree || !typesEligible) { return false; }
-	if (_mtlBlitEncoderStageMask != (1u << kMVKBarrierStageCopy) || false) { return false; }
+	if (_mtlBlitEncoderStageMask != (1u << kMVKBarrierStageCopy) || reuseTestLastStage()) { return false; }
 	if (hasPendingStageTimestamps()) { return false; }
 	if (!mvkAreAllFlagsEnabled(_pEncodingContext->fenceSlots.updateDirtyBits, 1u << kMVKBarrierStageCopy)) { return false; }
 	if (totalSrcStages == 0ull) { return false; }
@@ -4338,9 +4452,9 @@ static MTLDispatchType getDispatchType(MVKCommandUse use, bool concurrentAppComp
 		case kMVKCommandUseDispatch:
 			return concurrentAppCompute ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
 		case kMVKCommandUseBuildAccelerationStructureConvertBuffers:
-			return (concurrentInternalCompute && !false) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+			return (concurrentInternalCompute && !mvkASTestSerialConvert()) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
 		case kMVKCommandUseIndirectCountPrep:
-			return (concurrentInternalCompute && allowConcurrentPrep && !false) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+			return (concurrentInternalCompute && allowConcurrentPrep && !mvkICBTestSerialPrep()) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
 		default:
 			return MTLDispatchTypeSerial;
 	}
@@ -4354,7 +4468,7 @@ bool MVKCommandEncoder::canCoalesceASConvertIntoLiveCompute() const {
 		_mtlComputeEncoderUse != kMVKCommandUseDispatch ||
 		hasPendingStageTimestamps() ||
 		_device->getEncoderSerialFence() != nil ||
-		false) {
+		reuseTestLastStage()) {
 		return false;
 	}
 	const MTLDispatchType wantType = getDispatchType(kMVKCommandUseBuildAccelerationStructureConvertBuffers,
@@ -4374,7 +4488,7 @@ id<MTLComputeCommandEncoder> MVKCommandEncoder::getCoalescedOrNewASConvertEncode
 		_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(kMVKCommandUseBuildAccelerationStructureConvertBuffers));
 		journalEncoder('C', kMVKCommandUseBuildAccelerationStructureConvertBuffers);
 		const bool hasPendingASTarget = hasPendingBarrierDstStage(kMVKBarrierStageAccelerationStructure);
-		const bool emitMemBar = (_mtlComputeEncoderIsConcurrent || hasPendingASTarget) && !false;
+		const bool emitMemBar = (_mtlComputeEncoderIsConcurrent || hasPendingASTarget) && !mvkASTestNoInlineConvertBarrier();
 		if (emitMemBar) {
 			const MTLBarrierScope scope = hasPendingASTarget
 				? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
@@ -4418,9 +4532,89 @@ bool MVKCommandEncoder::asHeaderBatchingIsSound() {
 // NO_INTERNAL_BARRIERS drops the explicit barriers the driver's own producer->consumer pairs take in a concurrent
 // encoder (the indirect ray-tracing launch-size conversion, the MVK_PRODUCER_OBS_FILE sampler); NO_SCOPE_WIDENING
 // keeps a consolidated app barrier's derived scope. Each exists only so a gate can show its barrier is load-bearing.
+bool MVKCommandEncoder::concurrentTestNoInternalBarriers() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_TEST_CONCURRENT_NO_INTERNAL_BARRIERS")); }();
+	return on;
+#else
+	return false;
+#endif
+}
+bool MVKCommandEncoder::concurrentTestNoScopeWidening() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_TEST_CONCURRENT_NO_SCOPE_WIDENING")); }();
+	return on;
+#else
+	return false;
+#endif
+}
+bool MVKCommandEncoder::barConsTestE7PerCB() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_BARCONS_TEST_E7_PER_CB")); }();
+	return on;
+#else
+	return false;
+#endif
+}
+bool MVKCommandEncoder::spdepTestLateClose() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_SPDEP_TEST_LATE_CLOSE")); }();
+	return on;
+#else
+	return false;
+#endif
+}
+bool MVKCommandEncoder::reuseTestLastStage() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_BARCONS_TEST_REUSE_LAST_STAGE")); }();
+	return on;
+#else
+	return false;
+#endif
+}
+bool MVKCommandEncoder::selfDepTestNoRestartBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_SELFDEP_TEST_NO_RESTART_BARRIER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
+bool MVKCommandEncoder::prefillTestNoHandoff() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_PREFILL_TEST_NO_HANDOFF")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool mvkTimestampTestForceStagePassFallback() {
+#if MVK_ENABLE_TEST_KNOBS
+	const bool on = [] { return mvkTestKnobOn(getenv("MVK_TIMESTAMP_TEST_FORCE_STAGE_PASS_FALLBACK")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKCommandEncoder::occupancyTestUint8StageCopy() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_UINT8_STAGE_COPY")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKCommandEncoder::occupancyTestSerializeRestartFragment() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_SERIALIZE_RESTART_FRAGMENT")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 static bool wantsSeparateComputeEncoder(MVKCommandUse use) {
 	switch (use) {
@@ -4527,7 +4721,7 @@ id<MTLComputeCommandEncoder> MVKCommandEncoder::getMTLComputeEncoder(MVKCommandU
 	if (!openedNew &&
 		__builtin_expect(_pendingInEncoderCopyBarrierScope != 0u, 0) &&
 		commandUseToBarrierStage(cmdUse) == kMVKBarrierStageCopy &&
-		!false) {
+		!mvkCopyTestNoInlineBarrier()) {
 		[_mtlComputeEncoder memoryBarrierWithScope: static_cast<MTLBarrierScope>(_pendingInEncoderCopyBarrierScope)];
 		_pendingInEncoderCopyBarrierScope = 0u;
 	}
@@ -4618,7 +4812,35 @@ id<MTLAccelerationStructureCommandEncoder> MVKCommandEncoder::getMTLAcceleration
 // MTLCommandBuffer, carrying the fence slots the encoder waits on (read at open, as encodeBarrierWaits
 // does) and the slots it updates (rewritten at close by journalEncoderClose, after the rotation)
 // — plus, for a render pass, the attachment identities. Free when unarmed (one branch).
+/**
+ * MVK_LONGCB_TEST_NO_DISPATCH_JOURNAL=1 drops the X.d records. The fault-injection check for `longcb dispatch`:
+ * that arm asserts the long-command-buffer record names the kernel that ran in it, and joins that
+ * name to a file MVK_CONFIG_SHADER_DUMP_DIR wrote — so it has to be able to fail when it does not.
+ */
+static bool mvkLongCBTestNoDispatchJournal() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_LONGCB_TEST_NO_DISPATCH_JOURNAL")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * MVK_LONGCB_TEST_MISCOUNT_MTL_ENCODER=1 makes the timestamp sampler forget to count its Metal
+ * encoder — the defect a future un-counted encoder site would be. The fault-injection check for `longcb
+ * longcbfaultjoin`: the X.fs line must then REPORT the join as broken (join=count-mismatch) instead
+ * of attributing the fault to the neighbouring entry, which is what a silent off-by-one would do.
+ * Declared ahead of its one reader, MVKCommandEncoder::encodeTimestampStageCounterSamples.
+ */
+static bool mvkLongCBTestMiscountMTLEncoder() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_LONGCB_TEST_MISCOUNT_MTL_ENCODER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // Attaches to the LAST journal entry, which is this dispatch's own encoder by construction: the
 // caller took the encoder from getMTLComputeEncoder() immediately before dispatching, and that
@@ -4628,7 +4850,7 @@ id<MTLAccelerationStructureCommandEncoder> MVKCommandEncoder::getMTLAcceleration
 // pays per encoder.
 void MVKCommandEncoder::journalDispatch(uint64_t shaderHash, MTLSize groups, MTLSize threadsPerGroup, bool indirect) {
 	MVKEncoderJournal* j = _pEncodingContext->journal();
-	if ( !j || j->encoders.empty() || false ) { return; }
+	if ( !j || j->encoders.empty() || mvkLongCBTestNoDispatchJournal() ) { return; }
 	MVKEncoderJournalEntry& e = j->encoders.back();
 	if (e.kind != 'C') { return; }
 	e.dispatchCount++;
@@ -4639,13 +4861,26 @@ void MVKCommandEncoder::journalDispatch(uint64_t shaderHash, MTLSize groups, MTL
 							 indirect });
 }
 
+/**
+ * MVK_LONGCB_TEST_NO_RT_LAUNCH_JOURNAL=1 drops the X.r records. The fault-injection check for the regression
+ * gate: that arm asserts a ray-tracing launch is NAMED in the long-command-buffer record (it prints
+ * as a plain "vkCmdDispatch" otherwise), so it has to be able to fail when it is not.
+ */
+static bool mvkLongCBTestNoRTLaunchJournal() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_LONGCB_TEST_NO_RT_LAUNCH_JOURNAL")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // The X.r line. Same attachment rule as journalDispatch(): the caller took the encoder from
 // getMTLComputeEncoder() immediately before, so the last entry is this launch's own. Only what is
 // COPIED here reaches the completed handler — the pipeline may be destroyed long before it runs.
 void MVKCommandEncoder::journalRTLaunch(MVKRayTracingPipeline* pipeline, uint32_t width, uint32_t height, uint32_t depth, MTLSize threadsPerGroup, bool indirect) {
 	MVKEncoderJournal* j = _pEncodingContext->journal();
-	if ( !j || j->encoders.empty() || !pipeline || false ) { return; }
+	if ( !j || j->encoders.empty() || !pipeline || mvkLongCBTestNoRTLaunchJournal() ) { return; }
 	MVKEncoderJournalEntry& e = j->encoders.back();
 	if (e.kind != 'C') { return; }
 	e.rtLaunchCount++;
@@ -4731,8 +4966,8 @@ void MVKCommandEncoder::journalEncoderClose() {
 	auto& fs = _pEncodingContext->fenceSlots;
 	uint32_t mask = 0;		// the stages encodeBarrierUpdates just updated, the same mask it used
 	if ( !_mtlRenderEncoder ) {
-		if (_mtlComputeEncoder) { mask = false ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask; }
-		else if (_mtlBlitEncoder) { mask = false ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask; }
+		if (_mtlComputeEncoder) { mask = reuseTestLastStage() ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask; }
+		else if (_mtlBlitEncoder) { mask = reuseTestLastStage() ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask; }
 		else if (_mtlAccelerationStructureEncoder) { mask = commandUseToBarrierStageBit(_mtlAccelerationStructureEncoderUse); }
 		if ( !mask ) { return; }
 	}
@@ -5199,7 +5434,14 @@ void MVKCommandEncoder::observeIndirectArgs(id<MTLComputeCommandEncoder> mtlEnco
 		const char* s = getenv("MVK_ARG_CMP");
 		return s && *s && strcmp(s, "0") != 0;
 	}();
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool cmpPoison = [] {
+		const char* s = getenv("MVK_ARG_CMP_TEST_POISON");
+		return mvkTestKnobOn(s);
+	}();
+#else
 	static constexpr bool cmpPoison = false;
+#endif
 	// MVK_ARG_OBS_RAW=<N>: slots whose copiedBlocks <= N additionally log every copied
 	// block's raw words (argraw= lines). Fold granularity cannot separate a rare
 	// substituted record from legitimate per-frame churn; raw records name the victim
@@ -5674,7 +5916,12 @@ static bool mvkTempAllocObsIsOn() { return mvkTempAllocObsPath() != nullptr; }
 // *TEST* knob, because the old hand-written truthiness form armed knobs on the string "false"), and
 // the getenv("MVK_...") literal must stay AT the call site — two gates harvest by that exact shape.
 static bool mvkTempAllocObsNoSiteAttrib() {
+#if MVK_ENABLE_TEST_KNOBS
+	static bool blinded = mvkTestKnobOn(getenv("MVK_TEMPALLOC_TEST_NO_SITE_ATTRIB"));
+	return blinded;
+#else
 	return false;
+#endif
 }
 
 namespace {
@@ -6115,7 +6362,7 @@ bool MVKCommandEncoder::getTempDrawsICBs(uint32_t maxDrawCount, bool isMesh,
 	if (chunkCount == 0 || chunkCount > kMVKICBMaxChunks) { return false; }
 
 	MVKCommandEncodingPool* pool = getCommandEncodingPool();
-	const bool failChunk1 = false;
+	const bool failChunk1 = mvkICBTestFailChunk1Acquire();
 	uint32_t acquired = 0;
 	for (uint32_t c = 0; c < chunkCount; c++) {
 		uint32_t chunkOffset = c * kMVKICBChunkCapacity;
@@ -6867,6 +7114,15 @@ void MVKCommandEncoder::flushPendingStageTimestamps() {
 	}
 }
 
+// Diagnostic override disabling subpass-entry Memoryless planner.
+static bool mvkOccupancyTestNoSubpassMemorylessPlanner() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_SUBPASS_MEMORYLESS_PLANNER")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 bool MVKCommandEncoder::initialRenderStateMayRestartMetalRenderPass(VkSampleCountFlagBits rpSamples,
 																	bool subpassStartsWithBindGfxPipe) {
@@ -7033,7 +7289,7 @@ bool MVKCommandEncoder::doesSubpassRangeMayRestartMetalRenderPass(MVKCommand* st
 void MVKCommandEncoder::planSubpassMemorylessMaterialization(MVKCommand* subpassCmd,
 															 VkSubpassContents subpassContents) {
 	(void)subpassContents;
-	if (false) { return; }
+	if (mvkOccupancyTestNoSubpassMemorylessPlanner()) { return; }
 	MVKRenderPass* renderPass = _pEncodingContext->getRenderPass();
 	MVKRenderSubpass* subpass = getSubpass();
 	if (!renderPass || !subpass) { return; }
@@ -7130,7 +7386,7 @@ void MVKCommandEncoder::planSubpassMemorylessMaterialization(MVKCommand* subpass
 
 void MVKCommandEncoder::attachStageTimestampsToRenderPassDescriptor(MTLRenderPassDescriptor* mtlRPDesc, bool canLookAheadEnd) {
 	if (!mvkIsAnyFlagEnabled(getMetalFeatures().counterSamplingPoints, MVK_COUNTER_SAMPLING_AT_PIPELINE_STAGE) ||
-		false) {
+		timestampTestForceStagePassFallback()) {
 		return;
 	}
 	auto attachStart = [&](const GPUCounterQuery& tsQry) -> bool {
@@ -7296,7 +7552,7 @@ void MVKCommandEncoder::attachStageTimestampsToRenderPassDescriptor(MTLRenderPas
 template <typename TPassDesc>
 void MVKCommandEncoder::attachStageTimestampsToPassDescriptor(TPassDesc* mtlPassDesc, MVKBarrierStage passStage, char encKind, MTLDispatchType dispatchType, MVKCommandUse openUse) {
 	if (!mvkIsAnyFlagEnabled(getMetalFeatures().counterSamplingPoints, MVK_COUNTER_SAMPLING_AT_PIPELINE_STAGE) ||
-		false) {
+		timestampTestForceStagePassFallback()) {
 		return;
 	}
 	auto attachSlot = [&](id<MTLCounterSampleBuffer> csb, uint32_t query, bool isStart) -> bool {
@@ -7464,7 +7720,7 @@ void MVKCommandEncoder::markTimestamp(MVKTimestampQueryPool* pQueryPool, uint32_
 			// open non-render encoder first so it attaches as startOfEncoderSampleIndex on the next
 			// encoder (or flushes cleanly at endEncoding() if no encoder follows) instead of spawning
 			// a dummy stage-pass encoder.
-			if (!isInRenderPass() && mvkTimestampIsStartBoundStage(stage) && !false) {
+			if (!isInRenderPass() && mvkTimestampIsStartBoundStage(stage) && !timestampTestForceStagePassFallback()) {
 				if (_mtlComputeEncoder || _mtlBlitEncoder || _mtlAccelerationStructureEncoder) {
 					endCurrentMetalEncoding();
 				}
@@ -7553,11 +7809,11 @@ void MVKCommandEncoder::encodeTimestampStageCounterSamples() {
 
 		auto* mtlEnc = [_mtlCmdBuffer renderCommandEncoderWithDescriptor: rpDesc];
 		if (!mtlEnc) { [rpDesc release]; handleFailedAuxRenderPass(kMVKCommandUseRecordGPUCounterSample, "nil timestamp render encoder"); break; }
-		if ( !false ) { noteMTLEncoderOpened(kMVKEncoderCountRender); }
+		if ( !mvkLongCBTestMiscountMTLEncoder() ) { noteMTLEncoderOpened(kMVKEncoderCountRender); }
 		if (MVKEncoderJournal* j = _pEncodingContext->journal()) { j->stageTimestampDummyPasses++; }
 		_cmdBuffer->setMetalObjectLabel(mtlEnc, mvkMTLRenderCommandEncoderLabel(kMVKCommandUseRecordGPUCounterSample));
 		[rpDesc release];
-		if (false) {
+		if (timestampTestForceStagePassFallback()) {
 			if (_stageCountersSignaler != kMVKStageCountersSignalerNone) {
 				if (id<MTLFence> f = getStageCountersMTLFence()) {
 					[mtlEnc waitForFence: f beforeStages: getPreFragmentMTLRenderStages()];
@@ -7686,7 +7942,7 @@ void MVKCommandEncoder::addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t q
     if ( !pQueryPool ) { return; }
     if ( !_pActivatedQueries ) { _pActivatedQueries = new MVKActivatedQueries(); }
     auto [it, inserted] = _pActivatedQueries->try_emplace(pQueryPool);
-    if (inserted && !false) {
+    if (inserted && !MVKDevice::mvkSyncTestSkipDeviceAsyncDrain()) {
         pQueryPool->retain();
     }
     pQueryPool->appendActivatedQueries(query, queryCount, it->second);
@@ -7699,7 +7955,7 @@ void MVKCommandEncoder::finishQueries() {
 
     MVKActivatedQueries* pAQs = _pActivatedQueries;
     _pActivatedQueries = nullptr;
-    const bool skipRetain = false;
+    const bool skipRetain = MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
     if ( !_mtlCmdBuffer ) {
         if ( !skipRetain ) {
             for (auto& qryPair : *pAQs) { qryPair.first->release(); }
@@ -7732,7 +7988,7 @@ void MVKCommandEncoder::flushPendingQueryHostCopiesSlow() {
 	auto* pCopies = _pDeferredEncodeState->queryHostCopies;
 	_pDeferredEncodeState->queryHostCopies = nullptr;
 	maybeDeleteDeferredEncodeState();
-	const bool skipRetain = false;
+	const bool skipRetain = MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
 
 	if ( !_mtlCmdBuffer ) {
 		for (auto& c : *pCopies) {
@@ -7766,7 +8022,7 @@ void MVKCommandEncoder::addPendingQueryHostCopy(MVKQueryPool* queryPool,
 												VkQueryResultFlags flags) {
 	if ( !_pDeferredEncodeState ) { _pDeferredEncodeState = new DeferredEncodeState(); }
 	if ( !_pDeferredEncodeState->queryHostCopies ) { _pDeferredEncodeState->queryHostCopies = new MVKSmallVector<PendingQueryHostCopy, 4>(); }
-	if (queryPool && !false) { queryPool->retain(); }
+	if (queryPool && !MVKDevice::mvkSyncTestSkipDeviceAsyncDrain()) { queryPool->retain(); }
 	_pDeferredEncodeState->queryHostCopies->push_back({ queryPool, firstQuery, queryCount,
 										  [destMTLBuffer retain], destOffset, stride, flags });
 }
@@ -7827,7 +8083,7 @@ bool MVKCommandEncoder::encodeMetalFXSpanBegin(bool anySparseBound,
 	MVKEncoderJournal* journal = _pEncodingContext ? _pEncodingContext->journal() : nullptr;
 	outSpanCtx.journal = journal;
 
-	const bool noFenceBridge = false;
+	const bool noFenceBridge = _device->isMetalFXTestNoFenceBridge();
 	const bool useFenceBridge = !noFenceBridge &&
 	                            getDevice()->barriersUseFences() &&
 	                            _pEncodingContext &&
@@ -7838,7 +8094,7 @@ bool MVKCommandEncoder::encodeMetalFXSpanBegin(bool anySparseBound,
 	// Read-only sparse RS check: NEVER mutates MVKQueue::_consumedSparseRSEpoch[0..3].
 	// For prefill (_cmdSubmission == nullptr), emit conservatively even when rsEpoch == 0u;
 	// for submit-time encoding, needsSparseResourceStateBarrierForMetalFX() returns false if rsEpoch == 0u.
-	const bool needsSparseRS = anySparseBound && placementSparse && !false &&
+	const bool needsSparseRS = anySparseBound && placementSparse && !mvkSparseTestNoResourceStateBarrier() &&
 	                           (_cmdSubmission != nullptr
 	                                ? (_pEncodingContext && _pEncodingContext->mvkQueue &&
 	                                   _pEncodingContext->mvkQueue->needsSparseResourceStateBarrierForMetalFX(rsEpoch))
@@ -7871,7 +8127,7 @@ bool MVKCommandEncoder::encodeMetalFXSpanBegin(bool anySparseBound,
 	// journal/serialFence/sparseRS/stageCounters work is needed, hand the live Compute fence
 	// directly to MetalFX (wait + update) and skip opening an empty MTLBlitCommandEncoder.
 	bool canDirectChainComputeFence = false;
-	if (useFenceBridge && !false && (_cmdSubmission != nullptr) &&
+	if (useFenceBridge && !_device->isMetalFXTestUnsignaledFenceGuard() && (_cmdSubmission != nullptr) &&
 	    _pEncodingContext->hasPriorMTLCommandBufferWork &&
 	    !needsSparseRS && (journal == nullptr) && (serialFence == nil) &&
 	    (_stageCountersSignaler == kMVKStageCountersSignalerNone)) {
@@ -7913,6 +8169,7 @@ bool MVKCommandEncoder::encodeMetalFXSpanBegin(bool anySparseBound,
 			fs.subsumedByUpdate[kMVKBarrierStageCompute] |= compBit;
 		}
 		mvkDisableFlags(fs.updateDirtyBits, compBit);
+		if (barConsTestE7PerCB()) { _unfencedPriorCompute = true; }
 		mvkDisableFlags(fs.crossSubmitRotateMask, compBit);
 		fs.lastUpdateRotatedMask &= ~compBit;
 		// Preserve fs.currentUpdateSubsumesSlots[Compute][p] for p != Compute (valid by
@@ -7947,7 +8204,7 @@ bool MVKCommandEncoder::encodeMetalFXSpanBegin(bool anySparseBound,
 		const bool isFirstEncoderInCB = (!_pEncodingContext || !_pEncodingContext->hasPriorMTLCommandBufferWork);
 		id<MTLBlitCommandEncoder> gatherEnc = [_mtlCmdBuffer blitCommandEncoder];
 		noteMTLEncoderOpened(kMVKEncoderCountBlit);
-		if (isFirstEncoderInCB && !false) {
+		if (isFirstEncoderInCB && !_device->isMetalFXTestUnsignaledFenceGuard()) {
 			if (const MVKMTLBufferAllocation* stampBuf = tryGetTempMTLBuffer(4, /*isPrivate=*/true)) {
 				[gatherEnc fillBuffer: stampBuf->_mtlBuffer
 				                range: NSMakeRange(stampBuf->_offset, 4)
@@ -7976,8 +8233,9 @@ bool MVKCommandEncoder::encodeMetalFXSpanBegin(bool anySparseBound,
 			if (serialFence != nil) {
 				_encoderWaitedStagesMask |= fs.unwaitedStages;
 			}
-			if (!false) {
+			if (!_device->isMetalFXTestUnsignaledFenceGuard()) {
 				barrierUpdate(kMVKBarrierStageCompute, gatherEnc);
+				if (barConsTestE7PerCB()) { _unfencedPriorCompute = true; }
 				fxSlot = fs.update[kMVKBarrierStageCompute];
 				if (fxSlot >= 0) {
 					if (hadPreComputeWaits) {
@@ -8058,7 +8316,7 @@ void MVKCommandEncoder::encodeMetalFXSpanEnd(const MVKMetalFXSpanContext& spanCt
 	// serialize post-encode completion via a per-queue MTLEvent signal+wait strictly before
 	// endMark, proxy blit, or any subsequent encoder/CB consumer.
 	if (_pEncodingContext && _pEncodingContext->mvkQueue &&
-		getMetalFeatures().events && !false) {
+		getMetalFeatures().events && !_device->isMetalFXTestNoPostEventBarrier()) {
 		if (id<MTLEvent> mfxEv = _pEncodingContext->mvkQueue->getMetalFXSyncEvent()) {
 			uint64_t seq = _pEncodingContext->mvkQueue->allocateMetalFXSyncSeq();
 			[_mtlCmdBuffer encodeSignalEvent: mfxEv value: seq];
@@ -8067,7 +8325,7 @@ void MVKCommandEncoder::encodeMetalFXSpanEnd(const MVKMetalFXSpanContext& spanCt
 		}
 	}
 	id<MTLFence> serialFence = _device->getEncoderSerialFence();
-	const bool stageFallback = _cmdBuffer->_hasStageCounterTimestampCommand && false;
+	const bool stageFallback = _cmdBuffer->_hasStageCounterTimestampCommand && timestampTestForceStagePassFallback();
 	if ((spanCtx.journal != nullptr) || (serialFence != nil && spanCtx.fxFence != nil) || stageFallback) {
 		id<MTLBlitCommandEncoder> endMark = [_mtlCmdBuffer blitCommandEncoder];
 		noteMTLEncoderOpened(kMVKEncoderCountBlit);
@@ -8189,7 +8447,7 @@ void MVKCommandEncoder::flushRetainedMetalFXStateSlow() {
 	maybeDeleteDeferredEncodeState();
 
 	if (_mtlCmdBuffer) {
-		const bool trackDrain = !false;
+		const bool trackDrain = !MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
 		std::shared_ptr<std::atomic<MVKDevice*>> liveDev = trackDrain ? getDevice()->getLiveDeviceToken() : nullptr;
 		if (trackDrain) { beginAsyncCompletion(); }
 		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) {
@@ -8212,7 +8470,7 @@ void MVKCommandEncoder::flushRetainedEmbeddedSlicesSlow() {
 	maybeDeleteDeferredEncodeState();
 
 	if (_mtlCmdBuffer) {
-		const bool trackDrain = !false;
+		const bool trackDrain = !MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
 		std::shared_ptr<std::atomic<MVKDevice*>> liveDev = trackDrain ? getDevice()->getLiveDeviceToken() : nullptr;
 		if (trackDrain) { beginAsyncCompletion(); }
 		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) {
@@ -8266,7 +8524,7 @@ MVKCommandEncoder::~MVKCommandEncoder() {
 	// the immediate prefill encoder that never calls encode()).
 	reportBarrierStats();
 	if (_pActivatedQueries) {
-		if ( !false ) {
+		if ( !MVKDevice::mvkSyncTestSkipDeviceAsyncDrain() ) {
 			for (auto& qryPair : *_pActivatedQueries) { qryPair.first->release(); }
 		}
 		delete _pActivatedQueries;
@@ -8277,7 +8535,7 @@ MVKCommandEncoder::~MVKCommandEncoder() {
 	// prefill encoder that never calls encode()), which would otherwise leak the retains.
 	if (_pDeferredEncodeState) {
 		if (_pDeferredEncodeState->queryHostCopies) {
-			const bool skipRetain = false;
+			const bool skipRetain = MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
 			for (auto& c : *_pDeferredEncodeState->queryHostCopies) {
 				if (!skipRetain && c.queryPool) { c.queryPool->release(); }
 				[c.destMTLBuffer release];

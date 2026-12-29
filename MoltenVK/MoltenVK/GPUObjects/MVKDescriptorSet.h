@@ -419,12 +419,16 @@ struct MVKDeviceAtomic64BufferAccess : public MVKDevice {
 	}
 };
 
+bool mvkAtomic64TestNoLockBufUseResource();
+bool mvkDescTestIOSurfLockObs();
+bool mvkDescTestForceIOSurfReaderLock();
 void mvkRecordIOSurfReaderLockAcquired();
 void mvkRecordIOSurfWriterLockAcquired();
 
 /**
  * Bit 31 of MVKDescriptorSetSamplerRecords::ioSurfaceStageMask, kept disjoint from every
  * VkShaderStageFlagBits (VK_SHADER_STAGE_ALL == 0x7FFFFFFF). Armed only on cold record
+ * allocation/mutation when MVK_DESC_TEST_FORCE_IOSURF_READER_LOCK=1 so hot dispatch/draw
  * paths inspect only the cached atomic mask without cross-TU knob calls.
  */
 static constexpr VkShaderStageFlags kMVKIOSurfForceReaderLockBit = 0x80000000u;
@@ -479,7 +483,7 @@ struct MVKDescriptorSetSamplerRecords {
 	void releaseIOSurfaceEntries() MVK_EXCLUDES(ioSurfaceLock) {
 		MVKDescriptorSetIOSurfaceEntry* entries = nullptr;
 		uint32_t count = 0;
-		const VkShaderStageFlags clearedMask = false ? kMVKIOSurfForceReaderLockBit : 0u;
+		const VkShaderStageFlags clearedMask = mvkDescTestForceIOSurfReaderLock() ? kMVKIOSurfForceReaderLockBit : 0u;
 		{
 			MVKUnfairLockGuard lock(ioSurfaceLock);
 			entries = ioSurfaceEntries;

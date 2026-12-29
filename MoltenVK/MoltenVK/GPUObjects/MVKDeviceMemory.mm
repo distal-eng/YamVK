@@ -23,27 +23,47 @@
 #include "MVKQueue.h"
 #include "mvk_datatypes.hpp"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include <cstdlib>
 #include <stdlib.h>
 #include <os/lock.h>
 
 using namespace std;
 
+// MVK_DVCMEM_TEST_NO_UNALIASED_IMAGE_FLUSH=1 restores the MEMORY-level heap gate on
 // flushToDevice()/pullFromDevice()'s image walk, so vkFlushMappedMemoryRanges and the coherent
 // vkUnmapMemory/vkMapMemory syncs go back to being silent no-ops for every image on heap-backed
 // memory. It is the INJECTOR for flush-channel gate: previous builds prove the pre-fix
 // reading, so toggling on the same binary is required for a diagnostic check, and there is
 // no other way to close that channel on a build that carries the fix.
 static bool mvkDeviceMemoryNoUnaliasedImageFlush() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noFlush = [] {
+		const char* s = getenv("MVK_DVCMEM_TEST_NO_UNALIASED_IMAGE_FLUSH");
+		return mvkTestKnobOn(s);
+	}();
+	return noFlush;
+#else
 	return false;
+#endif
 }
 
+// MVK_MEMTYPE_TEST_NO_HEAP_PROMOTE=1 suppresses the memoryless -> Private promotion below while
 // leaving the WIDE advertisement in place, i.e. the driver offers LAZILY_ALLOCATED to an image whose
 // views are heap aliases and then fails to back it. That combination is exactly the historical
 // null-heap fault tests exists for, and since it is the
 // only route to it: the advertisement no longer withholds the type, so the old
+// MVK_IMGVIEW_TEST_NO_HEAP_MEMTYPE_MASK injector cannot reach it any more.
 static bool mvkDeviceMemoryNoHeapPromote() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noPromote = [] {
+		const char* s = getenv("MVK_MEMTYPE_TEST_NO_HEAP_PROMOTE");
+		return mvkTestKnobOn(s);
+	}();
+	return noPromote;
+#else
 	return false;
+#endif
 }
 
 
@@ -481,9 +501,31 @@ id<MTLTexture> MVKDeviceMemory::newDedicatedOwnerMTLTexture(uint8_t planeIndex,
 	}
 }
 
+static bool mvkOccupancyTestBypassTrackedGuards() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_BYPASS_TRACKED_GUARDS")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKDeviceMemory::occupancyTestBypassTrackedGuards() {
+	return mvkOccupancyTestBypassTrackedGuards();
+}
 
+static bool mvkExtMemTestNoImportExportSplit() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_EXTMEM_TEST_NO_IMPORT_EXPORT_SPLIT")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+bool MVKDeviceMemory::extMemTestNoImportExportSplit() {
+	return mvkExtMemTestNoImportExportSplit();
+}
 
 bool MVKDeviceMemory::isTrackedMetalResourceRequired(MTLStorageMode effectiveStorageMode) const {
 	id<MTLHeap> mtlHeap = _mtlHeap.load(std::memory_order_acquire);
@@ -498,7 +540,7 @@ bool MVKDeviceMemory::isTrackedMetalResourceRequired(MTLStorageMode effectiveSto
 		return _mtlTexture.hazardTrackingMode != MTLHazardTrackingModeUntracked;
 	}
 	if (!_device || !_device->shouldUseUntrackedMetalResources()) { return true; }
-	if (false) { return false; }
+	if (mvkOccupancyTestBypassTrackedGuards()) { return false; }
 	if (_forceTracked || _importsMetalBuffer || _importsMetalTexture || _exportsMetalObject || _isHostMemImported || getExternalMemoryHandleTypes() != 0u) { return true; }
 	if (effectiveStorageMode != MTLStorageModePrivate) { return true; }
 	if (!mvkIsAnyFlagEnabled(_vkMemPropFlags, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { return true; }
@@ -528,7 +570,7 @@ MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
 	const VkDeviceSize requestedAllocSize = pAllocateInfo->allocationSize;
 	_allocationSize = requestedAllocSize;
 
-	const bool noSplit = false;
+	const bool noSplit = mvkExtMemTestNoImportExportSplit();
 	bool willExportMTLBuffer = false;
 	bool wantsHeap = true;
 	MVKImage* dedicatedImage = nullptr;
@@ -778,7 +820,7 @@ MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
 		 _importsMetalBuffer ||
 		 _importsMetalTexture ||
 		 _importsMetalHeap ||
-		 !false)) {
+		 !getPhysicalDevice()->sparseTestAllowsExternalMemory())) {
 		VkResult sparseErr = (getExternalMemoryHandleTypes() != 0 || _isHostMemImported || _importsMetalBuffer || _importsMetalTexture || _importsMetalHeap)
 			? VK_ERROR_INVALID_EXTERNAL_HANDLE
 			: VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -892,7 +934,7 @@ void MVKDeviceMemory::initExternalMemory(MVKImage* dedicatedImage, bool wantsHea
 			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): External handleType 0x%x is not exportable for this resource configuration.", bit));
 			return;
 		}
-		if (_importMemoryHandleTypes != 0 && !false &&
+		if (_importMemoryHandleTypes != 0 && !mvkExtMemTestNoImportExportSplit() &&
 			((xmProps.exportFromImportedHandleTypes & _importMemoryHandleTypes) != _importMemoryHandleTypes)) {
 			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Cannot export handleType 0x%x from imported handleType 0x%x.", bit, _importMemoryHandleTypes));
 			return;

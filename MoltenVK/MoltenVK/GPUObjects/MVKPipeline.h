@@ -28,6 +28,7 @@
 #include "MVKSmallVector.h"
 #include "MVKBitArray.h"
 #include "MVKInlineArray.h"
+#include "MVKTestKnobs.h"
 #include <MoltenVKShaderConverter/SPIRVReflection.h>
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 #include <unordered_map>
@@ -488,6 +489,10 @@ struct MVKMeshSlabCompanionSlot {
 	MVKSmallVector<char> specData MVK_GUARDED_BY(lock);
 	std::vector<mvk::SPIRVToMSLSamplerRecordFC> samplerRecordFCs MVK_GUARDED_BY(lock);
 	bool companionTried MVK_GUARDED_BY(lock) = false;
+#if MVK_ENABLE_TEST_KNOBS
+	// Entries into getMeshSlabCompanionPSO(), for the MVK_MESH_TEST_OBS_SLAB observation instrument only.
+	uint32_t companionCalls MVK_GUARDED_BY(lock) = 0;
+#endif
 	// Immutable after pipeline creation / twin publish (before compileState=2 release).
 	bool emitsDispatch = false;
 	bool needsSpecConst = false;
@@ -1755,6 +1760,16 @@ struct MVKRTFnHandlePair {
 
 struct MVKRayTracingSamplerLoweringState;
 
+#if MVK_ENABLE_TEST_KNOBS
+/** Test-only knob: models Apple10+ hardware IFB & ~63 base-address masking. */
+bool mvkRTPipeTestApple10IFBMask64();
+
+/** Test-only knob: rejects RT pipelines using dynamic buffers and suppresses offset table upload. */
+bool mvkRTPipeTestNoDynamicOffsets();
+#else
+constexpr bool mvkRTPipeTestApple10IFBMask64() { return false; }
+constexpr bool mvkRTPipeTestNoDynamicOffsets() { return false; }
+#endif
 
 /** Represents a Vulkan ray tracing pipeline. */
 class MVKRayTracingPipeline : public MVKPipeline {
@@ -1822,7 +1837,11 @@ public:
 	bool usesDualKindHardwareIFB() const { return _rtDualKindHardware; }
 
 	/** Returns whether the Apple10 IFB mask-64 test knob was latched active when this pipeline was created. */
+#if MVK_ENABLE_TEST_KNOBS
+	bool usesApple10IFBMask64() const { return _rtTestApple10IFBMask64; }
+#else
 	constexpr bool usesApple10IFBMask64() const { return false; }
+#endif
 
 	/**
 	 * The code hashes of this pipeline's raygen stage modules, one per DISTINCT raygen stage, in
@@ -1930,6 +1949,9 @@ protected:
 	bool _usesIntersectionFunctionBuffer = false;
 	bool _rtPlainTrianglePass = false;
 	bool _rtDualKindHardware = false;
+#if MVK_ENABLE_TEST_KNOBS
+	bool _rtTestApple10IFBMask64 = false;
+#endif
 	bool _anyRaygenTrace = false;
 	bool _anyNonRaygenTrace = false;
 	bool _anyCallableTrace = false;

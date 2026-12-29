@@ -51,6 +51,7 @@
  *     s && strtoul(s, nullptr, 0) != 0    5 sites   "a non-zero number"
  *
  * For `0x0`, `false`, `no` and `00` the first form returns TRUE. So
+ * `export MVK_ENCSTATE_TEST_POISON_DESC_SETS=false` ARMED a knob that memsets _descriptorSets to
  * 0xAB and faults the process. Using the strict predicate avoids accepting arbitrary non-empty
  * strings as true, which is why the
  * fix is a shared function rather than a corrected paragraph: a template can be copied wrong.

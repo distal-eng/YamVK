@@ -24,6 +24,7 @@
 #include "MVKSync.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
+#include "MVKTestKnobs.h"
 #include "MVKWatermark.h"
 #include "MVKWatermarkTextureContent.h"
 #include "MVKWatermarkShaderSource.h"
@@ -364,6 +365,9 @@ static bool mvkGetColorSpaceConfig(VkColorSpaceKHR colorSpace, CFStringRef& outN
 			return true;
 		case VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT:
 			outName = kCGColorSpaceDisplayP3;
+#if MVK_ENABLE_TEST_KNOBS
+			if (mvkHDRTestP3WantsEDR()) { outWantsEDR = true; }
+#endif
 			return true;
 		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
 			outName = kCGColorSpaceExtendedLinearSRGB;
@@ -376,6 +380,9 @@ static bool mvkGetColorSpaceConfig(VkColorSpaceKHR colorSpace, CFStringRef& outN
 			return true;
 		case VK_COLOR_SPACE_DCI_P3_NONLINEAR_EXT:
 			outName = kCGColorSpaceDCIP3;
+#if MVK_ENABLE_TEST_KNOBS
+			if (mvkHDRTestP3WantsEDR()) { outWantsEDR = true; }
+#endif
 			return true;
 		case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
 			outName = kCGColorSpaceITUR_709;
@@ -779,6 +786,9 @@ static void mvkPackHDR10SEIMetadata(const VkHdrMetadataEXT& metadata,
 }
 
 float MVKSwapchain::getHDROpticalOutputScale() const {
+#if MVK_ENABLE_TEST_KNOBS
+	if (mvkHDRTestOpticalScale1()) { return 1.0f; }
+#endif
 	MTLPixelFormat mtlPixFmt = getPixelFormats()->getMTLPixelFormat(_imageFormat);
 	if (!mvkIsIEEEFloatPixelFormat(mtlPixFmt)) {
 		// Normalized pixel formats (BGR10A2Unorm, RGB10A2Unorm, BGRA8Unorm):
@@ -807,7 +817,11 @@ bool MVKSwapchain::shouldAttachCAEDRMetadata() {
 	if (mode == MVK_CONFIG_HDR_METADATA_TONEMAPPING_NEVER)  { return false; }
 	if (mode == MVK_CONFIG_HDR_METADATA_TONEMAPPING_ALWAYS) { return true; }
 #if MVK_MACOS && !MVK_MACCAT
+#if MVK_ENABLE_TEST_KNOBS
+	float potEDR = mvkHDRTestForceSDRDisplay() ? 1.0f : _surface->getPotentialEDRHeadroom();
+#else
 	float potEDR = _surface->getPotentialEDRHeadroom();
+#endif
 	return (potEDR <= 1.0f);
 #else
 	return true;
@@ -1023,7 +1037,32 @@ uint64_t mvkVendHoldTimeoutNs() {
 // path — the only path that ends a wait early — would ship ungated (the vend-stamp sync
 // lesson). CONFIRM_UNDISPLAYED lets the synthetic callbacks count; DELAY_CONFIRM_MS makes
 // them late enough that the wait actually engages.
+uint64_t mvkTestVendHoldDelayConfirmNs() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const uint64_t ns = [] {
+		const char* s = getenv("MVK_TEST_VEND_HOLD_DELAY_CONFIRM_MS");
+		if ( !s || !*s ) { return 0ull; }
+		char* end = nullptr;
+		unsigned long long ms = strtoull(s, &end, 10);
+		return (end && *end == '\0') ? ms * 1000000ull : 0ull;
+	}();
+	return ns;
+#else
+	return 0ull;
+#endif
+}
 
+bool mvkTestVendHoldConfirmUndisplayed() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_TEST_VEND_HOLD_CONFIRM_UNDISPLAYED");
+		return s && s[0] == '1' && s[1] == '\0';
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 #pragma mark Present-late / readback
 
@@ -1058,7 +1097,7 @@ void MVKSwapchain::confirmVendHold(uint64_t seq) {
 		{ std::lock_guard<std::mutex> lock(_vendHoldLock); }	// pair the notify with the CV's mutex
 		_vendHoldCV.notify_all();
 	};
-	if (uint64_t d = 0ull) {
+	if (uint64_t d = mvkTestVendHoldDelayConfirmNs()) {
 		// Gate-only: deliver the confirm late, OFF this thread — never sleep the CA callback.
 		retain();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)d),
@@ -1092,7 +1131,13 @@ void MVKSwapchain::retireVendHold() {
 
 // Configures the colorspace, clears any stale EDR metadata, and sets the EDR flag on the CAMetalLayer.
 void MVKSwapchain::initCAMetalLayerColorSpace(CAMetalLayer* mtlLayer, CFStringRef csName, bool wantsEDR) {
+#if MVK_ENABLE_TEST_KNOBS
+	if (!mvkHDRTestKeepStaleMetadata()) {
+		[mtlLayer clearEDRMetadataMVK];
+	}
+#else
 	[mtlLayer clearEDRMetadataMVK];
+#endif
 	if (csName) {
 		mtlLayer.colorspaceNameMVK = csName;
 	} else {

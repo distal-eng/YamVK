@@ -76,7 +76,12 @@ bool mvkVendHoldEnabled();
 uint64_t mvkVendHoldTimeoutNs();
 
 /** Gate-only: deliver confirms this many ns late, off-thread, so the wait engages. */
+uint64_t mvkTestVendHoldDelayConfirmNs();
+
 /** Gate-only: let a presented=0 callback confirm — a synthetic layer displays nothing. */
+bool mvkTestVendHoldConfirmUndisplayed();
+
+
 #pragma mark -
 #pragma mark Present-late / readback (profiling)
 

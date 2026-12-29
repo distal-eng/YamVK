@@ -505,7 +505,7 @@ protected:
 	virtual void finish() = 0;
 	MVKDevice* getDevice() { return _queue->getDevice(); }
 	bool hasAnyUnsatisfiedWait() const {
-		if (false && !_waitSemaphores.empty()) { return true; }
+		if (mvkSparseTestForceWaitBlocked() && !_waitSemaphores.empty()) { return true; }
 		for (const auto& ws : _waitSemaphores) {
 			if (ws.hasUnsatisfiedTimelineWait()) { return true; }
 		}

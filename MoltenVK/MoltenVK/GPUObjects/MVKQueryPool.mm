@@ -24,6 +24,7 @@
 #include "MVKCommandEncodingPool.h"
 #include "MVKOSExtensions.h"
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include <sys/mman.h>
 #include <atomic>
 #include <pthread.h>
@@ -53,9 +54,54 @@ static void mvkQueryPoolObsEmit(const std::string& record) {
 	mvkAppendPresentObsBytes(obsPath, record.data(), record.size());
 }
 
+/**
+ * MVK_QUERY_TEST_ENCODE_UNDER_LOCK=1 restores the shape of endQuery: the deferred
+ * copies its queries make ready are ENCODED while _availabilityLock is still held. The copy's
+ * compute path takes that same non-recursive mutex again (encodeCopyResults), so the recording
+ * thread deadlocks against itself. Fault-injection hook for query-deferral deadlock detection.
+ */
+static bool mvkQueryTestEncodeUnderLock() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_QUERY_TEST_ENCODE_UNDER_LOCK");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static bool mvkQueryTestInlineKeepDescSetBits() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_QUERY_TEST_INLINE_KEEP_DESCSET_BITS")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static bool mvkQueryTestUnlockedDefer() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_QUERY_TEST_UNLOCKED_DEFER");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+static void mvkQueryTestDeferWindow() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const unsigned long ms = [] {
+		const char* s = getenv("MVK_QUERY_TEST_DEFER_WINDOW_MS");
+		return s ? strtoul(s, nullptr, 10) : 0ul;
+	}();
+	if (ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+#endif
+}
 
 
 #pragma mark MVKQueryPool
@@ -88,7 +134,7 @@ void MVKQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) {
             for (auto i = ready; i != _deferredCopies.end(); ++i) { readyCopies.push_back(*i); }
             _deferredCopies.erase(ready, _deferredCopies.end());
         }
-        if (false) {		// the shape: wedges (see the knob)
+        if (mvkQueryTestEncodeUnderLock()) {		// the shape: wedges (see the knob)
             for (auto& c : readyCopies) {
                 encodeCopyResults(cmdEncoder, c.firstQuery, c.queryCount, c.destBuffer, c.destOffset, c.stride, c.flags);
             }
@@ -397,7 +443,7 @@ void MVKQueryPool::encodeResetBufferRange(MVKCommandEncoder* cmdEncoder,
 								  threadsPerThreadgroup: MTLSizeMake(remainderWordCount, 1, 1)];
 				}
 			}
-			if ( !false ) {
+			if ( !mvkQueryTestInlineKeepDescSetBits() ) {
 				state._exists.descriptorSetData.clear(0);
 				state._exists.descriptorSetData.clear(1);
 			}
@@ -421,8 +467,9 @@ bool MVKQueryPool::deferCopyResultsIfUnavailable(uint32_t firstQuery,
 	// loop that indexes _availability with no bound. Clamped, the sum is at most the pool size.
 	clampQueryRange(firstQuery, queryCount);
 
-	if (false) {		// the shape (see the knob): check, THEN defer
+	if (mvkQueryTestUnlockedDefer()) {		// the shape (see the knob): check, THEN defer
 		if (areQueriesDeviceAvailable(firstQuery, firstQuery + queryCount)) { return false; }
+		mvkQueryTestDeferWindow();
 		lock_guard<mutex> copyLock(_deferredCopiesLock);
 		_deferredCopies.push_back({firstQuery, queryCount, destBuffer, destOffset, stride, flags});
 		return true;
@@ -431,6 +478,7 @@ bool MVKQueryPool::deferCopyResultsIfUnavailable(uint32_t firstQuery,
 	// The same lock order as endQuery(): _availabilityLock, then _deferredCopiesLock.
 	lock_guard<mutex> lock(_availabilityLock);
 	if (areQueriesDeviceAvailable(firstQuery, firstQuery + queryCount)) { return false; }
+	mvkQueryTestDeferWindow();				// a no-op unless the test knob is armed
 	lock_guard<mutex> copyLock(_deferredCopiesLock);
 	_deferredCopies.push_back({firstQuery, queryCount, destBuffer, destOffset, stride, flags});
 	return true;

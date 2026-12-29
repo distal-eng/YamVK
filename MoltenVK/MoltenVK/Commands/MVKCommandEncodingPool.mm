@@ -336,6 +336,7 @@ static void mvkICBPoolStatNote(uint32_t bucket, bool hit, bool contended) {
 }
 
 // ICB pool test knobs (mvkICBTestDisableDevicePool, mvkICBTestNoDynStrideFlag,
+// mvkICBTestNoRayTracingFlag) live centrally in MVKTestKnobs.h.
 
 static_assert(MVKDeviceDrawICBPool::kBucketCount == MVKPooledDrawICBs::kBucketCount,
 			  "L1 and L2 draw ICB pools must agree on bucket count");
@@ -352,7 +353,7 @@ id<MTLIndirectCommandBuffer> MVKCommandEncodingPool::acquirePooledICB(MVKPooledD
 	uint32_t cap = mvkEnsurePowerOfTwo(cmdCount);	// 0 → 1, so bucket ≤ 31 for any uint32 count
 	uint32_t bucket = mvkPowerOfTwoExponent(cap);
 	MVKDevice* mvkDev = commandPool->getDevice();
-	const bool useDevPool = !false && (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) > 0);
+	const bool useDevPool = !mvkICBTestDisableDevicePool() && (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) > 0);
 	if (useDevPool) { _usedDeviceDrawICBPool.store(true, std::memory_order_release); }
 	bool contended = false;
 	{
@@ -406,7 +407,7 @@ id<MTLIndirectCommandBuffer> MVKCommandEncodingPool::acquirePooledICB(MVKPooledD
 	// (720,896 B at N=1024 both ways, preserving kICBBytesPerCommand = 692).
 	// Mesh ICBs have no vertex descriptor so the flag stays NO when isMesh == true.
 	bool setDynStride = false;
-	if (!isMesh && commandPool->getMetalFeatures().dynamicVertexStride && !false) {
+	if (!isMesh && commandPool->getMetalFeatures().dynamicVertexStride && !mvkICBTestNoDynStrideFlag()) {
 		if (@available(macOS 14.0, iOS 17.0, tvOS 17.0, visionOS 1.0, *)) {
 			icbDesc.supportDynamicAttributeStride = YES;
 			setDynStride = true;
@@ -417,7 +418,7 @@ id<MTLIndirectCommandBuffer> MVKCommandEncodingPool::acquirePooledICB(MVKPooledD
 	// 0 B command-size overhead for both plain (720,896 B) and mesh (1,310,720 B) ICBs at N=1024.
 	bool setRayTracing = false;
 #if !MVK_TVOS
-	if (commandPool->getMetalFeatures().accelerationStructures && !false) {
+	if (commandPool->getMetalFeatures().accelerationStructures && !mvkICBTestNoRayTracingFlag()) {
 		if (@available(macOS 13.0, iOS 16.0, visionOS 1.0, *)) {
 			icbDesc.supportRayTracing = YES;
 			setRayTracing = true;
@@ -451,7 +452,7 @@ void MVKCommandEncodingPool::returnPooledICB(MVKPooledDrawICBs MVKCommandEncodin
 	if (mvkIsPowerOfTwo(cap)) {		// always true for ICBs the acquire above created
 		uint32_t bucket = mvkPowerOfTwoExponent(cap);
 		MVKDevice* mvkDev = getDevice();
-		const bool useDevPool = mvkDev && !false && (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) > 0);
+		const bool useDevPool = mvkDev && !mvkICBTestDisableDevicePool() && (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) > 0);
 		if (useDevPool) { _usedDeviceDrawICBPool.store(true, std::memory_order_release); }
 		if (useDevPool && MVKDeviceDrawICBPool::usesDirectDevicePool(bucket)) {
 			if (mvkDev->returnPooledDrawICB(isMesh, bucket, icb)) {
@@ -757,7 +758,7 @@ void MVKCommandEncodingPool::clear() {
 		detachAllResourcesLocked(detached);
 	}
 	destroyDetachedResources(detached);
-	if (!false && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
+	if (!mvkICBTestDisableDevicePool() && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
 		if (MVKDevice* mvkDev = getDevice()) { mvkDev->releaseFreeDrawICBs(); }
 	}
 }
@@ -770,7 +771,7 @@ void MVKCommandEncodingPool::releaseMemoryBearingResources() {
 		detachMemoryBearingResourcesLocked(detached);
 	}
 	destroyDetachedResources(detached);
-	if (!false && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
+	if (!mvkICBTestDisableDevicePool() && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
 		if (MVKDevice* mvkDev = getDevice()) { mvkDev->releaseFreeDrawICBs(); }
 	}
 }
@@ -807,7 +808,7 @@ void MVKCommandEncodingPool::releaseFreeDrawICBs() {
 		detachFreeDrawICBsLocked(detached);
 	}
 	destroyDetachedResources(detached);
-	if (!false && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
+	if (!mvkICBTestDisableDevicePool() && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
 		if (MVKDevice* mvkDev = getDevice()) { mvkDev->releaseFreeDrawICBs(); }
 	}
 }

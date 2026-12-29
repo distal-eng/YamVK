@@ -25,12 +25,14 @@
 #include "MVKPipeline.h"
 #include "MVKQueryPool.h"
 #include "MVKAccelerationStructure.h"
+#include "MVKTestKnobs.h"
 #include "mvk_datatypes.hpp"
 
 using namespace std;
 
 #pragma mark - Test knobs
 
+// MVK_ENCSTATE_TEST_POISON_DESC_SETS=1 fills MVKVulkanCommonEncoderState::_descriptorSets with
 // 0xAB bytes at construction, undoing the `= {}` default zero-initialization.
 //
 // ⚠ POISON, NOT "DELETE THE `= {}`", AND THE DIFFERENCE IS THE WHOLE POINT. Removing the
@@ -44,9 +46,18 @@ using namespace std;
 // `isArgBuf[i] && isUsed[i]`. Hence the probe's two hard pins: the shader must REFERENCE the
 // unbound set, and MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS must be ON.
 static bool mvkEncStatePoisonDescSets() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool poison = [] {
+		const char* s = getenv("MVK_ENCSTATE_TEST_POISON_DESC_SETS");
+		return mvkTestKnobOn(s);
+	}();
+	return poison;
+#else
 	return false;
+#endif
 }
 
+// MVK_ENCSTATE_TEST_NO_BINDOP_NULL_GUARD=1 removes the `if ( !set ) { continue; }` guard in
 // executeBindOps. A bind script names (set, binding) pairs the SHADER uses; the
 // app is free never to have bound that set, and the very next statement reads `set->cpuBuffer`.
 // With the guard gone that is a load at a fixed small offset from null — a deterministic fault,
@@ -64,11 +75,52 @@ static bool mvkEncStatePoisonDescSets() {
 // MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=1 exits 0 three times out of three, and with =0 dies on
 // SIGSEGV five times out of five. Without the pin the fault-injection arm would have been a silent pass.
 static bool mvkEncStateNoBindOpNullGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = [] {
+		const char* s = getenv("MVK_ENCSTATE_TEST_NO_BINDOP_NULL_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return noGuard;
+#else
 	return false;
+#endif
 }
 
+bool mvkDescTestNoIOSurfaceUseResource() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool skip = [] {
+		const char* s = getenv("MVK_DESC_TEST_NO_IOSURFACE_USERESOURCE");
+		return mvkTestKnobOn(s);
+	}();
+	return skip;
+#else
+	return false;
+#endif
+}
 
+bool mvkAtomic64TestNoLockBufUseResource() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool skip = [] {
+		const char* s = getenv("MVK_ATOMIC64_TEST_NO_LOCKBUF_USERESOURCE");
+		return mvkTestKnobOn(s);
+	}();
+	return skip;
+#else
+	return false;
+#endif
+}
 
+static bool mvkEncStateTestSkipLayoutGrowthInvalidate() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool skip = [] {
+		const char* s = getenv("MVK_ENCSTATE_TEST_SKIP_LAYOUT_GROWTH_INVALIDATE");
+		return mvkTestKnobOn(s);
+	}();
+	return skip;
+#else
+	return false;
+#endif
+}
 
 #if MVK_USE_METAL_PRIVATE_API
 // An extension of the MTLRenderCommandEncoder protocol to declare the setLineWidth: method.
@@ -416,7 +468,7 @@ template <> struct ImplicitBufferElement<ImplicitBufferData::TextureSwizzle> { u
 // buffers OFF the same experiment is available as on the argument-buffer path
 // (MVKDescriptorSet.mm). See mvkRobustBufferAccessTestUnboundedSizes() in MVKDevice.h.
 static inline void writeImplicitBufferWord(MVKDescriptorGPUMeta& dst, uint32_t value) {
-	dst = { false ? UINT32_MAX : value, 0 };
+	dst = { mvkRobustBufferAccessTestUnboundedSizes() ? UINT32_MAX : value, 0 };
 }
 static inline void writeImplicitBufferWord(uint32_t& dst, uint32_t value) { dst = value; }
 
@@ -916,7 +968,7 @@ static void bindDescriptorSetIOSurfaceResources(id<MTLCommandEncoder> encoder,
                                                 MVKShaderStage vkStage,
                                                 MVKResourceUsageStages useResourceStage,
                                                 const MVKResourceBinder& binder) {
-	if (!mvkEncoder.getDevice()->hasResidencySet() || false) { return; }
+	if (!mvkEncoder.getDevice()->hasResidencySet() || mvkDescTestNoIOSurfaceUseResource()) { return; }
 	const VkShaderStageFlags ioSurfStageMask = mvkVkStageMaskForUseResourceStage(useResourceStage, vkStage, binder);
 	if (!ioSurfStageMask || ((srMask & (ioSurfStageMask | kMVKIOSurfForceReaderLockBit)) == 0)) { return; }
 
@@ -1018,7 +1070,7 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 
 	MVKMetalSharedCommandEncoderState& mtlShared = mvkEncoder.getState().mtlShared();
 	if (resources.usesPhysicalStorageBufferAddresses &&
-		(!mvkEncoder.getDevice()->hasResidencySet() || false) &&
+		(!mvkEncoder.getDevice()->hasResidencySet() || mvkEncoder.getDevice()->isResidencyTestForceBDAUseResource()) &&
 		!isCompatible(mtlShared._gpuAddressableResourceStages, useResourceStage)) {
 		if (mtlShared._gpuAddressableResourceStages == MVKResourceUsageStages::None)
 			mtlShared._gpuAddressableResourceStages = useResourceStage;
@@ -1156,7 +1208,7 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 				binder.setBytes(encoder, &lockTableAddr, sizeof(lockTableAddr), idx);
 				if (!mvkDevice->hasResidencySet()) {
 					if (id<MTLBuffer> lockBuf = MVKDeviceAtomic64BufferAccess::getLockTableMTLBuffer(mvkDevice)) {
-						if (!false) {
+						if (!mvkAtomic64TestNoLockBufUseResource()) {
 							mtlShared._useResource.add(lockBuf, useResourceStage, true);
 						}
 					}
@@ -1346,7 +1398,7 @@ static bool gatherSamplerRecords(std::unique_ptr<MVKSamplerRecordGatherState>& g
 	uint32_t wordCount = std::max<uint32_t>(totalRecords * 2u, minWords);
 	uint32_t setCnt = std::min<uint32_t>(pipeline->getDescriptorSetCount(), kMVKMaxDescriptorSetCount);
 
-	bool cacheHit = !false &&
+	bool cacheHit = !mvkEncoder.samplerTestNoRevisionCache() &&
 	                state.layoutSamplerID == layoutID &&
 	                state.wordCount == wordCount &&
 	                state.setCount == setCnt;
@@ -1563,10 +1615,18 @@ static void bindVertexInputBounds(id<MTLCommandEncoder> encoder,
 
 	const MVKVertexBoundsKey key = { pipeline, viewCount, vkState._vertexBuffersGeneration };
 	const MVKStageResourceBindings::Buffer marker = MVKStageResourceBindings::ImplicitBuffer(MVKImplicitBuffer::VertexRobustness);
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noCache = mvkTestKnobOn(getenv("MVK_VTXROBUST_TEST_NO_CACHE"));
+#else
 	static constexpr bool noCache = false;
+#endif
 	if ( !noCache && exists.buffers.get(idx) && bindings.buffers[idx] == marker && cached == key) { return; }
 
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool staleTable = mvkTestKnobOn(getenv("MVK_VTXROBUST_TEST_STALE_TABLE"));
+#else
 	static constexpr bool staleTable = false;
+#endif
 	if (staleTable && cached.pipeline) { return; }
 
 	// The table covers the DEVICE limit, not this pipeline's highest location, so the converter's
@@ -1576,7 +1636,11 @@ static void bindVertexInputBounds(id<MTLCommandEncoder> encoder,
 	Entry table[kLocs];
 	for (uint32_t i = 0; i < kLocs; i++) { table[i] = { ~0u, 0u, 0u, 0u }; }
 
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noGuard = mvkTestKnobOn(getenv("MVK_VTXROBUST_TEST_NO_GUARD"));
+#else
 	static constexpr bool noGuard = false;
+#endif
 	if (noGuard) {
 		bindBytes(encoder, table, sizeof(table), idx, exists, bindings, binder);
 		return;
@@ -1617,6 +1681,10 @@ static void bindVertexInputBounds(id<MTLCommandEncoder> encoder,
 	bindings.buffers[idx] = marker;
 	cached = key;
 
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool uploadObs = mvkTestKnobOn(getenv("MVK_VTXROBUST_TEST_UPLOAD_OBS"));
+	if (uploadObs) { fprintf(stderr, "VTXBOUNDS upload slot=%u generation=%u views=%u\n", idx, key.vertexBuffersGeneration, viewCount); }
+#endif
 }
 
 static void bindVertexBuffers(id<MTLCommandEncoder> encoder,
@@ -1991,7 +2059,7 @@ MVKDescriptorSetSamplerRecords* MVKVulkanCommonEncoderState::allocatePushSampler
 	sr->recordCount = maxRecs;
 	sr->nonZeroElementCounts = dynBindings ? reinterpret_cast<uint32_t*>(base + countsOffset) : nullptr;
 	sr->records = maxRecs ? new (base + recordsOffset) std::atomic<uint64_t>[maxRecs]() : nullptr;
-	if (false) {
+	if (mvkDescTestForceIOSurfReaderLock()) {
 		sr->ioSurfaceStageMask.store(kMVKIOSurfForceReaderLockBit, std::memory_order_release);
 	}
 	sr->recordRevision.store(dsl->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
@@ -2072,7 +2140,7 @@ void MVKVulkanCommonEncoderState::copyFrom(const MVKVulkanCommonEncoderState& ot
 		newSR->dynamicBindingCount = oldSR->dynamicBindingCount;
 		newSR->recordCount = oldSR->recordCount;
 		newSR->maxNonZeroRecordEnd.store(oldSR->maxNonZeroRecordEnd.load(std::memory_order_relaxed), std::memory_order_relaxed);
-		const VkShaderStageFlags forceBit = false ? kMVKIOSurfForceReaderLockBit : 0u;
+		const VkShaderStageFlags forceBit = mvkDescTestForceIOSurfReaderLock() ? kMVKIOSurfForceReaderLockBit : 0u;
 		newSR->ioSurfaceStageMask.store(forceBit, std::memory_order_relaxed);
 		newSR->ioSurfaceCountHint.store(0, std::memory_order_relaxed);
 		newSR->nonZeroElementCounts = oldSR->nonZeroElementCounts
@@ -2352,7 +2420,7 @@ void MVKMetalGraphicsCommandEncoderState::changePipeline(MVKGraphicsPipeline* fr
 			 from->isAnyMeshRasterPipeline() != to->isAnyMeshRasterPipeline() ||
 			 from->getOutputPrimitiveTopologyClass() != to->getOutputPrimitiveTopologyClass() ||
 			 from->isRasterizationDisabled() != to->isRasterizationDisabled()) &&
-			!false) {
+			!mvkGSTestUseInputTopologyRaster()) {
 			markDirty({MVKRenderStateFlag::CullMode,
 					   MVKRenderStateFlag::FrontFace,
 					   MVKRenderStateFlag::PolygonMode,
@@ -3252,7 +3320,7 @@ static __attribute__((noinline)) void recordDescriptorBufferIOSurfaceSlow(id<MTL
                                                                           const MVKResourceBinder& RESTRICT binder) {
 	MVKDevice* dev = mvkEncoder.getDevice();
 	auto* devState = dev->descriptorBufferState();
-	if (!devState || !dev->hasResidencySet() || false ||
+	if (!devState || !dev->hasResidencySet() || mvkDescTestNoIOSurfaceUseResource() ||
 	    devState->activeIOSurfaceCount.load(std::memory_order_acquire) == 0u) {
 		return;
 	}
@@ -3301,7 +3369,7 @@ static void invalidateImplicitBuffersOnLayoutGrowth(MVKCommandEncoderState& stat
                                                     MVKPipelineLayout* newLayout,
                                                     uint32_t startStage,
                                                     uint32_t endStage) {
-	if (false || !oldLayout || oldLayout == newLayout) {
+	if (mvkEncStateTestSkipLayoutGrowthInvalidate() || !oldLayout || oldLayout == newLayout) {
 		return;
 	}
 	const MVKShaderResourceBinding& oldCounts = oldLayout->getResourceCounts();

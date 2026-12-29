@@ -107,20 +107,56 @@ static const char* mvkOccupancyObsFile() {
 	return (path && *path) ? path : nullptr;
 }
 
+#pragma mark - Mesh/task & ICB test knobs (centralized in MVKTestKnobs.h)
 
+// Diagnostic toggle: disable device-side branchless robust-zero SSBO fast path.
+static bool mvkRobustTestNoDeviceZero() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_ROBUST_TEST_NO_DEVICE_ZERO"));
+#else
+	return false;
+#endif
+}
 
+// Fault-injection hook: disable 32-bit Apple-GPU subgroup ballot narrowing.
+static bool mvkSubgroupTestNoBallot32() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SUBGROUP_TEST_NO_BALLOT32"));
+#else
+	return false;
+#endif
+}
 
+// Fault-injection hook: simulate minSubgroupSize != maxSubgroupSize (Intel SIMD8..32) on Apple Silicon
+// so regression proves fixed_subgroup_size falls back to 0 ([[threads_per_simdgroup]]) across
+// Compute, Fragment, and Tessellation Control unless hasReqSubgroupSize overrides it.
+static bool mvkSubgroupTestVaryingDeviceWidth() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SUBGROUP_TEST_VARYING_DEVICE_WIDTH"));
+#else
+	return false;
+#endif
+}
 
+// Fault-injection hook: disable the minSubgroupSize == maxSubgroupSize guard, restoring pre-fix
+// fixed_subgroup_size = mtlFeats.maxSubgroupSize even when minSubgroupSize != maxSubgroupSize.
+static bool mvkSubgroupTestNoVaryingGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SUBGROUP_TEST_NO_VARYING_GUARD"));
+#else
+	return false;
+#endif
+}
 
 static uint32_t mvkDefaultFixedSubgroupSize(const MVKPhysicalDeviceMetalFeatures& mtlFeats,
 											VkPipelineShaderStageCreateFlags stageFlags) {
 	if (mvkIsAnyFlagEnabled(stageFlags, VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT)) {
 		return 0;
 	}
-	if (false) {
+	if (mvkSubgroupTestNoVaryingGuard()) {
 		return mtlFeats.maxSubgroupSize;
 	}
-	uint32_t minSubgroupSize = false ? 8u : mtlFeats.minSubgroupSize;
+	uint32_t minSubgroupSize = mvkSubgroupTestVaryingDeviceWidth() ? 8u : mtlFeats.minSubgroupSize;
 	return (minSubgroupSize == mtlFeats.maxSubgroupSize) ? mtlFeats.maxSubgroupSize : 0;
 }
 
@@ -177,8 +213,37 @@ static bool mvkResolveStageFixedSubgroupSize(MVKPipeline* pipeline,
 }
 
 // ICB retry ICB-retry test knobs (mvkICBTestForcePSOFail, mvkICBTestNoICBRetry,
+// mvkICBTestNoClearCfgResult) live centrally in MVKTestKnobs.h.
 
+// Diagnostic toggle: disables the TASK->Vertex and MESH->Geometry fold applied to
+// VkPushConstantRange::stageFlags. Kept separate from mvkVkShaderStageFlagsFromMVKShaderStage()
+// because stageUsesPushConstants() checks single-bit stage flags.
+static bool mvkPipelineTestNoMeshPushFold() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noPushFold = [] {
+		const char* s = getenv("MVK_PIPELINE_TEST_NO_MESH_PUSH_FOLD");
+		return mvkTestKnobOn(s);
+	}();
+	return noPushFold;
+#else
+	return false;
+#endif
+}
 
+// Diagnostic toggle — disable pipeline-stage scoping in populateShaderConversionConfig
+// and in-place RT stage rewrite in addRTStageResourceBindings(), restoring all-6-stage
+// resourceBindings entries and duplicate GLCompute entries in RT.
+static bool mvkPipelineTestNoStageConfigScope() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noStageScope = [] {
+		const char* s = getenv("MVK_PIPELINE_TEST_NO_STAGE_CONFIG_SCOPE");
+		return mvkTestKnobOn(s);
+	}();
+	return noStageScope;
+#else
+	return false;
+#endif
+}
 
 
 #pragma mark - MVKPipelineLayout
@@ -308,7 +373,7 @@ static void addResourceBindingToShaderConfig(SPIRVToMSLConversionConfiguration& 
 void MVKPipelineLayout::populateShaderConversionConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
                                                        bool forRayTracing,
                                                        VkShaderStageFlags activeStages) const {
-	if (false) {
+	if (mvkPipelineTestNoStageConfigScope()) {
 		activeStages = VK_SHADER_STAGE_ALL;
 	}
 	shaderConfig.resourceBindings.clear();
@@ -405,7 +470,7 @@ static void populateStageSamplerRecordDescriptors(const MVKPipelineLayout* layou
 												  const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeLodBiasMaskPerSet,
 												  const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeReductionMaskPerSet) {
 	if (!layout || !layoutInfo || vkStageMask == 0 || activeLoweringMask == 0) { return; }
-	const bool coupleAxes = false;
+	const bool coupleAxes = mvkSamplerTestCoupleReductionAndBias();
 	const size_t setCount = layout->getDescriptorSetCount();
 
 	for (uint32_t dslIdx = 0; dslIdx < setCount; dslIdx++) {
@@ -552,7 +617,7 @@ static uint8_t mvkEffectiveDeviceSamplerLoweringMask(const MVKDevice* device) {
 static uint8_t mvkApplySamplerLoweringCoupling(uint8_t stageLoweringMask, const MVKDevice* device) {
 	uint8_t deviceMask = mvkEffectiveDeviceSamplerLoweringMask(device);
 	uint8_t applied = stageLoweringMask & deviceMask;
-	if (applied != 0 && false) {
+	if (applied != 0 && mvkSamplerTestCoupleReductionAndBias()) {
 		return deviceMask;
 	}
 	return applied;
@@ -720,7 +785,7 @@ static void mvkRecordCapFallbackPipelineSamplerMasks(MVKDevice* device,
 	// U2 retained-SPIR-V cap exhaustion is a transient per-device budget outcome, not an observation
 	// that a biased or min/max reduction sampler was ever bound. Writing static mutable masks into
 	// VkPipelineCache permanently forces subsequent warm runs off FastPath even when headroom recovers.
-	if (!cache || !device || !false) { return; }
+	if (!cache || !device || !device->isSamplerTestPoisonCacheOnCap()) { return; }
 	if (((pipelineMutMask & kMVKSamplerLowerLodBias) != 0) && mvkAnySamplerBit(lodBiasMask)) {
 		cache->recordPipelineLodBiasMask(pipelineKey, lodBiasMask);
 	}
@@ -806,7 +871,7 @@ MVKStageSamplerLoweringMasks MVKPipelineLayout::computeStageSamplerLoweringMasks
 
 	const char* entry = (entryPointName && *entryPointName) ? entryPointName : "main";
 	MVKSamplerLoweringUsage usage = module->getSamplerLoweringUsage(execModel, entry, texture1DAs2D, emulateCubeArray);
-	const bool coupleBiasAndRed = false;
+	const bool coupleBiasAndRed = mvkSamplerTestCoupleReductionAndBias();
 	const bool forRayTracing = mvkIsRayTracingExecModel(execModel);
 
 	if (!usage.valid) {
@@ -1071,7 +1136,7 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 		// so a push-constant range visible only to a task/mesh shader still registers on its slot (else
 		// the object/mesh function never receives it). Harmless for a layout also used by a real
 		// vertex/geometry pipeline — that shader just won't reference the constants (outIsUsedByShader).
-		if ( !false ) {
+		if ( !mvkPipelineTestNoMeshPushFold() ) {
 			if (mvkIsAnyFlagEnabled(stageFlags, VK_SHADER_STAGE_TASK_BIT_EXT)) { stageFlags = (stageFlags & ~VK_SHADER_STAGE_TASK_BIT_EXT) | VK_SHADER_STAGE_VERTEX_BIT; }
 			if (mvkIsAnyFlagEnabled(stageFlags, VK_SHADER_STAGE_MESH_BIT_EXT)) { stageFlags = (stageFlags & ~VK_SHADER_STAGE_MESH_BIT_EXT) | VK_SHADER_STAGE_GEOMETRY_BIT; }
 		}
@@ -1209,7 +1274,7 @@ MVKPipeline::~MVKPipeline() {
 void MVKPipeline::configureAppleSiliconMSLOptions(SPIRV_CROSS_NAMESPACE::CompilerMSL::Options& mslOpts,
 												  bool isRayTracing) const {
 	const bool isAppleGPU = getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU;
-	mslOpts.subgroup_ballot_32bit = isAppleGPU && getMetalFeatures().simdPermute && !false;
+	mslOpts.subgroup_ballot_32bit = isAppleGPU && getMetalFeatures().simdPermute && !mvkSubgroupTestNoBallot32();
 
 	// Apple Silicon GPUs (Apple9/10/11) have a fixed 512 B (256 x u16) uniform register file.
 	// Supply Apple Silicon policy floors for non-RT stages; SPIRV-Cross defaults all 4 to 0.
@@ -1217,7 +1282,7 @@ void MVKPipeline::configureAppleSiliconMSLOptions(SPIRV_CROSS_NAMESPACE::Compile
 	constexpr uint16_t kMVKAppleLargeUBODeviceDemoteMinDescriptors = 40u;
 	constexpr uint16_t kMVKAppleLargeUBODeviceDemoteMinLoads       = 280u;
 	constexpr uint8_t  kMVKAppleLargeUBODeviceDemoteMinUBOs        = 2u;
-	const bool demoteLargeUBO = isAppleGPU && !isRayTracing && !false;
+	const bool demoteLargeUBO = isAppleGPU && !isRayTracing && !getDevice()->isUBOTestNoDeviceDemote();
 	mslOpts.constant_buffer_device_demote_bytes           = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteBytes : 0u;
 	mslOpts.constant_buffer_device_demote_min_descriptors = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteMinDescriptors : 0u;
 	mslOpts.constant_buffer_device_demote_min_loads       = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteMinLoads : 0u;
@@ -1751,6 +1816,7 @@ static const VkPipelineRobustnessCreateInfo* getRobustnessCreateInfo(const T* pC
 // guard.
 //
 // The device decides the default: `robustBufferAccess` (the Vulkan 1.0 feature has no
+// other implementation here — these clamps are it) or MVK_ROBUST_TEST_FORCE_CLAMP
 // knob. removed two further sources, the ENABLED `robustBufferAccess2` and `nullDescriptor`,
 // the second of which used to force the clamps on whatever else was asked (a null BUFFER descriptor
 // was represented as `sizeBytes == 0`, and only the clamps turned that into the zero loads and
@@ -1797,7 +1863,7 @@ static bool mvkPipelineRobustnessResolves(MVKPipeline* pipeline, MVKRobustnessMe
 	// per-pipeline VkPipelineRobustnessCreateInfo overrides (ROBUST_BUFFER_ACCESS[_2] or DISABLED)
 	// are always honored regardless of the global opt-in unless the test knob ignores them.
 	bool deviceDefault = pipeline->getDevice()->robustBufferAccessByDefault();
-	if (false) { return deviceDefault; }	// the fault-injection knob
+	if (mvkRobustBufferAccessTestIgnorePipelineInfo()) { return deviceDefault; }	// the fault-injection knob
 	static const VkPipelineRobustnessCreateInfo kAllDefault = { VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO };
 	const VkPipelineRobustnessCreateInfo& pipe = pPipelineInfo ? *pPipelineInfo : kAllDefault;
 	auto on = [&](const VkPipelineRobustnessCreateInfo& stage) {
@@ -1819,7 +1885,7 @@ static bool mvkPipelineRobustnessResolves(MVKPipeline* pipeline, MVKRobustnessMe
 static bool mvkPipelineNeedsRobustBufferAccess(MVKPipeline* pipeline,
 											   const VkPipelineRobustnessCreateInfo* pPipelineInfo,
 											   const VkPipelineShaderStageCreateInfo* pStages, uint32_t stageCount) {
-	if (false) { return false; }			// the regression fault-injection knob
+	if (mvkRobustBufferAccessTestNoClamp()) { return false; }			// diagnostic toggle: disable buffer clamps
 	return mvkPipelineRobustnessResolves(pipeline, MVKRobustnessMember::Buffers, pPipelineInfo, pStages, stageCount);
 }
 
@@ -1840,7 +1906,7 @@ static inline MTLPrimitiveTopologyClass mvkMTLPrimitiveTopologyClassFromMTLPrimi
 
 MTLPrimitiveType MVKGraphicsPipeline::getEffectiveOutputPrimitiveType(const MVKVulkanGraphicsCommandEncoderState& vk) const {
 	if (_rasterOutputTopology != VK_PRIMITIVE_TOPOLOGY_MAX_ENUM &&
-		(_isMeshShaderPipeline || !false)) {
+		(_isMeshShaderPipeline || !mvkGSTestUseInputTopologyRaster())) {
 		switch (_rasterOutputTopology) {
 			case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:     return MTLPrimitiveTypePoint;
 			case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:      return MTLPrimitiveTypeLine;
@@ -1857,7 +1923,7 @@ MTLPrimitiveType MVKGraphicsPipeline::getEffectiveOutputPrimitiveType(const MVKV
 
 MTLPrimitiveTopologyClass MVKGraphicsPipeline::getEffectiveOutputTopologyClass(const MVKVulkanGraphicsCommandEncoderState& vk) const {
 	if (_outputPrimitiveTopologyClass != MTLPrimitiveTopologyClassUnspecified &&
-		(_isMeshShaderPipeline || !false)) {
+		(_isMeshShaderPipeline || !mvkGSTestUseInputTopologyRaster())) {
 		return _outputPrimitiveTopologyClass;
 	}
 	return mvkMTLPrimitiveTopologyClassFromMTLPrimitiveType(getEffectiveOutputPrimitiveType(vk));
@@ -1866,7 +1932,7 @@ MTLPrimitiveTopologyClass MVKGraphicsPipeline::getEffectiveOutputTopologyClass(c
 // The vertex guard's half of the same decision.  Only the vertex stage fetches vertex inputs, so
 // only its stage-level structure can speak for the `vertexInputs` member.
 static bool mvkPipelineNeedsVertexInputRobustness(MVKGraphicsPipeline* pipeline, const VkGraphicsPipelineCreateInfo* pCreateInfo) {
-	if (!pCreateInfo || pipeline->isMeshShaderPipeline() || false) { return false; }
+	if (!pCreateInfo || pipeline->isMeshShaderPipeline() || mvkRobustBufferAccessTestNoClamp()) { return false; }
 	const VkPipelineShaderStageCreateInfo* pVtxStage = nullptr;
 	for (uint32_t i = 0; pCreateInfo && i < pCreateInfo->stageCount; i++) {
 		if (pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) { pVtxStage = &pCreateInfo->pStages[i]; break; }
@@ -2271,7 +2337,7 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 		if (hasFixedRasterOutputTopology()) {
 			_outputPrimitiveTopologyClass = mvkMTLPrimitiveTopologyClassFromVkPrimitiveTopology(_rasterOutputTopology);
 		}
-		if (!false && hasFixedRasterOutputTopology()) {
+		if (!mvkGSTestUseInputTopologyRaster() && hasFixedRasterOutputTopology()) {
 			_primitiveTopologyClass = _outputPrimitiveTopologyClass;
 		} else if (pCreateInfo->pInputAssemblyState) {
 			_primitiveTopologyClass = mvkMTLPrimitiveTopologyClassFromVkPrimitiveTopology(pCreateInfo->pInputAssemblyState->topology);
@@ -2760,8 +2826,8 @@ void MVKGraphicsPipeline::populateRenderingAttachmentInfo(const VkGraphicsPipeli
 	} else if (!legacySubpass &&
 			   _device &&
 			   getPhysicalDevice()->supportsFramebufferFetchSubpasses() &&
-			   !false &&
-			   !false &&
+			   !_device->isFBFetchTestDisabled() &&
+			   !mvkOs27TestNoLocalReadFix() &&
 			   !mvkIsMultiview(pRendInfo->viewMask) &&
 			   attCnt > 0u && attCnt <= kMVKMaxColorAttachmentCount &&
 			   (!_isRasterizing || !pCreateInfo->pMultisampleState ||
@@ -2769,7 +2835,7 @@ void MVKGraphicsPipeline::populateRenderingAttachmentInfo(const VkGraphicsPipeli
 		// Phase 2: VK_KHR_dynamic_rendering_local_read in-encoder attIdx-ordered color FB-fetch eligibility.
 		const auto gpuCaps = getPhysicalDevice()->getMTLDeviceCapabilities();
 		const uint32_t maxColorTileBytes = gpuCaps.supportsApple9 ? 128u : 32u;
-		const bool noSlotRemap = false;
+		const bool noSlotRemap = _device->isFBFetchTestNoSlotRemap();
 		bool canUseAttIdx = true;
 		uint32_t totalTileBytes = 0u;
 
@@ -3029,7 +3095,15 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(owner);
 			plState = plc->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache);	// retained
 			plc->destroy();
-			if ( !plState && plDesc.supportIndirectCommandBuffers && !false ) {
+#if MVK_ENABLE_TEST_KNOBS
+			if (plState && plDesc.supportIndirectCommandBuffers && mvkICBTestForcePSOFail()) {	// ICB retry arm-enabling knob
+				[plState release];
+				plState = nil;
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "MVK_ICB_TEST_FORCE_PSO_FAIL: forced ICB-capable render PSO compile failure."));
+			}
+#endif
+			if ( !plState && plDesc.supportIndirectCommandBuffers && !mvkICBTestNoICBRetry() ) {
 				plDesc.supportIndirectCommandBuffers = NO;
 				plDesc.binaryArchives = nil;
 				ctx.plainPSOSupportsICB = false;   // gates the indirect-count ICB fast path -> non-ICB fallback
@@ -3038,13 +3112,13 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 				MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(owner);
 				plState = plcRetry->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache);	// retained
 				plcRetry->destroy();
-				if (plState && preCompileResult == VK_SUCCESS && !false) { clearConfigurationResult(); }
+				if (plState && preCompileResult == VK_SUCCESS && !mvkICBTestNoClearCfgResult()) { clearConfigurationResult(); }
 			}
 			if (plState && !hasSubst && !failOnCompile) {
 				if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
 					mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
 				}
-				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 					lookup.devCache->enqueueRecordRender(MVKPersistDomain::General, plDesc, devSnapEpoch);
 				}
 			}
@@ -3070,7 +3144,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 			plc->beginAsyncMTLRenderPipelineState(plDesc, pLookup, /*suppressOccupancyObs=*/false, &devSnapEpoch);
 			plState = plc->awaitMTLRenderPipelineState(mainDiag, &hitMask);	// retained
 			plc->destroy();
-			if (plState && plDesc.supportIndirectCommandBuffers && false) {
+			if (plState && plDesc.supportIndirectCommandBuffers && mvkICBTestForcePSOFail()) {
 				@synchronized (getMTLDevice()) {
 					[plState release];
 				}
@@ -3078,7 +3152,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 			}
 			bool ranICBRetry = false;
 			MVKDeferredCompileDiagnostics retryDiag;
-			if ( !plState && plDesc.supportIndirectCommandBuffers && !false ) {
+			if ( !plState && plDesc.supportIndirectCommandBuffers && !mvkICBTestNoICBRetry() ) {
 				ranICBRetry = true;
 				plDesc.supportIndirectCommandBuffers = NO;
 				plDesc.binaryArchives = nil;
@@ -3101,7 +3175,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 				if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
 					mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, ctx.livePipelineCache, nullptr, deferredDiag, owner);
 				}
-				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 					lookup.devCache->enqueueRecordRender(MVKPersistDomain::General, plDesc, devSnapEpoch);
 				}
 			}
@@ -3415,7 +3489,7 @@ id MVKSamplerRecordSpecCache::compileVariantAsync(const State& st,
 				if ((hitMask & kMVKArchiveHitApp) == 0 && lookup.appSnap) {
 					mvkCommitLiveBinaryArchiveAdd(st.mtlDevice, descCopy, lookup.appSnap, st.livePipelineCache, nullptr, deferredDiag, sink);
 				}
-				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 					lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, descCopy, devSnapEpoch);
 				}
 			}
@@ -3445,7 +3519,7 @@ id MVKSamplerRecordSpecCache::compileVariantAsync(const State& st,
 				if ((hitMask & kMVKArchiveHitApp) == 0 && lookup.appSnap) {
 					mvkCommitLiveBinaryArchiveAdd(st.mtlDevice, descCopy, lookup.appSnap, st.livePipelineCache, nullptr, deferredDiag, sink);
 				}
-				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 					lookup.devCache->enqueueRecordRender(MVKPersistDomain::General, descCopy, devSnapEpoch);
 				}
 			}
@@ -3579,7 +3653,7 @@ id MVKSamplerRecordSpecCache::resolveMemoized(MVKSamplerRecordSpecMemo& memo,
 
 	const uint32_t curEpoch = st.publishedEpoch.load(std::memory_order_acquire);
 	const uint8_t mask = st.watchedSetMask;
-	const bool allowMemo = !false;
+	const bool allowMemo = !mvkEncoder.samplerTestNoRevisionCache();
 	const bool canSkipSetCheck = (!st.hasAnyUpdateAfterBind && !mvkEncoder.isPrefillingCommandBuffer());
 	if (allowMemo &&
 		memo.specCache == this &&
@@ -3744,7 +3818,7 @@ id<MTLComputePipelineState> MVKLazyFeederSlotBank::getOrCompile(uint32_t mode, M
 					if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
 						mvkCommitLiveBinaryArchiveAdd(mtlDev, descCopy, lookup.appSnap, liveCache, nullptr, deferredDiag, sink);
 					}
-					if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+					if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 						lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, descCopy, devSnapEpoch);
 					}
 				}
@@ -3848,12 +3922,12 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 
 		bool wantSlabCompanion = isMeshShaderPipeline() && !hasTaskStage() &&
 								 ctx.meshSlabCompanionDesc && ctx.meshSlabMTLFunction &&
-								 ctx.meshSlabEmitsDispatch && !false;
+								 ctx.meshSlabEmitsDispatch && !mvkMeshTestNoSlabCompanion();
 		bool wantICBCompanion = isMeshShaderPipeline() && !hasTaskStage() &&
 								ctx.meshSlabCompanionDesc && ctx.meshSlabMTLFunction &&
 								ctx.meshSlabEmitsDispatch && ctx.meshPSOSupportsICB &&
-								(!_device->disableIndirectCountICB() || false) &&
-								!false;
+								(!_device->disableIndirectCountICB() || mvkICBTestForceEligible(1)) &&
+								!mvkICBTestNoMeshOnlySlab();
 		bool icbCompanionBlockedBeforeCompile = false;
 		id<MTLFunction> slabStub = wantSlabCompanion ? getDevice()->getCommandResourceFactory()->newMeshSlabObjectStubFunction() : nil;
 		if (!slabStub) { wantSlabCompanion = false; }
@@ -3932,9 +4006,22 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 			icbPLC->destroy();
 		}
 
+#if MVK_ENABLE_TEST_KNOBS
+		if (plState && plDesc.supportIndirectCommandBuffers && mvkICBTestForcePSOFail()) {	// ICB retry arm-enabling knob
+			@synchronized (getMTLDevice()) {
+				[plState release];
+			}
+			plState = nil;
+			if (!ctx.isTwinCompile) {
+				setConfigurationResult(VK_ERROR_INITIALIZATION_FAILED);
+				mainDiag.recordDiagnostic(this, false,
+										  "MVK_ICB_TEST_FORCE_PSO_FAIL: forced ICB-capable mesh PSO compile failure.");
+			}
+		}
+#endif
 
 		bool droppedICBForRetry = false;
-		if ( !plState && plDesc.supportIndirectCommandBuffers && !false ) {
+		if ( !plState && plDesc.supportIndirectCommandBuffers && !mvkICBTestNoICBRetry() ) {
 			if (ctx.meshICBCompanionPSO) {
 				@synchronized (getMTLDevice()) {
 					[ctx.meshICBCompanionPSO release];
@@ -3953,14 +4040,14 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 			plcRetry->beginAsyncMTLRenderPipelineState(plDesc, pLookup, /*suppressOccupancyObs=*/false, &mainEpoch);
 			plState = plcRetry->awaitMTLRenderPipelineState(retryDiag, &mainHitMask);	// retained
 			plcRetry->destroy();
-			if (!ctx.isTwinCompile && plState && preCompileResult == VK_SUCCESS && !false) {
+			if (!ctx.isTwinCompile && plState && preCompileResult == VK_SUCCESS && !mvkICBTestNoClearCfgResult()) {
 				clearConfigurationResult();
 			}
 		}
 
 		if (wantSlabCompanion) {
 			ctx.meshSlabCompanionTried = true;
-		} else if (isMeshShaderPipeline() && !hasTaskStage() && false) {
+		} else if (isMeshShaderPipeline() && !hasTaskStage() && mvkMeshTestNoSlabCompanion()) {
 			ctx.meshSlabCompanionTried = true;
 		}
 		if (!droppedICBForRetry && ctx.meshPSOSupportsICB) {
@@ -4002,7 +4089,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 			if (needICBArch)  { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), icbDesc, lookup.appSnap, icbArchWarn); ranInlineArch = true; }
 		}
 
-		if (lookup.devCache && !hasSubst && !failOnCompile && !false) {
+		if (lookup.devCache && !hasSubst && !failOnCompile && !mvkPipeCacheTestFailGeneralAdd()) {
 			if (plState && mainHitMask == kMVKArchiveHitNone) {
 				lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, plDesc, mainEpoch);
 			}
@@ -4148,8 +4235,21 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 		f32PLC->destroy();
 	}
 
+#if MVK_ENABLE_TEST_KNOBS
+	if (ctx.mainPSO && meshPLDesc.supportIndirectCommandBuffers && mvkICBTestForcePSOFail()) {
+		@synchronized (getMTLDevice()) {
+			[ctx.mainPSO release];
+		}
+		ctx.mainPSO = nil;
+		if (!ctx.isTwinCompile) {
+			setConfigurationResult(VK_ERROR_INITIALIZATION_FAILED);
+			mainDiag.recordDiagnostic(this, false,
+									  "MVK_ICB_TEST_FORCE_PSO_FAIL: forced ICB-capable mesh PSO compile failure.");
+		}
+	}
+#endif
 
-	if (!ctx.mainPSO && meshPLDesc.supportIndirectCommandBuffers && !false) {
+	if (!ctx.mainPSO && meshPLDesc.supportIndirectCommandBuffers && !mvkICBTestNoICBRetry()) {
 		meshPLDesc.supportIndirectCommandBuffers = NO;
 		meshPLDesc.binaryArchives = nil;
 		ctx.meshPSOSupportsICB = false;
@@ -4159,7 +4259,7 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 		plcRetry->beginAsyncMTLRenderPipelineState(meshPLDesc, pLookup, /*suppressOccupancyObs=*/false, &mainEpoch);
 		ctx.mainPSO = plcRetry->awaitMTLRenderPipelineState(retryDiag, &mainHitMask);
 		plcRetry->destroy();
-		if (!ctx.isTwinCompile && ctx.mainPSO && preCompileResult == VK_SUCCESS && !false) {
+		if (!ctx.isTwinCompile && ctx.mainPSO && preCompileResult == VK_SUCCESS && !mvkICBTestNoClearCfgResult()) {
 			clearConfigurationResult();
 		}
 	}
@@ -4190,7 +4290,7 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 		if (needF32Arch)  { mvkArchiveCompiledComputeDescriptor(getMTLDevice(), vtxPLDesc32, lookup.appSnap, f32ArchWarn); ranInlineArch = true; }
 	}
 
-	if (lookup.devCache && !hasSubst && !failOnCompile && !false) {
+	if (lookup.devCache && !hasSubst && !failOnCompile && !mvkPipeCacheTestFailGeneralAdd()) {
 		if (ctx.mainPSO && mainHitMask == kMVKArchiveHitNone) {
 			lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, meshPLDesc, mainEpoch);
 		}
@@ -4276,8 +4376,8 @@ const MVKGraphicsPipelineSamplerLoweringState::TwinSlot* MVKGraphicsPipeline::re
 }
 
 bool MVKGraphicsPipeline::isMeshICBEligible(MVKSamplerLoweringSlot slot) const {
-	if (!meshPSOSupportsICB(slot) && !false) { return false; }
-	if (_hasTaskStage || false) { return true; }
+	if (!meshPSOSupportsICB(slot) && !mvkICBTestForceEligible(3)) { return false; }
+	if (_hasTaskStage || mvkICBTestNoMeshOnlySlab()) { return true; }
 	if (slot != MVKSamplerLoweringSlot::Primary) {
 		if (const auto* ts = readyTwinSlot(slot)) {
 			return ts->meshSlabSlot.icbState.load(std::memory_order_acquire) != 2u;
@@ -4341,6 +4441,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::compileMeshCompanionPSO(MTLMeshR
 				}
 			} else {
 				// Fallback specialization path when pre-specialized meshFn was not cached (e.g.
+				// MVK_MESH_TEST_NO_SLAB_MEMO=1 or creation-time degradation).
 				NSString* fnName = @(fnNameStr.c_str());
 				id<MTLFunction> protoFn = nil;
 				MVKSmallVector<MVKReflectedFunctionConstant, 16> reflectedFCs;
@@ -4416,7 +4517,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::compileMeshCompanionPSO(MTLMeshR
 		MVKDeferredCompileDiagnostics localDiag;
 		compiledPSO = plc->awaitMTLRenderPipelineState(pDeferredDiag ? *pDeferredDiag : localDiag, &hitMask);	// retained
 		plc->destroy();
-		if (compiledPSO && !hasSubst && hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+		if (compiledPSO && !hasSubst && hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 			lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, targetDesc, devSnapEpoch);
 		}
 		if (!pDeferredDiag) { localDiag.emit(); }
@@ -4425,10 +4526,52 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::compileMeshCompanionPSO(MTLMeshR
 	return compiledPSO;
 }
 
+#if MVK_ENABLE_TEST_KNOBS
+// Under MVK_MESH_TEST_NO_SLAB_MEMO=1, an unretained MTLCommandBuffer (commandBufferWithUnretainedReferences)
+// may still reference a previously compiled companion PSO from an earlier draw in the same submission.
+// Park superseded PSOs until this MVKGraphicsPipeline is destroyed so they neither UAF in flight nor leak,
+// without growing MVKGraphicsPipeline or adding any lock traffic when the test knob is off.
+static std::atomic<bool> sHasRetiredSlabCompanionPSOs{false};
+static std::mutex sRetiredSlabCompanionLock;
+static std::unordered_map<const MVKGraphicsPipeline*, std::vector<id<MTLRenderPipelineState>>>
+	sRetiredSlabCompanionPSOs MVK_GUARDED_BY(sRetiredSlabCompanionLock);
+
+static void mvkParkRetiredSlabCompanionPSO(const MVKGraphicsPipeline* owner, id<MTLRenderPipelineState> pso) {
+	if ( !pso ) { return; }
+	{
+		std::lock_guard<std::mutex> lock(sRetiredSlabCompanionLock);
+		sRetiredSlabCompanionPSOs[owner].push_back(pso);
+	}
+	sHasRetiredSlabCompanionPSOs.store(true, std::memory_order_release);
+}
+
+static void mvkReleaseRetiredSlabCompanionPSOs(MVKGraphicsPipeline* owner) {
+	if ( !sHasRetiredSlabCompanionPSOs.load(std::memory_order_acquire) ) { return; }
+	std::vector<id<MTLRenderPipelineState>> toRelease;
+	{
+		std::lock_guard<std::mutex> lock(sRetiredSlabCompanionLock);
+		auto it = sRetiredSlabCompanionPSOs.find(owner);
+		if (it != sRetiredSlabCompanionPSOs.end()) {
+			toRelease = std::move(it->second);
+			sRetiredSlabCompanionPSOs.erase(it);
+		}
+	}
+	if (!toRelease.empty()) {
+		auto mtlDev = owner->getMTLDevice();
+		@synchronized (mtlDev) {
+			for (id<MTLRenderPipelineState> pso : toRelease) {
+				[pso release];
+			}
+		}
+	}
+}
+#else
 static inline void mvkParkRetiredSlabCompanionPSO(const MVKGraphicsPipeline*, id<MTLRenderPipelineState>) {}
 static inline void mvkReleaseRetiredSlabCompanionPSOs(MVKGraphicsPipeline*) {}
+#endif
 
 // Mesh shader slab dispatch: returns the mesh-only slab-companion PSO (pre-warmed at pipeline
+// creation / twin hydration; draw-time fallback under MVK_MESH_TEST_NO_SLAB_MEMO compiles strictly
 // outside slabSlot.lock so _meshSlabSlot.lock remains a pure < 1 us leaf lock).
 id<MTLRenderPipelineState> MVKGraphicsPipeline::getMeshSlabCompanionPSO(MVKSamplerLoweringSlot slot) {
 	auto* ts = readyTwinSlot(slot);
@@ -4437,12 +4580,17 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getMeshSlabCompanionPSO(MVKSampl
 
 	// Lock-free hot path: once pre-warmed (or lazily published), skip mutex and container setup
 	// unless test knobs request forced recompilation or MSLAB call-count observation.
-	bool noSlabMemo = false;
-	if (!noSlabMemo && !false &&
+	bool noSlabMemo = mvkMeshTestNoSlabMemo();
+	if (!noSlabMemo && !mvkMeshTestObsSlab() &&
 		slabSlot.slabReady.load(std::memory_order_acquire)) {
 		return slabSlot.publishedSlabPSO.load(std::memory_order_relaxed);
 	}
 
+#if MVK_ENABLE_TEST_KNOBS
+	bool obsWanted = false, obsMemo = false, obsCompiled = false;
+	uint32_t obsCalls = 0;
+	id<MTLRenderPipelineState> obsPSO = nil;
+#endif
 	const char* obsErr = nullptr;
 	id<MTLRenderPipelineState> retiredPSO = nil;
 	id<MTLRenderPipelineState> duplicatePSO = nil;
@@ -4458,15 +4606,25 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getMeshSlabCompanionPSO(MVKSampl
 	std::vector<mvk::SPIRVToMSLSamplerRecordFC> samplerRecordFCsCopy;
 	bool needCompile = false;
 
+#if MVK_ENABLE_TEST_KNOBS
+#define MVK_MSLAB_OBS(memo, compiled, pso) do { if (mvkMeshTestObsSlab()) { \
+		obsWanted = true; \
+		obsMemo = (memo) != 0; obsCompiled = (compiled) != 0; obsPSO = (pso); } } while (0)
+#else
 #define MVK_MSLAB_OBS(memo, compiled, pso) do { (void)(memo); (void)(compiled); (void)(pso); } while (0)
+#endif
 
 	// 1. Snapshot under leaf slabSlot.lock (< 1 us).
 	{
 		std::lock_guard<std::mutex> lock(slabSlot.lock);
+#if MVK_ENABLE_TEST_KNOBS
+		slabSlot.companionCalls++;
+		obsCalls = slabSlot.companionCalls;
+#endif
 		if (slabSlot.companionTried && !noSlabMemo) {
 			result = slabSlot.slabPSO;
 			MVK_MSLAB_OBS(1, 0, result);
-		} else if (false || !slabSlot.companionDesc || (!slabSlot.slabMTLFunction && !slabSlot.mslLibrary)) {
+		} else if (mvkMeshTestNoSlabCompanion() || !slabSlot.companionDesc || (!slabSlot.slabMTLFunction && !slabSlot.mslLibrary)) {
 			slabSlot.companionTried = true;
 			slabSlot.publishedSlabPSO.store(nil, std::memory_order_relaxed);
 			slabSlot.slabReady.store(true, std::memory_order_release);
@@ -4538,6 +4696,13 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getMeshSlabCompanionPSO(MVKSampl
 	}
 	// ---- outside all locks from here: deferred compile diagnostics + blocking emitters ----
 	deferredDiag.emit();
+#if MVK_ENABLE_TEST_KNOBS
+	if (obsWanted) {
+		fprintf(stderr, "MSLAB call=%u memo=%d compiled=%d pso=%d\n",
+				obsCalls, (int)obsMemo, (int)obsCompiled, obsPSO ? 1 : 0);
+		fflush(stderr);
+	}
+#endif
 	if (obsErr) { reportError(VK_ERROR_INITIALIZATION_FAILED, "%s", obsErr); }
 	return result;
 }
@@ -4679,7 +4844,7 @@ id<MTLComputePipelineState> MVKGraphicsPipeline::compileComputePipeline(MTLCompu
 			if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
 				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
 			}
-			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 				lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, plDesc, devSnapEpoch);
 			}
 		}
@@ -4709,7 +4874,7 @@ id<MTLComputePipelineState> MVKGraphicsPipeline::compileComputePipeline(MTLCompu
 			if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
 				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, ctx.livePipelineCache, nullptr, deferredDiag, owner);
 			}
-			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 				lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, plDesc, devSnapEpoch);
 			}
 		}
@@ -4829,7 +4994,7 @@ void MVKGraphicsPipeline::compileGraphicsPipeline(const VkGraphicsPipelineCreate
 		MTLComputePipelineDescriptor* feederPLDesc = (meshPLDesc && !shouldAbortForFBFetchDemotion(ctx)) ? newMTLGSFeederStageDescriptor(pCreateInfo, shaderConfig, ctx, pVertexSS, pVertexFB, vtxFunctions) : nil;	// temp retained
 		if (feederPLDesc && meshPLDesc && !shouldAbortForFBFetchDemotion(ctx)) {
 			const bool eagerFeeder = (!ctx.isTwinCompile && shouldFailOnPipelineCompileRequired()) ||
-									 false;
+									 mvkGSTestEagerFeederPSOs();
 			if (eagerFeeder) {
 				if (compileTessVertexStageState(feederPLDesc, vtxFunctions, pVertexFB, ctx)) {
 					getOrCompilePipeline(meshPLDesc, ctx.mainPSO, ctx);
@@ -5015,6 +5180,7 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 		mvkPipelineNeedsRobustBufferAccess(this, getRobustnessCreateInfo(pCreateInfo), pCreateInfo->pStages, pCreateInfo->stageCount);
 
 	// compute _usesRayQuery once at pipeline creation ONLY when pooled ICBs lack
+	// supportRayTracing (tvOS, pre-macOS 13/iOS 16, non-RT device, or MVK_ICB_TEST_NO_RAY_TRACING_FLAG=1).
 	// On Apple Silicon macOS 13+/iOS 16+/visionOS 1+ where pooled ICBs arm supportRayTracing = YES,
 	// MVKCmdDraw never consults usesRayQuery(), so skip SPIR-V decompression & reachability entirely.
 	_usesRayQuery = false;
@@ -7152,7 +7318,7 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 			  savedSamplerRecordDescriptors(c.samplerRecordDescriptors) {}
 
 		~MVKScopedGeometryShaderConfigGuard() {
-			if (false) {
+			if (mvkGSTestLeakShaderConfig()) {
 				cfg.options.mslOptions.enable_point_size_builtin = savedOptions.mslOptions.enable_point_size_builtin;
 				cfg.options.mslOptions.enable_point_size_default = savedOptions.mslOptions.enable_point_size_default;
 				return;
@@ -7244,7 +7410,7 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 	// Uses a Twin-invariant ceiling so Primary and lazy sampler-lowering twins always agree on
 	// useGSDirectBind and never collide with DrawId/SamplerRecords/BufferSize/RobustZero slots.
 	bool useGSDirectBind = shaderConfig.options.mslOptions.argument_buffers &&
-	                       !false &&
+	                       !mvkGSTestDisableDirectBind() &&
 	                       !mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) &&
 	                       (!_layout || !_layout->hasDescriptorBuffer()) &&
 	                       ctx.geometryModule && !ctx.geometryModule->hasDirectMSLLibrary();
@@ -7448,7 +7614,7 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 	// The lowered mesh MSL carries no max_total_threads attribute; the PSO must pin it to B.
 	plDesc.maxTotalThreadsPerMeshThreadgroup = ctx.gsMeshThreadsPerThreadgroup;
 	plDesc.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth =
-		!false &&
+		!mvkMeshTestNoTGMultipleHint() &&
 		getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU &&
 		(ctx.gsMeshThreadsPerThreadgroup % 32 == 0);
 	auto& gsStageRes = ctx.stageResources[kMVKShaderStageGeometry];
@@ -7623,7 +7789,7 @@ bool MVKGraphicsPipeline::addAppMeshShaderToPipeline(MTLMeshRenderPipelineDescri
 			auto* pData = (const char*)pSpec->pData;
 			ctx.meshSlabSpecData.assign(pData, pData + pSpec->dataSize);
 		}
-		if (!false) {
+		if (!mvkMeshTestNoSlabCompanion()) {
 			if (!func.shaderConversionResults.needsMeshSlabSpecConstant) {
 				// (b) zero-grid-builtin / unused-payload fast path: 0 extra function compiles.
 				ctx.meshSlabMTLFunction = [mtlFunc retain];
@@ -7699,7 +7865,7 @@ bool MVKGraphicsPipeline::addAppMeshShaderToPipeline(MTLMeshRenderPipelineDescri
 	}
 	// Spec-resolved size — see the matching comment on _taskThreadsPerThreadgroup below.
 	// The knob substitutes the converter's RAW (un-specialized) reflection for it.
-	MTLSize meshTGSize = false
+	MTLSize meshTGSize = mvkMeshTestRawReflectTGSize()
 		? MTLSizeMake(funcRslts.entryPoint.workgroupSize.width.size,
 					  funcRslts.entryPoint.workgroupSize.height.size,
 					  funcRslts.entryPoint.workgroupSize.depth.size)
@@ -7718,7 +7884,7 @@ bool MVKGraphicsPipeline::addAppMeshShaderToPipeline(MTLMeshRenderPipelineDescri
 	NSUInteger meshTgThreads = (NSUInteger)meshTG[0] * meshTG[1] * meshTG[2];
 	plDesc.maxTotalThreadsPerMeshThreadgroup = meshTgThreads;
 	plDesc.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth =
-		!false &&
+		!mvkMeshTestNoTGMultipleHint() &&
 		(mvkIsAnyFlagEnabled(pMeshSS->flags, VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) ||
 		 (getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU && meshTgThreads % 32 == 0));
 
@@ -7726,7 +7892,7 @@ bool MVKGraphicsPipeline::addAppMeshShaderToPipeline(MTLMeshRenderPipelineDescri
 	// alias) and the converter re-tags a copy to MeshEXT for spirv-cross — so populate on Geometry.
 	// The knob moves BOTH calls to the Vertex slot together — self-consistent, and exactly
 	// the shape a copy-paste regression from the task site below would take.
-	MVKShaderStage meshSlot = false ? kMVKShaderStageVertex : kMVKShaderStageGeometry;
+	MVKShaderStage meshSlot = mvkMeshTestMeshOnVertexSlot() ? kMVKShaderStageVertex : kMVKShaderStageGeometry;
 	populateResourceUsage(ctx.stageResources[meshSlot], shaderConfig, funcRslts, spv::ExecutionModelGeometry, this);
 	_layout->populateBindOperations(ctx.stageResources[meshSlot].bindScript, shaderConfig, spv::ExecutionModelGeometry);
 
@@ -7805,7 +7971,7 @@ bool MVKGraphicsPipeline::addTaskShaderToPipeline(MTLMeshRenderPipelineDescripto
 	// (dEQP mesh_shader.ext.misc.local_size_id_task specializes SpecId 10 to 32 against a default of
 	// 1, so the raw value dispatched 1 thread where 32 were needed.) The MSL itself is unaffected:
 	// spec constants become Metal [[function_constant]]s and resolve at MTLFunction creation.
-	MTLSize taskTGSize = false		// see the mesh site
+	MTLSize taskTGSize = mvkMeshTestRawReflectTGSize()		// see the mesh site
 		? MTLSizeMake(funcRslts.entryPoint.workgroupSize.width.size,
 					  funcRslts.entryPoint.workgroupSize.height.size,
 					  funcRslts.entryPoint.workgroupSize.depth.size)
@@ -7826,14 +7992,14 @@ bool MVKGraphicsPipeline::addTaskShaderToPipeline(MTLMeshRenderPipelineDescripto
 	NSUInteger taskTgThreads = (NSUInteger)taskTG[0] * taskTG[1] * taskTG[2];
 	plDesc.maxTotalThreadsPerObjectThreadgroup = taskTgThreads;
 	plDesc.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth =
-		!false &&
+		!mvkMeshTestNoTGMultipleHint() &&
 		(mvkIsAnyFlagEnabled(pTaskSS->flags, VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) ||
 		 (getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU && taskTgThreads % 32 == 0));
 	// payloadMemoryLength matches the reflected TaskPayloadWorkgroupEXT block (0 when the task
 	// stage declares no reachable payload so Metal does not reserve 16 KiB per object threadgroup;
 	// non-zero payloads are rounded up to 16 B for Metal's payload alignment requirement).
 	plDesc.payloadMemoryLength = (taskPayloadSize == 0)
-		? (false ? 16384 : 0)
+		? (mvkMeshTestPayloadDefault16K() ? 16384 : 0)
 		: (((NSUInteger)taskPayloadSize + 15u) & ~(NSUInteger)15u);
 	// Per MTLRenderPipeline.h, 0 uses [[max_total_threadgroups_per_mesh_grid(N)]] or the
 	// device maximum (1,048,576 on Apple Silicon), avoiding exceeding the Metal Feature Set Table limit.
@@ -8124,12 +8290,12 @@ bool MVKGraphicsPipeline::addFragmentShaderToPipeline(T* plDesc,
 			? mvkEffectiveFixedSampleMask(pCreateInfo->pMultisampleState)
 			: 0xFFFFFFFFu;
 		MVKVulkanAPIDeviceObject* compileOwner = ctx.isTwinCompile ? nullptr : static_cast<MVKVulkanAPIDeviceObject*>(this);
-		id<MTLFunction> noOpFrag = false
+		id<MTLFunction> noOpFrag = mvkMeshTestNilNoOpFrag()
 			? nil		// test diagnostic: Metal descriptor validation rejects nil fragment function
 			: getDevice()->getCommandResourceFactory()->newNoOpFragmentFunctionWithSampleMask(effMask, compileOwner);	// temp retained
 		plDesc.fragmentFunction = noOpFrag;
 		[noOpFrag release];			// temp release (the descriptor retains it)
-		if ( !noOpFrag && !false ) {
+		if ( !noOpFrag && !mvkMeshTestNilNoOpFrag() ) {
 			if (!ctx.isTwinCompile) {
 				setConfigurationResult(VK_ERROR_INITIALIZATION_FAILED);
 			}
@@ -8139,6 +8305,21 @@ bool MVKGraphicsPipeline::addFragmentShaderToPipeline(T* plDesc,
 	return verifyImplicitBuffers(kMVKShaderStageFragment, ctx);
 }
 
+// Restores the legacy behaviour for diagnostic testing: an attribute wider than its
+// binding's static stride is truncated to the Metal vertex format that fits (an RGBA32 on a 4-byte stride
+// then reads (x,0,0,1)). Apple GPUs read every component without it;
+// non-Apple GPUs keep the truncation regardless (unmeasured here).
+static bool mvkVertexWideTestTruncate() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool truncate = [] {
+		const char* s = getenv("MVK_VTXWIDE_TEST_TRUNCATE");
+		return mvkTestKnobOn(s);
+	}();
+	return truncate;
+#else
+	return false;
+#endif
+}
 
 template<class T>
 bool MVKGraphicsPipeline::addVertexInputToPipeline(T* inputDesc,
@@ -8229,7 +8410,8 @@ bool MVKGraphicsPipeline::addVertexInputToPipeline(T* inputDesc,
 
 	// Vertex attributes
 	// whether an attribute wider than its binding's static stride keeps its full Metal format (Apple GPUs)
-	bool truncateWide = !isAppleGPU() || false;
+	// or is truncated to the components that fit (non-Apple GPUs, and the MVK_VTXWIDE_TEST_TRUNCATE fault-injection check).
+	bool truncateWide = !isAppleGPU() || mvkVertexWideTestTruncate();
 	std::unordered_map<uint32_t, uint32_t> bindingMaxAttrEnd;
 	uint32_t vaCnt = pVI->vertexAttributeDescriptionCount;
 	for (uint32_t i = 0; i < vaCnt; i++) {
@@ -8691,6 +8873,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	// robustBufferAccess2's clamps. The FEATURE bit is still false
 	// (the CTS families that would adjudicate it skip on every
 	// portability-subset implementation), so in a shipping run this is off and costs nothing;
+	// diagnostic checks reach it through MVK_ROBUST_TEST_FORCE_CLAMP. When the bit flips,
 	// `getEnabledRobustness2Features().robustBufferAccess2` is what turns it on.
 	shaderConfig.options.mslOptions.robust_buffer_access = ctx.robustBufferAccess;	//
 
@@ -8806,7 +8989,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	bool hasA2C = _isRasterizing && pCreateInfo->pMultisampleState && pCreateInfo->pMultisampleState->alphaToCoverageEnable;
 	shaderConfig.options.mslOptions.enable_frag_output_mask = hasA2C ? 1 : 0;
 	if (_isRasterizingColor && pCreateInfo->pColorBlendState) {
-		if (false) {
+		if (mvkOs27TestNoLocalReadFix()) {
 			for (uint32_t caIdx = 0; caIdx < pCreateInfo->pColorBlendState->attachmentCount; caIdx++) {
 				if (mvkIsColorAttachmentUsed(pRendInfo, caIdx)) {
 					mvkEnableFlags(shaderConfig.options.mslOptions.enable_frag_output_mask, 1u << caIdx);
@@ -9101,8 +9284,13 @@ void MVKGraphicsPipeline::collectVertexRobustnessAttrs(SPIRVToMSLConversionConfi
 	// offset 14 and byte-identical MSL; only a pipeline that used to be refused sees the new slot.
 	// Everything downstream reads ids[VertexRobustness]: the MSL option below (part of the shader
 	// cache key, MVKPipeline.mm's cereal list) and bindVertexInputBounds() / bindMetalResources().
+	// Fault-injection check: MVK_VTXROBUST_TEST_NO_RELOCATE=1 keeps offset 14 always, i.e.
 	// the refusal.
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noRelocate = mvkTestKnobOn(getenv("MVK_VTXROBUST_TEST_NO_RELOCATE"));
+#else
 	static constexpr bool noRelocate = false;
+#endif
 	const uint32_t descBufCnt = _descriptorBufferCounts.stages[kMVKShaderStageVertex];
 	auto fits = [descBufCnt](uint32_t idx) { return idx != kMVKImplicitBufferIndexInvalid && idx >= descBufCnt; };
 	if ( !noRelocate && !fits(vtxImplicit.ids[MVKImplicitBuffer::VertexRobustness]) ) {
@@ -9244,7 +9432,7 @@ bool MVKGraphicsPipeline::isRasterizationDisabled(const VkGraphicsPipelineCreate
 		return true;
 	if (!_dynamicStateFlags.has(MVKRenderStateFlag::CullMode) && pCreateInfo->pRasterizationState->cullMode == VK_CULL_MODE_FRONT_AND_BACK) {
 		bool isTriangleOut = false;
-		if ((_isMeshShaderPipeline || !false) && hasFixedRasterOutputTopology()) {
+		if ((_isMeshShaderPipeline || !mvkGSTestUseInputTopologyRaster()) && hasFixedRasterOutputTopology()) {
 			isTriangleOut = (_outputPrimitiveTopologyClass == MTLPrimitiveTopologyClassTriangle);
 		} else if (!_isMeshShaderPipeline && pCreateInfo->pInputAssemblyState) {
 			// dynamicPrimitiveTopologyUnrestricted is false (VUID-03420), so even with
@@ -9274,7 +9462,7 @@ bool MVKGraphicsPipeline::isDepthClipNegativeOneToOne(const VkGraphicsPipelineCr
 }
 
 bool MVKGraphicsPipeline::canUseSamplerRecordFC(uint32_t viewMask) const {
-	return !false &&
+	return !_device->isSamplerTestNoFCSpecialize() &&
 		   !isAnyMeshRasterPipeline() &&
 		   !isTessellationPipeline() &&
 		   !isXfbPipeline() &&
@@ -9289,7 +9477,7 @@ uint8_t MVKGraphicsPipeline::populateStageSamplerAndRobustConfig(SPIRVToMSLConve
 																 uint32_t descBufferCount) {
 	shaderConfig.samplerRecordDescriptors.clear();
 	uint8_t stageReqMask = (ctx.stageImmMask[slotStage] | ctx.stageMutMask[slotStage]) & ctx.loweringMask;
-	if (!false) {
+	if (!mvkSamplerTestCoupleReductionAndBias()) {
 		if (ctx.hasActiveLodBiasMask &&
 		    (ctx.stageImmMask[slotStage] & kMVKSamplerLowerLodBias) == 0 &&
 		    (stageReqMask & kMVKSamplerLowerLodBias) != 0) {
@@ -9321,7 +9509,7 @@ uint8_t MVKGraphicsPipeline::populateStageSamplerAndRobustConfig(SPIRVToMSLConve
 	}
 	uint8_t activeStageMask = mvkApplySamplerLoweringCoupling(stageReqMask, _device);
 	if (activeStageMask != 0) {
-		const bool allowFilter = !false;
+		const bool allowFilter = !mvkSamplerTestCoupleReductionAndBias();
 		_layout->populateSamplerRecordDescriptors(
 			shaderConfig, slotStage, activeStageMask,
 			(allowFilter && ctx.hasActiveLodBiasMask) ? &ctx.activeLodBiasMask : nullptr,
@@ -9339,7 +9527,7 @@ uint8_t MVKGraphicsPipeline::populateStageSamplerAndRobustConfig(SPIRVToMSLConve
 		shaderConfig.options.mslOptions.sampler_record_function_constants =
 			ctx.allowSamplerRecordFC && (slotStage == kMVKShaderStageVertex || slotStage == kMVKShaderStageFragment);
 		shaderConfig.options.mslOptions.sampler_reduce_mip0_gather =
-			!false &&
+			!_device->isSamplerTestNoReduceGather() &&
 			shaderConfig.options.mslOptions.emulate_sampler_reduction &&
 			shaderConfig.options.mslOptions.sampler_record_function_constants;
 	} else {
@@ -9352,7 +9540,7 @@ uint8_t MVKGraphicsPipeline::populateStageSamplerAndRobustConfig(SPIRVToMSLConve
 	}
 	uint32_t rzIdx = ctx.stageResources[slotStage].implicitBuffers.ids[MVKImplicitBuffer::RobustZero];
 	bool useDevRobustZero = shaderConfig.options.mslOptions.robust_buffer_access &&
-							!false &&
+							!mvkRobustTestNoDeviceZero() &&
 							getDevice()->getRobustZeroMTLBuffer() != nil &&
 							rzIdx != kMVKImplicitBufferIndexInvalid &&
 							rzIdx >= descBufferCount;
@@ -9549,7 +9737,7 @@ bool MVKGraphicsPipeline::ensureGSArgBufFallbackCompiled(MVKSamplerLoweringSlot 
 									if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
 										mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), localDesc, lookup.appSnap, liveCache, nullptr, deferredDiag, sink);
 									}
-									if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+									if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 										lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, localDesc, devSnapEpoch);
 									}
 								}
@@ -9758,7 +9946,7 @@ MVKComputePipeline::MVKComputePipeline(MVKDevice* device,
 			if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
 				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
 			}
-			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 				lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, plDesc, devSnapEpoch);
 			}
 		}
@@ -9767,7 +9955,7 @@ MVKComputePipeline::MVKComputePipeline(MVKDevice* device,
 		if (_mtlPipelineState &&
 		    !func.shaderConversionResults.samplerRecordFCs.empty() &&
 		    primaryMTLLib &&
-		    !false &&
+		    !_device->isSamplerTestNoFCSpecialize() &&
 		    !mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) &&
 		    _layout && !_layout->hasDescriptorBuffer() && !_layout->hasArgEncoder()) {
 			MVKSamplerRecordSpecCache::StageInit si;
@@ -9915,7 +10103,7 @@ MVKMTLFunction MVKComputePipeline::compileComputeStageFunction(MVKShaderModule* 
 	addCommonImplicitBuffersToShaderConfig(shaderConfig, outStageResources.implicitBuffers.ids);
 	uint32_t rzIdx = outStageResources.implicitBuffers.ids[MVKImplicitBuffer::RobustZero];
 	bool useDevRobustZero = robustBufferAccess &&
-							!false &&
+							!mvkRobustTestNoDeviceZero() &&
 							getDevice()->getRobustZeroMTLBuffer() != nil &&
 							rzIdx != kMVKImplicitBufferIndexInvalid &&
 							rzIdx >= _descriptorBufferCounts.stages[kMVKShaderStageCompute];
@@ -9926,7 +10114,7 @@ MVKMTLFunction MVKComputePipeline::compileComputeStageFunction(MVKShaderModule* 
 
 	uint8_t activeMask = (stageLoweringMask != 0) ? mvkApplySamplerLoweringCoupling(stageLoweringMask, _device) : 0u;
 	if (activeMask != 0) {
-		const bool allowFilter = !false;
+		const bool allowFilter = !mvkSamplerTestCoupleReductionAndBias();
 		_layout->populateSamplerRecordDescriptors(
 			shaderConfig, kMVKShaderStageCompute, activeMask,
 			allowFilter ? activeLodBiasMaskPerSet : nullptr,
@@ -9936,7 +10124,7 @@ MVKMTLFunction MVKComputePipeline::compileComputeStageFunction(MVKShaderModule* 
 		}
 	}
 	const bool allowSRFC = (activeMask != 0) &&
-						   !false &&
+						   !_device->isSamplerTestNoFCSpecialize() &&
 						   !mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) &&
 						   _layout && !_layout->hasDescriptorBuffer() && !_layout->hasArgEncoder();
 	if (activeMask != 0) {
@@ -9946,7 +10134,7 @@ MVKMTLFunction MVKComputePipeline::compileComputeStageFunction(MVKShaderModule* 
 		shaderConfig.options.mslOptions.sampler_records_buffer_index = outStageResources.implicitBuffers.ids[MVKImplicitBuffer::SamplerRecords];
 		shaderConfig.options.mslOptions.sampler_record_function_constants = allowSRFC;
 		shaderConfig.options.mslOptions.sampler_reduce_mip0_gather =
-			!false &&
+			!_device->isSamplerTestNoReduceGather() &&
 			shaderConfig.options.mslOptions.emulate_sampler_reduction &&
 			shaderConfig.options.mslOptions.sampler_record_function_constants;
 	} else {
@@ -10040,6 +10228,7 @@ MVKMTLFunction MVKComputePipeline::getMTLFunction(const VkComputePipelineCreateI
 	// robustBufferAccess2's clamps. The FEATURE bit is still false
 	// (the CTS families that would adjudicate it skip on every
 	// portability-subset implementation), so in a shipping run this is off and costs nothing;
+	// diagnostic checks reach it through MVK_ROBUST_TEST_FORCE_CLAMP. When the bit flips,
 	// `getEnabledRobustness2Features().robustBufferAccess2` is what turns it on.
 	bool robustBufferAccess =
 		mvkPipelineNeedsRobustBufferAccess(this, getRobustnessCreateInfo(pCreateInfo), &pCreateInfo->stage, 1);	//
@@ -10319,7 +10508,7 @@ MVKSamplerLoweringSlot MVKComputePipeline::resolveSamplerLoweringSlot(const MVKD
 						pSpec = &specInfo;
 					}
 					uint8_t stageMask = (state->stageImmMask | state->stageMutMask) & ts.loweringMask;
-					if (!false) {
+					if (!mvkSamplerTestCoupleReductionAndBias()) {
 						if ((state->stageImmMask & kMVKSamplerLowerLodBias) == 0 && !mvkAnySamplerBit(targetBiasMask)) {
 							stageMask &= static_cast<uint8_t>(~kMVKSamplerLowerLodBias);
 						}
@@ -10373,7 +10562,7 @@ MVKSamplerLoweringSlot MVKComputePipeline::resolveSamplerLoweringSlot(const MVKD
 								if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
 									mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), twinDesc, lookup.appSnap, state->livePipelineCache, nullptr, deferredDiag, sink);
 								}
-								if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+								if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
 									lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, twinDesc, devSnapEpoch);
 								}
 							}
@@ -10385,7 +10574,7 @@ MVKSamplerLoweringSlot MVKComputePipeline::resolveSamplerLoweringSlot(const MVKD
 								mvkRecordSamplerObsLine(obsLine);
 								if (!func.shaderConversionResults.samplerRecordFCs.empty() &&
 								    twinMTLLib &&
-								    !false &&
+								    !_device->isSamplerTestNoFCSpecialize() &&
 								    !mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) &&
 								    _layout && !_layout->hasDescriptorBuffer() && !_layout->hasArgEncoder()) {
 									MVKSamplerRecordSpecCache::StageInit si;
@@ -10746,6 +10935,8 @@ kernel void spvRTScheduler(uint3 tid [[thread_position_in_grid]],
  * anchor's closing `};` (mvkRTSchedulerSWTail), which is why _MVKRTSchedulerCtxTailSW holds the two
  * added lines only: keep that exact anchor literal for the software-traversal tail and
  * compares it against SPIRV-Cross's guarded fields, line by line.
+ * Fault-injection, both default off: MVK_RTPIPE_TEST_SW_TAIL_ONE_LINE=1 uses the pre-fix one-line anchor
+ * (counted 2, so REFUSED), and MVK_RTPIPE_TEST_SW_SUBST_UNCOUNTED=1 keeps only the old "applied at
  * all" check; both together reproduce the defect. Validated by RT scheduler parameter checks,
  * which reads the sources MVK_CONFIG_SHADER_DUMP_DIR now writes (rt-scheduler-{hw,sw}.metal).
  */
@@ -10753,12 +10944,51 @@ static NSString* const _MVKRTSchedulerCtxTail   = @"    ulong schedulerParams;\n
                                                    "    ulong atomic64LockTable;\n};";
 static NSString* const _MVKRTSchedulerCtxTailSW = @"    uchar rtHitAttrs[32];\n"
                                                    "    uint rtHitStatus;\n";
+#if MVK_ENABLE_TEST_KNOBS
+/** Diagnostic toggle only (MVK_RTPIPE_TEST_SW_TAIL_ONE_LINE): the PRE-FIX anchor, which occurs twice. */
+static NSString* const _MVKRTSchedulerCtxTailOneLine = @"    ulong atomic64LockTable;\n";
+#endif
 static NSString* const _MVKRTSchedulerInit      = @"    ctx.schedulerParams = params.paramsAddress;\n";
 static NSString* const _MVKRTSchedulerInitSW    = @"    ctx.schedulerParams = params.paramsAddress;\n"
                                                    "    ctx.rtHitStatus = 0u;\n"
                                                    "    for (uint i = 0; i < 32u; i++) { ctx.rtHitAttrs[i] = 0u; }\n";
 
+#if MVK_ENABLE_TEST_KNOBS
+/** The exact clamp statement, INCLUDING its newline, so the removal below cannot half-apply. */
+static NSString* const _MVKRTSchedulerGridClampStmt = @"    if (any(tid >= launchSize)) { return; }\n";
+#endif
 
+/**
+ * MVK_RTPIPE_TEST_NO_GRID_CLAMP=1 deletes `if (any(tid >= launchSize)) { return; }` from the
+ * scheduler kernel — the diagnostic for testing `rt-pipeline` ray-tracing validation. Every thread the
+ * dispatch launches then runs raygen with an out-of-range gl_LaunchIDEXT.
+ *
+ * ⚠ THE CLAMP IS DEAD CODE ON THE DIRECT PATH, as Measured:
+ * MVKCmdDispatch.mm's direct branch uses `[mtlEncoder dispatchThreads:]`, Metal's NON-UNIFORM
+ * threadgroup dispatch, which launches exactly _width x _height x _depth threads, so `tid` never
+ * reaches `launchSize` there. Only the indirect branch
+ * (`dispatchThreadgroupsWithIndirectBuffer:`) rounds up to whole threadgroups. The guard-word
+ * assertions in tests therefore carry this path from the INDIRECT
+ * traces ([10/26], [22/26]); the direct trace's guard check ([8/26]) is a labelled CONTROL that
+ * must stay green under this knob. the ABI layout.
+ *
+ * ⚠ WHY A SOURCE MUTATION AND NOT A PARAMS FLAG. The clamp is one MSL statement in a kernel that
+ * is otherwise byte-identical per device; a runtime flag would mean shipping a branch in the
+ * production scheduler for a test's benefit. Mutating the source also forces the compile path
+ * (the embedded metallib carries the UNMUTATED scheduler, so the knob must bypass it — a knob
+ * that silently returned the embedded function would be armed and inert).
+ */
+static bool mvkRTPipeTestNoGridClamp() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_GRID_CLAMP");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 /**
  * The RT-PIPELINE-CREATION diagnostic overrides (designs in
@@ -10768,17 +10998,236 @@ static NSString* const _MVKRTSchedulerInitSW    = @"    ctx.schedulerParams = pa
  * Default-off, compiled into Release, parsed using the shared boolean environment predicate.
  */
 
-
-
-
-
-
-
-
-
-
+/**
+ * MVK_RTPIPE_TEST_NO_REBASE=1 makes the library group-index rebase a no-op —
+ * `rt-pipeline` ray-tracing validation. A linked library's groups then index the MERGED stage array with
+ * library-local indices, so every library's groups select whichever stages happen to sit at
+ * those positions (in the pipeline-library test's fixture, the linking pipeline's own first stage).
+ */
+static bool mvkRTPipeTestNoRebase() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_REBASE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 /**
+ * MVK_RTPIPE_TEST_REBASE_UNUSED=1 rebases VK_SHADER_UNUSED_KHR along with everything else —
+ * the OTHER half of ray-tracing validation, and it needs its own knob because NO_REBASE leaves the unused
+ * sentinel alone too and so cannot discriminate this clause. A rebased sentinel turns "this
+ * group has no any-hit" into "this group's any-hit is stage `stageBase`", which
+ * vkGetRayTracingShaderGroupStackSizeKHR reports as a non-zero any-hit stack size.
+ */
+static bool mvkRTPipeTestRebaseUnused() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_REBASE_UNUSED");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+/**
+ * MVK_RTPIPE_TEST_NO_LIB_RETAIN=1 drops retainLibraryContent's module retain —
+ * `rt-pipeline` ray-tracing validation. vkDestroyShaderModule between library creation and link then really
+ * deletes the MVKShaderModule (MVKBaseObject.h's refcount mixin takes it to 0 and
+ * destroy() deletes), and the link reads freed heap through rs.stageCI.module.
+ * ⚠ WITHOUT libgmalloc THAT READ IS SILENT. The paired arm runs under
+ * DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib, where it faults deterministically.
+ */
+static bool mvkRTPipeTestNoLibRetain() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_LIB_RETAIN");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+/**
+ * MVK_RTPIPE_TEST_NO_SPEC_COPY=1 drops retainLibraryContent()'s specialization deep-copy —
+ * the SECOND defect of ray-tracing validation, split out because it fails differently. The retained stage then
+ * keeps the app's own VkSpecializationInfo pointer, so the link reads whatever the app's
+ * storage holds by then. That is a VALUE failure and needs no guard malloc: the pipeline-library test overwrites
+ * the storage after creating the library, and the specialized constant reaches the shader wrong.
+ */
+static bool mvkRTPipeTestNoSpecCopy() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_SPEC_COPY");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+/**
+ * MVK_RTPIPE_TEST_NO_PAYLOAD_SCAN=1 skips the SPIR-V ray-payload scan —
+ * ray-tracing validation — so _maxPipelineRayPayloadSize stays 0 and every consumer falls back to the 64-byte
+ * floor. Observable host-side through vkGetRayTracingShaderGroupStackSizeKHR.
+ * ⚠ A FIXTURE MUST NOT SUPPLY pLibraryInterface: that sets _maxPipelineRayPayloadSize before
+ * the scan is reached, the `== 0` guard skips the scan on both sides, and the arm is a silent
+ * pass. the pipeline-library test hard-fails on a library interface for exactly that reason.
+ */
+static bool mvkRTPipeTestNoPayloadScan() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_PAYLOAD_SCAN");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+/**
+ * MVK_RTPIPE_TEST_NO_SW_TRAVERSAL=1 forces the software traversal OFF, so a pipeline whose
+ * any-hit or intersection stage reaches a ray query goes back to being converted as Metal
+ * intersection functions — which SPIRV-Cross then refuses by name , exactly as it did
+ * previously landed. Fault-injection toggle: with the knob armed the 144
+ * `ray_query.…{ahit,isect}_shader.gpu_built.*` cases fail at `VkPipeline = 0` again.
+ *
+ * Note: it must produce a refusal, never a wrong picture: the whole point of the structured
+ * throw is that the hardware cannot run those stages at all, so "off" can only mean "no
+ * pipeline", and a green gate under this knob would mean the gate is not reaching the path.
+ */
+static bool mvkRTPipeTestNoSWTraversal() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_SW_TRAVERSAL");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+/**
+ * MVK_RTPIPE_TEST_FORCE_SW_TRAVERSAL=1 forces the software traversal ON for EVERY ray
+ * tracing pipeline with an any-hit or intersection stage, including the ones Metal can
+ * traverse in hardware perfectly well.
+ *
+ * ⭐ This is the arm that gives the software lowering real coverage. Selected naturally, that
+ * path is reached only by pipelines carrying a ray query in a traversal-time stage — a narrow
+ * slice of CTS. Armed, the whole existing `ray_tracing_pipeline` and `ray_query` surface runs
+ * through it, so any-hit ignore/terminate, procedural reports, SBT record selection and hit
+ * attributes are all adjudicated against cases whose expected results are already known.
+ *
+ * ⚠ NOT a performance switch and never on in a shipping run: it moves work Metal's traversal
+ * hardware does for free into a shader-side candidate loop. The standing constraint is that
+ * the hardware cases carry no regression, and this knob exists to TEST the other path, not to
+ * take it.
+ */
+static bool mvkRTPipeTestForceSWTraversal() {
+#if MVK_ENABLE_TEST_KNOBS
+	const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_FORCE_SW_TRAVERSAL");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+#if MVK_ENABLE_TEST_KNOBS
+/**
+ * MVK_RTPIPE_TEST_APPLE10_IFB_MASK64=1 models MTLGPUFamilyApple10+ (Apple10+) hardware intersection function table
+ * silicon's 64-byte base-address alignment mask (& ~63) deterministically on < Apple10 hosts, both
+ * in spvTraceRay's IFB binding and in MVKCmdDispatch's planar compact-IFB activation.
+ * Re-read per call (non-static) so in-process env guards work cleanly.
+ */
+bool mvkRTPipeTestApple10IFBMask64() {
+	const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_APPLE10_IFB_MASK64");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
+// Diagnostic toggle: disable RT dynamic buffer offsets (restores RT rejection and zero offset-table upload).
+bool mvkRTPipeTestNoDynamicOffsets() {
+	return mvkTestKnobOn(getenv("MVK_RTPIPE_TEST_NO_DYNAMIC_OFFSETS"));
+}
+#endif
+
+/**
+ * MVK_RTPIPE_TEST_NARROW_PLAIN_MASK=1 narrows plainTraceFlagsMask to 0x1 (RayFlagsOpaqueKHR
+ * only), dropping the RayFlagsSkipAABBsKHR bit — ray-tracing validation.
+ *
+ * ⚠ THE HAZARD DIRECTION IS NARROWING, NOT WIDENING. SPIRV-Cross folds a trace to the
+ * plain intersector iff `((constFlags | rt_pipeline_trace_flags) & mask) == mask`
+ * (spirv_msl.cpp:12716-12721), i.e. the trace's flags must CONTAIN every mask bit. A too-WIDE
+ * mask therefore makes folding HARDER and is safe; a too-NARROW one silently folds a trace that
+ * still needs a traversal-time function. With an intersection stage present the correct mask
+ * carries 0x200, so a literal-`gl_RayFlagsOpaqueEXT` trace does NOT fold; under this knob the
+ * mask is 0x1, `(0x1 & 0x1) == 0x1`, and the site folds away the intersection stage.
+ *
+ * A boolean rather than a hex value on purpose: the shared predicate is numeric-truthy, and a
+ * value knob would need its own row in the value-knob exception table. 0x1 is
+ * the one narrowing that matters here, and naming it in the knob keeps the shape.
+ */
+static bool mvkRTPipeTestNarrowPlainMask() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NARROW_PLAIN_MASK");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+/**
+ * MVK_RTPIPE_TEST_NO_NULL_RECORD_GUARD=1 converts every ray tracing stage with the converter's
+ * `rt_null_record_guard` OFF, i.e. with `spvRecLive` emitted as `return true;` — the
+ * PRE-FIX behaviour, where a shader-binding-table record of all zeroes is dispatched as
+ * "call visible function slot 0".
+ *
+ * ⚠ THIS IS A CONFORMANCE DEFECT ON PURPOSE, AND IT IS THE ONLY WAY THE GATE CAN HAVE FAULT-INJECTION.
+ * The registry makes a zeroed entry LEGAL unless the pipeline opts out
+ * (VUID-vkCmdTraceRaysKHR-flags-03511 .. -03514), so a zeroed record is a null shader and
+ * nothing must run for it. The "unused" sentinel is 0xFFFFFFFF, so it cannot see that case.
+ * Armed, `rtnullrec`'s raygen is re-entered through the zeroed record and its entry counter
+ * reads 2 — which is exactly what the fixture refuses on.
+ *
+ * ⚠ IT CHANGES THE SHADER CACHE KEY, by design: `rt_null_record_guard` is archived with the
+ * rest of CompilerMSL::Options (mvkValidateCerealArchiveSize requires every member to be), so
+ * a pipeline compiled under this knob can never be served to a run without it.
+ *
+ * Never enable in production: disables the null-record guard and can allow a raygen shader
+ * in slot 0 to be re-entered as a hit shader, causing recursive tracing until GPU timeout.
+ */
+static bool mvkRTPipeTestNoNullRecordGuard() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_NULL_RECORD_GUARD");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+/**
+ * MVK_RTPIPE_TEST_RAYGEN_CTX_SAVE=1 converts every ray tracing stage with the converter's
  * `rt_trace_ctx_save` set to Always — the pre-fix emission, where the trace helper saves the
  * caller's current-ray block and restores it in EVERY stage, ray generation included.
  *
@@ -10792,6 +11241,44 @@ static NSString* const _MVKRTSchedulerInitSW    = @"    ctx.schedulerParams = pa
  * CompilerMSL::Options (mvkValidateCerealArchiveSize requires every member to be), so a pipeline
  * compiled under this knob can never be served to a run without it.
  */
+#if MVK_ENABLE_TEST_KNOBS
+static bool mvkRTPipeTestRaygenCtxSave() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_RAYGEN_CTX_SAVE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
+/**
+ * MVK_RTPIPE_TEST_NO_CTX_SAVE=1 converts every ray tracing stage with the converter's
+ * `rt_trace_ctx_save` set to Never — the trace helper saves and restores the caller's
+ * current-ray block in NO stage at all, ray generation or otherwise.
+ *
+ * ⚠ THIS IS A RECURSION DEFECT ON PURPOSE, AND IT IS THE ONLY WAY THE GATE CAN HAVE FAULT-INJECTION.
+ *  drops the block from the RAY-GENERATION flavour only, because a raygen has no caller ray
+ * state to protect. The regression that change could introduce is the predicate being wrong in
+ * the other direction — skipping in a closest-hit or miss stage too, where a NESTED trace would
+ * then silently rewrite the calling stage's gl_WorldRayOriginEXT, gl_HitTEXT,
+ * gl_InstanceCustomIndexEXT and the rest of its current-ray builtins. Armed, that is exactly
+ * what happens, deterministically and without wedging the GPU, and
+ * tests refuses on it.
+ *
+ * ⚠ NEVER ON IN A SHIPPING RUN, and unlike the raygen knob above it is not a correctness-neutral
+ * A/B arm: any pipeline whose closest-hit or miss stage traces is wrong under it.
+ *
+ * ⚠ IT CHANGES THE SHADER CACHE KEY, for the same reason and by the same mechanism as the knob
+ * above. If BOTH knobs are set, Never wins and the driver says so once: a run that asked for the
+ *  emission and for no emission at all has asked for two different programs.
+ */
+static bool mvkRTPipeTestNoCtxSave() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_NO_CTX_SAVE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+#endif
 
 /**
  * the converter's caller-ray-state policy for a ray tracing stage conversion.
@@ -10816,10 +11303,81 @@ static NSString* const _MVKRTSchedulerInitSW    = @"    ctx.schedulerParams = pa
  */
 static SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::RTTraceCtxSave mvkRTPipeTraceCtxSave() {
 	typedef SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::RTTraceCtxSave Policy;
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool bothArmed = mvkRTPipeTestNoCtxSave() && mvkRTPipeTestRaygenCtxSave();
+	static const Policy policy = mvkRTPipeTestNoCtxSave()	  ? Policy::Never
+							   : mvkRTPipeTestRaygenCtxSave() ? Policy::Always
+															  : Policy::SkipRaygen;
+	if (bothArmed) {
+		// Constant-initialized (std::atomic<bool>'s converting constructor is constexpr), so this
+		// declaration emits no guard variable of its own.
+		static std::atomic<bool> warned{false};
+		if ( !warned.exchange(true, std::memory_order_relaxed) ) {
+			// The static reportMessage form: this function is at file scope and has no
+			// MVKBaseObject to log through, which is why the object-scoped MVKLogWarn macro
+			// cannot be used here.
+			MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_WARNING,
+										 "MVK_RTPIPE_TEST_NO_CTX_SAVE and MVK_RTPIPE_TEST_RAYGEN_CTX_SAVE "
+										 "are both armed; they ask for two different programs. "
+										 "Using NO_CTX_SAVE.");
+		}
+	}
+	return policy;
+#else
 	return Policy::SkipRaygen;
+#endif
 }
 
+/**
+ * MVK_RTPIPE_TEST_PAYLOAD_FLOOR64=1 restores the pre-fix app-payload capacity: the traversal
+ * record's `appPayload` is floored at 64 bytes however small a payload the pipeline declares.
+ *
+ * ⚠ THIS IS AN A/B ARM AND A CORRECT PROGRAM, not fault-injection check. Like MVK_RTPIPE_TEST_RAYGEN_CTX_SAVE it
+ * ships MORE bytes rather than fewer, so every fixture must stay green under it; what it buys is
+ * the ability to measure the fix in the field, on the shipped driver, without a rebuild and
+ * without substituting MSL. The size of that record is the cost of a trace close to linearly
+ * (notes, earlier: 64 -> 16 payload bytes is -27.9 / -31.1 % on the bench's ifb
+ * cases), so this knob is expected to read like the old driver.
+ *
+ * ⚠ IT CHANGES THE SHADER CACHE KEY, by design: rt_max_ray_payload_size is archived with the rest
+ * of CompilerMSL::Options, so a pipeline compiled under this knob can never be served to a run
+ * without it.
+ */
+static bool mvkRTPipeTestPayloadFloor64() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_PAYLOAD_FLOOR64");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+/**
+ * MVK_RTPIPE_TEST_HITATTR_32=1 restores the pre-fix hit-attribute capacity: the traversal
+ * record's `hitAttributes` is a fixed 32 bytes — the advertised maxRayHitAttributeSize — whatever
+ * the pipeline's stages declare.
+ *
+ * ⚠ ALSO AN A/B ARM AND A CORRECT PROGRAM. 32 is the maximum any pipeline may ask for, so it can
+ * only over-provision. Measured worth: 32 -> 16 attribute bytes is -11.9 / -10.5 % on the bench's
+ * ifb cases, which is why the legacy comment claiming 32 bytes "sits below the AGX
+ * traversal-payload cost plateau regardless" is refuted rather than merely superseded.
+ *
+ * ⚠ IT CHANGES THE SHADER CACHE KEY, same mechanism: rt_max_hit_attribute_size is archived.
+ */
+static bool mvkRTPipeTestHitAttr32() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_HITATTR_32");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 /**
  *  the app-payload capacity of the ray_data traversal record, from what the
@@ -10827,6 +11385,7 @@ static SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::RTTraceCtxSave mvkRTPipeTrac
  *
  * ⚠ ZERO IS "UNKNOWN", NOT "NONE", AND THAT IS THE WHOLE SAFETY ARGUMENT. `declaredBytes` is
  * non-zero only when a library interface supplied the size or the SPIR-V payload scan RAN AND
+ * MEASURED one. It is zero when MVK_RTPIPE_TEST_NO_PAYLOAD_SCAN switched the scan off (see
  * ray-tracing validation), when no stage declares a payload at all, and when the scan THREW — getRayTracingPayload-
  * ByteSize() answers 0 on any exception, so those three are indistinguishable here and must all
  * take the same conservative branch. An unknown size must NEVER shrink the field: a trace writes
@@ -10837,7 +11396,7 @@ static SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::RTTraceCtxSave mvkRTPipeTrac
  * because traversal-time stages bind typed ray_data references over the field.
  */
 static uint32_t mvkRTTravPayloadCapacity(uint32_t declaredBytes) {
-	uint64_t floorBytes = (declaredBytes != 0 && !false) ? 16 : 64;
+	uint64_t floorBytes = (declaredBytes != 0 && !mvkRTPipeTestPayloadFloor64()) ? 16 : 64;
 	return (uint32_t)std::max<uint64_t>(mvkAlignByteCount(declaredBytes, 4), floorBytes);
 }
 
@@ -10856,17 +11415,116 @@ static uint32_t mvkRTTravPayloadCapacity(uint32_t declaredBytes) {
  * truncated attribute field.
  */
 static uint32_t mvkRTTravHitAttrCapacity(uint32_t declaredBytes) {
-	if ( declaredBytes == 0 || false ) { return 32; }
+	if ( declaredBytes == 0 || mvkRTPipeTestHitAttr32() ) { return 32; }
 	uint32_t alignedBytes = (uint32_t)mvkAlignByteCount(declaredBytes, 8);
 	return std::min<uint32_t>(std::max<uint32_t>(alignedBytes, 8), 32);
 }
 
+/**
+ * MVK_RTPIPE_TEST_SHARED_ARCHIVE=1 routes the linked RT scheduler PSO through the cache's GENERAL
+ * Metal binary archive (applyMTLBinaryArchive) instead of its own RT archive
+ * (applyMTLBinaryArchiveRT). No type-3
+ * MVKPipelineCacheEntryTypeMTLBinaryArchiveRT entry then reaches either serialized blob, because
+ * _mtlBinaryArchiveRT never accepts an add and writeData(ostream&, bool) skips an archive with no
+ * content.
+ *
+ * ⚠ THIS IS THE HALF the FIXTURE COULD NOT SUPPLY, and the distinction is the whole point.
+ * cache_mix's `--no-rt --keep-rt-assert` selftest reds by SKIPPING THE RT PIPELINE — it proves the
+ * assertion is not inert, but a driver that silently lost the split archive while still creating
+ * the pipeline is a different tree and that arm cannot tell them apart. This knob makes the pre-fix
+ * driver, not a fixture that declined to ask.
+ *
+ * ⚠ IT MUST NOT BE READ AS "the general archive is a fallback". Sharing one archive is exactly the
+ * all-or-nothing serialize the split was introduced to escape (a single failed add poisons the
+ * whole blob's GPU binaries); the isolation knob below is the other side of that same claim.
+ */
+static bool mvkRTPipeTestSharedArchive() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_SHARED_ARCHIVE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+#if MVK_ENABLE_TEST_KNOBS
+/**
+ *  fault-injection check: MVK_RTPIPE_TEST_SW_TAIL_ONE_LINE=1 anchors the software-traversal tail substitution
+ * on the PRE-FIX one-line text `    ulong atomic64LockTable;\n};`, which ends both the context and
+ * the params struct. Alone it must be REFUSED (the count is 2); with the knob below it reproduces
+ * the defect — the params struct grows the two fields. Gate-only, never on in a shipping run.
+ */
+static bool mvkRTPipeTestSWTailOneLine() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_SW_TAIL_ONE_LINE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
 
+/**
+ *  fault-injection check: MVK_RTPIPE_TEST_SW_SUBST_UNCOUNTED=1 skips the exactly-once check and keeps only the
+ * pre-fix one — "the substitution applied at all" (an anchor count of zero refuses). On the fixed
+ * two-line anchor it changes nothing; paired with SW_TAIL_ONE_LINE it lets the double match through.
+ */
+static bool mvkRTPipeTestSWSubstUncounted() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_RTPIPE_TEST_SW_SUBST_UNCOUNTED");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+#endif
 
+// Fault-injection hook: leave RT linked-PSO maxTotalThreadsPerThreadgroup
+// at 0 (Metal 1024-thread default) instead of capping at 128 on Apple GPUs.
+static bool mvkRTPipeTestNoTgCap() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_RTPIPE_TEST_NO_TG_CAP"));
+#else
+	return false;
+#endif
+}
 
+// Fault-injection hook: disable SPIR-V trace/callable/traversal
+// reachability pruning for maxCallStackDepth, restoring the conservative API-depth formula.
+static bool mvkRTPipeTestConservativeStack() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_RTPIPE_TEST_CONSERVATIVE_STACK"));
+#else
+	return false;
+#endif
+}
 
+// Diagnostic toggle: disable monolithic acyclic RT compute kernel assembly, restoring linked VFT PSO.
+static bool mvkRTPipeTestNoMonolithic() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_RTPIPE_TEST_NO_MONOLITHIC"));
+#else
+	return false;
+#endif
+}
 
+// Diagnostic toggle: disable Tier-2 single-PSO hot-RayGen hybrid specialization, keeping Tier-3 VFT.
+static bool mvkRTPipeTestNoHybrid() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_RTPIPE_TEST_NO_HYBRID"));
+#else
+	return false;
+#endif
+}
+
+// Diagnostic toggle: disable Tier-1 per-CHIT static noinline outlining, restoring single giant noinline switch.
+static bool mvkRTPipeTestNoChitOutline() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_RTPIPE_TEST_NO_CHIT_OUTLINE"));
+#else
+	return false;
+#endif
+}
 
 // (Apple9 K=1..4 sweep on multi-RayGen RT shaders):
 // K=1 keeps <256 GPRs (252) and 896B stack (0.411 ms div26, -44.5% vs VFT 0.740 ms),
@@ -10909,10 +11567,19 @@ id<MTLFunction> MVKDevice::getRTSchedulerMTLFunction(NSError** pError, bool soft
 	// with no timeout, so holding it across either parks every concurrent
 	// vkCreateRayTracingPipelinesKHR. The decision is captured here and reported after the unlock.
 	if (software) { raygenTelemetry = false; }
+#if MVK_ENABLE_TEST_KNOBS
+	bool clampKnobInert = false;
+#endif
 	bool swSubstInert = false;
 	bool telSubstInert = false;
 	NSUInteger swTailCount = 0, swInitCount = 0;
 	NSUInteger telSigCount = 0, telCallCount = 0;
+#if MVK_ENABLE_TEST_KNOBS
+	// Read before the lock: each is a function-local static whose first call runs getenv under its
+	// own initialisation guard, and nothing that can wait belongs under _rtSchedulerLock.
+	const bool swTailOneLine = mvkRTPipeTestSWTailOneLine();
+	const bool swSubstUncounted = mvkRTPipeTestSWSubstUncounted();
+#endif
 	const char* dumpDir = mvkShaderDumpDir();	// getenv, NOT getMVKConfig() — see MVKShaderModule.mm
 	// the source each variant was resolved from, dumped once per process per variant. The
 	// flags are process-wide (not per device) and exchanged under the lock; the file is written
@@ -10926,7 +11593,11 @@ id<MTLFunction> MVKDevice::getRTSchedulerMTLFunction(NSError** pError, bool soft
 	// the one source of record rather than a second copy of the kernel, so the two layouts cannot
 	// drift apart in everything they SHARE.
 	if (software) {
+#if MVK_ENABLE_TEST_KNOBS
+		NSString* tailAnchor = swTailOneLine ? _MVKRTSchedulerCtxTailOneLine : _MVKRTSchedulerCtxTail;
+#else
 		NSString* tailAnchor = _MVKRTSchedulerCtxTail;
+#endif
 		swTailCount = mvkCountOccurrences(schedSrc, tailAnchor);
 		swInitCount = mvkCountOccurrences(schedSrc, _MVKRTSchedulerInit);
 		// ⚠ An inert substitution here is NOT cosmetic: the scheduler would declare the hardware
@@ -10934,7 +11605,12 @@ id<MTLFunction> MVKDevice::getRTSchedulerMTLFunction(NSError** pError, bool soft
 		// write rtHitAttrs PAST the end of the scheduler's struct. A DOUBLE one is not cosmetic
 		// either : it grows whatever else ends in the anchor text — the params struct, once —
 		// past the buffer bound to it. So each anchor must match EXACTLY once; refuse otherwise.
+#if MVK_ENABLE_TEST_KNOBS
+		swSubstInert = swSubstUncounted ? (swTailCount == 0 || swInitCount == 0)
+										: (swTailCount != 1 || swInitCount != 1);
+#else
 		swSubstInert = (swTailCount != 1 || swInitCount != 1);
+#endif
 		if ( !swSubstInert ) {
 			NSString* withTail = [schedSrc stringByReplacingOccurrencesOfString: tailAnchor
 																	 withString: mvkRTSchedulerSWTail(tailAnchor)
@@ -10973,11 +11649,29 @@ id<MTLFunction> MVKDevice::getRTSchedulerMTLFunction(NSError** pError, bool soft
 															   range: NSMakeRange(0, withSig.length)];
 		}
 	}
+#if MVK_ENABLE_TEST_KNOBS
+	if (mvkRTPipeTestNoGridClamp()) {
+		// ⚠ CHAINS ONTO schedSrc, NOT back onto _MVKRTSchedulerShaderSource. Re-reading the
+		// original here discards the software-traversal substitution above it, and the
+		// result is SILENT: the scheduler then declares the hardware context while the converted
+		// stages index the software one, so the traversal loop writes rtHitAttrs past the end of
+		// the scheduler's local struct. Nothing faults and no test fails — the bytes land in
+		// unused stack — which is exactly why it has to be right by construction rather than by
+		// observation. (Found by the end-of-session review; a CTS case run under both did pass.)
+		NSString* preClamp = schedSrc;
+		schedSrc = [preClamp stringByReplacingOccurrencesOfString: _MVKRTSchedulerGridClampStmt
+													  withString: @""];
+		// The knob is armed and found nothing to remove: the statement was reformatted or
+		// moved. Report rather than compile the unmutated source, which would make the
+		// diagnostic arm silently green.
+		clampKnobInert = (schedSrc.length == preClamp.length);
+	}
+#endif
 	// Independently cached layouts. The plain HARDWARE one is what the embedded metallib
 	// holds; SOFTWARE and HARDWARE+TELEMETRY are compiled from source once per device.
 	id<MTLFunction>& cachedFunc = software ? _rtSchedulerMTLFunctionSW
 	                                       : (raygenTelemetry ? _rtSchedulerMTLFunctionTelemetry : _rtSchedulerMTLFunction);
-	if ( !cachedFunc && !software && !raygenTelemetry && !false ) {
+	if ( !cachedFunc && !software && !raygenTelemetry && !mvkRTPipeTestNoGridClamp() ) {
 		// Prefer the build-time metallib embedded in the dylib; it carries the
 		// scheduler compiled from this same source.
 		// ⚠ HARDWARE LAYOUT ONLY. The metallib is built from the base string, so handing it to a
@@ -11044,6 +11738,14 @@ id<MTLFunction> MVKDevice::getRTSchedulerMTLFunction(NSError** pError, bool soft
 					(unsigned long)telSigCount, (unsigned long)telCallCount);
 		return nil;
 	}
+#if MVK_ENABLE_TEST_KNOBS
+	if (clampKnobInert) {
+		reportError(VK_ERROR_INITIALIZATION_FAILED,
+					"MVK_RTPIPE_TEST_NO_GRID_CLAMP is armed but the grid-clamp statement was not "
+					"found in the scheduler source; the knob is INERT. Re-sync "
+					"_MVKRTSchedulerGridClampStmt with the kernel text.");
+	}
+#endif
 	return schedFunc;
 }
 
@@ -11306,7 +12008,7 @@ static uint32_t mvkCountNonSkipChitTraceRayCalls(const std::vector<uint32_t>& sp
 // SPIRV-Cross matches bindings by execution model, so add retagged copies for the
 // RT stage being converted.
 static void addRTStageResourceBindings(SPIRVToMSLConversionConfiguration& shaderConfig, spv::ExecutionModel stage) {
-	if (false) {
+	if (mvkPipelineTestNoStageConfigScope()) {
 		size_t rbCnt = shaderConfig.resourceBindings.size();
 		for (size_t i = 0; i < rbCnt; i++) {
 			auto rb = shaderConfig.resourceBindings[i];
@@ -11404,8 +12106,8 @@ MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
 				// sentinel, not an index, and must survive untouched (see ray-tracing validation; the two knobs
 				// break the two halves separately, because one cannot attribute both).
 				auto rebase = [stageBase](uint32_t& stageIdx) {
-					if (false) { return; }
-					if (stageIdx != VK_SHADER_UNUSED_KHR || false) { stageIdx += stageBase; }
+					if (mvkRTPipeTestNoRebase()) { return; }
+					if (stageIdx != VK_SHADER_UNUSED_KHR || mvkRTPipeTestRebaseUnused()) { stageIdx += stageBase; }
 				};
 				rebase(group.generalShader);
 				rebase(group.closestHitShader);
@@ -11595,10 +12297,10 @@ MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
 	MVKRTSWTraversalReason swReason = MVKRTSWTraversalReason::None;
 	if (reachesRayQueryInTraversalStage) {
 		swReason = MVKRTSWTraversalReason::RayQueryInTraversalStage;
-	} else if (hasTraversalTimeStage && false) {
+	} else if (hasTraversalTimeStage && mvkRTPipeTestForceSWTraversal()) {
 		swReason = MVKRTSWTraversalReason::ForcedByTestKnob;
 	}
-	if (false) {
+	if (mvkRTPipeTestNoSWTraversal()) {
 		swReason = MVKRTSWTraversalReason::None;
 	}
 	_rtSoftwareTraversal = (swReason != MVKRTSWTraversalReason::None);
@@ -11609,6 +12311,9 @@ MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
 	//     (or zero-copy SBT+8/SBT+0 on < Apple10 when stride < 4096).
 	_rtPlainTrianglePass = hasIsectStage && !hasAnyHitStage && !_rtSoftwareTraversal;
 	_rtDualKindHardware = hasIsectStage && hasAnyHitStage && !_rtSoftwareTraversal;
+#if MVK_ENABLE_TEST_KNOBS
+	_rtTestApple10IFBMask64 = mvkRTPipeTestApple10IFBMask64();
+#endif
 	// Identical stages (same stage bit, module, entry point, and specialization
 	// data) fold into ONE conversion, Metal function, and table slot. Apps and
 	// the CTS legitimately list the same module once per hit group —
@@ -11771,7 +12476,7 @@ void MVKRayTracingPipeline::retainLibraryContent(const VkRayTracingPipelineCreat
 		// this retain the refcount reaches 0 at destroy time and the link reads freed heap
 		// (see ray-tracing validation; the knob restores exactly that, and the arm needs libgmalloc because a
 		// POD read of freed memory is otherwise silent).
-		if (rs.module && !rs.ownsModule && !false) {
+		if (rs.module && !rs.ownsModule && !mvkRTPipeTestNoLibRetain()) {
 			rs.module->retainForLibrary();
 			rs.retainedForLib = true;
 		}
@@ -11784,7 +12489,7 @@ void MVKRayTracingPipeline::retainLibraryContent(const VkRayTracingPipelineCreat
 		// or unchanged until link time. Copy both into the retained stage (see ray-tracing validation; the knob
 		// leaves stageCI.pSpecializationInfo pointing at the app's buffer, which the pipeline-library test then
 		// overwrites, so the failure is a wrong VALUE rather than a fault).
-		if (ss.pSpecializationInfo && !false) {
+		if (ss.pSpecializationInfo && !mvkRTPipeTestNoSpecCopy()) {
 			const VkSpecializationInfo& si = *ss.pSpecializationInfo;
 			rs.specEntries.assign(si.pMapEntries, si.pMapEntries + si.mapEntryCount);
 			rs.specData.assign((const char*)si.pData, (const char*)si.pData + si.dataSize);
@@ -11808,7 +12513,7 @@ static uint8_t mvkComputeEffectiveRTJobMask(uint8_t immutableMask,
 											const std::array<uint64_t, kMVKMaxDescriptorSetCount>& jobRedMask,
 											const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeRedMask) {
 	uint8_t effMask = requestedMask;
-	if (!false) {
+	if (!mvkSamplerTestCoupleReductionAndBias()) {
 		if (activeBiasMask &&
 		    (immutableMask & kMVKSamplerLowerLodBias) == 0 &&
 		    (effMask & kMVKSamplerLowerLodBias) != 0) {
@@ -11893,13 +12598,13 @@ void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConf
 	// Layout-free scalar fp64 demotion (see the graphics-side note).
 	shaderConfig.options.mslOptions.demote_fp64_to_fp32 = true;
 	shaderConfig.options.mslOptions.robust_buffer_access = robustBufferAccess;
-	bool useDevRobustZero = robustBufferAccess && !false && getDevice()->getRobustZeroMTLBuffer() != nil;
+	bool useDevRobustZero = robustBufferAccess && !mvkRobustTestNoDeviceZero() && getDevice()->getRobustZeroMTLBuffer() != nil;
 	shaderConfig.options.mslOptions.enable_device_robust_zero = useDevRobustZero;
 	shaderConfig.options.mslOptions.robust_zero_buffer_index = 0;
 	shaderConfig.options.mslOptions.rt_intersection_function_buffer = hasIntersectionFnStage;
 	// a ZEROED SBT record is a null shader and must dispatch nothing. Always on in a
 	// shipping run; this knob is strictly for fault-injection testing.
-	shaderConfig.options.mslOptions.rt_null_record_guard = !false;
+	shaderConfig.options.mslOptions.rt_null_record_guard = !mvkRTPipeTestNoNullRecordGuard();
 	//  : the trace helper's caller-ray-state block is emitted
 	// in every stage EXCEPT ray generation, which has no caller ray state to protect and paid
 	// -48.6 % natively / -11 % of the title's path-traced command buffer on the built driver
@@ -11909,6 +12614,8 @@ void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConf
 	// pipeline converts under the same one.
 	shaderConfig.options.mslOptions.rt_trace_ctx_save = mvkRTPipeTraceCtxSave();
 	// the two variable-length fields of the ray_data traversal record,
+	// sized from what this pipeline declares. MVK_RTPIPE_TEST_PAYLOAD_FLOOR64 /
+	// MVK_RTPIPE_TEST_HITATTR_32 restore the legacy capacities for A/B comparison.
 	shaderConfig.options.mslOptions.rt_max_ray_payload_size = maxRayPayloadSize;
 	shaderConfig.options.mslOptions.rt_max_hit_attribute_size = (uint8_t)maxRayHitAttrSize;
 	shaderConfig.options.mslOptions.rt_plain_trace_flags_mask = plainTraceFlagsMask;
@@ -11942,7 +12649,7 @@ void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConf
 	_layout->populateRTDynamicBufferDescriptors(shaderConfig, execModel);
 	uint8_t activeMask = (stageLoweringMask != 0) ? mvkApplySamplerLoweringCoupling(stageLoweringMask, _device) : 0u;
 	if (activeMask != 0) {
-		const bool allowFilter = !false;
+		const bool allowFilter = !mvkSamplerTestCoupleReductionAndBias();
 		_layout->populateRTSamplerRecordDescriptors(
 			shaderConfig, execModel, activeMask,
 			allowFilter ? activeLodBiasMaskPerSet : nullptr,
@@ -12268,7 +12975,7 @@ static bool mvkBuildMonolithicRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc,
 	for (size_t j = 0; j < jobCnt; j++) {
 		if (!stageOk[j]) { return false; }
 		const auto& rinfo = stageResults[j].resultInfo;
-		const bool forbidDynOffset = false;
+		const bool forbidDynOffset = mvkRTPipeTestNoDynamicOffsets();
 		if (rinfo.needsSwizzleBuffer || rinfo.needsBufferSizeBuffer || (forbidDynOffset && rinfo.needsDynamicOffsetBuffer)) {
 			outBadStage = monoJobs[j].stageIdx;
 			outBadBufName = rinfo.needsSwizzleBuffer ? "swizzle" : rinfo.needsBufferSizeBuffer ? "buffer-size" : "dynamic-offset";
@@ -12585,7 +13292,7 @@ static bool mvkBuildHybridRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>&
 	for (size_t j = 0; j < jobCnt; j++) {
 		if (!stageOk[j]) { return false; }
 		const auto& rinfo = stageResults[j].resultInfo;
-		const bool forbidDynOffset = false;
+		const bool forbidDynOffset = mvkRTPipeTestNoDynamicOffsets();
 		if (rinfo.needsSwizzleBuffer || rinfo.needsBufferSizeBuffer || (forbidDynOffset && rinfo.needsDynamicOffsetBuffer)) {
 			outBadStage = hybridJobs[j].stageIdx;
 			outBadBufName = rinfo.needsSwizzleBuffer ? "swizzle" : rinfo.needsBufferSizeBuffer ? "buffer-size" : "dynamic-offset";
@@ -12800,7 +13507,7 @@ id<MTLComputePipelineState> MVKRayTracingPipeline::compilePrimaryRTComputePipeli
 	}
 
 	const bool failOnCompile = shouldFailOnPipelineCompileRequired();
-	const bool useShared = false;
+	const bool useShared = mvkRTPipeTestSharedArchive();
 	MVKPersistentBinaryArchiveCache* devCache = _device->getPersistentBinaryArchiveCache();
 	const MVKPersistDomain targetDomain = useShared ? MVKPersistDomain::General : MVKPersistDomain::RT;
 
@@ -12842,7 +13549,7 @@ id<MTLComputePipelineState> MVKRayTracingPipeline::compilePrimaryRTComputePipeli
 			}
 		}
 		if (hitMask == kMVKArchiveHitNone && devCache &&
-			!(targetDomain == MVKPersistDomain::General && false)) {
+			!(targetDomain == MVKPersistDomain::General && mvkPipeCacheTestFailGeneralAdd())) {
 			devCache->enqueueRecordCompute(targetDomain, plDesc, devSnapEpoch);
 		}
 	}
@@ -12958,12 +13665,13 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		// Narrowing the mask is the hazard direction, not widening it: the converter
 		// folds iff the trace's constant flags CONTAIN every mask bit, so a dropped bit lets a
 		// trace fold that still needed the stage the bit stood for.
-		if (false) { plainTraceFlagsMask = 0x1u; }
+		if (mvkRTPipeTestNarrowPlainMask()) { plainTraceFlagsMask = 0x1u; }
 	}
 
 	// robustBufferAccess2's clamps. The FEATURE bit is still false
 	// (the CTS families that would adjudicate it skip on every
 	// portability-subset implementation), so in a shipping run this is off and costs nothing;
+	// diagnostic checks reach it through MVK_ROBUST_TEST_FORCE_CLAMP. When the bit flips,
 	// `getEnabledRobustness2Features().robustBufferAccess2` is what turns it on.
 	bool robustBufferAccess =
 		mvkPipelineNeedsRobustBufferAccess(this, getRobustnessCreateInfo(pCreateInfo), pCreateInfo->pStages, pCreateInfo->stageCount);	//
@@ -13081,7 +13789,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 	// "an interface was present" would have skipped the scan for such a pipeline and sized its
 	// record from a zero. What is new is the hit-attribute half, measured in the same walk over
 	// the same modules with the same specialization values.
-	if (_maxPipelineRayPayloadSize == 0 && !false) {
+	if (_maxPipelineRayPayloadSize == 0 && !mvkRTPipeTestNoPayloadScan()) {
 		uint32_t scannedPayload = 0, scannedHitAttr = 0;
 		for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
 			const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[stageIdx];
@@ -13352,7 +14060,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 	if (!_rtSoftwareTraversal &&
 		!_anyNonRaygenTrace && !_anyCallableReachesCallable &&
 		!visibleJobIndices.empty() && visibleJobIndices.size() <= 128 &&
-		!false && !false) {
+		!mvkRTPipeTestNoMonolithic() && !mvkRTPipeTestConservativeStack()) {
 		uint64_t totalCanonicalSPIRVWords = 0;
 		MVKSmallVector<MVKShaderModuleKey, 16> seenMonoModuleKeys;
 		struct MVKChitSpecKey {
@@ -13481,7 +14189,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		(chitCanonicalSPIRVWords + callableCanonicalSPIRVWords) <= 65536u) {
 		isMonolithic = true;
 	} else if (canInlineVisible && !hasCallableStage && !_anyStageReachesCallable &&
-			   !false && allRaygenTableIdxUnder64) {
+			   !mvkRTPipeTestNoHybrid() && allRaygenTableIdxUnder64) {
 		if (raygenJobIndices.size() == 1 && _totalRaygenTraceCalls <= 64u && validRaygenMask != 0) {
 			isHybrid = true;
 			hotRaygenMask = validRaygenMask;
@@ -13713,8 +14421,8 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 			monoJobs, stageTableIndex, stageCanonical, stageJobIdx, stageCnt, monoConfig,
 			_rtHasClosestHitStage, _rtNeedsWorldSpaceData,
 			maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask, robustBufferAccess,
-			false, false,
-			hasIntersectionFnStage, hasIsectStage, outlineChitDispatch, false,
+			mvkRTPipeTestNoNullRecordGuard(), mvkRTPipeTestNoGridClamp(),
+			hasIntersectionFnStage, hasIsectStage, outlineChitDispatch, mvkRTPipeTestNoChitOutline(),
 			outlineCallableDispatch, wantPerCallableOutline, _anyStageReachesCallable);
 
 		const char* dumpDir = mvkShaderDumpDir();
@@ -13724,8 +14432,8 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		const bool parallelizeMono = (monoJobs.size() > 1) && !(_pipelineCache && _pipelineCache->isExternallySynchronized());
 		auto buildMonoMSL = [&](SPIRVToMSLConversionResult& outRes) -> bool {
 			return mvkBuildMonolithicRTMsl(monoJobs, stageTableIndex, parallelizeMono,
-			                               false, false,
-			                               outlineChitDispatch, false,
+			                               mvkRTPipeTestNoNullRecordGuard(), mvkRTPipeTestNoGridClamp(),
+			                               outlineChitDispatch, mvkRTPipeTestNoChitOutline(),
 			                               outlineCallableDispatch, wantPerCallableOutline, _anyStageReachesCallable,
 			                               outRes, badStageIdx, badBufName);
 		};
@@ -13799,7 +14507,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 					return false;
 				}
 				const auto& funcRslts = job.func.shaderConversionResults;
-				const bool forbidDynOffset = false;
+				const bool forbidDynOffset = mvkRTPipeTestNoDynamicOffsets();
 				if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (forbidDynOffset && funcRslts.needsDynamicOffsetBuffer)) {
 					setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
 													   "vkCreateRayTracingPipelinesKHR(): Stage %u requires an implicit %s buffer, which is not supported in ray tracing stages on this implementation.",
@@ -13989,8 +14697,8 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 			}
 			plDesc.maxCallStackDepth = monoCallStackDepth;
 			if (getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU &&
-				!false &&
-				!false) {
+				!mvkRTPipeTestNoTgCap() &&
+				!mvkRTPipeTestTgShapeArmed()) {
 				plDesc.maxTotalThreadsPerThreadgroup = 128;
 			}
 			if (pendingLazyState) {
@@ -14190,7 +14898,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 			}
 
 			auto& funcRslts = job.func.shaderConversionResults;
-			const bool forbidDynOffset = false;
+			const bool forbidDynOffset = mvkRTPipeTestNoDynamicOffsets();
 			if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (forbidDynOffset && funcRslts.needsDynamicOffsetBuffer)) {
 				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
 												   "vkCreateRayTracingPipelinesKHR(): Stage %u requires an implicit %s buffer, which is not supported in ray tracing stages on this implementation.",
@@ -14227,9 +14935,10 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 	}
 
 	// Gate telemetry on canInlineVisible so Tier-2-ineligible pipelines avoid slot-2 overhead,
+	// while keeping MVK_RTPIPE_TEST_NO_HYBRID out so telemetry still records under the NO_HYBRID diagnostic.
 	// Pre-allocate the 16-byte shared telemetry buffer BEFORE finalizing needsRaygenTelemetry so an
 	// OOM allocation cleanly downgrades needsRaygenTelemetry = false instead of leaving [[buffer(2)]] unbound.
-	bool needsRaygenTelemetry = canInlineVisible && !hasCallableStage && !_anyStageReachesCallable && !_rtSoftwareTraversal && !false &&
+	bool needsRaygenTelemetry = canInlineVisible && !hasCallableStage && !_anyStageReachesCallable && !_rtSoftwareTraversal && !mvkRTPipeTestNoMonolithic() &&
 		!permanentlyDespecialized && (raygenJobIndices.size() > 1) && allRaygenTableIdxUnder64 && (rtRaygenSpecKey != 0);
 	std::shared_ptr<MVKRTRaygenTelemetrySlot> pendingTelSlot;
 	if (needsRaygenTelemetry) {
@@ -14452,7 +15161,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 			hybridJobs, stageTableIndex, stageCanonical, stageJobIdx, stageCnt, hybridConfig,
 			_rtHasClosestHitStage, _rtNeedsWorldSpaceData,
 			maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask, robustBufferAccess,
-			false, false,
+			mvkRTPipeTestNoNullRecordGuard(), mvkRTPipeTestNoGridClamp(),
 			hasIntersectionFnStage, hasIsectStage, hotRaygenMask, inlineMiss, needsRaygenTelemetry);
 
 		const char* dumpDir = mvkShaderDumpDir();
@@ -14462,7 +15171,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		const bool parallelizeHyb = (hybridJobs.size() > 1) && !(_pipelineCache && _pipelineCache->isExternallySynchronized());
 		auto buildHybridMSL = [&](SPIRVToMSLConversionResult& outRes) -> bool {
 			return mvkBuildHybridRTMsl(hybridJobs, stageTableIndex, parallelizeHyb,
-			                           false, false,
+			                           mvkRTPipeTestNoNullRecordGuard(), mvkRTPipeTestNoGridClamp(),
 			                           inlineMiss, needsRaygenTelemetry,
 			                           outRes, badStageIdx, badBufName);
 		};
@@ -14567,8 +15276,8 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		plDesc.computeFunction = schedFunc;
 		plDesc.linkedFunctions = linkedFns;
 		if (getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU &&
-			!false &&
-			!false) {
+			!mvkRTPipeTestNoTgCap() &&
+			!mvkRTPipeTestTgShapeArmed()) {
 			plDesc.maxTotalThreadsPerThreadgroup = 128;	// tew(32) * kMVKRTLaunchTgRows(4)
 		}
 		// scheduler -> raygen -> (closest-hit | miss) via spvTraceRay, one further
@@ -14578,7 +15287,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		uint32_t effectiveTraceDepth = 0;
 		uint32_t callableFrames = 0;
 		bool hasActiveTraversal = false;
-		if (false) {
+		if (mvkRTPipeTestConservativeStack()) {
 			effectiveTraceDepth = std::max(pCreateInfo->maxPipelineRayRecursionDepth, 1u);
 			callableFrames = hasCallableStage ? 2u : 0u;
 			hasActiveTraversal = hasIntersectionFnStage || _rtSoftwareTraversal;
@@ -14755,6 +15464,17 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 	return true;
 }
 
+static bool mvkSamplerReductionTestZeroSBTPatch() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_SAMPLERREDUCTION_TEST_ZERO_SBT_PATCH");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 uint64_t MVKRayTracingPipeline::getUsedMutableLodBiasMask(uint32_t setIndex) const {
 	if (!_samplerLowering || setIndex >= kMVKMaxDescriptorSetCount) { return 0; }
@@ -14913,10 +15633,10 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							rj.mutableReductionMask, &_primaryReductionMask);
 						bool canReusePrimary = (jobMask == primaryJobMask) &&
 							((jobMask & kMVKSamplerLowerLodBias) == 0 ||
-							 false ||
+							 mvkSamplerTestCoupleReductionAndBias() ||
 							 (*activeBiasPtr == _primaryLodBiasMask)) &&
 							((jobMask & kMVKSamplerLowerReduction) == 0 ||
-							 false ||
+							 mvkSamplerTestCoupleReductionAndBias() ||
 							 (*activeRedPtr == _primaryReductionMask));
 						if (canReusePrimary) {
 							jobMTLFns[j] = rj.primaryMTLFunction;
@@ -14964,7 +15684,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							return;
 						}
 						const auto& funcRslts = compiledTravFuncs[j].shaderConversionResults;
-						if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (false && funcRslts.needsDynamicOffsetBuffer)) {
+						if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (mvkRTPipeTestNoDynamicOffsets() && funcRslts.needsDynamicOffsetBuffer)) {
 							atomicCompileOk.store(false, std::memory_order_relaxed);
 							return;
 						}
@@ -14992,8 +15712,8 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 					uint32_t badStageIdx = 0;
 					const char* badBufName = nullptr;
 					compileOk = mvkBuildMonolithicRTMsl(monoJobs, state->stageTableIndex, (monoJobs.size() > 1),
-					                                    false, false,
-					                                    state->outlineChitDispatch, false,
+					                                    mvkRTPipeTestNoNullRecordGuard(), mvkRTPipeTestNoGridClamp(),
+					                                    state->outlineChitDispatch, mvkRTPipeTestNoChitOutline(),
 					                                    state->outlineCallableDispatch, state->wantPerCallableOutline,
 					                                    state->anyStageReachesCallable,
 					                                    monoResult, badStageIdx, badBufName);
@@ -15045,7 +15765,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							if (!newPSO) {
 								compileOk = false;
 							} else if (state->hasIntersectionFnStage) {
-								bool zeroPatch = false;
+								bool zeroPatch = mvkSamplerReductionTestZeroSBTPatch();
 								auto addHandlePair = [&](uint64_t plainID, uint64_t loweredID) {
 									if (plainID == 0 || loweredID == 0) { return; }
 									for (const auto& hp : newHandlePairs) {
@@ -15127,10 +15847,10 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 						&_primaryReductionMask);
 					bool canReusePrimary = (jobMask == primaryJobMask) &&
 						((jobMask & kMVKSamplerLowerLodBias) == 0 ||
-						 false ||
+						 mvkSamplerTestCoupleReductionAndBias() ||
 						 (*activeBiasPtr == _primaryLodBiasMask)) &&
 						((jobMask & kMVKSamplerLowerReduction) == 0 ||
-						 false ||
+						 mvkSamplerTestCoupleReductionAndBias() ||
 						 (*activeRedPtr == _primaryReductionMask));
 					if (canReusePrimary) {
 						jobMTLFns[j] = rj.primaryMTLFunction;
@@ -15181,7 +15901,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 						return;
 					}
 					const auto& funcRslts = compiledFuncs[j].shaderConversionResults;
-					if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (false && funcRslts.needsDynamicOffsetBuffer)) {
+					if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (mvkRTPipeTestNoDynamicOffsets() && funcRslts.needsDynamicOffsetBuffer)) {
 						atomicCompileOk.store(false, std::memory_order_relaxed);
 						return;
 					}
@@ -15251,7 +15971,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							uint32_t badStageIdx = 0;
 							const char* badBufName = nullptr;
 							compileOk = mvkBuildHybridRTMsl(hybridJobs, state->stageTableIndex, (hybridJobs.size() > 1),
-							                                false, false,
+							                                mvkRTPipeTestNoNullRecordGuard(), mvkRTPipeTestNoGridClamp(),
 							                                state->inlineMiss, state->needsRaygenTelemetry,
 							                                hybResult, badStageIdx, badBufName);
 							if (compileOk) {
@@ -15314,7 +16034,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							if (!newVFT) {
 								compileOk = false;
 							} else {
-								bool zeroPatch = false;
+								bool zeroPatch = mvkSamplerReductionTestZeroSBTPatch();
 								auto addHandlePair = [&](uint64_t plainID, uint64_t loweredID) {
 									if (plainID == 0 || loweredID == 0) { return; }
 									for (const auto& hp : newHandlePairs) {
@@ -15631,17 +16351,40 @@ VkDeviceSize MVKRayTracingPipeline::getShaderGroupStackSize(uint32_t group, VkSh
 // (getenv, not MVKConfig — MVKConfig is not populated on all paths in external loaders) and are off
 // in every unarmed process.
 //
-// DELETED. It was to widen this unlocked window so the adopt branch would be reachable at all,
-// on the premise that a warm Metal compile is ~3 ms and the window closes before a second
-// thread arrives. Measured on this dylib with regression's `race` mode (6 threads released off
-// one spin flag), 10 runs at each of unarmed / 0 / 1 / 2 / 5 / 10 / 25 ms — 70 runs, 140 rounds,
-// 700 concurrent creations — EVERY round resolved as 1 insert + 5 adopt, with zero fast-path
-// hits at any delay including none. The premise is wrong for a structural reason: the losers do
-// not need to be slow, they need to have already MISSED, and a simultaneous release puts all six
-// initial lookups microseconds apart while the shortest convert+compile is milliseconds. The
-// knob changed nothing measurable, so it is not registered.
+// MVK_PIPECACHE_TEST_OBS_ADOPT=1 emits one record per cache-miss resolution on stderr:
+//
+//     PCSTAT pid=<n> path=insert|adopt
+//
+// Distinguishes adopting a winning concurrent insert from an ordinary fast-path cache hit
+// (both set VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT).
+static bool mvkPipeCacheTestObsAdopt() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool obs = [] {
+		const char* s = getenv("MVK_PIPECACHE_TEST_OBS_ADOPT");
+		return mvkTestKnobOn(s);
+	}();
+	return obs;
+#else
+	return false;
+#endif
+}
 
-
+// MVK_PIPECACHE_TEST_DESTROY_WINNER=1 inverts the adopt branch's resolution: it destroys the
+// library that WON the race (and is already in the cache, and is about to be returned to this
+// caller and to every later lookup) instead of this thread's redundant copy. The cache-miss diagnostic's
+// diagnostic — it is what "adopt the winner" would mean if the two pointers were confused,
+// and it is a use-after-free on a live, shared cache entry.
+static bool mvkPipeCacheTestDestroyWinner() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool destroyWinner = [] {
+		const char* s = getenv("MVK_PIPECACHE_TEST_DESTROY_WINNER");
+		return mvkTestKnobOn(s);
+	}();
+	return destroyWinner;
+#else
+	return false;
+#endif
+}
 
 // Return a shader library from the specified shader conversion configuration sourced from the
 // specified shader module. On the internally synchronized path, the cache lock covers only
@@ -15685,14 +16428,14 @@ MVKShaderLibrary* MVKPipelineCache::getShaderLibrary(SPIRVToMSLConversionConfigu
 	lock_guard<mutex> lock(_shaderCacheLock);
 	MVKShaderLibraryCache* slCache = getShaderLibraryCache(shaderModule->getKey());
 	MVKShaderLibrary* winLib = slCache->findShaderLibrary(pContext, nullptr, getPerformanceTimestamp());
-	if (false) {
+	if (mvkPipeCacheTestObsAdopt()) {
 		fprintf(stderr, "PCSTAT pid=%d path=%s\n", (int)getpid(), winLib ? "adopt" : "insert");
 		fflush(stderr);
 	}
 	if (winLib) {
 		// Another thread inserted the same configuration while we compiled; adopt the winner.
 		MVKLogDebug("Discarding shader library compiled concurrently with an identical one.");
-		if (false) { winLib->destroy(); }		// gate-only: free the LIVE entry
+		if (mvkPipeCacheTestDestroyWinner()) { winLib->destroy(); }		// diagnostic: free the live entry
 		else                                 { newLib->destroy(); }
 		if (pShaderFeedback) {
 			mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
@@ -15881,7 +16624,33 @@ VkResult MVKPipelineCache::writeData(size_t* pDataSize, void* pData) {
 }
 
 #if MVK_USE_CEREAL
+// MVK_PIPECACHE_TEST_NO_WRITE_RECOUNT=1 skips ensureDataSizeImpl() in writeDataImpl() so
+// the write path trusts the cached _dataSize value. Read once via getenv.
+static bool mvkPipeCacheTestNoWriteRecount() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noRecount = [] {
+		const char* s = getenv("MVK_PIPECACHE_TEST_NO_WRITE_RECOUNT");
+		return mvkTestKnobOn(s);
+	}();
+	return noRecount;
+#else
+	return false;
+#endif
+}
 
+// MVK_PIPECACHE_TEST_NO_ARCHIVE_MEMO=1 disables archive-snapshot memoization: markDirty()
+// drops both snapshots and the counting pass re-serializes unconditionally. Read once via getenv.
+static bool mvkPipeCacheTestNoArchiveMemo() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noMemo = [] {
+		const char* s = getenv("MVK_PIPECACHE_TEST_NO_ARCHIVE_MEMO");
+		return mvkTestKnobOn(s);
+	}();
+	return noMemo;
+#else
+	return false;
+#endif
+}
 #endif
 
 // Brings _dataSize up to date: after this returns, _dataSize is the exact byte count writeData()
@@ -15943,7 +16712,7 @@ VkResult MVKPipelineCache::writeDataImpl(size_t* pDataSize, void* pData,
 
 		harvestRTRaygenTelemetryImpl(retiredSlots);
 
-		if ( !(pData && false) ) { ensureDataSizeImpl(); }
+		if ( !(pData && mvkPipeCacheTestNoWriteRecount()) ) { ensureDataSizeImpl(); }
 
 		if (pData) {
 			if (*pDataSize >= _dataSize) {
@@ -16051,7 +16820,7 @@ void MVKPipelineCache::writeData(ostream& outstream, bool isCounting) {
 		if (isCounting && (_mtlBinaryArchiveChanged || hasUnserializedAdd || _mtlBinaryArchiveData.empty())) {
 			uint64_t serializedGen = _mtlBinaryArchiveSerializedGen;
 			std::string snapshot = serializeMTLBinaryArchive(_mtlBinaryArchive, hasContent, &serializedGen);
-			if ( !snapshot.empty() || false ) {
+			if ( !snapshot.empty() || mvkPipeCacheTestNoArchiveMemo() ) {
 				const bool gotSnapshot = !snapshot.empty();
 				_mtlBinaryArchiveData = std::move(snapshot);
 				_mtlBinaryArchiveChanged = false;
@@ -16069,7 +16838,7 @@ void MVKPipelineCache::writeData(ostream& outstream, bool isCounting) {
 	if (_mtlBinaryArchiveRT) {
 		if (isCounting && (_mtlBinaryArchiveRTChanged || _mtlBinaryArchiveRTData.empty())) {
 			std::string snapshot = serializeMTLBinaryArchive(_mtlBinaryArchiveRT, _mtlBinaryArchiveRTHasContent);
-			if ( !snapshot.empty() || false ) {
+			if ( !snapshot.empty() || mvkPipeCacheTestNoArchiveMemo() ) {
 				_mtlBinaryArchiveRTData = std::move(snapshot);
 				_mtlBinaryArchiveRTChanged = false;
 			}
@@ -16605,7 +17374,7 @@ void MVKPipelineCache::markDirty() {
 	_dataSize = 0;
 	_specializedFunctionKeysSnapshot.clear();
 #if MVK_USE_CEREAL
-	if (false) {		// gate-only: restore the legacy drop
+	if (mvkPipeCacheTestNoArchiveMemo()) {		// diagnostic: restore the legacy drop
 		_mtlBinaryArchiveData.clear();
 		_mtlBinaryArchiveRTData.clear();
 	}
@@ -16680,7 +17449,7 @@ void MVKPipelineCache::drainArchiveAddQueue() {
 bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 												 MTLMeshRenderPipelineDescriptor* desc,
 												 const MVKBinaryArchiveSnapshot& snap) {
-	if (_isExternallySynchronized || !_archiveAddQueue || !mtlDev || !desc || !snap || false) {
+	if (_isExternallySynchronized || !_archiveAddQueue || !mtlDev || !desc || !snap || mvkPipeCacheTestFailGeneralAdd()) {
 		return false;
 	}
 	id<MTLDevice> blockDev = [mtlDev retain];
@@ -16713,7 +17482,7 @@ bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 												 MTLComputePipelineDescriptor* desc,
 												 const MVKBinaryArchiveSnapshot& snap) {
-	if (_isExternallySynchronized || !_archiveAddQueue || !mtlDev || !desc || !snap || false) {
+	if (_isExternallySynchronized || !_archiveAddQueue || !mtlDev || !desc || !snap || mvkPipeCacheTestFailGeneralAdd()) {
 		return false;
 	}
 	id<MTLDevice> blockDev = [mtlDev retain];
@@ -16746,7 +17515,7 @@ bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 												 MTLRenderPipelineDescriptor* desc,
 												 const MVKBinaryArchiveSnapshot& snap) {
-	if (_isExternallySynchronized || !_archiveAddQueue || !mtlDev || !desc || !snap || false) {
+	if (_isExternallySynchronized || !_archiveAddQueue || !mtlDev || !desc || !snap || mvkPipeCacheTestFailGeneralAdd()) {
 		return false;
 	}
 	id<MTLDevice> blockDev = [mtlDev retain];
@@ -16890,7 +17659,7 @@ static void mvkArchiveCompiledMeshDescriptor(id<MTLDevice> mtlDev,
 	if (!desc || !snap) { return; }
 	@autoreleasepool {
 		std::lock_guard<MVKSharedMutex> ioLk(snap.gate->ioLock);
-		if (!false) {
+		if (!mvkPipeCacheTestFailGeneralAdd()) {
 			// If a concurrent serializeToURL: already consumed Metal's 1-serialize-per-add
 			// budget at addGeneration, verify (~0.05 ms) whether another thread already
 			// archived this exact descriptor so duplicate addMesh* never triggers a
@@ -16919,7 +17688,7 @@ static void mvkArchiveCompiledMeshDescriptor(id<MTLDevice> mtlDev,
 		NSError* addErr = nil;
 		MTLMeshRenderPipelineDescriptor* addDesc = [desc copy];
 		addDesc.binaryArchives = nil;
-		bool added = !false &&
+		bool added = !mvkPipeCacheTestFailGeneralAdd() &&
 					 [snap.archive addMeshRenderPipelineFunctionsWithDescriptor: addDesc error: &addErr];
 		[addDesc release];
 		if (added) {
@@ -16939,7 +17708,7 @@ static void mvkArchiveCompiledComputeDescriptor(id<MTLDevice> mtlDev,
 	if (!desc || !snap) { return; }
 	@autoreleasepool {
 		std::lock_guard<MVKSharedMutex> ioLk(snap.gate->ioLock);
-		if (!false) {
+		if (!mvkPipeCacheTestFailGeneralAdd()) {
 			uint64_t curGen = snap.gate->addGeneration.load(std::memory_order_acquire);
 			if (curGen > 0 && curGen == snap.gate->serializedGeneration.load(std::memory_order_acquire)) {
 				MTLComputePipelineDescriptor* probeDesc = [desc copy];
@@ -16964,7 +17733,7 @@ static void mvkArchiveCompiledComputeDescriptor(id<MTLDevice> mtlDev,
 		NSError* addErr = nil;
 		MTLComputePipelineDescriptor* addDesc = [desc copy];
 		addDesc.binaryArchives = nil;
-		bool added = !false &&
+		bool added = !mvkPipeCacheTestFailGeneralAdd() &&
 					 [snap.archive addComputePipelineFunctionsWithDescriptor: addDesc error: &addErr];
 		[addDesc release];
 		if (added) {
@@ -16984,7 +17753,7 @@ static void mvkArchiveCompiledRenderDescriptor(id<MTLDevice> mtlDev,
 	if (!desc || !snap) { return; }
 	@autoreleasepool {
 		std::lock_guard<MVKSharedMutex> ioLk(snap.gate->ioLock);
-		if (!false) {
+		if (!mvkPipeCacheTestFailGeneralAdd()) {
 			uint64_t curGen = snap.gate->addGeneration.load(std::memory_order_acquire);
 			if (curGen > 0 && curGen == snap.gate->serializedGeneration.load(std::memory_order_acquire)) {
 				MTLRenderPipelineDescriptor* probeDesc = [desc copy];
@@ -17009,7 +17778,7 @@ static void mvkArchiveCompiledRenderDescriptor(id<MTLDevice> mtlDev,
 		NSError* addErr = nil;
 		MTLRenderPipelineDescriptor* addDesc = [desc copy];
 		addDesc.binaryArchives = nil;
-		bool added = !false &&
+		bool added = !mvkPipeCacheTestFailGeneralAdd() &&
 					 [snap.archive addRenderPipelineFunctionsWithDescriptor: addDesc error: &addErr];
 		[addDesc release];
 		if (added) {
@@ -17062,7 +17831,8 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* p
 		bool added = false;
 		{
 			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
-			added = !false &&
+			// diagnostic: MVK_PIPECACHE_TEST_FAIL_GENERAL_ADD forces the error branch for binary-archive error-path testing.
+			added = !mvkPipeCacheTestFailGeneralAdd() &&
 					[_mtlBinaryArchive addComputePipelineFunctionsWithDescriptor: plDesc error: &err];
 			if (added) {
 				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
@@ -17086,7 +17856,8 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLRenderPipelineDescriptor* pl
 		bool added = false;
 		{
 			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
-			added = !false &&
+			// diagnostic: MVK_PIPECACHE_TEST_FAIL_GENERAL_ADD forces the error branch for binary-archive error-path testing.
+			added = !mvkPipeCacheTestFailGeneralAdd() &&
 					[_mtlBinaryArchive addRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
 			if (added) {
 				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
@@ -17110,7 +17881,8 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor
 		bool added = false;
 		{
 			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
-			added = !false &&
+			// diagnostic: MVK_PIPECACHE_TEST_FAIL_GENERAL_ADD forces the error branch for binary-archive error-path testing.
+			added = !mvkPipeCacheTestFailGeneralAdd() &&
 					[_mtlBinaryArchive addMeshRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
 			if (added) {
 				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
@@ -17385,6 +18157,7 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.readwrite_texture_fences,
 				// keyed, and it MUST be. The memory-model fences change the emitted MSL of every
 				// module with an ordered atomic or a texel availability/visibility operand, and their only
+				// "off" state is MVK_MEMSEM_TEST_NO_FENCES, which reproduces a race -- a cache
 				// entry made under the knob must never be served to a run without it.
 				opt.memory_model_fences,
 				opt.replace_recursive_inputs,
@@ -17423,6 +18196,7 @@ namespace SPIRV_CROSS_NAMESPACE {
 				// Keyed, and it must be, for the same reason as the payload
 				// capacity above — it changes the `ray_data spvTravPayload` layout every stage
 				// module of the pipeline is compiled against, and two pipelines with different
+				// answers must never share a cache entry. MVK_RTPIPE_TEST_HITATTR_32 is a third
 				// way to move it.
 				opt.rt_max_hit_attribute_size,
 				opt.rt_plain_trace_flags_mask,
@@ -17921,14 +18695,14 @@ MVKPipelineCache::~MVKPipelineCache() {
 #pragma mark MVKRenderPipelineCompiler
 
 static inline bool mvkShouldProbeAppArchive(const MVKBinaryArchiveLookupSet* pLookup) {
-	return pLookup && pLookup->appSnap && !false &&
+	return pLookup && pLookup->appSnap && !mvkPipeCacheTestFailGeneralAdd() &&
 		   (pLookup->appSnap.hasContent ||
 			pLookup->appSnap.gate->wasRehydrated.load(std::memory_order_acquire));
 }
 
 static inline bool mvkShouldProbeDevArchive(const MVKBinaryArchiveLookupSet* pLookup) {
 	if (!pLookup || !pLookup->devCache) { return false; }
-	if (pLookup->domain == MVKPersistDomain::General && false) {
+	if (pLookup->domain == MVKPersistDomain::General && mvkPipeCacheTestFailGeneralAdd()) {
 		return false;
 	}
 	return true;

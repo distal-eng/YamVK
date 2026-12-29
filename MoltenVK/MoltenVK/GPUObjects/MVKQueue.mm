@@ -27,6 +27,7 @@
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKGPUCapture.h"
+#include "MVKTestKnobs.h"
 #include <chrono>
 #include <cmath>
 #include <pthread.h>
@@ -199,6 +200,31 @@ VkResult MVKQueue::bindSparse(uint32_t bindInfoCount, const VkBindSparseInfo* pB
 	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
 #if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
 	if (_device->getPhysicalDevice()->getMetalFeatures()->placementSparse) {
+#if MVK_ENABLE_TEST_KNOBS
+		if (mvkSparseTestNoSyncBridge() && bindInfoCount > 0) {
+			VkResult sigRslt = VK_SUCCESS;
+			for (uint32_t i = 0; i < bindInfoCount; i++) {
+				const VkBindSparseInfo& bsi = pBindInfo[i];
+				MVKSmallVector<VkPipelineStageFlags, 16> waitStages;
+				waitStages.assign(bsi.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+				VkSubmitInfo si = {};
+				si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+				for (const auto* next = (const VkBaseInStructure*)bsi.pNext; next; next = next->pNext) {
+					if (next->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) { si.pNext = next; break; }
+				}
+				si.waitSemaphoreCount = bsi.waitSemaphoreCount;
+				si.pWaitSemaphores = bsi.pWaitSemaphores;
+				si.pWaitDstStageMask = waitStages.data();
+				si.signalSemaphoreCount = bsi.signalSemaphoreCount;
+				si.pSignalSemaphores = bsi.pSignalSemaphores;
+				VkResult subRslt = submit(1, &si, (i == bindInfoCount - 1) ? fence : VK_NULL_HANDLE, kMVKCommandUseQueueSubmit);
+				if (sigRslt == VK_SUCCESS) { sigRslt = subRslt; }
+			}
+			(void)sigRslt;
+			return reportError(VK_ERROR_DEVICE_LOST,
+							   "vkQueueBindSparse(): Cross-queue MTL4 sparse sync bridge disabled by MVK_SPARSE_TEST_NO_SYNC_BRIDGE.");
+		}
+#endif
 		if (bindInfoCount == 0) {
 			return fence ? submit(0, (const VkSubmitInfo*)nullptr, fence, kMVKCommandUseQueueSubmit) : VK_SUCCESS;
 		}
@@ -206,7 +232,7 @@ VkResult MVKQueue::bindSparse(uint32_t bindInfoCount, const VkBindSparseInfo* pB
 		uint32_t i = 0;
 		while (i < bindInfoCount) {
 			uint32_t spanEnd = i + 1;
-			if (!false) {
+			if (!mvkSparseTestNoBatchCoalesce()) {
 				while (spanEnd < bindInfoCount &&
 					   pBindInfo[spanEnd - 1].signalSemaphoreCount == 0 &&
 					   pBindInfo[spanEnd].waitSemaphoreCount == 0) {
@@ -311,7 +337,7 @@ VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
 #endif
 	// Every prior Metal command buffer on this queue has completed; restore updateDirtyBits
 	// while preserving monotonic update[] slots and promoted wait[][] rows across waitIdle.
-	if (_device && !false) {
+	if (_device && !_device->isBarrierTestGlobalFences()) {
 		_barrierFenceSlots.crossSubmitRotateMask |= ~_barrierFenceSlots.updateDirtyBits;
 		_barrierFenceSlots.updateDirtyBits = ~0u;
 	}
@@ -773,8 +799,8 @@ MVKQueue::~MVKQueue() {
 }
 
 id<MTLFence> MVKQueue::getFence(MVKBarrierStage stage, int index) {
-	if (false) {
-		return nil;
+	if (_device->isBarrierTestGlobalFences()) {
+		return _device->getTestGlobalFence(stage, index);
 	}
 	if (stage < 0 || stage >= kMVKBarrierStageCount ||
 		index < 0 || index >= (int)kMVKBarrierFenceCount) {
@@ -986,7 +1012,8 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
 
 	_queue->_submissionCaptureScope->beginScope();
 	_activeCBIsPrefilled = false;
-	if (false) {
+	if (_device->isBarrierTestGlobalFences()) {
+		_device->loadTestGlobalBarrierSlots(_encodingContext.fenceSlots);
 	} else {
 		_encodingContext.fenceSlots = _queue->getBarrierFenceSlots();
 	}
@@ -1131,6 +1158,19 @@ static NSString* mvkExpectedMTLEncoderLabel(const MVKEncoderJournalEntry& e) {
 	}
 }
 
+/**
+ * MVK_LONGCB_TEST_NO_FAULT_STATE=1 drops the X.fs / X.f lines. The fault-injection check for `longcb regression:
+ * that arm asserts a faulted command buffer's record names the faulting encoder by its journal
+ * ordinal, so it has to be able to fail when the record says nothing.
+ */
+static bool mvkLongCBTestNoFaultState() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_LONGCB_TEST_NO_FAULT_STATE")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 static inline void mvkRecordMTLCommandBufferGPUInterval(
 		const std::shared_ptr<MVKDevice::MVKGPUIntervalRecorder>& gpuRecorder,
@@ -1149,7 +1189,7 @@ static inline void mvkRecordMTLCommandBufferGPUInterval(
 }
 
 static void mvkWriteEncoderFaultStates(std::string& outBuf, id<MTLCommandBuffer> mtlCB, const MVKEncoderJournal* journal) {
-	if (false) { return; }
+	if (mvkLongCBTestNoFaultState()) { return; }
 	NSError* err = mtlCB.error;
 	NSArray<id<MTLCommandBufferEncoderInfo>>* infos = err.userInfo[MTLCommandBufferEncoderInfoErrorKey];
 	size_t infoCnt = infos.count;
@@ -1379,6 +1419,7 @@ static void mvkAddLongCommandBufferAttributionHandler(id<MTLCommandBuffer> mtlCm
 				// shader binding table picks among them on the GPU. `at=` is the number of this
 				// entry's dispatches encoded before the launch (the X.d lines all print first).
 				// `tg=` is the threadgroup shape the launch was dispatched with (a field
+				// leg's delivery proof for MVK_RTPIPE_TEST_TG_SHAPE). It sits AFTER `stages=` so
 				// the positional reader in internal tooling still finds `at=` as field 5.
 				for (const auto& l : e.rtLaunches) {
 					if (l.indirect) { mvkAppendStringFmt(outBuf, "X.r %zu rt-launch g=indirect at=%u stages=%u tg=%ux%ux%u raygen=", i, l.afterDispatches, l.stageCount, l.tg[0], l.tg[1], l.tg[2]); }
@@ -1428,7 +1469,7 @@ static void mvkAddLongCommandBufferAttributionHandler(id<MTLCommandBuffer> mtlCm
 }
 
 void MVKQueueCommandBufferSubmission::setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled) {
-	bool handoff = !false;
+	bool handoff = !MVKCommandEncoder::prefillTestNoHandoff();
 
 	// Case B: a prefilled CB arrives first in this submission (`_activeMTLCommandBuffer == nil`),
 	// while persistent live slots (1..63) or a pending MetalFX post-encode MTLEvent remain outstanding
@@ -1500,8 +1541,9 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 		_device->returnVisibilityBuffer(std::move(_encodingContext.visibilityResultBuffer));
 
 	// BarrierFenceSlots persist across submissions on this MVKQueue, so live submissions skip
+	// syncFences() BlitEncoders unless MVK_BARRIER_TEST_SYNC_FENCES=1 restores legacy slot-0 handoff.
 	// Do not re-encode into an already-sealed prefilled CB (`_activeCBIsPrefilled`).
-	const bool syncFencesOnSubmit = false;
+	const bool syncFencesOnSubmit = _device->isBarrierTestSyncFences();
 	if (getDevice()->barriersUseFences() && signalCompletion) {
 		if (syncFencesOnSubmit && _activeMTLCommandBuffer && !_activeCBIsPrefilled) {
 			_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer);
@@ -1510,13 +1552,14 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 			// SingleQueue semaphores encode no MTLEvent wait between VkQueueSubmits, so promote any
 			// live producer slots touched in this submission into consumer wait rows on CPU (0 Metal encoders).
 			_encodingContext.promoteUpdatedSlotsToWaits();
-		} else if (_activeCBIsPrefilled && !false) {
+		} else if (_activeCBIsPrefilled && !MVKCommandEncoder::prefillTestNoHandoff()) {
 			_encodingContext.resetPrefillCanonical();
 		}
 		if (!_activeCBIsPrefilled) {
 			_encodingContext.onSubmissionCommitted();
 		}
-		if (false) {
+		if (_device->isBarrierTestGlobalFences()) {
+			_device->storeTestGlobalBarrierSlots(_encodingContext.fenceSlots);
 		} else {
 			_queue->getBarrierFenceSlots() = _encodingContext.fenceSlots;
 		}
@@ -1711,7 +1754,7 @@ id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::splitActiveMTLCommandBuffe
 #if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
 	id<MTLSharedEvent> aliasEvent = _queue ? _queue->getSparseAliasEvent() : nil;
 	if (_activeMTLCommandBuffer && aliasEvent) {
-		if (false && getDevice()->barriersUseFences() && !_activeCBIsPrefilled) {
+		if (_device->isBarrierTestSyncFences() && getDevice()->barriersUseFences() && !_activeCBIsPrefilled) {
 			_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer);
 		}
 		uint64_t aliasSeq = _queue->allocateSparseAliasSeq();
@@ -1720,7 +1763,7 @@ id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::splitActiveMTLCommandBuffe
 			_encodingContext.onSubmissionCommitted();
 		}
 		commitActiveMTLCommandBuffer(false);
-		if (false) {
+		if (_device->isBarrierTestSyncFences()) {
 			_encodingContext.resetPrefillCanonical();
 		}
 		id<MTLCommandBuffer> nextCB = getActiveMTLCommandBuffer();
@@ -1801,6 +1844,16 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 	}
 }
 
+// Diagnostic override reproducing legacy _fence clobber when
+// VkTimelineSemaphoreSubmitInfo carries signalSemaphoreValueCount > 0 with signalSemaphoreCount == 0.
+static bool mvkSyncTestUnboundedTimelineSubmitValues() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_SYNC_TEST_UNBOUNDED_TIMELINE_VALUES")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 // On device loss, the fence and signal semaphores may be signalled early, and they might then
 // be destroyed on the waiting thread before this submission is done with them. We therefore
@@ -1851,7 +1904,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
                 }
             }
             if (_signalSemaphores.empty() &&
-                false &&
+                mvkSyncTestUnboundedTimelineSubmitValues() &&
                 pTimelineSubmit->signalSemaphoreValueCount > 0 &&
                 pTimelineSubmit->pSignalSemaphoreValues &&
                 pTimelineSubmit->pSignalSemaphoreValues[0] == 0 &&
@@ -1877,7 +1930,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 void MVKQueueCommandBufferSubmission::armRetainTicket() {
 	if (_retainTicket == 0 && _queue && _device &&
 		_device->hasResidencySet() && _device->getMVKConfig().retainCbReferences &&
-		!false) {
+		!_device->isResidencyTestNoDeferredRelease()) {
 		_retainTicket = _queue->acquireRetainTicket();
 	}
 }
@@ -2082,7 +2135,7 @@ MVKQueueBindSparseSubmission::MVKQueueBindSparseSubmission(MVKQueue* queue,
 void MVKQueueBindSparseSubmission::armRetainTicket() {
 	if (_retainTicket == 0 && _queue && _device &&
 		_device->hasResidencySet() && _device->getMVKConfig().retainCbReferences &&
-		!false) {
+		!_device->isResidencyTestNoDeferredRelease()) {
 		_retainTicket = _queue->acquireRetainTicket();
 	}
 }
@@ -2329,7 +2382,7 @@ VkResult MVKQueueBindSparseSubmission::execute() {
 
 		// Pre-allocate required MTL4 barrier allocator & command buffer BEFORE mutating UAT mappings on OOM.
 		const bool needsRSBarrier = (!_bufferBinds.empty() || !_imageOpaqueBinds.empty() || !_imageBinds.empty()) &&
-									!false;
+									!mvkSparseTestNoResourceStateBarrier();
 		if (needsRSBarrier) {
 			id<MTLDevice> mtlDev = _device->getPhysicalDevice()->getMTLDevice();
 			_cmdAllocator4 = [mtlDev newCommandAllocator];
@@ -2361,7 +2414,7 @@ VkResult MVKQueueBindSparseSubmission::execute() {
 			}
 		}
 
-		const bool allowBatch = !false;
+		const bool allowBatch = !mvkSparseTestNoBatchCoalesce();
 
 		// 4. Buffer sparse binds.
 		for (auto& bb : _bufferBinds) {

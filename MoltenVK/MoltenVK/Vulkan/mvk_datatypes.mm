@@ -23,6 +23,7 @@
 #include "MVKPixelFormats.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
+#include "MVKTestKnobs.h"
 #include "MVKBaseObject.h"
 #include <MoltenVKShaderConverter/SPIRVReflection.h>
 #include <unordered_map>
@@ -828,7 +829,48 @@ MVK_PUBLIC_SYMBOL VkShaderStageFlags mvkVkShaderStageFlagsFromMVKShaderStage(MVK
 	}
 }
 
+// strip the TASK/MESH enumerators from BOTH barrier-stage clauses
+// below, restoring the pre-fix translation in which a srcStageMask naming only task/mesh produced
+// an EMPTY Metal barrier mask. Exercised by mesh-barrier validation tests.
+//
+// ⚠ BOTH CLAUSES, AND THE REASON IS MEASURED RATHER THAN ARGUED. A -clause-2b attribution
+// pass (earlier, temporary per-clause scaffold, restored byte-identical after) ran the
+// meshbarrier chain — mesh writes -> MESH_SHADER-only barrier -> blit copy — four ways, 3 runs
+// each on macOS 26 / Apple9 at 100 iterations x 262,144 words:
+//     both clauses present ....... 3/3 GREEN
+//     vertex clause alone stripped ............. 3/3 GREEN
+//     fragment clause alone stripped ........... 3/3 GREEN
+//     both stripped .............. 3/3 RED (93-99 of 100 iterations copied stale bytes)
+// So for THIS chain the two clauses are MUTUALLY REDUNDANT — either bucket alone fences the
+// following blit — and only removing both has fault-injection check. That is why the knob is one boolean over
+// both sites and not two: a single-clause knob measures green and would be deleted as toothless.
+// ⚠ It also means this probe does NOT confirm the fragment clause's own rationale below ("the
+// vertex fence is not a dependable producer-side signal"): the vertex bucket alone was sufficient
+// here. Do not read the rationale as falsified either — the CTS evidence the fix was built on
+// covers consumer shapes this one chain does not.
+static bool mvkBarrierTestNoMeshStages() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noMeshStages = [] {
+		const char* s = getenv("MVK_BARRIER_TEST_NO_MESH_STAGES");
+		return mvkTestKnobOn(s);
+	}();
+	return noMeshStages;
+#else
+	return false;
+#endif
+}
 
+bool mvkBarrierTestFoldMeshToFragment() {
+#if MVK_ENABLE_TEST_KNOBS
+	const bool fold = [] {
+		const char* s = getenv("MVK_BARRIER_TEST_FOLD_MESH_TO_FRAGMENT");
+		return mvkTestKnobOn(s);
+	}();
+	return fold;
+#else
+	return false;
+#endif
+}
 
 #undef mvkMTLWindingFromSpvExecutionMode
 MVK_PUBLIC_SYMBOL MTLWinding mvkMTLWindingFromSpvExecutionMode(uint32_t spvMode) {
@@ -899,6 +941,19 @@ MVK_PUBLIC_SYMBOL MTLRenderStages mvkMTLRenderStagesFromVkPipelineStageFlags(VkP
 	}
 }
 
+// MVK_BARRIER_TEST_LEGACY_ACCESS_SCOPE=1 (default off, getenv, read once) restores the
+// access-to-scope mapping below, verbatim, as a diagnostic toggle.
+static bool mvkBarrierTestLegacyAccessScope() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool legacy = [] {
+		const char* s = getenv("MVK_BARRIER_TEST_LEGACY_ACCESS_SCOPE");
+		return mvkTestKnobOn(s);
+	}();
+	return legacy;
+#else
+	return false;
+#endif
+}
 
 // The mapping, unchanged (upstream's). It ignored every access bit above bit 31, so a barrier
 // described only with the synchronization2 shader bits (SHADER_SAMPLED_READ / SHADER_STORAGE_READ /
@@ -951,7 +1006,7 @@ static MTLBarrierScope mvkMTLBarrierScopeFromVkAccessFlagsLegacy(VkAccessFlags2 
 //             no valid barrier can carry them, and regression pins them at 0 so exposing one forces this audit.
 // The union of a barrier's src and dst masks is what its callers encode (MVKCmdPipelineBarrier::encode()).
 MVK_PUBLIC_SYMBOL MTLBarrierScope mvkMTLBarrierScopeFromVkAccessFlags(VkAccessFlags2 vkAccess) {
-	if (false) { return mvkMTLBarrierScopeFromVkAccessFlagsLegacy(vkAccess); }
+	if (mvkBarrierTestLegacyAccessScope()) { return mvkMTLBarrierScopeFromVkAccessFlagsLegacy(vkAccess); }
 
 	MTLBarrierScope mtlScope = MTLBarrierScope(0);
 	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
@@ -997,6 +1052,15 @@ MVK_PUBLIC_SYMBOL MTLBarrierScope mvkMTLBarrierScopeFromVkAccessFlags(VkAccessFl
 	return mtlScope;
 }
 
+// diagnostic hook withholding VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT from kMVKBarrierStageCompute.
+static bool mvkBarrierTestNoDrawIndirectCompute() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool off = mvkTestKnobOn(getenv("MVK_BARRIER_TEST_NO_DRAW_INDIRECT_COMPUTE"));
+	return off;
+#else
+	return false;
+#endif
+}
 
 uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags) {
     return mvkBarrierStagesFromPipelineStageFlags(flags, nullptr);
@@ -1004,10 +1068,11 @@ uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags) {
 
 uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags, const MVKDevice* device, bool* outOmittedObjectMesh) {
     uint64_t result = 0;
-    const VkPipelineStageFlags2 meshStages = false ? 0 :
+    // Task/mesh stage mask (zero under MVK_BARRIER_TEST_NO_MESH_STAGES=1 for fault-injection check).
+    const VkPipelineStageFlags2 meshStages = mvkBarrierTestNoMeshStages() ? 0 :
         (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT);
     // Diagnostic: restore folding of Task/Mesh/GS into Vertex+Fragment instead of ObjectMesh.
-    const bool foldMeshToFrag = device ? false : false;
+    const bool foldMeshToFrag = device ? device->isBarrierTestFoldMeshToFragment() : mvkBarrierTestFoldMeshToFragment();
     const VkPipelineStageFlags2 foldedPreRasterStages = foldMeshToFrag
         ? (meshStages | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
         : 0;
@@ -1029,7 +1094,7 @@ uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags, con
         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
         VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
-    const bool trackObjectMeshBroad = !device || device->hasObjectMeshPipelines() || false;
+    const bool trackObjectMeshBroad = !device || device->hasObjectMeshPipelines() || device->isOccupancyTestEagerObjectMeshWait();
     if (!foldMeshToFrag) {
         if ((flags & meshStages) || (trackObjectMeshBroad && (flags & kBroadOMMask))) {
             result |= 1 << kMVKBarrierStageObjectMesh;
@@ -1049,7 +1114,7 @@ uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags, con
     // Ray tracing pipeline dispatches execute on the Metal compute encoder.
     // Compute indirect dispatch/trace-rays consume DRAW_INDIRECT buffers inside Metal compute encoders.
     if (flags & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                 (false ? VkPipelineStageFlags2(0) : VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) |
+                 (mvkBarrierTestNoDrawIndirectCompute() ? VkPipelineStageFlags2(0) : VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) |
                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
                  VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
         result |= 1 << kMVKBarrierStageCompute;

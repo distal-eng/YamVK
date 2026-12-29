@@ -35,6 +35,7 @@
 #include "mvk_datatypes.hpp"
 #include "MVKMTLBufferAllocation.h"		// mvkCreate/DestroyDeviceEmergencyRegions
 #include "MVKFoundation.h"
+#include "MVKTestKnobs.h"
 #include "MVKStrings.h"
 #include "MVKAccelerationStructure.h"
 #include "MVKDescriptorSet.h"
@@ -174,17 +175,28 @@ MVKMTLDeviceCapabilities::MVKMTLDeviceCapabilities(id<MTLDevice> mtlDev) {
 		}
 	}
 	supportsSamplerReduction = supportsApple10 && mvkOSVersionIsAtLeast(26.0) && hasReductionModeSelector;
+	// MVK_SAMPLERREDUCTION_TEST_FORCE=1 ORs the capability on so the advertisement gate can be
 	// shown FLIPPING on hardware that does not have it. ⚠ It does NOT make min/max filtering work:
 	// measured on Metal below Apple10, `reductionMode` is SILENTLY INERT (a 4x4 R32Float sampled
 	// linearly at a texel corner returns avg/min/max all 2.5000 against a truth of 2.5/0.0/5.0),
 	// which is exactly why the real guard is a hardware check and not a version check.
+#if MVK_ENABLE_TEST_KNOBS
+	{
+		static const bool forceReduction = [] {
+			const char* e = getenv("MVK_SAMPLERREDUCTION_TEST_FORCE");
+			return mvkTestKnobOn(e);
+		}();
+		if (forceReduction) { supportsSamplerReduction = true; }
+	}
+#endif
 	supportsVertexValue = supportsApple10 && supportsMetal4 && mvkOSVersionIsAtLeast(26.0);
+	// MVK_BARYCENTRIC_TEST_FORCE_ADVERTISE=1 forces vertex_value<T> capability advertisement & MSL 4.0
 	// PerVertexKHR lowering on < Apple10 hardware (where metal::vertex_value<T>::get() returns constant
 	// junk) for diagnostic testing; FORCE_UNSUPPORTED wins if both are set.
-	if (false) {
+	if (mvkBarycentricTestForceAdvertise()) {
 		supportsVertexValue = true;
 	}
-	if (false) {
+	if (mvkBarycentricTestForceUnsupported()) {
 		supportsVertexValue = false;
 	}
 #endif
@@ -193,7 +205,7 @@ MVKMTLDeviceCapabilities::MVKMTLDeviceCapabilities(id<MTLDevice> mtlDev) {
 		if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
 			if ([mtlDev respondsToSelector: @selector(supportsPlacementSparse)] &&
 				[mtlDev respondsToSelector: @selector(newMTL4CommandQueue)] &&
-				!false) {
+				!mvkSparseTestDisablePlacement()) {
 				supportsPlacementSparse = mtlDev.supportsPlacementSparse;
 			}
 		}
@@ -212,7 +224,7 @@ MVKMTLDeviceCapabilities::MVKMTLDeviceCapabilities(id<MTLDevice> mtlDev) {
 			supportsRGBTextureBuffers = supportsApple11;
 		}
 	}
-	if (false) {
+	if (mvkOs27TestForceMinLod()) {
 		supportsTextureViewMinLOD = true;
 	}
 #endif
@@ -2237,6 +2249,7 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 	return VK_SUCCESS;
 }
 
+// MVK_PHYSDEV_TEST_FORCE_IDENTICAL_LAYOUT=1 restores the UNCONDITIONAL
 // `identicalMemoryLayout = VK_TRUE` this driver shipped until, on the SAME binary as the fix.
 // Diagnostic toggle: a previous build cannot isolate this hunk on the same binary
 // for a record that ships WITH the fix, and no archived build has this knob, so the 2x2's pre-fix
@@ -2245,7 +2258,15 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 // twins disagree — which is exactly the eight
 // dEQP-VK.image.host_image_copy.identical_memory_layout.optimal.* failures names.
 static bool mvkPhysDevForceIdenticalLayout() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool force = [] {
+		const char* s = getenv("MVK_PHYSDEV_TEST_FORCE_IDENTICAL_LAYOUT");
+		return mvkTestKnobOn(s);
+	}();
+	return force;
+#else
 	return false;
+#endif
 }
 
 // THE QUERY-TIME TWIN OF the `needsLinearHostShadow`, AND THE ONLY REASON
@@ -2510,7 +2531,19 @@ static constexpr VkImageCreateFlags kMVKSparseImageFlags = (VK_IMAGE_CREATE_SPAR
 															VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
 															VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
 
+// Diagnostic override re-exposing external memory handles on sparse resources.
+static bool mvkSparseTestAllowExternalMemory() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool allow = mvkTestKnobOn(getenv("MVK_SPARSE_TEST_ALLOW_EXTERNAL_MEMORY"));
+	return allow;
+#else
+	return false;
+#endif
+}
 
+bool MVKPhysicalDevice::sparseTestAllowsExternalMemory() const {
+	return mvkSparseTestAllowExternalMemory();
+}
 
 void MVKPhysicalDevice::getExternalBufferProperties(const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo,
 													VkExternalBufferProperties* pExternalBufferProperties) {
@@ -2523,7 +2556,7 @@ static const VkExternalMemoryProperties _emptyExtMemProps = {};
 const VkExternalMemoryProperties& MVKPhysicalDevice::getExternalBufferProperties(VkExternalMemoryHandleTypeFlagBits handleType,
 																				 VkBufferCreateFlags flags) const {
 	// Sparse buffers bind 64 KiB placement-sparse pages via vkQueueBindSparse and cannot be backed by external handles.
-	if (mvkIsAnyFlagEnabled(flags, kMVKSparseBufferFlags) && !false) {
+	if (mvkIsAnyFlagEnabled(flags, kMVKSparseBufferFlags) && !mvkSparseTestAllowExternalMemory()) {
 		return _emptyExtMemProps;
 	}
 	switch (handleType) {
@@ -2544,7 +2577,7 @@ const VkExternalMemoryProperties& MVKPhysicalDevice::getExternalImageProperties(
 																				VkImageCreateFlags flags) const {
 	// Sparse images bind 64 KiB placement-sparse tiles/pages via vkQueueBindSparse (never dedicated allocations;
 	// VUID-VkMemoryDedicatedAllocateInfo-image-01434) and cannot be backed by external handles.
-	if (mvkIsAnyFlagEnabled(flags, kMVKSparseImageFlags) && !false) {
+	if (mvkIsAnyFlagEnabled(flags, kMVKSparseImageFlags) && !mvkSparseTestAllowExternalMemory()) {
 		return _emptyExtMemProps;
 	}
 	switch (handleType) {
@@ -2635,6 +2668,14 @@ VkResult MVKPhysicalDevice::getToolProperties(uint32_t* pToolCount, VkPhysicalDe
 
 #pragma mark Surfaces
 
+// restores pre-fix unvalidated surface/queueFamilyIndex check for regression testing.
+static bool mvkWsiTestSkipSurfaceValidation() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_WSI_TEST_SKIP_SURFACE_VALIDATION"));
+#else
+	return false;
+#endif
+}
 
 VkResult MVKPhysicalDevice::getSurfaceSupport(uint32_t queueFamilyIndex,
 											  MVKSurface* surface,
@@ -2645,7 +2686,7 @@ VkResult MVKPhysicalDevice::getSurfaceSupport(uint32_t queueFamilyIndex,
     isHeadless = _mtlDevice.isHeadless;
 #endif
 
-	if (false) {
+	if (mvkWsiTestSkipSurfaceValidation()) {
 		*pSupported = isHeadless ? (surface && surface->isHeadless()) : wasConfigurationSuccessful();
 		return *pSupported ? VK_SUCCESS : (surface ? surface->getConfigurationResult() : getConfigurationResult());
 	}
@@ -2842,6 +2883,12 @@ VkResult MVKPhysicalDevice::getSurfaceFormats(MVKSurface* surface,
 	// Advertise hardware-FBC / direct-scanout formats before non-FBC formats:
 	// Apple display engines natively scan out BGRA-ordered 10-bit surfaces (BGR10A2Unorm),
 	// whereas RGB10A2Unorm disables framebuffer compression and forces compositing.
+#if MVK_ENABLE_TEST_KNOBS
+	const bool preferRGB10A2 = mvkHDRTestPreferRGB10A2();
+	if (preferRGB10A2) {
+		addSurfFmt(RGB10A2Unorm);
+	}
+#endif
 	addSurfFmt(BGR10A2Unorm);
 #if !MVK_OS_SIMULATOR
 	if (_gpuCapabilities.isAppleGPU) {
@@ -2851,7 +2898,13 @@ VkResult MVKPhysicalDevice::getSurfaceFormats(MVKSurface* surface,
 		addSurfFmt(BGR10_XR_sRGB);
 	}
 #endif
+#if MVK_ENABLE_TEST_KNOBS
+	if (!preferRGB10A2) {
+		addSurfFmt(RGB10A2Unorm);
+	}
+#else
 	addSurfFmt(RGB10A2Unorm);
+#endif
 
 	MVKSmallVector<VkColorSpaceKHR, 16> colorSpaces;
 	colorSpaces.push_back(VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
@@ -3402,6 +3455,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	// the barrier fence machinery, which is active only with residency sets.
 	if ( mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) ) {
 		_metalFeatures.accelerationStructures = _mtlDevice.supportsRaytracing && _metalFeatures.residencySets;
+		// MVK_TEST_FORCE_NO_ACCEL_STRUCT=1 drives the acceleration-structure kill-switch as if
 		// Metal had no ray tracing, so the gate asserting "extension off => ray_query and
 		// ray_tracing_maintenance1 off too" re-proves itself on hardware that DOES support them.
 		//
@@ -3410,6 +3464,15 @@ void MVKPhysicalDevice::initMetalFeatures() {
 		// VkPhysicalDeviceAccelerationStructureFeaturesKHR::accelerationStructure still reading 1
 		// — a state the driver can never actually be in, because every one of those feature bits
 		// is filled from this field.
+#if MVK_ENABLE_TEST_KNOBS
+		{
+			static const bool forceNoAccel = [] {
+				const char* e = getenv("MVK_TEST_FORCE_NO_ACCEL_STRUCT");
+				return mvkTestKnobOn(e);
+			}();
+			if (forceNoAccel) { _metalFeatures.accelerationStructures = false; }
+		}
+#endif
 	}
 
 	_metalFeatures.placementSparse = (_gpuCapabilities.supportsPlacementSparse &&
@@ -3423,7 +3486,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	_metalFeatures.mslVersion = SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(maj, min);
 
 #if MVK_XCODE_27
-	if ( mvkOSVersionIsAtLeast(27.0) && !false ) {
+	if ( mvkOSVersionIsAtLeast(27.0) && !mvkOs27TestNoMSL41() ) {
 		if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, visionOS 27.0, *)) {
 			_metalFeatures.mslVersionEnum = MTLLanguageVersion4_1;
 			setMSLVersion(4, 1);
@@ -3537,7 +3600,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
 #if MVK_OS_SIMULATOR
 	_supportsMeshShaders = false;
 #else
-	_supportsMeshShaders = !false &&
+	_supportsMeshShaders = !mvkMeshTestForceUnsupported() &&
 						   _metalFeatures.mslVersion >= 40000 &&
 						   (_gpuCapabilities.supportsApple7 ||
 							(_gpuCapabilities.supportsMac2 && _gpuCapabilities.supportsMetal3));
@@ -3591,6 +3654,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	_metalFeatures.ioSurfaces = true;
 	_metalFeatures.renderWithoutAttachments = true;
 
+	// MVK_TEST_FORCE_NO_SIMD_REDUCTION=1 simulates the ONE configuration where the three
 	// emulate_subgroups sites used to disagree: simdPermute available, simdReduction not.
 	//
 	// ⚠ THAT CONFIGURATION IS INTEL-ONLY AND UNREACHABLE HERE, which is exactly why this knob has
@@ -3602,6 +3666,15 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	//
 	// ⚠ SET AT THE VERY END, not inside the Apple7 block: that block ASSIGNS simdReduction = true,
 	// so a knob placed inside it would be overwritten by the next family check.
+#if MVK_ENABLE_TEST_KNOBS
+	{
+		static const bool forceNoSimdReduction = [] {
+			const char* e = getenv("MVK_TEST_FORCE_NO_SIMD_REDUCTION");
+			return mvkTestKnobOn(e);
+		}();
+		if (forceNoSimdReduction) { _metalFeatures.simdReduction = false; }
+	}
+#endif
 }
 
 bool MVKPhysicalDevice::isTier2MetalArgumentBuffers() {
@@ -4332,10 +4405,10 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	mtlFeatures |= (supportsFragmentShaderBarycentric() ? 1u : 0u) << 3;
 	mtlFeatures |= (getMVKConfig().enableRobustBufferAccess ? 1u : 0u) << 4;
 	mtlFeatures |= (getMVKConfig().forcePositionInvariant ? 1u : 0u) << 5;
-	mtlFeatures |= ((supportsFramebufferFetchSubpasses()) ? 1u : 0u) << 6;
-	mtlFeatures |= ((_gpuCapabilities.isAppleGPU) ? 1u : 0u) << 7;
-	mtlFeatures |= 1u << 8;
-	mtlFeatures |= 1u << 9;
+	mtlFeatures |= ((supportsFramebufferFetchSubpasses() && !mvkFBFetchTestDisabled()) ? 1u : 0u) << 6;
+	mtlFeatures |= ((_gpuCapabilities.isAppleGPU && !mvkUBOTestNoDeviceDemote()) ? 1u : 0u) << 7;
+	mtlFeatures |= (!mvkSamplerTestNoFCSpecialize() ? 1u : 0u) << 8;
+	mtlFeatures |= (!mvkSamplerTestNoReduceGather() ? 1u : 0u) << 9;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(mtlFeatures);
 	uuidComponentOffset += sizeof(mtlFeatures);
 
@@ -4953,6 +5026,13 @@ std::pair<MVKLiveList::Lock*, bool> MVKLiveList::isLive_(id object) {
 
 #pragma mark - MVKVisibilityBuffer
 
+#if MVK_ENABLE_TEST_KNOBS
+// Gate self-test knob for the low/high fence boundary — see MVKVisibilityBuffer::currentFence().
+bool MVKVisibilityBuffer::_faultLoHiBoundary = [] {
+	const char* s = getenv("MVK_VIZFENCE_TEST_LOHI_BUG");
+	return mvkTestKnobOn(s);
+}();
+#endif
 
 MVKVisibilityBuffer::MVKVisibilityBuffer(id<MTLDevice> device, NSUInteger size, uint32_t nameIdx) {
 	_halfSize = static_cast<uint32_t>(size / 2);
@@ -4970,8 +5050,34 @@ MVKVisibilityBuffer::MVKVisibilityBuffer(id<MTLDevice> device, NSUInteger size, 
 			}
 		}
 	}
+	runFenceBoundarySelfTest();		// no-op unless boundary self-test is armed
 }
 
+#if MVK_ENABLE_TEST_KNOBS
+void MVKVisibilityBuffer::runFenceBoundarySelfTest() const {
+	static const char* path = getenv("MVK_VIZFENCE_SELFTEST");
+	if ( !path || !*path || !_buffer ) { return; }
+
+	uint32_t violations = 0, slots = 0;
+	uint32_t prev = fenceHalfForOffset(0);
+	for (uint32_t ofs = 0; ofs < _halfSize * 2; ofs += kMVKQuerySlotSizeInBytes) {
+		uint32_t idx = fenceHalfForOffset(ofs);
+		bool isFirst = (ofs == 0 || ofs == _halfSize);		// == isFirstWithCurrentFence()
+		bool changed = (ofs == 0) || (idx != prev);
+		if (isFirst != changed) { violations++; }
+		// A slot must also land in the half it physically lives in, or a wait would be
+		// placed on a fence guarding the other half's memory entirely.
+		if (idx != (ofs < _halfSize ? 0u : 1u)) { violations++; }
+		prev = idx;
+		slots++;
+	}
+	if (FILE* f = fopen(path, "a")) {
+		fprintf(f, "vizfence_selftest=%u:%u:%u\n", violations, slots,
+				_halfSize / (uint32_t)kMVKQuerySlotSizeInBytes);
+		fclose(f);
+	}
+}
+#endif
 
 MVKVisibilityBuffer::~MVKVisibilityBuffer() {
 	if (_buffer) {
@@ -5031,33 +5137,234 @@ bool mvkAtomic64LockFreeUnsafe() {
 }
 
 bool mvkRobustBufferAccessForced() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool forced = mvkTestKnobOn(getenv("MVK_ROBUST_TEST_FORCE_CLAMP"));
+	return forced;
+#else
 	return false;
+#endif
 }
 
+bool mvkRobustBufferAccessTestNoClamp() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noClamp = mvkTestKnobOn(getenv("MVK_ROBUST_TEST_NO_CLAMP"));
+	return noClamp;
+#else
+	return false;
+#endif
+}
 
+bool mvkRobustBufferAccessTestIgnorePipelineInfo() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool ignoreInfo = mvkTestKnobOn(getenv("MVK_ROBUST_TEST_IGNORE_PIPELINE_INFO"));	// not `ignore`: std::ignore, -Wshadow
+	return ignoreInfo;
+#else
+	return false;
+#endif
+}
 
+bool mvkDescMetaTestNoElementOffset() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noOffset = mvkTestKnobOn(getenv("MVK_DESCMETA_TEST_NO_ELEMENT_OFFSET"));
+	return noOffset;
+#else
+	return false;
+#endif
+}
 
+bool mvkRobustBufferAccessTestUnboundedSizes() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool unbounded = mvkTestKnobOn(getenv("MVK_ROBUST_TEST_UNBOUNDED_SIZES"));
+	return unbounded;
+#else
+	return false;
+#endif
+}
 
+bool mvkDescMetaTestAuxIndexProxy() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool proxy = mvkTestKnobOn(getenv("MVK_DESCMETA_TEST_AUXINDEX_PROXY"));
+	return proxy;
+#else
+	return false;
+#endif
+}
 
+bool mvkDescMetaTestAuxIndexOverflow() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool overflow = mvkTestKnobOn(getenv("MVK_DESCMETA_TEST_AUXINDEX_OVERFLOW"));
+	return overflow;
+#else
+	return false;
+#endif
+}
 
+bool mvkSparseTestDisablePlacement() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SPARSE_TEST_DISABLE_PLACEMENT"));
+#else
+	return false;
+#endif
+}
 
+bool mvkSparseTestNoResourceStateBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool skip = mvkTestKnobOn(getenv("MVK_SPARSE_TEST_NO_RS_BARRIER"));
+	return skip;
+#else
+	return false;
+#endif
+}
 
+bool mvkSparseTestNoSyncBridge() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noBridge = mvkTestKnobOn(getenv("MVK_SPARSE_TEST_NO_SYNC_BRIDGE"));
+	return noBridge;
+#else
+	return false;
+#endif
+}
 
+bool mvkSparseTestNoAliasCoherency() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool noCoherency = mvkTestKnobOn(getenv("MVK_SPARSE_TEST_NO_ALIAS_COHERENCY"));
+	return noCoherency;
+#else
+	return false;
+#endif
+}
 
+bool mvkOs27TestForceMinLod() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool force = mvkTestKnobOn(getenv("MVK_OS27_TEST_FORCE_MIN_LOD"));
+	return force;
+#else
+	return false;
+#endif
+}
 
+bool mvkOs27TestNoMSL41() {
+#if MVK_ENABLE_TEST_KNOBS
+	const bool disable = mvkTestKnobOn(getenv("MVK_OS27_TEST_NO_MSL41"));
+	return disable;
+#else
+	return false;
+#endif
+}
 
+bool mvkOs27TestNoLocalReadFix() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool disable = mvkTestKnobOn(getenv("MVK_OS27_TEST_NO_LOCAL_READ_FIX"));
+	return disable;
+#else
+	return false;
+#endif
+}
 
+bool mvkBarycentricTestForceAdvertise() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool force = mvkTestKnobOn(getenv("MVK_BARYCENTRIC_TEST_FORCE_ADVERTISE"));
+	return force;
+#else
+	return false;
+#endif
+}
 
+bool mvkBarycentricTestForceUnsupported() {
+#if MVK_ENABLE_TEST_KNOBS
+	const bool disable = mvkTestKnobOn(getenv("MVK_BARYCENTRIC_TEST_FORCE_UNSUPPORTED"));
+	return disable;
+#else
+	return false;
+#endif
+}
 
+bool mvkSparseTestNoBatchCoalesce() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SPARSE_TEST_NO_BATCH_COALESCE"));
+#else
+	return false;
+#endif
+}
 
+bool mvkSparseTestForceWaitBlocked() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool force = mvkTestKnobOn(getenv("MVK_SPARSE_TEST_FORCE_WAIT_BLOCKED"));
+	return force;
+#else
+	return false;
+#endif
+}
 
+bool mvkSamplerTestCoupleReductionAndBias() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SAMPLER_TEST_COUPLE_REDUCTION_AND_BIAS"));
+#else
+	return false;
+#endif
+}
 
+bool mvkSamplerTestNoRevisionCache() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SAMPLER_TEST_NO_REVISION_CACHE"));
+#else
+	return false;
+#endif
+}
 
+bool mvkSamplerTestObsGather() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_SAMPLER_TEST_OBS_GATHER"));
+#else
+	return false;
+#endif
+}
 
+#if MVK_ENABLE_TEST_KNOBS
+static bool mvkBarrierTestGlobalFences() {
+	return mvkTestKnobOn(getenv("MVK_BARRIER_TEST_GLOBAL_FENCES"));
+}
 
+static bool mvkBarrierTestSyncFences() {
+	return mvkTestKnobOn(getenv("MVK_BARRIER_TEST_SYNC_FENCES"));
+}
+#endif
 
+static bool mvkOccupancyTestDisableSingleQueueUntracked() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_DISABLE_SINGLE_QUEUE_UNTRACKED"));
+#else
+	return false;
+#endif
+}
 
+#if MVK_ENABLE_TEST_KNOBS
+static bool mvkResidencyTestForceBDAUseResource() {
+	return mvkTestKnobOn(getenv("MVK_RESIDENCY_TEST_FORCE_BDA_USERESOURCE"));
+}
 
+static bool mvkResidencyTestNoDeferredRelease() {
+	return mvkTestKnobOn(getenv("MVK_RESIDENCY_TEST_NO_DEFERRED_RELEASE"));
+}
+#endif
+
+bool MVKDevice::mvkSyncTestSkipDeviceAsyncDrain() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_SYNC_TEST_SKIP_DEVICE_ASYNC_DRAIN")); }();
+	return on;
+#else
+	return false;
+#endif
+}
+
+bool MVKDevice::mvkSyncTestLatchAsyncDrain() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_SYNC_TEST_LATCH_ASYNC_DRAIN")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 void mvkLogOccupancyObs(const char* fmt, ...) {
 	const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
@@ -5077,6 +5384,13 @@ void mvkLogOccupancyObs(const char* fmt, ...) {
 }
 
 // Test-only device-teardown idle counter verification knob.
+static bool mvkDescBufTestIdleCounters() {
+#if MVK_ENABLE_TEST_KNOBS
+	return mvkTestKnobOn(getenv("MVK_DESCBUF_TEST_IDLE_COUNTERS"));
+#else
+	return false;
+#endif
+}
 
 // Returns core device commands and enabled extension device commands.
 PFN_vkVoidFunction MVKDevice::getProcAddr(const char* pName) {
@@ -5132,6 +5446,16 @@ VkResult MVKDevice::waitIdle() {
 	return (rslt == VK_SUCCESS) ? getConfigurationResult() : rslt;
 }
 
+// Test knob (getenv-once; registered in tests).
+//   MVK_SYNC_TEST_NO_MARKLOST_RELEASE_ALL=1  restore single release() in markLost() to reproduce stranded waiters.
+static bool mvkSyncTestNoMarkLostReleaseAll() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] { return mvkTestKnobOn(getenv("MVK_SYNC_TEST_NO_MARKLOST_RELEASE_ALL")); }();
+	return on;
+#else
+	return false;
+#endif
+}
 
 VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
 	MVKSmallVector<std::pair<MVKTimelineSemaphore*, uint64_t>> awaitingTL;
@@ -5142,7 +5466,7 @@ VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
 		if (alsoMarkPhysicalDevice) { _physicalDevice->setConfigurationResult(VK_ERROR_DEVICE_LOST); }
 
 		for (auto* sem4 : _awaitingSemaphores) {
-			if (false) {
+			if (mvkSyncTestNoMarkLostReleaseAll()) {
 				sem4->release();
 			} else {
 				sem4->releaseAll();
@@ -5475,6 +5799,29 @@ VkExtent2D MVKDevice::getDynamicRenderAreaGranularity() {
     return { 1, 1 };
 }
 
+/**
+ * MVK_ADDRMAP_TEST_OBS_SIZE=1 emits one `ADRMAP track=<0|1> size=<n>` line on stderr per
+ * buffer-device-address registry mutation that gets past the zero-base early return, where <n> is
+ * the map's entry count AFTER the mutation.
+ *
+ * An INSTRUMENT, not a diagnostic (see ray-tracing validation): it carries no fault-injection check of its own, and the gate
+ * that reads it goes red under MVK_BUFFER_TEST_NO_UNTRACK. The diagnostic exposes a count
+ * and there was none — the registry-size invariant ("every tracked address is untracked again") is
+ * the deterministic half of ray-tracing validation, and it is unobservable from Vulkan without this.
+ *
+ * stderr rather than the MVK log, per the barrier stats/RSTAT idiom, so it survives MVK_CONFIG_LOG_LEVEL=1.
+ */
+static bool mvkAddrMapTestObsSize() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_ADDRMAP_TEST_OBS_SIZE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 void MVKDevice::trackBufferAddress(MVKBuffer* mvkBuff, bool track) {
 	if (!mvkBuff || !_gpuBufferAddressMap) { return; }
@@ -5491,7 +5838,7 @@ void MVKDevice::trackBufferAddress(MVKBuffer* mvkBuff, bool track) {
 		entry.size = mvkBuff->getByteCount();
 		entry.value = mvkBuff;
 		_gpuBufferAddressMap->removeEntry(entry);
-		if (false) {
+		if (mvkAddrMapTestObsSize()) {
 			fprintf(stderr, "ADRMAP track=0 size=%zu\n", _gpuBufferAddressMap->size());
 			fflush(stderr);
 		}
@@ -5553,7 +5900,7 @@ void MVKDevice::trackBufferAddress(MVKBuffer* mvkBuff, bool track) {
 
 	_gpuBufferAddressMap->addEntry(entry);
 
-	if (false) {
+	if (mvkAddrMapTestObsSize()) {
 		fprintf(stderr, "ADRMAP track=1 size=%zu\n", _gpuBufferAddressMap->size());
 		fflush(stderr);
 	}
@@ -6189,7 +6536,7 @@ MVKBuffer* MVKDevice::addBuffer(MVKBuffer* mvkBuff) {
 
 	lock_guard<mutex> lock(_rezLock);
 	_resources.push_back(mvkBuff);
-	if ((!hasResidencySet() || false) &&
+	if ((!hasResidencySet() || isResidencyTestForceBDAUseResource()) &&
 		mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
 		_gpuAddressableBuffers.push_back(mvkBuff);
 	}
@@ -6201,7 +6548,7 @@ MVKBuffer* MVKDevice::removeBuffer(MVKBuffer* mvkBuff) {
 
 	lock_guard<mutex> lock(_rezLock);
 	mvkRemoveFirstOccurance(_resources, mvkBuff);
-	if ((!hasResidencySet() || false) &&
+	if ((!hasResidencySet() || isResidencyTestForceBDAUseResource()) &&
 		mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
 		mvkRemoveFirstOccurance(_gpuAddressableBuffers, mvkBuff);
 	}
@@ -6209,7 +6556,7 @@ MVKBuffer* MVKDevice::removeBuffer(MVKBuffer* mvkBuff) {
 }
 
 void MVKDevice::encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage) {
-	if (hasResidencySet() && !false) { return; }
+	if (hasResidencySet() && !isResidencyTestForceBDAUseResource()) { return; }
 	_bdaUseResourceCalls.fetch_add(1, std::memory_order_relaxed);
 	lock_guard<mutex> lock(_rezLock);
 	_bdaUseResourceBuffers.fetch_add(_gpuAddressableBuffers.size(), std::memory_order_relaxed);
@@ -6556,6 +6903,11 @@ MTLResourceID MVKDevice::getOrCreateDescriptorBufferTexelView(const VkDescriptor
 			const uint64_t curBackingGen = _descriptorBufferState->texelBackingGen.load(std::memory_order_acquire);
 			if (MTLResourceID l1ID = mvkDBTexelTLSLookup(_descriptorBufferState->stateId, curAddrMapGen, curBackingGen, addrKey);
 			    l1ID._impl != 0) {
+#if MVK_ENABLE_TEST_KNOBS
+				if (__builtin_expect(_descriptorBufferState->trackIdleCounters, 0)) {
+					_descriptorBufferState->texelL1Hits.fetch_add(1, std::memory_order_relaxed);
+				}
+#endif
 				return l1ID;
 			}
 			if (_descriptorBufferState->activeTexelViewCount.load(std::memory_order_acquire) != 0) {
@@ -6569,12 +6921,22 @@ MTLResourceID MVKDevice::getOrCreateDescriptorBufferTexelView(const VkDescriptor
 				if (l2ID._impl != 0) {
 					mvkDBTexelTLSInsert(_descriptorBufferState->stateId, curAddrMapGen, l2BackingGen, addrKey, l2ID,
 					                    _gpuBufferAddressMap, _descriptorBufferState);
+#if MVK_ENABLE_TEST_KNOBS
+					if (__builtin_expect(_descriptorBufferState->trackIdleCounters, 0)) {
+						_descriptorBufferState->texelL2Hits.fetch_add(1, std::memory_order_relaxed);
+					}
+#endif
 					return l2ID;
 				}
 			}
 		}
 	}
 
+#if MVK_ENABLE_TEST_KNOBS
+	if (__builtin_expect(_descriptorBufferState->trackIdleCounters, 0)) {
+		_descriptorBufferState->texelL3Hits.fetch_add(1, std::memory_order_relaxed);
+	}
+#endif
 
 	MVKPixelFormats* pixFmts = &_physicalDevice->_pixelFormats;
 	const VkFormat vkFmt = pAddrInfo->format;
@@ -7461,12 +7823,22 @@ id<MTLBuffer> MVKDevice::getDummyBlitMTLBuffer() {
 	return _dummyBlitMTLBuffer;
 }
 
+// Test-only: MVK_AS_TEST_NULL_RANGE_ALIAS_FIRST, armed by the caller. Writes
 // one top-level structure's Metal resource ID over the null range's zero, so every "null"
 // acceleration-structure descriptor on this device traces THAT structure and the null-descriptor
 // gates read a hit where the contract says miss. The exchange makes the first caller win, so the
 // structure aliased is the first one a probe builds; the range's zero table words then give the
 // hit instance-SBT offset 0. A plain host store into Shared memory that no command buffer is
 // reading yet — the probes build their structures before they trace.
+#if MVK_ENABLE_TEST_KNOBS
+void MVKDevice::aliasNullAccelerationStructureRangeForTest(uint64_t mtlResourceID) {
+	if ( !_nullASRangeMTLBuffer || _nullASRangeAliased.exchange(true) ) { return; }
+	// Not the publish-before-init shape `nilguards` sweeps for: the range was zeroed through a
+	// local and published in the constructor; this is a deliberate later overwrite of one word.
+	uint8_t* header = (uint8_t*)_nullASRangeMTLBuffer.contents;
+	memcpy(header, &mtlResourceID, sizeof(mtlResourceID));
+}
+#endif
 
 // the zero vertex buffer a null vertex-buffer binding is bound to.
 // Storage mode SHARED and an explicit memset, not Private: Metal does not promise a new buffer's
@@ -8160,7 +8532,7 @@ VkResult MVKDevice::getMemoryMetalHandle(const VkMemoryGetMetalHandleInfoEXT* pG
 		return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkGetMemoryMetalHandleEXT(): unsupported handleType 0x%x.", hType);
 	}
 	MVKDeviceMemory* memory = (MVKDeviceMemory*)pGetMetalHandleInfo->memory;
-	if (!false &&
+	if (!MVKDeviceMemory::extMemTestNoImportExportSplit() &&
 		((memory->getExportMemoryHandleTypes() & hType) != hType)) {
 		return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkGetMemoryMetalHandleEXT(): handleType 0x%x was not specified in VkExportMemoryAllocateInfo::handleTypes.", hType);
 	}
@@ -8318,6 +8690,62 @@ NSString* mvkBarrierStageName(MVKBarrierStage stage) {
 	}
 }
 
+#if MVK_ENABLE_TEST_KNOBS
+struct MVKDevice::MVKTestGlobalBarrierState {
+	std::mutex lock;
+	BarrierFenceSlots slots MVK_GUARDED_BY(lock);
+	id<MTLFence> fences[kMVKBarrierStageCount][kMVKBarrierFenceCount] = {};
+	std::once_flag stageOnce[kMVKBarrierStageCount];
+	MVKTestGlobalBarrierState() { slots.resetUnsignaled(); }
+	~MVKTestGlobalBarrierState() {
+		for (auto& stageFences : fences) {
+			for (id<MTLFence> f : stageFences) { [f release]; }
+		}
+	}
+};
+
+id<MTLFence> MVKDevice::getTestGlobalFence(MVKBarrierStage stage, int index) {
+	if ( !_testGlobalBarrierState || stage < 0 || stage >= kMVKBarrierStageCount ||
+		 index < 0 || index >= (int)kMVKBarrierFenceCount ) {
+		return nil;
+	}
+	auto* st = _testGlobalBarrierState;
+	std::call_once(st->stageOnce[stage], [this, st, stage] {
+		@autoreleasepool {
+			id<MTLDevice> mtlDev = _physicalDevice->getMTLDevice();
+			for (int idx = 0; idx < (int)kMVKBarrierFenceCount; ++idx) {
+				id<MTLFence> f = [mtlDev newFence];
+				[f setLabel:[NSString stringWithFormat:@"Global %@ Fence %d", mvkBarrierStageName(stage), idx]];
+				st->fences[stage][idx] = f;
+			}
+		}
+	});
+	return st->fences[stage][index];
+}
+
+void MVKDevice::loadTestGlobalBarrierSlots(BarrierFenceSlots& dst) {
+	if ( !_testGlobalBarrierState ) {
+		dst.resetUnsignaled();
+		return;
+	}
+	std::lock_guard<std::mutex> guard(_testGlobalBarrierState->lock);
+	dst = _testGlobalBarrierState->slots;
+}
+
+void MVKDevice::storeTestGlobalBarrierSlots(const BarrierFenceSlots& src) {
+	if ( !_testGlobalBarrierState ) { return; }
+	std::lock_guard<std::mutex> guard(_testGlobalBarrierState->lock);
+	_testGlobalBarrierState->slots = src;
+}
+
+static bool mvkOccupancyTestNoTransitiveFencePrune() {
+	return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_NO_TRANSITIVE_FENCE_PRUNE"));
+}
+
+static bool mvkOccupancyTestEagerObjectMeshWait() {
+	return mvkTestKnobOn(getenv("MVK_OCCUPANCY_TEST_EAGER_OBJECT_MESH_WAIT"));
+}
+#endif
 
 MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo* pCreateInfo) : _enabledExtensions(this) {
 
@@ -8333,14 +8761,61 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	_atomic64LockFreeUnsafe = mvkAtomic64LockFreeUnsafe();
 	_disableIndirectCountICB = mvkTestKnobOn(getenv("MVK_DISABLE_INDIRECT_COUNT_ICB"));
 	_supportsApple7 = physicalDevice->getMTLDeviceCapabilities().supportsApple7;
+#if MVK_ENABLE_TEST_KNOBS
+	_barrierTestGlobalFences = mvkBarrierTestGlobalFences();
+	_barrierTestSyncFences = mvkBarrierTestSyncFences();
+	_barrierTestFoldMeshToFragment = mvkBarrierTestFoldMeshToFragment();
+	_timestampTestForceStagePassFallback = mvkTimestampTestForceStagePassFallback();
+	_occupancyTestNoTransitiveFencePrune = mvkOccupancyTestNoTransitiveFencePrune();
+	_occupancyTestEagerObjectMeshWait = mvkOccupancyTestEagerObjectMeshWait();
+	_tbdrTestKnobBits = (mvkTBDRTestNoStoreOpNoneElision() ? (1u << 0) : 0u) |
+						(mvkTBDRTestNoRODSLayoutElision()  ? (1u << 1) : 0u) |
+						(mvkTBDRTestNoRPCoalesce()         ? (1u << 2) : 0u) |
+						(mvkTBDRTestAllowUnsafeGapBarrier() ? (1u << 3) : 0u) |
+						(mvkFBFetchTestDisabled()          ? (1u << 4) : 0u) |
+						(mvkFBFetchTestNoByRegionElide()   ? (1u << 5) : 0u) |
+						(mvkFBFetchTestNoSlotRemap()       ? (1u << 6) : 0u) |
+						(mvkTBDRTestNoLowBWCoalesceCap()   ? (1u << 7) : 0u);
+	_barConsTestKnobBits = (mvkBarConsTestNoSubsumedXStage() ? (1u << 0) : 0u) |
+						   (mvkBarConsTestNoBlitDefer()      ? (1u << 1) : 0u) |
+						   (mvkBarConsTestLegacyZeroSrc()    ? (1u << 2) : 0u) |
+						   (mvkCopyTestForceInlineBarrier()  ? (1u << 3) : 0u) |
+						   (mvkSamplerTestPoisonCacheOnCap() ? (1u << 4) : 0u) |
+						   (mvkUBOTestNoDeviceDemote()       ? (1u << 5) : 0u) |
+						   (mvkSamplerTestNoFCSpecialize()   ? (1u << 6) : 0u) |
+						   (mvkSamplerTestNoReduceGather()   ? (1u << 7) : 0u);
+	_metalFXTestKnobBits = (mvkMetalFXTestNoFenceBridge()         ? (1u << 0) : 0u) |
+						   (mvkMetalFXTestUnsignaledFenceGuard()  ? (1u << 1) : 0u) |
+						   (mvkMetalFXTestKeepDepthSwizzle()      ? (1u << 2) : 0u) |
+						   (mvkMetalFXTestStaleViewToken()        ? (1u << 3) : 0u) |
+						   (mvkMetalFXTestDisableRTUsagePromote() ? (1u << 4) : 0u) |
+						   (mvkMetalFXTestForceSpatialFallback()  ? (1u << 5) : 0u) |
+						   (mvkMetalFXTestNoPostEventBarrier()    ? (1u << 6) : 0u);
+	_residencyTestForceBDAUseResource = mvkResidencyTestForceBDAUseResource();
+	_residencyTestNoDeferredRelease = mvkResidencyTestNoDeferredRelease();
+#if MVK_XCODE_16
+	_residencyForceSlowFlush = mvkResidencyTestNoDirtyCheck() || mvkResidencyTestObsEnabled();
+#endif
+	_residencySkipHostSignalFlush = mvkResidencyTestSkipHostSignalFlush();
+#endif
 	mvkRefreshSamplerObsLogPath();
 	const char* gpuObsPath = getenv("MVK_PRESENT_OBS_FILE");
 	if (gpuObsPath && *gpuObsPath) {
 		_gpuIntervalObsArmed = true;
 	}
+#if MVK_ENABLE_TEST_KNOBS
+	_obsTestDropGPUIntervals = mvkTestKnobOn(getenv("MVK_OBS_TEST_DROP_GPU_INTERVALS"));
+	if (_gpuIntervalObsArmed && !_obsTestDropGPUIntervals) {
+		_gpuIntervalRecorder = std::make_shared<MVKGPUIntervalRecorder>(gpuObsPath);
+	}
+	if (_barrierTestGlobalFences) {
+		_testGlobalBarrierState = new MVKTestGlobalBarrierState();
+	}
+#else
 	if (_gpuIntervalObsArmed) {
 		_gpuIntervalRecorder = std::make_shared<MVKGPUIntervalRecorder>(gpuObsPath);
 	}
+#endif
 
 	initPhysicalDevice(physicalDevice, pCreateInfo);
 	initPerformanceTracking();
@@ -8361,7 +8836,7 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 										   VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME));
 	}
 	if (_enabledDescriptorBufferFeatures.descriptorBuffer && getConfigurationResult() == VK_SUCCESS) {
-		_descriptorBufferState = new MVKDescriptorBufferDeviceState(false, false);
+		_descriptorBufferState = new MVKDescriptorBufferDeviceState(mvkDescBufTestIdleCounters(), mvkDescBufTestNoTexelFastPath());
 	}
 	if (usesDescriptorSetColdRecords()) {
 		_descriptorPoolDirectory = std::make_unique<MVKDescriptorPoolDirectory>();
@@ -8407,6 +8882,7 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	// vkCreateCommandPool.
 	// ⚠ Failure is not fatal and there is no early return: each entry is independently nil-able,
 	// MVKMTLBufferAllocator nil-tests what it borrows, and a nil region restores the
+	// report-then-refuse path — which is exactly what MVK_ALLOC_TEST_FAIL_EMERGENCY_REGION arms.
 	mvkCreateDeviceEmergencyRegions(this, _emergencyMTLBuffers, &_emergencyRegionLength);
 
 	// 64-bit-atomics emulation lock table.
@@ -8607,7 +9083,7 @@ void MVKDevice::noteConcurrentComputeEncoderOpened() {
 bool MVKDevice::computeShouldUseUntrackedMetalResources() {
 	return getMVKConfig().untrackedVulkanResources &&
 	       barriersUseFences() &&
-	       !(usesSingleQueueSemaphores() && false);
+	       !(usesSingleQueueSemaphores() && mvkOccupancyTestDisableSingleQueueUntracked());
 }
 
 // Perf stats that last the duration of the app process.
@@ -8916,6 +9392,7 @@ void MVKDevice::initQueues(const VkDeviceCreateInfo* pCreateInfo) {
 	// device address, and no `setBuffer:` covers either. With argument buffers OFF the set was
 	// never created, `makeResident()` was a no-op on nil, and a 64-instance CTS TLAS traversed
 	// whatever happened to be resident — MEASURED: the same cases fail with argument buffers ON
+	// under MVK_RESIDENCY_TEST_NO_SET=1. Residency sets are already a hard precondition of the
 	// acceleration-structure feature (`_metalFeatures.accelerationStructures` above), so a device
 	// that enabled VK_KHR_acceleration_structure can always create one. Scoped to the LOGICAL
 	// device's enabled extension so an Off-mode device that never ray-traces pays nothing new.
@@ -8923,7 +9400,7 @@ void MVKDevice::initQueues(const VkDeviceCreateInfo* pCreateInfo) {
 	bool needsSetForPlacementSparse = _physicalDevice->_metalFeatures.placementSparse;
 	bool needsSetForAtomic64 = (bool)_enabledShaderAtomicInt64Features.shaderBufferInt64Atomics;
 	if ((_physicalDevice->_isUsingMetalArgumentBuffers || needsSetForRayTracing || needsSetForPlacementSparse || needsSetForAtomic64) &&
-		_physicalDevice->_metalFeatures.residencySets && !false) {
+		_physicalDevice->_metalFeatures.residencySets && !mvkResidencyTestNoSet()) {
 		MTLResidencySetDescriptor *setDescriptor;
 		setDescriptor = [MTLResidencySetDescriptor new];
 		setDescriptor.label = @"Primary residency set";
@@ -9092,6 +9569,10 @@ MVKDevice::~MVKDevice() {
 
     if (_gpuBufferAddressMap) { delete _gpuBufferAddressMap; }
 
+#if MVK_ENABLE_TEST_KNOBS
+	delete _testGlobalBarrierState;
+	_testGlobalBarrierState = nullptr;
+#endif
 	[_encoderSerialFence release];
 
 	if (_atomic64LockTableBuffer) {
@@ -9160,7 +9641,7 @@ MVKDevice::~MVKDevice() {
 
 	mvkDestroyContainerContents(_privateDataSlots);
 
-	if (false) {
+	if (mvkDescBufTestIdleCounters()) {
 		const uint64_t bound = _descriptorBufferState ? _descriptorBufferState->boundBuffers.load(std::memory_order_relaxed) : 0ull;
 		const uint64_t offsets = _descriptorBufferState ? _descriptorBufferState->setOffsets.load(std::memory_order_relaxed) : 0ull;
 		const uint64_t writes = _descriptorBufferState ? _descriptorBufferState->descriptorWrites.load(std::memory_order_relaxed) : 0ull;
@@ -9169,6 +9650,14 @@ MVKDevice::~MVKDevice() {
 				(unsigned long long)bound,
 				(unsigned long long)offsets,
 				(unsigned long long)writes);
+#if MVK_ENABLE_TEST_KNOBS
+		if (_descriptorBufferState) {
+			fprintf(stderr, "DBTEXEL l1=%llu l2=%llu l3=%llu\n",
+					(unsigned long long)_descriptorBufferState->texelL1Hits.load(std::memory_order_relaxed),
+					(unsigned long long)_descriptorBufferState->texelL2Hits.load(std::memory_order_relaxed),
+					(unsigned long long)_descriptorBufferState->texelL3Hits.load(std::memory_order_relaxed));
+		}
+#endif
 	}
 	if (_descriptorBufferState) {
 		delete _descriptorBufferState;
@@ -9350,7 +9839,23 @@ void MVKDevice::notifySparseFinishWaiters() {
 	_sparseFinishCV.notify_all();
 }
 
+bool mvkSparseTestLatchAliasCount() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool v = mvkTestKnobOn(getenv("MVK_SPARSE_TEST_LATCH_ALIAS_COUNT"));
+	return v;
+#else
+	return false;
+#endif
+}
 
+bool mvkSparseTestUnscopedAliasBarrier() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool v = mvkTestKnobOn(getenv("MVK_SPARSE_TEST_UNSCOPED_ALIAS_BARRIER"));
+	return v;
+#else
+	return false;
+#endif
+}
 
 bool MVKDevice::waitForQueueSparseSeqOnHost(MVKQueue* queue, uint64_t targetSeq) {
 #if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
@@ -9648,6 +10153,13 @@ void MVKDevice::noteRayTracingPipelineCreated(MVKRTSWTraversalReason swReason, b
 			}
 			break;
 		case MVKRTSWTraversalReason::ForcedByTestKnob:
+#if MVK_ENABLE_TEST_KNOBS
+			if ((_emulationLogMask.fetch_or(kMVKEmuLogRTSWForcedKnob, std::memory_order_relaxed) & kMVKEmuLogRTSWForcedKnob) == 0u) {
+				reportWarning(VK_SUCCESS,
+							  "VK_KHR_ray_tracing_pipeline lowered to intersection_query + MTLVisibleFunctionTable candidate loop "
+							  "via MVK_RTPIPE_TEST_FORCE_SW_TRAVERSAL=1. Reported once per device.");
+			}
+#endif
 			break;
 	}
 }
@@ -9741,9 +10253,9 @@ void MVKDevice::waitAllQueueExecQueuesIdle() {
 }
 
 void MVKDevice::waitAsyncCompletionsIdle() {
-	if (false || MVKQueue::isInCompletionCallback()) { return; }
+	if (mvkSyncTestSkipDeviceAsyncDrain() || MVKQueue::isInCompletionCallback()) { return; }
 	MVKUniqueLock lock(_asyncCompletionMutex);
-	if (false) {
+	if (mvkSyncTestLatchAsyncDrain()) {
 		uint64_t prev = _asyncCompletionState.fetch_or(kAsyncDrainWaitingBit, std::memory_order_acq_rel);
 		if ((prev & kAsyncDrainCountMask) == 0) {
 			_asyncCompletionsDrained = true;
@@ -9895,7 +10407,7 @@ void MVKDevice::noteASCopyVerticesMode(uint32_t mode) {
 #if MVK_XCODE_16
 void MVKDevice::releaseResidencyAllocation(id<MTLAllocation> allocation) {
 	if (!allocation) { return; }
-	if (!hasResidencySet() || !getMVKConfig().retainCbReferences || false) {
+	if (!hasResidencySet() || !getMVKConfig().retainCbReferences || isResidencyTestNoDeferredRelease()) {
 		removeResidency(allocation);
 		[allocation release];
 		return;

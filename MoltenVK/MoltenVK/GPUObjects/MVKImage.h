@@ -307,7 +307,7 @@ public:
 	/** Returns whether any virtual tile of this image currently shares a 64 KiB physical tile with >= 1 other virtual tile. */
 	bool isActivelySparseAliased() const {
 		return (_activeSparseAliasOverlapTiles.load(std::memory_order_acquire) > 0u) ||
-			   (_registeredSparseAliased && false && _device && _device->hasActiveSparsePhysicalAliases());
+			   (_registeredSparseAliased && mvkSparseTestLatchAliasCount() && _device && _device->hasActiveSparsePhysicalAliases());
 	}
 
 	/** Returns whether this image uses native Metal 4 placement-sparse backing. */
@@ -1233,6 +1233,7 @@ protected:
 #pragma mark Host-copy steering, shared with MVKPhysicalDevice
 
 /**
+ * MoltenVK . Whether MVK_IMGPLANE_TEST_NO_HOSTSHADOW_GUARD=1 is armed.
  *
  * Note: this declaration exists so the knob stays single-sourced. The steering in
  * MVKImagePlane::getMTLTexture() refuses a placement heap to an OPTIMAL host-transfer image, and

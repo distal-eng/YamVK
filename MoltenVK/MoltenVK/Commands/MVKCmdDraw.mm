@@ -67,12 +67,24 @@ static bool mvkShouldForceMaxIndirectDrawCount(const MVKConfiguration& cfg, uint
 
 // ICB test-only knobs (mvkICBTestSkipTailReset, mvkICBTestExecFullCapacity,
 // mvkICBTestNoIndexBoundClamp, mvkICBTestNoMeshOnlySlab, mvkICBTestForceEligibleIndex/Eligible)
+// live centrally in MVKTestKnobs.h (included via MVKPipeline.h).
 
 // Test-only knob for indirect-draw range-check testing. Restores
 // the PRE-FIX bound in mvkIndirectCmdFirstInstance: with it armed BOTH reads (the fallback one and
 // a plain draw's own) are bounded only by [buff length], not by the app VkBuffer's own range, so a
 // suballocated VkBuffer's neighbour bytes become readable exactly as they were before either fix.
 // Default off; never set it outside the gate.
+static bool mvkCmdDrawTestNoIndirectRangeLimit() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_CMDDRAW_TEST_NO_INDIRECT_RANGE_LIMIT");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
 //  — the two diagnostic driver-truth knobs. wired the two fixtures that WATCH these sites
 // (gs_strip's `strip-indexed-indirect-restart-multi`, and the 0x336699 clear that makes a
@@ -80,22 +92,105 @@ static bool mvkShouldForceMaxIndirectDrawCount(const MVKConfiguration& cfg, uint
 // mode proves the harness reaches the site, the `--clear-black` selftest proves the probe reads
 // the clear. Neither can show that the DRIVER clause is what keeps them green. These do.
 
+// MVK_GSRESTART_TEST_PARAM_STRIDE_16=1 lowers the restart per-draw param-stride floor in
+// MVKCmdDrawIndexedIndirect::encodeGeometryRestart from 32 back to the non-restart path's 16 —
+// stride check.
+//
+// ⚠ THE MUTATION IS LIVE ON THIS HARDWARE, AND MUST BE PRESERVED.
+// minUniformBufferOffsetAlignment is 16 on Apple Silicon, so std::max(16, 32) is 32 and
+// std::max(16, 16) is 16. The literal is load-bearing and the diagnostic is not inert here.
+// GSRestartScanParams is 5 uints (20 B), so at a 16-byte stride sp[i].gatherTGWidth aliases
+// sp[i+1].indexCount and sp[N-1] writes 4 bytes past the (16 * drawCount)-byte allocation.
+//
+// ⚠ THE ALIASING RESOLVES BY SIMD LOCKSTEP WRITE ORDER, NOT BY CONTRACT. A green armed run does
+// NOT falsify the floor — it means the window needs iterating (this repo's "1/10 -> 15/15"
+// race-gate lesson) or a higher _drawCount. The arm that survives an upstream rebase moving this
+// code is checked statically; this knob is the runtime
+// half, and the two are deliberately both shipped.
+static bool mvkGSRestartTestParamStride16() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_GSRESTART_TEST_PARAM_STRIDE_16");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// MVK_CMDDRAW_TEST_NO_PREPASS_STORE_FLUSH=1 skips the encodeStoreActions(true) that
+// MVKCmdDrawIndexed::encode performs before switching to the compute encoder that sanitizes a
+// restart-enabled geometry draw's index stream — indirect draw check. The site's own comment
+// states the consequence ("the pending clear/content is discarded and the post-feeder render pass
+// restart loads garbage"), and `stripsmoke strip-restart` is the fixture that reaches it.
+//
+// ⚠ THE OBSERVABLE IS THE CLEAR, AND IT ONLY EXISTS BECAUSE OF . Before the clear became
+// 0x336699 every "nothing here" probe expected black, so a discarded clear and a landed one were
+// byte-identical and this knob would have been armed and inert.
+//
+// ⚠ UNMEASURED DIRECTION, stated rather than assumed: Vulkan's "undefined" attachment content is
+// not contractually non-zero, so a discarded clear could still read back as 0x336699 on this GPU.
+// The lane arm records what the probes actually do; if the discard does not reach the probe the
+// honest outcome is to change the ARM, not the claim. (standing rule: a check drafted on
+// a prediction can exit 0.)
+static bool mvkCmdDrawTestNoPrepassStoreFlush() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_CMDDRAW_TEST_NO_PREPASS_STORE_FLUSH");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// mvkICBTestForceEligibleIndex() / mvkICBTestForceEligible() live centrally in MVKTestKnobs.h.
 
+// Test-only knob for the prep-hoist polygon-mode check. Makes the prep hoist's
+// look-ahead walk STOP TRACKING dynamic polygon mode, which is the drift this whole design is
+// built to avoid: mvkCanUseICBForPlainCountDraw reads st.polygonMode(), so a walk that does not
+// follow vkCmdSetPolygonModeEXT predicts Fill for a draw whose live state is Point, plans it as
+// ICB, and is caught only by the draw-time re-verification (mispred). Default off; never set it
+// outside the gate.
+//
+// ⚠ THIS REPLACES THE DESIGNED `MVK_HOIST_TEST_NO_STOP_EXEC`, WHICH WAS DELETED RATHER THAN
+// SHIPPED. previously: MVKCommandEncoder::beginRendering / beginRenderpass pass
+// VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS whenever secondaries are legal in the pass, and
+// mvkPlanIndirectCountPrep returns immediately for any contents but INLINE — so the walk can
+// never meet a kMVKCommandKindExecuteCommands in a valid program, and its stop case at :4263 is
+// defensive only. A knob re-entering it would have needed the probe to record a VUID violation.
+static bool mvkHoistTestNoTrackPolygonMode() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_HOIST_TEST_NO_TRACK_POLYGON_MODE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
+// Test-only knob for the loop-hoist diagnostic test: restores per-iteration
+// finalizeDrawState(kMVKGraphicsStageRasterization) inside MVKCmdDraw[Indexed]Indirect::encodeLoop
+// so the gate can observe the prepareDraw() count drop (1 vs N) and verify parity. Default off.
+static bool mvkIndirectTestFinalizePerIter() {
+#if MVK_ENABLE_TEST_KNOBS
+	static const bool on = [] {
+		const char* s = getenv("MVK_INDIRECT_TEST_FINALIZE_PER_ITER");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
 
-//. It skipped the `st.ibUnknown = (b.mtlBuffer == nil)` assignment
-// in the walk's BindIndexBuffer case, and with it armed the regression mode read
-// planIcb=1 planClamp=1 mispred=1 legacy=1 — byte-identical to the clean side, 5/5 both ways.
-// The reason is structural, not a fixture limit: `st.ib = b` and `st.ibUnknown` are assigned from
-// the SAME `b` in the SAME case and nothing else in the walk writes st.ib, so for every state the
-// walk can produce `st.ibUnknown == !st.ib.mtlBuffer` — and exclusion 8 ORs those two together.
-// The field is therefore redundant with the clause immediately beside it and a knob over it
-// read in the same function of the same dylib, DID move the tuple in the same run
-// (planIcb=1 planClamp=1 -> planIcb=2 planClamp=0), so the null result is the code's, not the
-// instrument's. The behaviour is still gated: fault-injection tests drive the
-// exclusion. Do not re-propose the knob.
+// Note: `st.ibUnknown` is always equivalent to `!st.ib.mtlBuffer` during the hoist walk
+// because both are assigned from the same binding in BindIndexBuffer. Use
+// MVK_ICB_TEST_FORCE_ELIGIBLE=8 to bypass the null-index-buffer exclusion.
 // Count FLOOR (disappearing-objects triage, the cleaner coupling intervention): the
 // force-max knobs rasterize EVERY stale block and bury the scene; the floor instead
 // raises the GPU-decided count to at least MVK_FORCE_MIN_INDIRECT_DRAW_COUNT, so normal
@@ -791,7 +886,7 @@ typedef struct MVKGSXfbDynDrawState {
 // getTempMTLBuffer() has already latched noteEncodingOutOfMemory() on either refusal.
 static inline bool mvkValidWritableTempAlloc(const MVKMTLBufferAllocation* alloc) {
 	if (!alloc || !alloc->_mtlBuffer) { return false; }
-	return !alloc->isEmergency() || false;
+	return !alloc->isEmergency() || mvkGSTestNoOOMGuard();
 }
 
 // Validates an indirect GS-XFB draw and promotes counters to GPU when capture is active.
@@ -1218,7 +1313,7 @@ static bool mvkValidateGSDraw(MVKCommandEncoder* cmdEncoder, uint32_t instanceCo
 	uint32_t topoIVP = 0;
 	bool topoIsAdjacency = false;
 	VkPrimitiveTopology liveTopo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
-	if (!false) {
+	if (!mvkGSTestStaticValidateTopology()) {
 		// Classify on the live Vulkan primitive topology across all 10 non-patch
 		// topologies (list, strip, fan, adjacency list/strip) so dynamic switches and adjacency
 		// inputs never collapse or misclassify.
@@ -1940,6 +2035,7 @@ struct MVKGSIndirectArena {
 };
 
 // Acquires right-sized, encoder-cached reusable indirect GS scratch
+// buffers with graceful OOM step-down to defaultArenaBytes and MVK_GS_TEST_CLAMP_128K_INDIRECT diagnostic override.
 static bool mvkAcquireGSIndirectArena(MVKCommandEncoder* cmdEncoder,
 									  MVKGraphicsPipeline* pipeline,
 									  bool hasGather,
@@ -1992,7 +2088,7 @@ static bool mvkAcquireGSIndirectArena(MVKCommandEncoder* cmdEncoder,
 			}
 		}
 	}
-	if (false) {
+	if (mvkGSTestClamp128KIndirect()) {
 		maxArenaRecords = std::min<uint32_t>(maxArenaRecords, kMVKMaxDrawIndirectVertexCount);
 	}
 	maxArenaRecords = std::max<uint32_t>(maxArenaRecords, 1u);
@@ -2820,7 +2916,7 @@ static const MVKMTLBufferAllocation* convertUint8IndexBuffer(MVKCommandEncoder* 
     // helper Vertex->(Vertex|ObjectMesh|Fragment) + Fragment->Fragment barriers so the restarted
     // render pass waits for the converted uint16 indices under Untracked buffers without
     // serializing Vertex/ObjectMesh behind the prior pass's Fragment stage.
-    const bool uint8StageCopy = false;
+    const bool uint8StageCopy = MVKCommandEncoder::occupancyTestUint8StageCopy();
     mvkLogOccupancyObs("uint8_stage=%s\n", uint8StageCopy ? "copy" : "vertex");
     cmdEncoder->endCurrentMetalEncoding();
     if (!uint8StageCopy) {
@@ -3025,7 +3121,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 		// Same contract as finalizeDrawState's vertex stage: the render pass attachments must
 		// be STORED before switching to a compute encoder, or the pending clear/content is
 		// discarded and the post-feeder render pass restart loads garbage.
-		if ( !false ) {			// gate-only skip; indirect draw check
+		if ( !mvkCmdDrawTestNoPrepassStoreFlush() ) {			// gate-only skip; indirect draw check
 			cmdEncoder->encodeStoreActions(true);
 		}
 		id<MTLComputeCommandEncoder> mtlSanitizeEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
@@ -3343,10 +3439,10 @@ static uint32_t mvkIndirectCmdFirstInstance(id<MTLBuffer> mtlIndBuff, VkDeviceSi
 	// range is the contract here too; it used to be applied on the fallback branch only, so this read
 	// was bounded by [buff length] and a suballocated neighbour's bytes were readable. this diagnostic knob
 	// restores the [buff length]-only bound on both branches.
-	if (mtlIndBuff == appIndBuff && !false) { limit = appBuffEnd; }
+	if (mtlIndBuff == appIndBuff && !mvkCmdDrawTestNoIndirectRangeLimit()) { limit = appBuffEnd; }
 	if ( !mvkIndirectCmdHostReadable(buff) ) {
 		buff = appIndBuff; ofst = appOfst; stride = appStride;
-		limit = false ? 0 : appBuffEnd;	// indirect-range check: 0 restores the [buff length]-only bound
+		limit = mvkCmdDrawTestNoIndirectRangeLimit() ? 0 : appBuffEnd;	// indirect-range check: 0 restores the [buff length]-only bound
 	}
 	if ( !mvkIndirectCmdHostReadable(buff) ) { return fallbackFirstInstance; }
 
@@ -3583,6 +3679,7 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
 
 	// Right-sized reusable temp buffers for an indirect geometry-shader draw :
 	// platform-tiered arena (64/256 MiB macOS, 16/64 MiB mobile) cached on MVKCommandEncoder,
+	// with graceful OOM step-down and MVK_GS_TEST_CLAMP_128K_INDIRECT diagnostic override.
 	const MVKMTLBufferAllocation* gsParamsBuff = nullptr;
 	const MVKMTLBufferAllocation* gsGatherParamsBuff = nullptr;
 	const MVKMTLBufferAllocation* gsListBuff = nullptr;
@@ -3705,7 +3802,7 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
                                           !xfbCapture &&
                                           stages.size() == 1 &&
                                           stages[0] == kMVKGraphicsStageRasterization;
-    const bool hoistFinalizeState = isPlainSingleStageRaster && !false;
+    const bool hoistFinalizeState = isPlainSingleStageRaster && !mvkIndirectTestFinalizePerIter();
     if (hoistFinalizeState) {
         cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
         if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
@@ -4372,9 +4469,10 @@ void MVKCmdDrawIndexedIndirect::encodeGeometryRestart(MVKCommandEncoder* cmdEnco
 	// GSRestartScanParams is 5 uints (20 B) — floor the per-draw stride at 32 so consecutive draws'
 	// param blocks never overlap (the non-restart path's 16 B floor would).
 	// The 32-byte stride is pinned both statically and at runtime
+	// here and 16 at the two non-restart sites, and MVK_GSRESTART_TEST_PARAM_STRIDE_16 restores
 	// the 16 at run time so a gate can watch the overlap happen (stride check).
 	VkDeviceSize gsParamsIncr = std::max<VkDeviceSize>(dvcLimits.minUniformBufferOffsetAlignment,
-													   false ? 16 : 32);
+													   mvkGSRestartTestParamStride16() ? 16 : 32);
 	auto* scanParamsBuff   = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);	// convert-written GSRestartScanParams (@2)
 	auto* gatherParamsBuff = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);	// convert-written GSGatherRestartParams (@5)
 	auto* meshParamsBuff   = cmdEncoder->getTempMTLBuffer(4 * sizeof(uint32_t), true);		// spine-written GSMeshDrawParams (16 B, reused across draws)
@@ -4789,7 +4887,7 @@ void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const 
                                           !pipeline->isGeometryPipeline() &&
                                           stages.size() == 1 &&
                                           stages[0] == kMVKGraphicsStageRasterization;
-    const bool hoistFinalizeState = isPlainSingleStageRaster && !false;
+    const bool hoistFinalizeState = isPlainSingleStageRaster && !mvkIndirectTestFinalizePerIter();
     if (hoistFinalizeState) {
         cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
         if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
@@ -5060,7 +5158,7 @@ static const MVKMTLBufferAllocation* encodeClampIndirectDrawCount(MVKCommandEnco
 	// Private: the temp is written by this compute kernel and read by the render draw, both GPU-side
 	// (hazard-tracked across the compute->render transition, like MVKCmdDrawIndirectByteCount's temp).
 	const MVKMTLBufferAllocation* tempBuff = cmdEncoder->getTempMTLBuffer((NSUInteger)maxDrawCount * tempStride, true);
-	if ( (!tempBuff || tempBuff->isEmergency()) && !false ) {
+	if ( (!tempBuff || tempBuff->isEmergency()) && !MVKCommandEncoder::mvkAllocTestNoOOMSkip() ) {
 		// getTempMTLBuffer() already latched VK_ERROR_OUT_OF_DEVICE_MEMORY and _oomSkipRestOfPass.
 		return nullptr;
 	}
@@ -5355,17 +5453,17 @@ static bool mvkCanUseICBForPlainCountDraw(const MVKCountDrawState& st, bool isMu
 	// ⚠ Each exclusion below carries its mvkICBTestForceEligible(<n>) index; the numbering is
 	// part of the eligibility gate's contract (see the knob's comment above). Inserting a new exclusion
 	// takes the NEXT free index rather than renumbering, or every gate silently re-aims.
-	if (disableIndirectCountICB && !false) { return false; }
-	if ( !mvkICBCountInRange(maxDrawCount) && !false ) { return false; }
+	if (disableIndirectCountICB && !mvkICBTestForceEligible(1)) { return false; }
+	if ( !mvkICBCountInRange(maxDrawCount) && !mvkICBTestForceEligible(2) ) { return false; }
 	auto* pipeline = st.pipeline;
-	if ( !pipeline || (!pipeline->plainPSOSupportsICB(st.loweringSlot) && !false) ) { return false; }
-	if ( !pipeline->takesPlainIndirectDrawPath() && !false ) { return false; }
+	if ( !pipeline || (!pipeline->plainPSOSupportsICB(st.loweringSlot) && !mvkICBTestForceEligible(3)) ) { return false; }
+	if ( !pipeline->takesPlainIndirectDrawPath() && !mvkICBTestForceEligible(4) ) { return false; }
 	VkPrimitiveTopology effVkTopo = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::PrimitiveTopology)
 		? st.dynamicVkPrimitiveTopology : pipeline->getVkPrimitiveTopology();
-	if ((effVkTopo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || mvkGetAdjacencyMode(effVkTopo) != 0) && !false) { return false; }
-	if (isMultiview && !false) { return false; }
-	if (st.polygonMode() == MVKPolygonMode::Point && !false) { return false; }
-	if (indexed && (st.ibUnknown || !st.ib.mtlBuffer || st.ib.vkIndexType == VK_INDEX_TYPE_UINT8) && !false) { return false; }
+	if ((effVkTopo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || mvkGetAdjacencyMode(effVkTopo) != 0) && !mvkICBTestForceEligible(5)) { return false; }
+	if (isMultiview && !mvkICBTestForceEligible(6)) { return false; }
+	if (st.polygonMode() == MVKPolygonMode::Point && !mvkICBTestForceEligible(7)) { return false; }
+	if (indexed && (st.ibUnknown || !st.ib.mtlBuffer || st.ib.vkIndexType == VK_INDEX_TYPE_UINT8) && !mvkICBTestForceEligible(8)) { return false; }
 #if MVK_USE_METAL_PRIVATE_API
 	// The private-API rewrites are unverified against ICB draw commands. Keyed on the RUNTIME
 	// config (the sanitize path's convention — review fix): indexed draws (restart-disable
@@ -5379,8 +5477,8 @@ static bool mvkCanUseICBForPlainCountDraw(const MVKCountDrawState& st, bool isMu
 #else
 	(void)cfg;
 #endif
-	if (maxDrawCount > 1 && (srcStride & 3u) != 0 && !false) { return false; }
-	if (pipeline->usesRayQuery() && !mvkICBPoolSupportsRayTracing(pipeline) && !false) { return false; }
+	if (maxDrawCount > 1 && (srcStride & 3u) != 0 && !mvkICBTestForceEligible(9)) { return false; }
+	if (pipeline->usesRayQuery() && !mvkICBPoolSupportsRayTracing(pipeline) && !mvkICBTestForceEligible(11)) { return false; }
 	return true;
 }
 
@@ -5414,8 +5512,8 @@ static bool mvkCanUseICBForPlainCountDraw(MVKCommandEncoder* cmdEncoder, uint32_
 // covers the ICB's full capacity, and every thread calls render_command::reset() on its slot
 // before the count / zero-draw early-outs (kernel-side comment at MVKICBSlotParams). Zero blit
 // resets, one fewer encoder and blit->compute transition per pass, stale-slot clearing preserved by
-// construction (indirect command buffer stale-slot reset contract).
-// tail threads (>= count) return WITHOUT resetting so the fault-injection test can prove the hazard is
+// construction. MVK_ICB_TEST_SKIP_TAIL_RESET makes
+// tail threads (>= count) return WITHOUT resetting so fault-injection tests can verify the hazard is
 // real and detectable.
 static NSUInteger mvkICBChunkSlotStride(MVKCommandEncoder* cmdEncoder) {
 	return std::max<NSUInteger>(cmdEncoder->getMetalFeatures().mtlBufferAlignment, 256);
@@ -5444,7 +5542,7 @@ static bool mvkEncodeICBBuildChunk(MVKCommandEncoder* cmdEncoder, id<MTLComputeC
 	uint32_t chunkMaxDraws = std::min(kMVKICBChunkCapacity, rem);
 	// Must match MVKICBSlotParams in MVKCommandPipelineStateFactoryShaderSource.h.
 	struct { uint32_t capacity, testSkipTailReset, drawOffset, chunkMaxDraws; } slots = {
-		(uint32_t)icb.size, false ? 1u : 0u, drawOffset, chunkMaxDraws
+		(uint32_t)icb.size, mvkICBTestSkipTailReset() ? 1u : 0u, drawOffset, chunkMaxDraws
 	};
 	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
 	state.bindPipeline(enc, cps);
@@ -5511,6 +5609,22 @@ static void mvkEncodeFinalizeMeshICBDualRanges(MVKCommandEncoder* cmdEncoder, id
 // range with {0, capacity, 0, 0} from a blit AFTER the build dispatch, simulating the clamp
 // regression the stale-slot contract guards against while zeroing companionRange (+8) so
 // dual-range mesh ICBs execute once on mainPSO.
+static void mvkEncodeICBTestForcedRange(MVKCommandEncoder* cmdEncoder, id<MTLBlitCommandEncoder> testBlit,
+										id<MTLIndirectCommandBuffer> icb, const MVKMTLBufferAllocation* rangeBuff,
+										uint32_t slotIdx, NSUInteger slotStride) {
+	const MVKMTLBufferAllocation* forcedRange = cmdEncoder->getTempMTLBuffer(4 * sizeof(uint32_t));
+	if ( !forcedRange || forcedRange->isEmergency() ) { return; }
+	uint32_t* pForced = (uint32_t*)forcedRange->getContents();
+	pForced[0] = 0;
+	pForced[1] = (uint32_t)icb.size;
+	pForced[2] = 0;
+	pForced[3] = 0;
+	[testBlit copyFromBuffer: forcedRange->_mtlBuffer
+				sourceOffset: forcedRange->_offset
+					toBuffer: rangeBuff->_mtlBuffer
+		   destinationOffset: rangeBuff->_offset + (NSUInteger)slotIdx * slotStride
+						size: 4 * sizeof(uint32_t)];
+}
 
 // VUID-vkCmdDrawMeshTasksIndirectEXT-drawCount-07089 physical MTLBuffer extent validation:
 // checks (drawCount - 1) * stride + 12 B fits inside mtlBuf at ofst (used for !hasCount and forceMax ONLY;
@@ -5689,10 +5803,10 @@ static bool mvkEncodeDrawsICBCommon(MVKCommandEncoder* cmdEncoder, MVKGraphicsPi
 		cmdEncoder->observeIndirectArgs(enc, srcBuf, srcOfst, srcStride, argWords,
 										countBuf, countOfst, maxDrawCount, true);
 	}
-	if (false) {
+	if (mvkICBTestExecFullCapacity()) {
 		id<MTLBlitCommandEncoder> testBlit = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
 		for (uint32_t c = 0; c < chunkCount; c++) {
-			(void)0;
+			mvkEncodeICBTestForcedRange(cmdEncoder, testBlit, icbs[c], rangeBuff, c, slotStride);
 		}
 	}
 	cmdEncoder->restartInternalMetalRenderPass();
@@ -5723,7 +5837,7 @@ static bool mvkPreparePlainICBBuild(MVKCommandEncoder* cmdEncoder, MVKPlainICBBu
 	if ( !build.cps ) { return false; }
 	uint64_t maxIndexCount = 0;
 	if (pIBB) {
-		if (false) {
+		if (mvkICBTestNoIndexBoundClamp()) {
 			maxIndexCount = ~0ull;
 		} else if (pIBB->mtlBuffer) {
 			const uint64_t mtlLen = (uint64_t)[pIBB->mtlBuffer length];
@@ -5777,14 +5891,14 @@ static bool mvkCanUseICBForMeshCountDraw(MVKGraphicsPipeline* pipeline,
 										 bool disableIndirectCountICB,
 										 uint32_t maxDrawCount,
 										 uint32_t srcStride) {
-	if (disableIndirectCountICB && !false) { return false; }
-	if ( !mvkICBCountInRange(maxDrawCount) && !false ) { return false; }
+	if (disableIndirectCountICB && !mvkICBTestForceEligible(1)) { return false; }
+	if ( !mvkICBCountInRange(maxDrawCount) && !mvkICBTestForceEligible(2) ) { return false; }
 	if ( !pipeline || !pipeline->isMeshShaderPipeline() ) { return false; }
-	if ( !pipeline->meshPSOSupportsICB(loweringSlot) && !false ) { return false; }
+	if ( !pipeline->meshPSOSupportsICB(loweringSlot) && !mvkICBTestForceEligible(3) ) { return false; }
 	if (mvkMeshNeedsPerDrawId(pipeline, loweringSlot)) { return false; }
-	if (maxDrawCount > 1 && (srcStride & 3u) != 0 && !false) { return false; }
-	if (pipeline->usesRayQuery() && !mvkICBPoolSupportsRayTracing(pipeline) && !false) { return false; }
-	if ( !pipeline->hasTaskStage() && !false ) {
+	if (maxDrawCount > 1 && (srcStride & 3u) != 0 && !mvkICBTestForceEligible(9)) { return false; }
+	if (pipeline->usesRayQuery() && !mvkICBPoolSupportsRayTracing(pipeline) && !mvkICBTestForceEligible(10)) { return false; }
+	if ( !pipeline->hasTaskStage() && !mvkICBTestNoMeshOnlySlab() ) {
 		// pure side-effect-free eligibility check — never eagerly compiles Primary
 		// or unhydrated twin companion PSOs during mvkPlanIndirectCountPrep().
 		if ( !pipeline->isMeshICBEligible(loweringSlot) ) { return false; }
@@ -5802,8 +5916,8 @@ static bool mvkPrepareMeshICBBuild(MVKCommandEncoder* cmdEncoder, MVKGraphicsPip
 	MTLSize meshT = pipeline->getMeshThreadsPerThreadgroup();
 	uint32_t flags = (hasCountBuffer ? kMVKMeshICBFlagHasCountBuffer : 0u) |
 					 (adaptiveDualRange ? kMVKMeshICBFlagAdaptiveDualRange : 0u) |
-					 ((adaptiveDualRange && false) ? kMVKMeshICBFlagForceStubUnder1M : 0u) |
-					 (false ? kMVKMeshICBFlagUnclampedMesh : 0u);
+					 ((adaptiveDualRange && mvkICBTestForceObjectStubUnder1M()) ? kMVKMeshICBFlagForceStubUnder1M : 0u) |
+					 (mvkICBTestUnclampedMeshIndirect() ? kMVKMeshICBFlagUnclampedMesh : 0u);
 	build.params = {
 		srcStride, maxDrawCount,
 		{ (uint32_t)objT.width, (uint32_t)objT.height, (uint32_t)objT.depth },
@@ -5819,7 +5933,7 @@ static bool mvkPrepareMeshICBBuild(MVKCommandEncoder* cmdEncoder, MVKGraphicsPip
 static bool mvkEncodeMeshDrawsICB(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
 								  id<MTLBuffer> srcBuf, VkDeviceSize srcOfst, uint32_t srcStride,
 								  id<MTLBuffer> countBuf, VkDeviceSize countOfst, uint32_t maxDrawCount) {
-	const bool noMeshOnlySlab = false;
+	const bool noMeshOnlySlab = mvkICBTestNoMeshOnlySlab();
 	id<MTLRenderPipelineState> overridePSO = nil;
 	if ( !pipeline->hasTaskStage() && !noMeshOnlySlab ) {
 		bool companionFailed = false;
@@ -5991,7 +6105,7 @@ uint32_t mvkTrimCoalescedChainForIndirectCountPrep(MVKCommandEncoder* cmdEncoder
 				break;
 			}
 			case kMVKCommandKindSetPolygonMode:
-				if ( !false ) {
+				if ( !mvkHoistTestNoTrackPolygonMode() ) {
 					st.dyn.setPolygonMode(static_cast<const MVKCmdSetPolygonMode*>(cmd)->getValue());
 				}
 				break;
@@ -6085,10 +6199,10 @@ uint32_t mvkTrimCoalescedChainForIndirectCountPrep(MVKCommandEncoder* cmdEncoder
 																	 p.maxDrawCount, p.appIndirectStride);
 					bool needsNonCountMeshClamp = false;
 					if ( !hasCount && !viaICB ) {
-						if ( !false ) {
+						if ( !mvkICBTestUnclampedMeshIndirect() ) {
 							if (st.pipeline->hasTaskStage()) {
 								needsNonCountMeshClamp = true;
-							} else if ( !false &&
+							} else if ( !mvkMeshTestNoSlabCompanion() &&
 										st.pipeline->emitsMeshSlabDispatch(st.loweringSlot) &&
 										p.maxDrawCount <= 4096u ) {
 								needsNonCountMeshClamp = true;
@@ -6132,7 +6246,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 							  VkSubpassContents contents, MVKPrePassComputeSession& prePass) {
 	cmdEncoder->resetHoistedCountDraws();
 	if ( !passCmd ) { return; }
-	if ( contents != VK_SUBPASS_CONTENTS_INLINE && false ) { return; }
+	if ( contents != VK_SUBPASS_CONTENTS_INLINE && mvkHoistTestNoSecondaryWalk() ) { return; }
 	if ( !passCmd->hasHoistCandidate() && !cmdEncoder->hasCoalescedHoistCandidate() ) { return; }
 	if (mvkDisableIndirectCountHoist() || mvkArgObsArmed()) { return; }
 	MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
@@ -6202,7 +6316,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 				break;
 			}
 			case kMVKCommandKindSetPolygonMode:
-				if ( !false ) {	// hoist gate: an untracked state the predicate reads
+				if ( !mvkHoistTestNoTrackPolygonMode() ) {	// hoist gate: an untracked state the predicate reads
 					st.dyn.setPolygonMode(static_cast<MVKCmdSetPolygonMode*>(cmd)->getValue());
 				}
 				break;
@@ -6283,10 +6397,10 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 					// Hoist 48 B dual-grid prep for 1..64 mesh-only indirect draws
 					// (0 object TGs < 2^20!) and 12 B 65535-clamp prep for Task+Mesh non-ICB indirect
 					// draws (0 mid-pass TBDR split!), with trackHoist=false preserving 0 HSTAT shifts.
-					if ( !false ) {
+					if ( !mvkICBTestUnclampedMeshIndirect() ) {
 						if (st.pipeline->hasTaskStage()) {
 							needsNonCountMeshClamp = true;
-						} else if ( !false &&
+						} else if ( !mvkMeshTestNoSlabCompanion() &&
 									st.pipeline->emitsMeshSlabDispatch(st.loweringSlot) &&
 									p.maxDrawCount <= 4096u ) {
 							needsNonCountMeshClamp = true;
@@ -6310,7 +6424,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 				stop = true;
 				break;
 			case kMVKCommandKindExecuteCommands:
-				if (inSecondary || false) {
+				if (inSecondary || mvkHoistTestNoSecondaryWalk()) {
 					MVK_HOIST_STAT(stopExec);
 					stop = true;
 				} else {
@@ -6418,7 +6532,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 			const uint32_t hasCountBuf = pl.p.countBuffer ? 1u : 0u;
 			const MVKIndexMTLBufferBinding* pIBB = (!pl.isMesh && pl.indexed) ? &pl.st.ib : nullptr;
 			const bool adaptiveDual = pl.isMesh && !pl.st.pipeline->hasTaskStage() &&
-									  !false &&
+									  !mvkICBTestNoMeshOnlySlab() &&
 									  pl.st.pipeline->emitsMeshSlabDispatch(pl.st.loweringSlot);
 			bool buildOK = pl.isMesh
 				? mvkPrepareMeshICBBuild(cmdEncoder, pl.st.pipeline, pr.meshBuild, pl.p.appIndirectStride,
@@ -6440,9 +6554,9 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 			const bool needsClamp = (pl.p.countBuffer != nil) || pl.needsNonCountMeshClamp;
 			if ( !needsClamp ) { continue; }
 			if (pl.isMesh) {
-				const bool unclamped = false;
+				const bool unclamped = mvkICBTestUnclampedMeshIndirect();
 				const bool useDualGrid = !pl.st.pipeline->hasTaskStage() && !unclamped &&
-										 !false &&
+										 !mvkMeshTestNoSlabCompanion() &&
 										 pl.st.pipeline->emitsMeshSlabDispatch(pl.st.loweringSlot) &&
 										 pl.p.maxDrawCount <= 4096u;
 				pr.argWords = 3u;
@@ -6452,7 +6566,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 					(pl.p.countBuffer ? 0u : kMVKClampIndirectFlagNoCountBuf) |
 					(unclamped ? 0u : kMVKClampIndirectFlagMesh65535) |
 					(useDualGrid ? kMVKClampIndirectFlagEmitDualMeshGrids : 0u) |
-					((useDualGrid && false) ? kMVKClampIndirectFlagForceCompanionStub : 0u);
+					((useDualGrid && mvkICBTestForceObjectStubUnder1M()) ? kMVKClampIndirectFlagForceCompanionStub : 0u);
 			} else {
 				pr.argWords = pl.indexed ? 5u : 4u;	// VkDraw*IndirectCommand words
 				pr.outWords = pr.argWords;
@@ -6539,7 +6653,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 	// Open concurrent across 2+ hoisted draws, multi-chunk mesh ICB encodes (isMesh && chunkCount > 1),
 	// OR when the subpass also carries GS hoist candidates sharing this MVKPrePassComputeSession.
 	const bool allowConcurrentPrep = (validCount > 1u) || anyMultiChunk ||
-									 (passCmd->hasGSHoistCandidate() && !false);
+									 (passCmd->hasGSHoistCandidate() && !mvkGSTestDisableSubpassHoist());
 	id<MTLComputeCommandEncoder> enc = nil;
 	auto ensureComputeEnc = [&]() -> id<MTLComputeCommandEncoder> {
 		if ( !enc ) {
@@ -6612,7 +6726,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 			}
 		}
 	}
-	const bool openedTestBlit = enc && anyICB && false;
+	const bool openedTestBlit = enc && anyICB && mvkICBTestExecFullCapacity();
 	if (openedTestBlit) {
 		cmdEncoder->getMtlCompute()._exists.descriptorSetData.reset();
 		if (cmdEncoder->getDevice()->barriersUseFences()) {
@@ -6625,7 +6739,8 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 		for (const Prepared& pr : prepared) {
 			if (pr.pl->viaICB && pr.rangeBuff && pr.icbRefBuff) {
 				for (uint32_t c = 0; c < pr.chunkCount; c++) {
-					(void)0;
+					mvkEncodeICBTestForcedRange(cmdEncoder, testBlit, pr.icbs[c], pr.rangeBuff,
+												(uint32_t)pr.slotBase + c, slotStride);
 				}
 			}
 		}
@@ -6699,7 +6814,7 @@ static bool mvkTryClassifyGSDrawForHoist(const MVKVulkanGraphicsCommandEncoderSt
 										 MVKGSGatherMode& outGatherMode,
 										 uint32_t& outPrimCount) {
 	if (!pipeline || !pipeline->isGeometryPipeline() || !pipeline->needsVertexOutputBuffer()) { return false; }
-	if (false) { return false; }
+	if (mvkGSTestStaticValidateTopology()) { return false; }
 	const bool topologyIsDynamic = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::PrimitiveTopology);
 	outLiveTopo = topologyIsDynamic ? shadowVk.getVkPrimitiveTopology() : pipeline->getVkPrimitiveTopology();
 	if (outLiveTopo == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM) { return false; }
@@ -6764,7 +6879,7 @@ void mvkPlanSubpassGSPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* subpassCmd,
 						  VkSubpassContents contents, MVKPrePassComputeSession& prePass) {
 	cmdEncoder->resetHoistedGSDraws();
 	if (!subpassCmd || !subpassCmd->hasGSHoistCandidate()) { return; }
-	if (false || false || false) { return; }
+	if (mvkGSTestDisableSubpassHoist() || mvkGSTestNoOOMGuard() || mvkGSTestStaticValidateTopology()) { return; }
 	if (cmdEncoder->_cmdBuffer->isImmediateEncoding()) { return; }
 	if (cmdEncoder->shouldSkipOOMPass() || cmdEncoder->isForceFullStateReissueArmed()) { return; }
 	if (contents != VK_SUBPASS_CONTENTS_INLINE) { return; }
@@ -6890,7 +7005,7 @@ void mvkPlanSubpassGSPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* subpassCmd,
 			const auto& ibb = shadowVk._indexBuffer;
 			if (ibUnknown || !ibb.mtlBuffer) { continue; }
 			if (ibb.vkIndexType == VK_INDEX_TYPE_UINT8) {
-				if (false) { continue; }
+				if (MVKCommandEncoder::occupancyTestUint8StageCopy()) { continue; }
 				if (ibb.size == 0 || ibb.offset >= ibb.mtlBuffer.length || ibb.size > ibb.mtlBuffer.length - ibb.offset) { continue; }
 				if (firstIndex >= ibb.size || count > ibb.size - firstIndex) { continue; }
 				if (!u8CPS) { u8CPS = encPool->getConvertUint8IndicesMTLComputePipelineState(); }
@@ -7276,7 +7391,7 @@ static bool mvkExecuteHoistedMeshDrawsICB(MVKCommandEncoder* cmdEncoder, MVKComm
 		icbs[c] = cmdEncoder->getHoistedCountDrawICB(*h, c);
 		if ( !icbs[c] ) { return false; }
 	}
-	const bool noMeshOnlySlab = false;
+	const bool noMeshOnlySlab = mvkICBTestNoMeshOnlySlab();
 	id<MTLRenderPipelineState> overridePSO = nil;
 	if ( !livePipe->hasTaskStage() && !noMeshOnlySlab ) {
 		bool companionFailed = false;
@@ -7300,7 +7415,7 @@ static bool mvkTakeHoistedMeshClamp(MVKCommandEncoder* cmdEncoder, MVKCommandEnc
 	MVKSamplerLoweringSlot liveSlot = cmdEncoder->drawSamplerLoweringSlot();
 	if (h->isDualMeshGrid) {
 		if (!livePipe || !livePipe->isMeshShaderPipeline() || livePipe->hasTaskStage() ||
-			false || livePipe->getMeshSlabCompanionPSO(liveSlot) == nil) {
+			mvkMeshTestNoSlabCompanion() || livePipe->getMeshSlabCompanionPSO(liveSlot) == nil) {
 			return false;
 		}
 	}
@@ -7734,7 +7849,7 @@ static void mvkEncodeMeshTasksIndirectDraws(MVKCommandEncoder* cmdEncoder,
 	}
 
 	// Mid-pass non-ICB Task+Mesh indirect draws clamp GPU grids to 65535 per axis.
-	if (pipeline->hasTaskStage() && !false) {
+	if (pipeline->hasTaskStage() && !mvkICBTestUnclampedMeshIndirect()) {
 		if (cmdEncoder->shouldSkipOOMOrFailedRenderPass()) { return; }
 		const uint32_t kArgWords = 3u | kMVKClampIndirectFlagNoCountBuf | kMVKClampIndirectFlagMesh65535;
 		const MVKMTLBufferAllocation* tempBuff = encodeClampIndirectDrawCount(cmdEncoder,
@@ -7761,8 +7876,9 @@ static void mvkEncodeMeshTasksIndirectDraws(MVKCommandEncoder* cmdEncoder,
 
 	// Mesh shader: unhoisted mid-pass mesh-only indirect draws route through the
 	// slab companion, whose object stub clamps to 65535 per axis in-register and slices > 2^20-1
+	// grids into slabs with 0 compute encoders. Under MVK_ICB_TEST_UNCLAMPED_MESH_INDIRECT=1 (fault-injection
 	// diagnostic), bypass the companion so >65535 grids hit Metal's raw drop cliff.
-	if ( !pipeline->hasTaskStage() && !false ) {
+	if ( !pipeline->hasTaskStage() && !mvkICBTestUnclampedMeshIndirect() ) {
 		id<MTLRenderPipelineState> companion = pipeline->getMeshSlabCompanionPSO(useLowered);
 		if (companion) {
 			cmdEncoder->getMtlGraphics().bindOverridePipeline(cmdEncoder->_mtlRenderEncoder, companion);
@@ -7906,7 +8022,7 @@ static void mvkEncodeMeshIndirectCountDrawFromTemp(MVKCommandEncoder* cmdEncoder
 	}
 
 	// Mesh shader slab dispatch: mesh-only draws without dual-grid route through the slab companion.
-	if ( !pipeline->hasTaskStage() && !false ) {
+	if ( !pipeline->hasTaskStage() && !mvkICBTestUnclampedMeshIndirect() ) {
 		id<MTLRenderPipelineState> companion = pipeline->getMeshSlabCompanionPSO(useLowered);
 		if (companion) {
 			cmdEncoder->getMtlGraphics().bindOverridePipeline(cmdEncoder->_mtlRenderEncoder, companion);
@@ -7992,9 +8108,9 @@ void MVKCmdDrawMeshTasksIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 	}
 
 	if (cmdEncoder->shouldSkipOOMOrFailedRenderPass()) { return; }
-	const bool unclamped = false;
+	const bool unclamped = mvkICBTestUnclampedMeshIndirect();
 	const bool useDualGrid = !pipeline->hasTaskStage() && !unclamped &&
-							 !false &&
+							 !mvkMeshTestNoSlabCompanion() &&
 							 pipeline->emitsMeshSlabDispatch(useLowered) &&
 							 pipeline->getMeshSlabCompanionPSO(useLowered) != nil &&
 							 _maxDrawCount <= 4096u;
@@ -8002,7 +8118,7 @@ void MVKCmdDrawMeshTasksIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 	const uint32_t argWordsAndFlags = 3u |
 		(unclamped ? 0u : kMVKClampIndirectFlagMesh65535) |
 		(useDualGrid ? kMVKClampIndirectFlagEmitDualMeshGrids : 0u) |
-		((useDualGrid && false) ? kMVKClampIndirectFlagForceCompanionStub : 0u);
+		((useDualGrid && mvkICBTestForceObjectStubUnder1M()) ? kMVKClampIndirectFlagForceCompanionStub : 0u);
 	const uint32_t tempStride = outWords * (uint32_t)sizeof(uint32_t);
 	const MVKMTLBufferAllocation* tempBuff = encodeClampIndirectDrawCount(cmdEncoder,
 		_mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
