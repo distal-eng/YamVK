@@ -59,6 +59,20 @@ namespace mvk {
 		 */
 		uint32_t gsMeshInputBufferIndex = 0;
 		uint32_t gsMeshPrimCountBufferIndex = 0;
+		/// Transform feedback: reserved mesh-stage indices for the transform's xfb capture
+		/// interface — the ulong[8] params block at gsXfbParamsBufferIndex ((syntheticSet, 2)) and
+		/// capture buffer b at gsXfbBufferIndexBase + b ((syntheticSet, 3+b)). Only bound when the
+		/// lowered GS reports gsHasXfb.
+		uint32_t gsXfbParamsBufferIndex = 0;
+		uint32_t gsXfbBufferIndexBase = 0;
+		/// Transform feedback: reserved mesh-stage index for the dynamic-emit per-thread
+		/// emitted-primitive count SSBO ((syntheticSet, 7)). Only bound when the lowered GS reports
+		/// gsHasXfb && gsXfbDynamic.
+		uint32_t gsXfbCountsBufferIndex = 0;
+		/// Transform feedback: the vertex stream that rasterizes
+		/// (VkPipelineRasterizationStateStreamCreateInfoEXT::rasterizationStream, default 0) —
+		/// that stream's markers drive the mesh outputs; other streams are capture-only.
+		uint32_t gsRasterizationStream = 0;
 		/// Provoking vertex mode for GS->Mesh OutputTriangleStrip & per-prim builtins.
 		GSProvokingVertexMode gsProvokingVertexMode = GSProvokingVertexMode::First;
 
@@ -407,8 +421,28 @@ namespace mvk {
 		uint32_t gsInputClipDistances = 0;
 		uint32_t gsInputCullDistances = 0;
 
+		// Transform feedback: set when the lowered GS captures to transform-feedback buffers
+		// (single stream). The mesh module expects the tier-A ulong[8] capture params at
+		// (syntheticSet, binding 2) and capture buffer b at (syntheticSet, binding 3+b);
+		// MoltenVK derives per-draw capture bytes from records-per-input-primitive × strides.
+		// gsXfbDynamic: the module has data-dependent emit counts — capture bindings must
+		// be redirected to a worst-case SCRATCH buffer, the per-thread emitted-primitive count SSBO
+		// (syntheticSet, binding 7) is written on return, and the draw needs the post-draw prefix
+		// scan + compaction chain (records-per-input-prim is then the WORST-CASE region stride,
+		// whose last primitive slot is per-thread scratch).
+		bool     gsHasXfb = false;
+		bool     gsXfbDynamic = false;
 		bool     gsInputIsAdjacency = false;
 		uint8_t  gsInvocations = 0;
+		uint32_t gsXfbStrides[4] = {};
+		uint32_t gsXfbVertsPerOutPrim = 0;
+		uint32_t gsXfbRecordsPerInputPrim = 0;
+		/// Transform feedback: the vertex stream captured to each xfb buffer
+		/// (valid where gsXfbStrides != 0) and the capture records one input primitive produces
+		/// per draw instance PER STREAM — the per-buffer byte accounting is
+		/// records[stream[b]] × stride[b]. Single-stream modules report stream 0 everywhere.
+		uint32_t gsXfbBufferStream[4] = {};
+		uint32_t gsXfbStreamRecordsPerInputPrim[4] = {};
 
 		// Mesh shader (VK_EXT_mesh_shader): taskPayloadSize is the reflected reachable
 		// TaskPayloadWorkgroupEXT byte size of a TASK module (0 for a mesh module or a task with

@@ -319,15 +319,57 @@ public:
 	id<MTLComputePipelineState> getCmdGSRestartModCountBlockMTLComputePipelineState() MVK_EXCLUDES(_lock);
 	id<MTLComputePipelineState> getCmdGSRestartModSumSpineMTLComputePipelineState() MVK_EXCLUDES(_lock);
 	id<MTLComputePipelineState> getCmdGSRestartScatterMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLComputePipelineState for building an xfb-capturing vertex shader's
+	 * capture-parameter block from the GPU-side running capture byte counters (Transform feedback).
+	 */
+	id<MTLComputePipelineState> getCmdXfbBuildParamsMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLComputePipelineState for storing the running capture byte counters back to the
+	 * counter buffers of vkCmdEndTransformFeedbackEXT (Transform feedback).
+	 */
+	id<MTLComputePipelineState> getCmdXfbStoreCountersMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns the MTLComputePipelineStates of the dynamic-emit geometry-shader transform-feedback
+	 * post-draw chain (Transform feedback multi-stream): single-TG & multi-TG SIMD prefix scans
+	 * and actual-count binary-search record compaction.
+	 */
+	id<MTLComputePipelineState> getCmdXfbGSDynScanMTLComputePipelineState() MVK_EXCLUDES(_lock);
 	id<MTLComputePipelineState> getCmdXfbGSDynBlockScanMTLComputePipelineState() MVK_EXCLUDES(_lock);
 	id<MTLComputePipelineState> getCmdXfbGSDynSpineMTLComputePipelineState() MVK_EXCLUDES(_lock);
 	id<MTLComputePipelineState> getCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdXfbGSDynCompactMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLComputePipelineState for building the synthesized index buffer that expands a
+	 * strip/fan transform-feedback draw into primitive-assembly order (Transform feedback).
+	 */
+	id<MTLComputePipelineState> getCmdXfbExpandIndicesMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLComputePipelineState for turning a captured transform-feedback byte count into
+	 * draw-primitives indirect arguments for vkCmdDrawIndirectByteCountEXT (Transform feedback).
+	 */
+	id<MTLComputePipelineState> getCmdDrawIndirectByteCountConvertMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	id<MTLComputePipelineState> getCmdXfbByteCountBuildParamsMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	id<MTLComputePipelineState> getCmdXfbIndirectBuildParamsMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	id<MTLComputePipelineState> getCmdXfbGSIndirectBuildParamsMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	id<MTLComputePipelineState> getCmdXfbRestartEmitIndicesMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for converting indirect-draw arguments into the
 	 *  emulated geometry-shader pipeline chain's dispatch args + params (Emulated geometry shader). The
 	 *  indexed variant reads MTLDrawIndexedPrimitivesIndirectArguments and drives the feeder
 	 *  stage-in origin from baseVertex (vkCmdDrawIndexedIndirect). */
 	id<MTLComputePipelineState> getCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(bool indexed) MVK_EXCLUDES(_lock);
+
+	id<MTLComputePipelineState> getCmdDrawIndirectGSGatherZeroDivisorMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for copying a per-draw index range into a fresh buffer
 	 *  for a vkCmdDrawIndexedIndirect + GS draw's feeder (GPU-side firstIndex offset). */

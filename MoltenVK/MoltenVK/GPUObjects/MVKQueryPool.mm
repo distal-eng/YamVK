@@ -295,6 +295,11 @@ void MVKQueryPool::encodeCopyResults(MVKCommandEncoder* cmdEncoder,
 									 VkDeviceSize stride,
 									 VkQueryResultFlags flags) {
 
+	// Clamp before anything indexes or offsets by these — the availability bind below reads
+	// _availability.data() + firstQuery for availCount entries, and an unclamped firstQuery makes
+	// `_availability.size() - firstQuery` underflow to ~2^64, so std::min() picks queryCount and
+	// the out-of-bounds read is copied straight into a GPU-visible Metal buffer.
+	clampQueryRange(firstQuery, queryCount);
 	if (queryCount == 0) { return; }
 
 	// If this asked for 64-bit results with no availability and packed stride, then we can do
@@ -302,7 +307,7 @@ void MVKQueryPool::encodeCopyResults(MVKCommandEncoder* cmdEncoder,
 	if (mvkIsAnyFlagEnabled(flags, VK_QUERY_RESULT_64_BIT) &&
 		!mvkIsAnyFlagEnabled(flags, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) &&
 		stride == _queryElementCount * sizeof(uint64_t) &&
-		areQueriesDeviceAvailable(firstQuery, queryCount)) {
+		areQueriesDeviceAvailable(firstQuery, firstQuery + queryCount)) {
 
 		encodeDirectCopyResults(cmdEncoder, firstQuery, queryCount, destBuffer, destOffset, stride);
 		// TODO: In the case where none of the queries is ready, we can fill with 0.
@@ -315,8 +320,13 @@ void MVKQueryPool::encodeCopyResults(MVKCommandEncoder* cmdEncoder,
 		state.bindStructBytes(mtlComputeCmdEnc, &stride,     2);
 		state.bindStructBytes(mtlComputeCmdEnc, &queryCount, 3);
 		state.bindStructBytes(mtlComputeCmdEnc, &flags,      4);
+		state.bindStructBytes(mtlComputeCmdEnc, &_queryElementCount, 6);
 		_availabilityLock.lock();
-		cmdEncoder->setComputeBytes(mtlComputeCmdEnc, _availability.data(), _availability.size() * sizeof(Status), 5);
+		// The kernel's thread index is relative to firstQuery (its src buffer is bound at
+		// firstQuery's offset), so the availability array must start there too; it reads only
+		// queryCount entries, so bind only those rather than the pool's whole tail.
+		size_t availCount = std::min<size_t>(queryCount, _availability.size() - firstQuery);
+		cmdEncoder->setComputeBytes(mtlComputeCmdEnc, _availability.data() + firstQuery, availCount * sizeof(Status), 5);
 		_availabilityLock.unlock();
 
 		// Run one thread per query. Try to fill up a subgroup.
@@ -516,6 +526,92 @@ MVKOcclusionQueryPool::~MVKOcclusionQueryPool() {
 
 
 #pragma mark -
+#pragma mark MVKTransformFeedbackQueryPool
+
+void MVKTransformFeedbackQueryPool::propagateDebugName() { setMetalObjectDebugLabel(_resultsMTLBuffer); }
+
+void MVKTransformFeedbackQueryPool::beginQuery(uint32_t query, VkQueryControlFlags flags, MVKCommandEncoder* cmdEncoder) {
+	MVKQueryPool::beginQuery(query, flags, cmdEncoder);
+	cmdEncoder->beginXfbStreamQuery(this, query);
+}
+
+void MVKTransformFeedbackQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) {
+	cmdEncoder->endXfbStreamQuery();
+	MVKQueryPool::endQuery(query, cmdEncoder);
+}
+
+void MVKTransformFeedbackQueryPool::resetResults(uint32_t firstQuery, uint32_t queryCount, MVKCommandEncoder* cmdEncoder) {
+	// Clamp BEFORE the base call and before any offset arithmetic — see the occlusion pool's
+	// override. ⚠ The nil-buffer guard below was written FOR the underflow this clamp closes, and
+	// clamped the wrong operand: it stopped a length-0 buffer but not a firstOffset past a
+	// non-nil one. Both are needed; neither replaces the other.
+	clampQueryRange(firstQuery, queryCount);
+	MVKQueryPool::resetResults(firstQuery, queryCount, cmdEncoder);
+	// A pool whose creation failed (feature not enabled, or allocation failure) has no results
+	// buffer; a nil buffer's length of 0 would otherwise underflow the host-reset byte count.
+	if ( !_resultsMTLBuffer ) { return; }
+
+	NSUInteger firstOffset = getResultOffset(firstQuery);
+	NSUInteger lastOffset = getResultOffset(firstQuery + queryCount);
+	NSUInteger buffLen = _resultsMTLBuffer.length;
+	NSUInteger loOffset = std::min(firstOffset, buffLen);
+	size_t byteCount = std::min(lastOffset, buffLen) - loOffset;
+	if (byteCount == 0) { return; }
+	if (cmdEncoder) {
+		encodeResetBufferRange(cmdEncoder, _resultsMTLBuffer, loOffset, byteCount);
+	} else {  // Host-side reset
+		mvkClear((char*)[_resultsMTLBuffer contents] + loOffset, byteCount);
+	}
+}
+
+NSData* MVKTransformFeedbackQueryPool::getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) {
+	// A pool whose creation failed (feature not enabled, or allocation failure) has no
+	// results buffer; nil-safe like resetResults() above.
+	if ( !_resultsMTLBuffer ) { return nil; }
+	return [NSData dataWithBytesNoCopy: (void*)((uintptr_t)_resultsMTLBuffer.contents + getResultOffset(firstQuery))
+								length: queryCount * kQueryElementCount * kMVKQuerySlotSizeInBytes
+						  freeWhenDone: false];
+}
+
+id<MTLBuffer> MVKTransformFeedbackQueryPool::getResultBuffer(MVKCommandEncoder*, uint32_t firstQuery, uint32_t, NSUInteger& offset) {
+	offset = getResultOffset(firstQuery);
+	return _resultsMTLBuffer;
+}
+
+id<MTLComputeCommandEncoder> MVKTransformFeedbackQueryPool::encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t, uint32_t index) {
+	id<MTLComputeCommandEncoder> mtlCmdEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseCopyQueryPoolResults);
+	cmdEncoder->getMtlCompute().bindBuffer(mtlCmdEnc, _resultsMTLBuffer, getResultOffset(firstQuery), index);
+	return mtlCmdEnc;
+}
+
+
+#pragma mark Construction
+
+MVKTransformFeedbackQueryPool::MVKTransformFeedbackQueryPool(MVKDevice* device,
+															 const VkQueryPoolCreateInfo* pCreateInfo) : MVKQueryPool(device, pCreateInfo, kQueryElementCount) {
+	if ( !getEnabledTransformFeedbackFeatures().transformFeedback ) {
+		setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateQueryPool: VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT requires the transformFeedback feature to be enabled."));
+		_resultsMTLBuffer = nil;
+		return;
+	}
+
+	VkDeviceSize reqBuffLen = (VkDeviceSize)pCreateInfo->queryCount * kQueryElementCount * kMVKQuerySlotSizeInBytes;
+
+	MTLResourceOptions mtlBuffOpts = MTLResourceStorageModeShared | MTLResourceCPUCacheModeDefaultCache;
+	_resultsMTLBuffer = [getMTLDevice() newBufferWithLength: reqBuffLen options: mtlBuffOpts];     // retained
+	if ( !_resultsMTLBuffer ) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateQueryPool: Could not allocate %llu bytes for transform-feedback query results.", reqBuffLen));
+		return;
+	}
+	[_resultsMTLBuffer setLabel: @"Transform Feedback Query Result Buffer"];
+}
+
+MVKTransformFeedbackQueryPool::~MVKTransformFeedbackQueryPool() {
+	[_resultsMTLBuffer release];
+}
+
+
+#pragma mark -
 #pragma mark MVKGPUCounterQueryPool
 
 MVKGPUCounterQueryPool::MVKGPUCounterQueryPool(MVKDevice* device, const VkQueryPoolCreateInfo* pCreateInfo) :
@@ -668,6 +764,65 @@ void MVKTimestampQueryPool::encodeDirectCopyResults(MVKCommandEncoder* cmdEncode
 	} else {
 		MVKQueryPool::encodeDirectCopyResults(cmdEncoder, firstQuery, queryCount, destBuffer, destOffset, stride);
 	}
+}
+
+// Apple Silicon samples Vulkan timestamps at Metal STAGE boundaries into an
+// MTLCounterSampleBuffer (MVKCommandEncoder::encodeTimestampStageCounterSamples). Such a
+// sample is NOT observable by a GPU-side -[MTLBlitCommandEncoder resolveCounters:] until the
+// command buffer that took it has COMPLETED -- measured on Apple Silicon (200 iterations/arm
+// x 5 runs):
+//
+//     same command buffer, MTLFence between        76-197/200 wrong, all stale-by-one
+//     same command buffer, plus a real draw       113-185/200 wrong
+//     next command buffer, committed back-to-back  54-189/200 wrong
+//     next command buffer, AFTER completion             0/200, all five runs
+//
+// ⚠ The failure RATES above swing run to run and their ordering does not reproduce; what
+// does reproduce is that no non-waiting arrangement is ever reliable and that waiting for
+// completion is always clean. Do not read a mechanism out of one run's ordering.
+//
+// So an in-command-buffer resolve returns the PREVIOUS submission's timestamps, or zeros on
+// a pool's first use. No encoder-level ordering can repair that: the samples are published at
+// command buffer completion, and a fence orders execution, not publication. (e1d833a7 added
+// waitForFence: guards around the resolve for exactly this symptom; they only moved the
+// failure rate, and have been removed as ineffective.)
+//
+// The destination write is therefore deferred to a completion handler, where the data does
+// exist and the host resolve path -- the same one vkGetQueryPoolResults() uses, which was
+// correct on every one of those iterations -- can produce it.
+//
+// Residual, deliberately not papered over: a destination in MTLStorageModePrivate memory is
+// not host-writable, so writeHostResults() cannot land it; and an app that reads the
+// destination from the GPU LATER IN THE SAME command buffer sees the write arrive too late.
+// Both cases produce stale data today as well, so this is strictly an improvement, not a
+// regression. Registered in internal architecture.
+void MVKTimestampQueryPool::encodeCopyResults(MVKCommandEncoder* cmdEncoder,
+											  uint32_t firstQuery,
+											  uint32_t queryCount,
+											  MVKBuffer* destBuffer,
+											  VkDeviceSize destOffset,
+											  VkDeviceSize stride,
+											  VkQueryResultFlags flags) {
+	if ( !_mtlCounterBuffer || queryCount == 0) {
+		MVKQueryPool::encodeCopyResults(cmdEncoder, firstQuery, queryCount, destBuffer, destOffset, stride, flags);
+		return;
+	}
+
+	// A Private or Memoryless destination has no host-writable mapping, so the deferred write
+	// cannot land there. Fall back to the (stale) GPU resolve rather than writing nothing --
+	// silence would hang an app that polls the destination for a non-zero availability bit.
+	id<MTLBuffer> dstMTLBuff = destBuffer->getMTLBuffer();
+	MTLStorageMode dstMode = dstMTLBuff.storageMode;
+	if (dstMode == MTLStorageModePrivate || dstMode == MTLStorageModeMemoryless) {
+		cmdEncoder->endCurrentMetalEncoding();
+		cmdEncoder->flushPendingStageTimestamps();
+		MVKQueryPool::encodeCopyResults(cmdEncoder, firstQuery, queryCount, destBuffer, destOffset, stride, flags);
+		return;
+	}
+
+	cmdEncoder->addPendingQueryHostCopy(this, firstQuery, queryCount, dstMTLBuff,
+										destBuffer->getMTLBufferOffset() + destOffset,
+										stride, flags);
 }
 
 id<MTLBuffer> MVKTimestampQueryPool::getResultBuffer(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, NSUInteger& offset) {

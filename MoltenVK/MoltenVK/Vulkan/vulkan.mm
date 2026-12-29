@@ -4432,18 +4432,97 @@ MVK_PUBLIC_VULKAN_CORE_ALIAS(vkGetPhysicalDeviceToolProperties, EXT);
 
 
 #pragma mark -
-#pragma mark VK_GOOGLE_display_timing extension
+#pragma mark VK_EXT_transform_feedback extension
 
-MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetRefreshCycleDurationGOOGLE(
-	VkDevice                                    device,
-	VkSwapchainKHR                              swapchain,
-	VkRefreshCycleDurationGOOGLE*               pDisplayTimingProperties) {
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdBindTransformFeedbackBuffersEXT(
+	VkCommandBuffer                             commandBuffer,
+	uint32_t                                    firstBinding,
+	uint32_t                                    bindingCount,
+	const VkBuffer*                             pBuffers,
+	const VkDeviceSize*                         pOffsets,
+	const VkDeviceSize*                         pSizes) {
 
 	MVKTraceVulkanCallStart();
-	MVKSwapchain* mvkSwapchain = (MVKSwapchain*)swapchain;
-	VkResult rslt = mvkSwapchain->getRefreshCycleDuration(pDisplayTimingProperties);
+	MVKAddCmd(BindTransformFeedbackBuffers, commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes);
 	MVKTraceVulkanCallEnd();
-	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdBeginTransformFeedbackEXT(
+	VkCommandBuffer                             commandBuffer,
+	uint32_t                                    firstCounterBuffer,
+	uint32_t                                    counterBufferCount,
+	const VkBuffer*                             pCounterBuffers,
+	const VkDeviceSize*                         pCounterBufferOffsets) {
+
+	MVKTraceVulkanCallStart();
+	MVKAddCmd(BeginTransformFeedback, commandBuffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdEndTransformFeedbackEXT(
+	VkCommandBuffer                             commandBuffer,
+	uint32_t                                    firstCounterBuffer,
+	uint32_t                                    counterBufferCount,
+	const VkBuffer*                             pCounterBuffers,
+	const VkDeviceSize*                         pCounterBufferOffsets) {
+
+	MVKTraceVulkanCallStart();
+	MVKAddCmd(EndTransformFeedback, commandBuffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdBeginQueryIndexedEXT(
+	VkCommandBuffer                             commandBuffer,
+	VkQueryPool                                 queryPool,
+	uint32_t                                    query,
+	VkQueryControlFlags                         flags,
+	uint32_t                                    index) {
+
+	MVKTraceVulkanCallStart();
+	if (index < 4) {
+		// Transform feedback: stream queries on any index below
+		// maxTransformFeedbackStreams route through the query command, which stages the index for
+		// the xfb statistics accounting (index 0 is identical to vkCmdBeginQuery).
+		MVKAddCmd(BeginQuery, commandBuffer, queryPool, query, flags, index);
+	} else {
+		MVKCommandBuffer* cmdBuff = MVKCommandBuffer::getMVKCommandBuffer(commandBuffer);
+		cmdBuff->setConfigurationResult(cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdBeginQueryIndexedEXT(): query index %u exceeds maxTransformFeedbackStreams - 1 (3).", index));
+	}
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdEndQueryIndexedEXT(
+	VkCommandBuffer                             commandBuffer,
+	VkQueryPool                                 queryPool,
+	uint32_t                                    query,
+	uint32_t                                    index) {
+
+	MVKTraceVulkanCallStart();
+	if (index < 4) {
+		// Ending clears the single active stream query regardless of index (Vulkan requires the
+		// End index to match its Begin), so the plain end command suffices.
+		MVKAddCmd(EndQuery, commandBuffer, queryPool, query);
+	} else {
+		MVKCommandBuffer* cmdBuff = MVKCommandBuffer::getMVKCommandBuffer(commandBuffer);
+		cmdBuff->setConfigurationResult(cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdEndQueryIndexedEXT(): query index %u exceeds maxTransformFeedbackStreams - 1 (3).", index));
+	}
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdDrawIndirectByteCountEXT(
+	VkCommandBuffer                             commandBuffer,
+	uint32_t                                    instanceCount,
+	uint32_t                                    firstInstance,
+	VkBuffer                                    counterBuffer,
+	VkDeviceSize                                counterBufferOffset,
+	uint32_t                                    counterOffset,
+	uint32_t                                    vertexStride) {
+
+	MVKTraceVulkanCallStart();
+	// Transform feedback tier B (D3D DrawAuto): a compute prepass turns the captured byte count into
+	// draw-primitives indirect args, then a single indirect draw. transformFeedbackDraw is VK_TRUE.
+	MVKAddCmd(DrawIndirectByteCount, commandBuffer, instanceCount, firstInstance, counterBuffer, counterBufferOffset, counterOffset, vertexStride);
+	MVKTraceVulkanCallEnd();
 }
 
 
@@ -4486,6 +4565,22 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkCmdDrawMeshTasksIndirectCountEXT(
 	MVKTraceVulkanCallStart();
 	MVKAddCmd(DrawMeshTasksIndirectCount, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 	MVKTraceVulkanCallEnd();
+}
+
+
+#pragma mark -
+#pragma mark VK_GOOGLE_display_timing extension
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetRefreshCycleDurationGOOGLE(
+	VkDevice                                    device,
+	VkSwapchainKHR                              swapchain,
+	VkRefreshCycleDurationGOOGLE*               pDisplayTimingProperties) {
+
+	MVKTraceVulkanCallStart();
+	MVKSwapchain* mvkSwapchain = (MVKSwapchain*)swapchain;
+	VkResult rslt = mvkSwapchain->getRefreshCycleDuration(pDisplayTimingProperties);
+	MVKTraceVulkanCallEnd();
+	return rslt;
 }
 
 MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetPastPresentationTimingGOOGLE(

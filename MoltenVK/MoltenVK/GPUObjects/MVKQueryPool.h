@@ -95,7 +95,7 @@ public:
 	virtual void noteResultsRead(uint32_t firstQuery, uint32_t queryCount, NSData* srcData, std::string& obsOut) {}
 
 	/** Encodes commands to copy the results of the specified queries into device memory. */
-	void encodeCopyResults(MVKCommandEncoder* cmdEncoder,
+	virtual void encodeCopyResults(MVKCommandEncoder* cmdEncoder,
 						   uint32_t firstQuery,
 						   uint32_t queryCount,
 						   MVKBuffer* destBuffer,
@@ -244,6 +244,79 @@ protected:
 
 
 #pragma mark -
+#pragma mark MVKAccelerationStructureQueryPool
+
+/**
+ * A Vulkan query pool for acceleration structure property queries
+ * (compacted size, and size for VK_KHR_ray_tracing_maintenance1).
+ *
+ * Results are 64-bit values written GPU-side into a shared MTLBuffer, either by the
+ * Metal acceleration structure encoder (compacted size) or by a blit from a temp
+ * upload (creation size), so reading results never forces a CPU round-trip.
+ */
+class MVKAccelerationStructureQueryPool : public MVKQueryPool {
+
+public:
+
+protected:
+
+	id<MTLBuffer> _resultsMTLBuffer;
+};
+
+
+#pragma mark -
+#pragma mark MVKTransformFeedbackQueryPool
+
+/**
+ * A Vulkan query pool for VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT queries (Transform feedback
+ * tier B). Each query slot holds two 64-bit values, {primitivesWritten, primitivesNeeded},
+ * accumulated GPU-side by the cmdXfbBuildParams dispatch that precedes every capture draw
+ * while the query is active.
+ */
+class MVKTransformFeedbackQueryPool : public MVKQueryPool {
+
+public:
+
+	/** The number of 64-bit values per query: {primitivesWritten, primitivesNeeded}. */
+	static constexpr uint32_t kQueryElementCount = 2;
+
+	/** Returns the MTLBuffer that accumulates the stream statistics. */
+	id<MTLBuffer> getResultsMTLBuffer() const { return _resultsMTLBuffer; }
+
+	/**
+	 * Returns the offset of the specified query in the results MTLBuffer.
+	 *
+	 * ⚠ THE (NSUInteger) CAST IS LOAD-BEARING. Multiplication is left-associative, so without it
+	 * `query * kQueryElementCount` is a uint32_t * uint32_t product that WRAPS for query >= 2^31,
+	 * and only the SECOND multiply (by a size_t sizeof) would have been done at 64 bits — the
+	 * promotion arrives one operator too late. The two sibling helpers in this file are safe as
+	 * written because their first multiply already has a size_t operand. Same cast idiom as
+	 * MVKCmdAccelerationStructure.mm:280 and :366.
+	 */
+	static NSUInteger getResultOffset(uint32_t query) { return (NSUInteger)query * kQueryElementCount * kMVKQuerySlotSizeInBytes; }
+
+	void beginQuery(uint32_t query, VkQueryControlFlags flags, MVKCommandEncoder* cmdEncoder) override;
+	void endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) override;
+	void resetResults(uint32_t firstQuery, uint32_t queryCount, MVKCommandEncoder* cmdEncoder) override;
+
+
+#pragma mark Construction
+
+	MVKTransformFeedbackQueryPool(MVKDevice* device, const VkQueryPoolCreateInfo* pCreateInfo);
+
+	~MVKTransformFeedbackQueryPool() override;
+
+protected:
+	void propagateDebugName() override;
+	NSData* getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) override;
+	id<MTLBuffer> getResultBuffer(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, NSUInteger& offset) override;
+	id<MTLComputeCommandEncoder> encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) override;
+
+	id<MTLBuffer> _resultsMTLBuffer;
+};
+
+
+#pragma mark -
 #pragma mark MVKGPUCounterQueryPool
 
 /** An abstract parent class for query pools that use Metal GPU counters if they are supported on the platform. */
@@ -283,6 +356,13 @@ public:
 	void endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) override;
 	void endQuery(uint32_t query, VkPipelineStageFlags2 stage, MVKCommandEncoder* cmdEncoder);
 	void finishQueries(MVKArrayRef<const MVKActivatedQuery> queries) override;
+	void encodeCopyResults(MVKCommandEncoder* cmdEncoder,
+						   uint32_t firstQuery,
+						   uint32_t queryCount,
+						   MVKBuffer* destBuffer,
+						   VkDeviceSize destOffset,
+						   VkDeviceSize stride,
+						   VkQueryResultFlags flags) override;
 	/** TS record: the span of the available timestamps an app read (MVK_PRESENT_OBS_FILE armed). */
 	void noteResultsRead(uint32_t firstQuery, uint32_t queryCount, NSData* srcData, std::string& obsOut) override;
 

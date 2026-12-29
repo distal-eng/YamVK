@@ -471,6 +471,9 @@ public:
 
 	id<MTLComputePipelineState> newCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner);
 
+	/**  : GPU-side divisor-0 firstInstance gather for indirect GS draws. */
+	id<MTLComputePipelineState> newCmdDrawIndirectGSGatherZeroDivisorMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
 	/** Returns a new MTLComputePipelineState for copying a per-draw index range into a fresh
 	 *  buffer for a vkCmdDrawIndexedIndirect + GS draw's feeder (GPU-side firstIndex offset). */
 	id<MTLComputePipelineState> newCmdDrawGSCopyIndexBufferMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner);
@@ -497,9 +500,51 @@ public:
 	id<MTLComputePipelineState> newCmdGSRestartModCountBlockMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newCmdGSRestartModSumSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newCmdGSRestartScatterMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for building an xfb-capturing vertex shader's
+	 * capture-parameter block from the GPU-side running capture byte counters (Transform feedback).
+	 */
+	id<MTLComputePipelineState> newCmdXfbBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for storing the running capture byte counters back to
+	 * the counter buffers of vkCmdEndTransformFeedbackEXT (Transform feedback).
+	 */
+	id<MTLComputePipelineState> newCmdXfbStoreCountersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns new MTLComputePipelineStates for the dynamic-emit geometry-shader transform-feedback
+	 * post-draw chain (Transform feedback multi-stream): single-TG & multi-TG SIMD count prefix
+	 * scans (+ counter advance, query statistics, actual-count compact dispatch args) and actual-count
+	 * binary-search record compaction (cmdXfbGSDynCompactActual).
+	 */
+	id<MTLComputePipelineState> newCmdXfbGSDynScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newCmdXfbGSDynBlockScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newCmdXfbGSDynSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdXfbGSDynCompactMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for building the synthesized index buffer that expands
+	 * a strip/fan transform-feedback draw into primitive-assembly order (Transform feedback).
+	 */
+	id<MTLComputePipelineState> newCmdXfbExpandIndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for turning a captured transform-feedback byte count
+	 * into draw-primitives indirect arguments for vkCmdDrawIndirectByteCountEXT (Transform feedback).
+	 */
+	id<MTLComputePipelineState> newCmdDrawIndirectByteCountConvertMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	id<MTLComputePipelineState> newCmdXfbByteCountBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	id<MTLComputePipelineState> newCmdXfbIndirectBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**  : GPU-driven GS-XFB parameter/counter/query builder for indirect & restart GS draws. */
+	id<MTLComputePipelineState> newCmdXfbGSIndirectBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	id<MTLComputePipelineState> newCmdXfbRestartEmitIndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
 	/**
 	 * Returns the retained named function from the build-time internal-shader metallib

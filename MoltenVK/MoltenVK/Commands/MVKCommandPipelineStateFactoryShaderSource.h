@@ -1195,19 +1195,27 @@ kernel void cmdCopyQueryPoolResultsToBuffer(const device VisibilityBuffer* src [
                                             constant uint& numQueries [[buffer(3)]],
                                             constant uint& flags [[buffer(4)]],
                                             constant QueryStatus* availability [[buffer(5)]],
+                                            constant uint& elementCount [[buffer(6)]],
                                             uint query [[thread_position_in_grid]]) {
 	if (query >= numQueries) { return; }
-	device uint32_t* destCount = (device uint32_t*)(dest + stride * query);
+	device uint32_t* destCount = (device uint32_t*)(dest + ulong(stride) * ulong(query));
 	if (availability[query] != Initial || flags & VK_QUERY_RESULT_PARTIAL_BIT) {
-		destCount[0] = src[query].count;
-		if (flags & VK_QUERY_RESULT_64_BIT) { destCount[1] = src[query].countHigh; }
+		for (uint elem = 0; elem < elementCount; elem++) {
+			const device VisibilityBuffer& val = src[ulong(query) * ulong(elementCount) + ulong(elem)];
+			if (flags & VK_QUERY_RESULT_64_BIT) {
+				destCount[2 * elem] = val.count;
+				destCount[2 * elem + 1] = val.countHigh;
+			} else {
+				destCount[elem] = val.count;
+			}
+		}
 	}
 	if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
 		if (flags & VK_QUERY_RESULT_64_BIT) {
-			destCount[2] = availability[query] != Initial ? 1 : 0;
-			destCount[3] = 0;
+			destCount[2 * elementCount] = availability[query] != Initial ? 1 : 0;
+			destCount[2 * elementCount + 1] = 0;
 		} else {
-			destCount[1] = availability[query] != Initial ? 1 : 0;
+			destCount[elementCount] = availability[query] != Initial ? 1 : 0;
 		}
 	}
 }
@@ -1284,6 +1292,17 @@ static inline uint32_t mvkTriStripAdjSrcVtx(uint32_t base, uint32_t winStart, bo
 			case 4u: return base + 2u;
 			default: return base - 2u;
 		}
+	}
+}
+
+// The Vulkan spec-pinned slot order shared by VS-XFB primitive-order expansion (kept
+// dedicated for cmdXfbExpandIndices so XFB separation remains intact):
+// mode 0 = line strip, 1 = triangle strip, 2 = triangle fan.
+static inline uint32_t stripFanSrcVtx(uint32_t mode, uint32_t prim, uint32_t k) {
+	switch (mode) {
+		case 0:  return prim + k;
+		case 1:  return prim + (((prim & 1u) && k > 0u) ? (3u - k) : k);
+		default: return (k == 2u) ? 0u : (prim + 1u + k);
 	}
 }
 
@@ -1397,6 +1416,38 @@ static inline uint32_t mvkSimdPrefixMaxInclusive(uint32_t v, uint sgLid, uint sg
 	return v;
 }
 
+// Publishes GPU-written GSMeshDrawParams and dispatchArgs[0..1] (mesh + coalesced 2D uint4 gather).
+// gatherTGWidth packs threadsPerThreadgroup.x in bits 0..15 and stride16 in bits 16..31
+// (stride16 == 0 defaults to 1 so cmdXfbRestartEmitIndices stays 100% compatible).
+static inline void mvkGSRestartEmitOutputs(uint32_t primCount,
+                                           uint32_t ivp,
+                                           uint32_t gsInv,
+                                           uint32_t provLastFlag,
+                                           constant GSRestartScanParams& params,
+                                           device GSMeshDrawParams* meshParams,
+                                           device MTLDispatchThreadgroupsIndirectArguments* dispatchArgs) {
+	meshParams->primCount = primCount;
+	meshParams->vertsPerInstance = primCount * ivp;
+	meshParams->flags = provLastFlag;
+	meshParams->_pad = 0u;
+	ulong totalWork = ulong(primCount) * ulong(gsInv);
+	uint32_t tw32 = uint32_t(min(totalWork, ulong(0xFFFFFFFFu)));
+	uint32_t bsz = max(1u, params.batchSize);
+	dispatchArgs[0].threadgroupsPerGrid[0] = (tw32 / bsz) + ((tw32 % bsz) != 0u ? 1u : 0u);
+	dispatchArgs[0].threadgroupsPerGrid[1] = params.instanceCount;
+	dispatchArgs[0].threadgroupsPerGrid[2] = 1u;
+	uint32_t gTGW = max(1u, params.gatherTGWidth & 0xFFFFu);
+	uint32_t gS16 = params.gatherTGWidth >> 16u;
+	if (gS16 == 0u) { gS16 = 1u; }
+	ulong gw64 = ulong(primCount) * ulong(ivp) * ulong(gS16);
+	uint32_t gWords = uint32_t(min(gw64, ulong(0xFFFFFFFFu)));
+	uint32_t gGroupsX = (gWords > 0u && params.instanceCount > 0u)
+		? ((gWords / gTGW) + ((gWords % gTGW) != 0u ? 1u : 0u)) : 0u;
+	dispatchArgs[1].threadgroupsPerGrid[0] = gGroupsX;
+	dispatchArgs[1].threadgroupsPerGrid[1] = (gGroupsX > 0u) ? params.instanceCount : 1u;
+	dispatchArgs[1].threadgroupsPerGrid[2] = 1u;
+}
+
 // Halo-only primitive emission predicate for the 5 stride==1 core restart topologies {0, 1, 2, 4, 7}.
 // Zero dependency on prior blocks' carryWin (TRIANGLE_FAN i > winStart <=> i >= 1 && valid[i - 1]).
 static inline bool mvkGSRestartCoreIsPrim(uint32_t mode, uint32_t i, uint32_t n, bool v, const device uchar* valid) {
@@ -1436,6 +1487,95 @@ static inline uint32_t mvkGSRestartEvalPrim(uint32_t mode, uint32_t i, uint32_t 
 		default:  break;
 	}
 	return (isPrim ? 1u : 0u) | (isLastInWin ? 2u : 0u);
+}
+
+// Single-TG SIMD-prefix fast path (<= 1024 direct restart indices & VS-XFB
+// restart expansion). Uses conflict-free tgWin[32]/tgSum[32] covering SIMD8/16/32/64 (0 alloca, 0 udiv i64).
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdDrawGSRestartScan(const device uchar* valid [[ buffer(0) ]],
+                                 device uint2* primSrc [[ buffer(1) ]],
+                                 device GSMeshDrawParams* meshParams [[ buffer(2) ]],
+                                 device MTLDispatchThreadgroupsIndirectArguments* dispatchArgs [[ buffer(3) ]],
+                                 constant GSRestartScanParams& params [[ buffer(4) ]],
+                                 uint lid [[thread_position_in_threadgroup]],
+                                 uint sgLid [[thread_index_in_simdgroup]],
+                                 uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                 uint sgSize [[threads_per_simdgroup]],
+                                 uint sgCnt [[simdgroups_per_threadgroup]]) {
+	threadgroup uint32_t tgWin[32];
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockWin, tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t n = params.indexCount;
+	const uint32_t mode = params.mode & 0xFFu;
+	const uint32_t gsInv = max(1u, (params.mode >> 8u) & 0xFFu);
+	const uint32_t provLastFlag = (params.mode >> 16u) & 1u;
+	const uint32_t ivp = mvkGSGatherIVP(mode);
+	uint32_t carrySum = 0u;
+	uint32_t carryWin = 0u;
+	for (uint32_t base = 0u; base < n; base += MVK_GS_RESTART_SCAN_TG_WIDTH) {
+		uint32_t i = base + lid;
+		bool v = (i < n) && (valid[i] != 0u);
+		uint32_t winVal = (i < n && !v) ? (i + 1u) : 0u;
+		uint32_t wIncl = mvkSimdPrefixMaxInclusive(winVal, sgLid, sgSize);
+		if (sgLid == sgSize - 1u && sgIdx < 32u) { tgWin[sgIdx] = wIncl; }
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (nSg <= sgSize) {
+			if (sgIdx == 0u) {
+				uint32_t sVal = (sgLid < nSg) ? tgWin[sgLid] : 0u;
+				uint32_t sIncl = mvkSimdPrefixMaxInclusive(sVal, sgLid, sgSize);
+				uint32_t sPrev = simd_shuffle_up(sIncl, 1u);
+				uint32_t sExcl = (sgLid > 0u) ? sPrev : 0u;
+				if (sgLid < nSg) { tgWin[sgLid] = sExcl; }
+				if (sgLid + 1u == nSg) { tgBlockWin = sIncl; }
+			}
+		} else if (lid == 0u) {
+			uint32_t acc = 0u;
+			for (uint k = 0u; k < nSg; k++) {
+				uint32_t w = tgWin[k];
+				tgWin[k] = acc;
+				acc = max(acc, w);
+			}
+			tgBlockWin = acc;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		uint32_t sgWinBase = (sgIdx < 32u) ? tgWin[sgIdx] : 0u;
+		uint32_t winStart = max(carryWin, max(wIncl, sgWinBase));
+		const uint32_t evalBits = mvkGSRestartEvalPrim(mode, i, n, v, winStart, valid);
+		const bool isPrim = (evalBits & 1u) != 0u;
+		const bool isLastInWin = (evalBits & 2u) != 0u;
+		uint32_t pVal = isPrim ? 1u : 0u;
+		uint32_t pExcl = simd_prefix_exclusive_sum(pVal);
+		if (sgLid == sgSize - 1u && sgIdx < 32u) { tgSum[sgIdx] = pExcl + pVal; }
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (nSg <= sgSize) {
+			if (sgIdx == 0u) {
+				uint32_t sVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+				uint32_t sExcl = simd_prefix_exclusive_sum(sVal);
+				if (sgLid < nSg) { tgSum[sgLid] = sExcl; }
+				if (sgLid + 1u == nSg) { tgBlockSum = sExcl + sVal; }
+			}
+		} else if (lid == 0u) {
+			uint32_t acc = 0u;
+			for (uint k = 0u; k < nSg; k++) {
+				uint32_t s = tgSum[k];
+				tgSum[k] = acc;
+				acc += s;
+			}
+			tgBlockSum = acc;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (isPrim) {
+			uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+			primSrc[carrySum + pExcl + sgSumBase] = uint2(i, winStart | (isLastInWin ? 0x80000000u : 0u));
+		}
+		carrySum += tgBlockSum;
+		carryWin = max(carryWin, tgBlockWin);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	if (lid == 0u) {
+		mvkGSRestartEmitOutputs(carrySum, ivp, gsInv, provLastFlag, params, meshParams, dispatchArgs);
+	}
 }
 
 // 3-Pass Fused Multi-TG Restart Scan Pass 1 of 3 for core stride==1
@@ -1514,6 +1654,90 @@ kernel void cmdGSRestartBlockCountAndLocalWin(const device uchar* valid [[ buffe
 	if (lid == 0u) {
 		blockSums[tgid] = tgBlockSum;
 		blockWins[tgid] = tgBlockWin;
+	}
+}
+
+// 3-Pass Fused Multi-TG Restart Scan Pass 2 of 3 (single-TG {1,1,1}).
+// In-place exclusive prefix-sum on blockSums[] + exclusive prefix-max on blockWins[], and emits
+// GSMeshDrawParams + dispatchArgs[0..1]. Loops over arbitrary numBlocks (handles > 65,536 indices).
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdGSRestartFusedDualSpine(device uint32_t* blockSums [[ buffer(0) ]],
+                                       device uint32_t* blockWins [[ buffer(1) ]],
+                                       device GSMeshDrawParams* meshParams [[ buffer(2) ]],
+                                       device MTLDispatchThreadgroupsIndirectArguments* dispatchArgs [[ buffer(3) ]],
+                                       constant GSRestartScanParams& params [[ buffer(4) ]],
+                                       uint lid [[thread_position_in_threadgroup]],
+                                       uint sgLid [[thread_index_in_simdgroup]],
+                                       uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                       uint sgSize [[threads_per_simdgroup]],
+                                       uint sgCnt [[simdgroups_per_threadgroup]]) {
+	threadgroup uint32_t tgWin[32];
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockWin, tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t n = params.indexCount;
+	const uint32_t numBlocks = (n + 255u) >> 8u;
+	const uint32_t mode = params.mode & 0xFFu;
+	const uint32_t gsInv = max(1u, (params.mode >> 8u) & 0xFFu);
+	const uint32_t provLastFlag = (params.mode >> 16u) & 1u;
+	const uint32_t ivp = mvkGSGatherIVP(mode);
+	uint32_t carrySum = 0u;
+	uint32_t carryWin = 0u;
+	for (uint32_t base = 0u; base < numBlocks; base += MVK_GS_RESTART_SCAN_TG_WIDTH) {
+		uint32_t b = base + lid;
+		uint32_t sVal = (b < numBlocks) ? blockSums[b] : 0u;
+		uint32_t wVal = (b < numBlocks) ? blockWins[b] : 0u;
+		uint32_t pExcl = simd_prefix_exclusive_sum(sVal);
+		uint32_t wIncl = mvkSimdPrefixMaxInclusive(wVal, sgLid, sgSize);
+		uint32_t wPrev = simd_shuffle_up(wIncl, 1u);
+		uint32_t wLaneExcl = (sgLid > 0u) ? wPrev : 0u;
+		if (sgLid == sgSize - 1u && sgIdx < 32u) {
+			tgSum[sgIdx] = pExcl + sVal;
+			tgWin[sgIdx] = wIncl;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (nSg <= sgSize) {
+			if (sgIdx == 0u) {
+				uint32_t gsVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+				uint32_t gsExcl = simd_prefix_exclusive_sum(gsVal);
+				uint32_t gwVal = (sgLid < nSg) ? tgWin[sgLid] : 0u;
+				uint32_t gwIncl = mvkSimdPrefixMaxInclusive(gwVal, sgLid, sgSize);
+				uint32_t gwPrev = simd_shuffle_up(gwIncl, 1u);
+				uint32_t gwExcl = (sgLid > 0u) ? gwPrev : 0u;
+				if (sgLid < nSg) {
+					tgSum[sgLid] = gsExcl;
+					tgWin[sgLid] = gwExcl;
+				}
+				if (sgLid + 1u == nSg) {
+					tgBlockSum = gsExcl + gsVal;
+					tgBlockWin = gwIncl;
+				}
+			}
+		} else if (lid == 0u) {
+			uint32_t accS = 0u, accW = 0u;
+			for (uint k = 0u; k < nSg; k++) {
+				uint32_t vs = tgSum[k], vw = tgWin[k];
+				tgSum[k] = accS;
+				tgWin[k] = accW;
+				accS += vs;
+				accW = max(accW, vw);
+			}
+			tgBlockSum = accS;
+			tgBlockWin = accW;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (b < numBlocks) {
+			uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+			uint32_t sgWinBase = (sgIdx < 32u) ? tgWin[sgIdx] : 0u;
+			blockSums[b] = carrySum + pExcl + sgSumBase;
+			blockWins[b] = max(carryWin, max(wLaneExcl, sgWinBase));
+		}
+		carrySum += tgBlockSum;
+		carryWin = max(carryWin, tgBlockWin);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	if (lid == 0u) {
+		mvkGSRestartEmitOutputs(carrySum, ivp, gsInv, provLastFlag, params, meshParams, dispatchArgs);
 	}
 }
 
@@ -1670,6 +1894,62 @@ kernel void cmdGSRestartModCountBlock(const device uchar* valid [[ buffer(0) ]],
 		exclMeta[i] = (pExcl + sgSumBase) | (isPrim ? 0x80000000u : 0u) | (isLastInWin ? 0x40000000u : 0u);
 	}
 	if (lid == 0u) { blockSums[tgid] = tgBlockSum; }
+}
+
+// 5-Pass Modulo-Phase Multi-TG Restart Scan Pass 4 of 5 (single-TG {1,1,1}).
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdGSRestartModSumSpine(device uint32_t* blockSums [[ buffer(0) ]],
+                                    device GSMeshDrawParams* meshParams [[ buffer(1) ]],
+                                    device MTLDispatchThreadgroupsIndirectArguments* dispatchArgs [[ buffer(2) ]],
+                                    constant GSRestartScanParams& params [[ buffer(3) ]],
+                                    uint lid [[thread_position_in_threadgroup]],
+                                    uint sgLid [[thread_index_in_simdgroup]],
+                                    uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                    uint sgSize [[threads_per_simdgroup]],
+                                    uint sgCnt [[simdgroups_per_threadgroup]]) {
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t n = params.indexCount;
+	const uint32_t numBlocks = (n + 255u) >> 8u;
+	const uint32_t mode = params.mode & 0xFFu;
+	const uint32_t gsInv = max(1u, (params.mode >> 8u) & 0xFFu);
+	const uint32_t provLastFlag = (params.mode >> 16u) & 1u;
+	const uint32_t ivp = mvkGSGatherIVP(mode);
+	uint32_t carrySum = 0u;
+	for (uint32_t base = 0u; base < numBlocks; base += MVK_GS_RESTART_SCAN_TG_WIDTH) {
+		uint32_t b = base + lid;
+		uint32_t sVal = (b < numBlocks) ? blockSums[b] : 0u;
+		uint32_t pExcl = simd_prefix_exclusive_sum(sVal);
+		if (sgLid == sgSize - 1u && sgIdx < 32u) { tgSum[sgIdx] = pExcl + sVal; }
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (nSg <= sgSize) {
+			if (sgIdx == 0u) {
+				uint32_t gsVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+				uint32_t gsExcl = simd_prefix_exclusive_sum(gsVal);
+				if (sgLid < nSg) { tgSum[sgLid] = gsExcl; }
+				if (sgLid + 1u == nSg) { tgBlockSum = gsExcl + gsVal; }
+			}
+		} else if (lid == 0u) {
+			uint32_t acc = 0u;
+			for (uint k = 0u; k < nSg; k++) {
+				uint32_t s = tgSum[k];
+				tgSum[k] = acc;
+				acc += s;
+			}
+			tgBlockSum = acc;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (b < numBlocks) {
+			uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+			blockSums[b] = carrySum + pExcl + sgSumBase;
+		}
+		carrySum += tgBlockSum;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	if (lid == 0u) {
+		mvkGSRestartEmitOutputs(carrySum, ivp, gsInv, provLastFlag, params, meshParams, dispatchArgs);
+	}
 }
 
 // Shared final Scatter pass for both 3-pass core and 5-pass modulo scans.
@@ -1903,6 +2183,16 @@ typedef struct {
 	uint32_t srcIndexCount;	// total indices in the bound app index buffer from ibb.offset
 } GSCopyIndexParams;
 
+kernel void cmdDrawGSCopyIndex16Buffer(const device ushort* src [[ buffer(0) ]],
+                                       device ushort* dst [[ buffer(1) ]],
+                                       const device MTLDrawIndexedPrimitivesIndirectArguments& params [[ buffer(2) ]],
+                                       constant GSCopyIndexParams& cp [[ buffer(3) ]],
+                                       uint i [[thread_position_in_grid]]) {
+	if (i >= min(params.indexCount, cp.capIndices)) { return; }
+	ulong srcIdx = ulong(params.indexStart) + ulong(i);
+	dst[i] = (srcIdx < ulong(cp.srcIndexCount)) ? src[srcIdx] : ushort(0u);
+}
+
 kernel void cmdDrawGSCopyIndex32Buffer(const device uint32_t* src [[ buffer(0) ]],
                                        device uint32_t* dst [[ buffer(1) ]],
                                        const device MTLDrawIndexedPrimitivesIndirectArguments& params [[ buffer(2) ]],
@@ -2068,12 +2358,792 @@ kernel void cmdDrawIndexedIndirectGSConvertBuffersRestart(const device char* src
 	gp.instanceCount = inst;
 }
 
+typedef struct {
+	uint32_t capacity[4];		// per-buffer capture capacity in bytes, measured from the bound offset
+	uint32_t drawBytes[4];		// bytes this draw captures to each buffer (pre-clamped to capacity)
+	uint32_t activeMask;		// bit b: a capture buffer is bound at xfb buffer b
+	uint32_t loadCounterMask;	// bit b: ADD counter b's value into the running total (resume, once per Begin)
+	uint32_t stride[4];			// per-buffer capture stride in bytes (bytes per captured vertex)
+	uint32_t queryVertsPerPrim;	// vertices per assembled primitive ON THE QUERY'S STREAM; 0 = no stream query
+	uint32_t queryDrawVerts;	// this draw's per-instance vertex count on the query's stream
+	uint32_t queryInstanceCount;
+	uint32_t queryStream;		// Transform feedback: the active stream query's vertex stream
+	uint32_t bufferStream[4];	// Transform feedback: the stream captured to each buffer (0 for VS capture)
+} XfbBuildParams;
+
+// Transform feedback slice 3b: builds the capture-parameter block an xfb-capturing vertex shader consumes
+// (the ulong[8] ABI documented on CompilerMSL::Options::capture_xfb_outputs) out of the per-buffer
+// running byte counters, and advances those counters past this draw. Runs single-threaded: it is
+// pure bookkeeping over at most 4 buffers.
+//
+// The running counters live GPU-side precisely because a resumed capture's start offset does
+// (vkCmdBeginTransformFeedbackEXT's counter buffers), so the CPU cannot fold it in while encoding.
+// Counter buffers absent from this Begin are bound as ALIASED PLACEHOLDERS (Metal still requires
+// every argument bound); loadCounterMask guards every read, so a placeholder is never dereferenced.
+//
+// Vulkan's counter values are 32-bit, so a capture offset is inherently a uint32; the arithmetic
+// widens to ulong only so that a start+drawBytes sum cannot wrap before it is clamped.
+//
+// Tier B stream queries: while a VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT query is active
+// (queryVertsPerPrim != 0), this same dispatch accumulates the draw's primitive statistics into
+// queryStats = {primitivesWritten, primitivesNeeded}: it already computes exactly how many bytes
+// each buffer accepts, and it runs once per capture draw in GPU order, so no atomics are needed.
+// A vertex counts as written only if it fit EVERY captured-to buffer (the min below); primitives
+// assemble per instance, so a partially-captured draw splits into full instance rows + a leftover.
+// When no query is active queryStats aliases the running counters, guarded by queryVertsPerPrim.
+kernel void cmdXfbBuildParams(device ulong* xfbParams [[ buffer(0) ]],
+                              device uint32_t* running [[ buffer(1) ]],
+                              const device uint32_t* counter0 [[ buffer(2) ]],
+                              const device uint32_t* counter1 [[ buffer(3) ]],
+                              const device uint32_t* counter2 [[ buffer(4) ]],
+                              const device uint32_t* counter3 [[ buffer(5) ]],
+                              constant XfbBuildParams& p [[ buffer(6) ]],
+                              device ulong* queryStats [[ buffer(7) ]],
+                              uint pos [[thread_position_in_grid]]) {
+	if (pos != 0u) { return; }
+	const device uint32_t* counters[4] = { counter0, counter1, counter2, counter3 };
+	ulong writtenVerts = ~0ul;
+	bool queryHasBuffer = false;	// some captured-to buffer belongs to the query's stream
+	for (uint32_t b = 0u; b < 4u; b++) {
+		ulong start = ulong(running[b]);
+		if (p.loadCounterMask & (1u << b)) { start += ulong(counters[b][0]); }
+		if (p.activeMask & (1u << b)) {
+			// A bound buffer's window bounds both where this draw starts and how far it may run.
+			ulong cap = ulong(p.capacity[b]);
+			start = min(start, cap);
+			xfbParams[b] = start;
+			xfbParams[4u + b] = cap;
+			ulong end = min(start + ulong(p.drawBytes[b]), cap);
+			running[b] = uint32_t(end);
+			// Whole vertices this buffer accepts from this draw; the shader's own guard stores
+			// exactly this many, so flooring here matches what actually lands in memory. Only the
+			// query stream's buffers bound the query statistics (a multi-stream GS partitions
+			// the buffers by stream; VS capture and single-stream GS report stream 0 everywhere,
+			// keeping the original all-buffers min).
+			if (p.stride[b] != 0u && p.bufferStream[b] == p.queryStream) {
+				writtenVerts = min(writtenVerts, (end - start) / ulong(p.stride[b]));
+				queryHasBuffer = true;
+			}
+		} else {
+			// Nothing is captured to b, so the shader binds neither its pointer nor its params.
+			// Carry any resume counter through unclamped: End must store back what Begin loaded.
+			xfbParams[b] = 0ul;
+			xfbParams[4u + b] = 0ul;
+			running[b] = uint32_t(min(start, ulong(0xFFFFFFFFu)));
+		}
+	}
+	if (p.queryVertsPerPrim != 0u) {
+		ulong drawVerts = ulong(p.queryDrawVerts);
+		ulong vertsPerPrim = ulong(p.queryVertsPerPrim);
+		ulong primsPerInstance = drawVerts / vertsPerPrim;
+		// A stream that emits but has NO captured-to buffer writes nothing anywhere: its written
+		// count is 0, not the un-min'd seed (needed when filtering by stream).
+		if ( !queryHasBuffer ) { writtenVerts = 0ul; }
+		writtenVerts = min(writtenVerts, drawVerts * ulong(p.queryInstanceCount));
+		ulong fullInstances = (drawVerts != 0ul) ? (writtenVerts / drawVerts) : 0ul;
+		ulong leftoverVerts = (drawVerts != 0ul) ? (writtenVerts % drawVerts) : 0ul;
+		queryStats[0] += fullInstances * primsPerInstance + leftoverVerts / vertsPerPrim;
+		queryStats[1] += primsPerInstance * ulong(p.queryInstanceCount);
+	}
+}
+
+// Transform feedback slice 3b: stores the running capture byte counters back to the counter buffers of
+// vkCmdEndTransformFeedbackEXT, so a later Begin can resume the capture where this one stopped (and
+// tier B's vkCmdDrawIndirectByteCountEXT can turn the byte count into draw arguments). Counter
+// buffers absent from this End are bound as ALIASED PLACEHOLDERS that storeMask guards, exactly as
+// in cmdXfbBuildParams — here the guard matters more, since an unguarded store would corrupt them.
+kernel void cmdXfbStoreCounters(const device uint32_t* running [[ buffer(0) ]],
+                                device uint32_t* counter0 [[ buffer(1) ]],
+                                device uint32_t* counter1 [[ buffer(2) ]],
+                                device uint32_t* counter2 [[ buffer(3) ]],
+                                device uint32_t* counter3 [[ buffer(4) ]],
+                                constant uint32_t& storeMask [[ buffer(5) ]],
+                                uint pos [[thread_position_in_grid]]) {
+	if (pos != 0u) { return; }
+	device uint32_t* counters[4] = { counter0, counter1, counter2, counter3 };
+	for (uint32_t b = 0u; b < 4u; b++) {
+		if (storeMask & (1u << b)) { counters[b][0] = running[b]; }
+	}
+}
+
+// --- Transform feedback: dynamic-emit geometry-shader transform feedback --------------------
+// A dynamic-emit GS's capture-record placement is data-dependent, so the mesh stage writes its
+// records DENSELY per thread into a worst-case SCRATCH buffer (the capture bindings are
+// redirected there with a whole-scratch params window) plus one emitted-primitive count per
+// thread. After the draw, this pair packs the capture gapless in primitive order: the scan
+// turns the counts into exclusive per-thread primitive bases (stream order = instance-major
+// thread order, preserving Vulkan's capture order), advances the running byte counters by the
+// clamped totals, accumulates the stream-query statistics, and writes the compaction pass's
+// indirect dispatch args; the compaction copies each real record from its thread's scratch
+// region to its dense position in the REAL capture buffers, whole-primitive window-clamped.
+
+typedef struct {
+	uint32_t threadCount;		// live mesh threads = primCount * instanceCount (counts[] length)
+	uint32_t vertsPerPrim;		// K: capture records per emitted primitive
+	uint32_t stride[4];			// per-buffer capture stride in bytes (0 = not captured to)
+	uint32_t queryActive;		// 1 = accumulate {written, needed} into queryStats
+	uint32_t compactTGWidth;	// threadsPerThreadgroup.x of the indirect compact dispatch
+	uint32_t wcRecsPerThread;	// worst-case REAL records per thread (excludes the scratch prim slot)
+} XfbGSDynScanParams;
+
+// The threadgroup width of cmdXfbGSDynScan. MUST match kMVKXfbGSDynScanTGWidth in MVKCmdDraw.mm
+// (the scan is dispatched as exactly one threadgroup of this width).
+#define MVK_XFB_GS_DYN_SCAN_TG_WIDTH 256
+
+// Shared post-scan finalize for both single-TG cmdXfbGSDynScan and multi-TG cmdXfbGSDynSpine:
+// writes excl[n] = totalPrims, advances 32-bit running counters without udiv i64, updates stream
+// queryStats, and sizes compactArgs from ACTUAL emitted vertices (0 TGs when totalPrims == 0).
+static inline void mvkXfbGSDynFinalize(uint32_t totalPrims,
+                                       device uint32_t* excl,
+                                       const device ulong* xfbParams,
+                                       device uint32_t* running,
+                                       device ulong* queryStats,
+                                       device MTLDispatchThreadgroupsIndirectArguments* compactArgs,
+                                       constant XfbGSDynScanParams& p) {
+	excl[p.threadCount] = totalPrims;
+	uint32_t minWritten = totalPrims;
+	for (uint32_t b = 0u; b < 4u; b++) {
+		uint32_t st = p.stride[b];
+		if (!st) { continue; }
+		ulong start = xfbParams[b];
+		ulong cap   = xfbParams[4u + b];
+		uint32_t rem32 = (cap > start) ? uint32_t(min(cap - start, ulong(0xFFFFFFFFu))) : 0u;
+		uint32_t primBytes = p.vertsPerPrim * st;
+		uint32_t fit = (primBytes != 0u) ? (rem32 / primBytes) : 0u;
+		uint32_t written = min(totalPrims, fit);
+		running[b] = uint32_t(start + ulong(written) * ulong(primBytes));
+		minWritten = min(minWritten, written);
+	}
+	if (p.queryActive != 0u) {
+		queryStats[0] += ulong(minWritten);
+		queryStats[1] += ulong(totalPrims);
+	}
+	ulong totVerts64 = ulong(totalPrims) * ulong(p.vertsPerPrim);
+	uint32_t totVerts = uint32_t(min(totVerts64, ulong(0xFFFFFFFFu)));
+	uint32_t cTGW = max(1u, p.compactTGWidth);
+	compactArgs->threadgroupsPerGrid[0] = (totVerts > 0u) ? ((totVerts / cTGW) + ((totVerts % cTGW) != 0u ? 1u : 0u)) : 0u;
+	compactArgs->threadgroupsPerGrid[1] = 1u;
+	compactArgs->threadgroupsPerGrid[2] = 1u;
+}
+
+// Single-TG SIMD-prefix fast path (<= 1024 threads) for dynamic GS-XFB.
+// Writes excl[0..n] (incl. totalPrims at excl[n]) using 32 B conflict-free tgSum[8] (0 alloca, 0 udiv i64).
+[[max_total_threads_per_threadgroup(MVK_XFB_GS_DYN_SCAN_TG_WIDTH)]]
+kernel void cmdXfbGSDynScan(const device uint32_t* counts [[ buffer(0) ]],
+                            device uint32_t* excl [[ buffer(1) ]],
+                            const device ulong* xfbParams [[ buffer(2) ]],
+                            device uint32_t* running [[ buffer(3) ]],
+                            device ulong* queryStats [[ buffer(4) ]],
+                            device MTLDispatchThreadgroupsIndirectArguments* compactArgs [[ buffer(5) ]],
+                            constant XfbGSDynScanParams& p [[ buffer(6) ]],
+                            uint lid [[thread_position_in_threadgroup]],
+                            uint sgLid [[thread_index_in_simdgroup]],
+                            uint sgIdx [[simdgroup_index_in_threadgroup]],
+                            uint sgSize [[threads_per_simdgroup]],
+                            uint sgCnt [[simdgroups_per_threadgroup]]) {
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t n = p.threadCount;
+	uint32_t carry = 0u;
+	for (uint32_t base = 0u; base < n; base += MVK_XFB_GS_DYN_SCAN_TG_WIDTH) {
+		uint32_t i = base + lid;
+		uint32_t v = (i < n) ? counts[i] : 0u;
+		uint32_t pExcl = simd_prefix_exclusive_sum(v);
+		if (sgLid == sgSize - 1u && sgIdx < 32u) { tgSum[sgIdx] = pExcl + v; }
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (nSg <= sgSize) {
+			if (sgIdx == 0u) {
+				uint32_t sVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+				uint32_t sExcl = simd_prefix_exclusive_sum(sVal);
+				if (sgLid < nSg) { tgSum[sgLid] = sExcl; }
+				if (sgLid + 1u == nSg) { tgBlockSum = sExcl + sVal; }
+			}
+		} else if (lid == 0u) {
+			uint32_t acc = 0u;
+			for (uint k = 0u; k < nSg; k++) {
+				uint32_t s = tgSum[k];
+				tgSum[k] = acc;
+				acc += s;
+			}
+			tgBlockSum = acc;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (i < n) {
+			uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+			excl[i] = carry + pExcl + sgSumBase;
+		}
+		carry += tgBlockSum;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	if (lid == 0u) {
+		mvkXfbGSDynFinalize(carry, excl, xfbParams, running, queryStats, compactArgs, p);
+	}
+}
+
+// Multi-TG dynamic GS-XFB scan Pass 1 of 3 (block-local SIMD exclusive sum).
+[[max_total_threads_per_threadgroup(MVK_XFB_GS_DYN_SCAN_TG_WIDTH)]]
+kernel void cmdXfbGSDynBlockScan(const device uint32_t* counts [[ buffer(0) ]],
+                                 device uint32_t* excl [[ buffer(1) ]],
+                                 device uint32_t* blockSums [[ buffer(2) ]],
+                                 constant XfbGSDynScanParams& p [[ buffer(3) ]],
+                                 uint tgid [[threadgroup_position_in_grid]],
+                                 uint lid [[thread_position_in_threadgroup]],
+                                 uint sgLid [[thread_index_in_simdgroup]],
+                                 uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                 uint sgSize [[threads_per_simdgroup]],
+                                 uint sgCnt [[simdgroups_per_threadgroup]]) {
+	const uint32_t n = p.threadCount;
+	const uint32_t numBlocks = (n + 255u) >> 8u;
+	if (tgid >= numBlocks) { return; }
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t i = (tgid << 8u) + lid;
+	const uint32_t v = (i < n) ? counts[i] : 0u;
+	const uint32_t pExcl = simd_prefix_exclusive_sum(v);
+	if (sgLid == sgSize - 1u && sgIdx < 32u) { tgSum[sgIdx] = pExcl + v; }
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (nSg <= sgSize) {
+		if (sgIdx == 0u) {
+			uint32_t sVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+			uint32_t sExcl = simd_prefix_exclusive_sum(sVal);
+			if (sgLid < nSg) { tgSum[sgLid] = sExcl; }
+			if (sgLid + 1u == nSg) { tgBlockSum = sExcl + sVal; }
+		}
+	} else if (lid == 0u) {
+		uint32_t acc = 0u;
+		for (uint k = 0u; k < nSg; k++) {
+			uint32_t s = tgSum[k];
+			tgSum[k] = acc;
+			acc += s;
+		}
+		tgBlockSum = acc;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (i < n) {
+		uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+		excl[i] = pExcl + sgSumBase;
+	}
+	if (lid == 0u) { blockSums[tgid] = tgBlockSum; }
+}
+
+// Multi-TG dynamic GS-XFB scan Pass 2 of 3 (single-TG {1,1,1} spine + finalize).
+[[max_total_threads_per_threadgroup(MVK_XFB_GS_DYN_SCAN_TG_WIDTH)]]
+kernel void cmdXfbGSDynSpine(device uint32_t* blockSums [[ buffer(0) ]],
+                             device uint32_t* excl [[ buffer(1) ]],
+                             const device ulong* xfbParams [[ buffer(2) ]],
+                             device uint32_t* running [[ buffer(3) ]],
+                             device ulong* queryStats [[ buffer(4) ]],
+                             device MTLDispatchThreadgroupsIndirectArguments* compactArgs [[ buffer(5) ]],
+                             constant XfbGSDynScanParams& p [[ buffer(6) ]],
+                             uint lid [[thread_position_in_threadgroup]],
+                             uint sgLid [[thread_index_in_simdgroup]],
+                             uint sgIdx [[simdgroup_index_in_threadgroup]],
+                             uint sgSize [[threads_per_simdgroup]],
+                             uint sgCnt [[simdgroups_per_threadgroup]]) {
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t numBlocks = (p.threadCount + 255u) >> 8u;
+	uint32_t carry = 0u;
+	for (uint32_t base = 0u; base < numBlocks; base += MVK_XFB_GS_DYN_SCAN_TG_WIDTH) {
+		uint32_t b = base + lid;
+		uint32_t sVal = (b < numBlocks) ? blockSums[b] : 0u;
+		uint32_t pExcl = simd_prefix_exclusive_sum(sVal);
+		if (sgLid == sgSize - 1u && sgIdx < 32u) { tgSum[sgIdx] = pExcl + sVal; }
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (nSg <= sgSize) {
+			if (sgIdx == 0u) {
+				uint32_t gsVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+				uint32_t gsExcl = simd_prefix_exclusive_sum(gsVal);
+				if (sgLid < nSg) { tgSum[sgLid] = gsExcl; }
+				if (sgLid + 1u == nSg) { tgBlockSum = gsExcl + gsVal; }
+			}
+		} else if (lid == 0u) {
+			uint32_t acc = 0u;
+			for (uint k = 0u; k < nSg; k++) {
+				uint32_t s = tgSum[k];
+				tgSum[k] = acc;
+				acc += s;
+			}
+			tgBlockSum = acc;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (b < numBlocks) {
+			uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+			blockSums[b] = carry + pExcl + sgSumBase;
+		}
+		carry += tgBlockSum;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	if (lid == 0u) {
+		mvkXfbGSDynFinalize(carry, excl, xfbParams, running, queryStats, compactArgs, p);
+	}
+}
+
+// Multi-TG dynamic GS-XFB scan Pass 3 of 3 (add block offsets).
+[[max_total_threads_per_threadgroup(MVK_XFB_GS_DYN_SCAN_TG_WIDTH)]]
+kernel void cmdXfbGSDynAddBlockOffsets(device uint32_t* excl [[ buffer(0) ]],
+                                       const device uint32_t* blockSums [[ buffer(1) ]],
+                                       constant XfbGSDynScanParams& p [[ buffer(2) ]],
+                                       uint tgid [[threadgroup_position_in_grid]],
+                                       uint lid [[thread_position_in_threadgroup]]) {
+	const uint32_t i = (tgid << 8u) + lid;
+	if (i >= p.threadCount) { return; }
+	excl[i] += blockSums[tgid];
+}
+
+typedef struct {
+	uint32_t threadCount;			// live mesh threads (counts[]/excl[] length; excl[] has threadCount+1 entries)
+	uint32_t vertsPerPrim;			// K
+	uint32_t wcRecsPerThread;		// worst-case REAL records per thread (maxP * K)
+	uint32_t recsPerThreadRegion;	// scratch region stride in records (maxP * K)
+	uint32_t stride[4];				// per-buffer capture stride in bytes (0 = not captured to)
+} XfbGSDynCompactParams;
+
+// GPU-indirect actual-count dynamic GS-XFB compaction.
+// Dispatches 1 thread per ACTUALLY emitted output vertex (0 TGs when totalEmittedPrims == 0),
+// binary-searching excl[0..threadCount] to land on the unique thread t with counts[t] > 0
+// satisfying excl[t] <= globalPrim < excl[t + 1] (zero wasted lanes across empty threads).
+kernel void cmdXfbGSDynCompactActual(const device uint32_t* scratch0 [[ buffer(0) ]],
+                                     const device uint32_t* scratch1 [[ buffer(1) ]],
+                                     const device uint32_t* scratch2 [[ buffer(2) ]],
+                                     const device uint32_t* scratch3 [[ buffer(3) ]],
+                                     device uint32_t* real0 [[ buffer(4) ]],
+                                     device uint32_t* real1 [[ buffer(5) ]],
+                                     device uint32_t* real2 [[ buffer(6) ]],
+                                     device uint32_t* real3 [[ buffer(7) ]],
+                                     const device uint32_t* excl [[ buffer(8) ]],
+                                     const device uint32_t* counts [[ buffer(9) ]],
+                                     const device ulong* xfbParams [[ buffer(10) ]],
+                                     constant XfbGSDynCompactParams& p [[ buffer(11) ]],
+                                     uint pos [[thread_position_in_grid]]) {
+	(void)counts;
+	const uint32_t n = p.threadCount;
+	if (n == 0u || p.vertsPerPrim == 0u) { return; }
+	const uint32_t totalPrims = excl[n];
+	const uint32_t totVerts = totalPrims * p.vertsPerPrim;
+	if (pos >= totVerts) { return; }
+	const uint32_t globalPrim = pos / p.vertsPerPrim;
+	const uint32_t vInPrim = pos - globalPrim * p.vertsPerPrim;
+	uint32_t lo = 0u, hi = n;
+	while (lo + 1u < hi) {
+		uint32_t mid = lo + ((hi - lo) >> 1u);
+		if (excl[mid] <= globalPrim) { lo = mid; } else { hi = mid; }
+	}
+	const uint32_t t = lo;
+	const uint32_t localPrim = globalPrim - excl[t];
+	const uint32_t r = localPrim * p.vertsPerPrim + vInPrim;
+	if (r >= p.wcRecsPerThread) { return; }
+	const uint32_t srcRec = t * p.recsPerThreadRegion + r;
+	const uint32_t dstPrim = globalPrim;
+	const uint32_t dstRec = pos;
+	for (uint32_t b = 0u; b < 4u; b++) {
+		uint32_t stride = p.stride[b];
+		if (!stride) { continue; }
+		ulong start = xfbParams[b];
+		ulong cap   = xfbParams[4u + b];
+		ulong primEnd = start + ulong(dstPrim + 1u) * ulong(p.vertsPerPrim) * ulong(stride);
+		if (primEnd > cap) { continue; }
+		const device uint32_t* srcB = (b == 0u) ? scratch0 : (b == 1u) ? scratch1 : (b == 2u) ? scratch2 : scratch3;
+		device uint32_t* dstB = (b == 0u) ? real0 : (b == 1u) ? real1 : (b == 2u) ? real2 : real3;
+		if (((stride | uint32_t(start)) & 3u) == 0u) {
+			uint32_t words = stride >> 2u;
+			ulong srcW = ulong(srcRec) * ulong(words);
+			ulong dstW = (start >> 2u) + ulong(dstRec) * ulong(words);
+			for (uint32_t w = 0u; w < words; w++) { dstB[dstW + ulong(w)] = srcB[srcW + ulong(w)]; }
+		} else {
+			const device ushort* srcH = reinterpret_cast<const device ushort*>(srcB);
+			device ushort* dstH = reinterpret_cast<device ushort*>(dstB);
+			uint32_t halfWords = stride >> 1u;
+			ulong srcOff = ulong(srcRec) * ulong(halfWords);
+			ulong dstOff = (start >> 1u) + ulong(dstRec) * ulong(halfWords);
+			for (uint32_t h = 0u; h < halfWords; h++) { dstH[dstOff + ulong(h)] = srcH[srcOff + ulong(h)]; }
+		}
+	}
+}
+
+typedef struct {
+	uint32_t primCount;
+	uint32_t mode;			// 0 = line strip, 1 = triangle strip, 2 = triangle fan (MVKGSGatherMode)
+	uint32_t srcIndexed;	// 1 = compose through the app's bound index stream
+	uint32_t srcIndex32;	// 1 = 32-bit app indices (else 16-bit)
+	uint32_t srcIndexBase;	// element offset of the draw's first index within the bound stream
+} XfbExpandIndicesParams;
+
+// Transform feedback tier B: builds the synthesized uint32 index buffer that expands a strip/fan draw
+// into primitive-assembly order, so the INDEXED capture dispatch writes one transform-feedback
+// record per assembled-primitive vertex (Vulkan captures vertices as primitive assembly repeats
+// them, which for strips/fans is NOT the input vertex order). The per-primitive slot orders are
+// stripFanSrcVtx's — the SAME shared mapping cmdDrawGSGatherStripToList assembles with, so the
+// capture stream and the raster/GS stream can never disagree. An indexed draw composes through
+// the app's index stream here, so the capture dispatch consumes only the synthesized uint32
+// stream; a non-indexed draw binds a placeholder that srcIndexed keeps unread. Restart is
+// rejected upstream — a sentinel is never a valid element.
+kernel void cmdXfbExpandIndices(device uint32_t* dst [[ buffer(0) ]],
+                                const device uchar* srcIdxRaw [[ buffer(1) ]],
+                                constant XfbExpandIndicesParams& p [[ buffer(2) ]],
+                                uint pos [[thread_position_in_grid]]) {
+	uint32_t ivp = p.mode == 0u ? 2u : 3u;
+	uint32_t outCount = p.primCount * ivp;
+	if (pos >= outCount) { return; }
+	uint32_t prim = pos / ivp;
+	uint32_t k = pos - prim * ivp;
+	uint32_t v = stripFanSrcVtx(p.mode, prim, k);
+	if (p.srcIndexed) {
+		ulong elem = ulong(p.srcIndexBase) + ulong(v);
+		v = p.srcIndex32 ? reinterpret_cast<const device uint32_t*>(srcIdxRaw)[elem]
+		                 : uint32_t(reinterpret_cast<const device ushort*>(srcIdxRaw)[elem]);
+	}
+	dst[pos] = v;
+}
+
+typedef struct {
+	uint32_t counterOffset;		// byte offset subtracted from the counter value before the divide
+	uint32_t vertexStride;		// bytes per captured vertex (the divisor)
+	uint32_t instanceCount;
+	uint32_t firstInstance;
+} XfbByteCountDrawParams;
+
+// Transform feedback tier B: turns a captured transform-feedback byte count (in a counter buffer, written
+// by a prior vkCmdEndTransformFeedbackEXT store-back) into a draw-primitives indirect-args block for
+// vkCmdDrawIndirectByteCountEXT (D3D DrawAuto). The vertex count is
+// (counterValue - counterOffset) / vertexStride, floored at 0. `counter` points at the byte count
+// itself (its buffer offset is applied CPU-side), and vertexStride is guaranteed nonzero by the API.
+kernel void cmdDrawIndirectByteCountConvert(const device uint32_t* counter [[ buffer(0) ]],
+                                            device MTLDrawPrimitivesIndirectArguments* args [[ buffer(1) ]],
+                                            constant XfbByteCountDrawParams& p [[ buffer(2) ]],
+                                            uint pos [[thread_position_in_grid]]) {
+	if (pos != 0u) { return; }
+	uint32_t bytes = counter[0];
+	uint32_t avail = (bytes > p.counterOffset) ? (bytes - p.counterOffset) : 0u;
+	args->vertexCount = (p.vertexStride != 0u) ? (avail / p.vertexStride) : 0u;
+	args->instanceCount = p.instanceCount;
+	args->vertexStart = 0u;
+	args->baseInstance = p.firstInstance;
+}
+
+typedef struct {
+	uint32_t counterOffset;		// byte offset subtracted from the counter value before the divide
+	uint32_t vertexStride;		// bytes per drawn vertex (the divisor)
+	uint32_t instanceCount;
+	uint32_t firstInstance;
+	uint32_t budgetVerts;		// per-instance vertex clamp for the CAPTURE dispatch (temp-buffer/window budget)
+	uint32_t threadExecWidth;	// the capture pipeline's threadgroup width (dispatch group math)
+} XfbByteCountCaptureParams;
+
+// Transform feedback: cmdXfbBuildParams' sibling for a CAPTURING vkCmdDrawIndirectByteCountEXT draw
+// (the dEQP backward_dependency shape: a resumed capture whose second draw's vertex count IS the
+// stored counter). The draw's vertex count exists only GPU-side, so this dispatch derives it from
+// the app counter, emits the capture dispatch's indirect args (stage-in region + threadgroups,
+// clamped to the encode-time budget — out-of-window vertices store nothing, so the clamp is
+// unobservable), and then performs cmdXfbBuildParams' own bookkeeping verbatim with
+// drawBytes = capVerts * instances * stride computed here (ulong math, window-clamped by the same
+// min-against-capacity). p.drawBytes and p.queryDrawVerts arrive as 0: both are GPU-derived.
+kernel void cmdXfbByteCountBuildParams(device ulong* xfbParams [[ buffer(0) ]],
+                                       device uint32_t* running [[ buffer(1) ]],
+                                       const device uint32_t* counter0 [[ buffer(2) ]],
+                                       const device uint32_t* counter1 [[ buffer(3) ]],
+                                       const device uint32_t* counter2 [[ buffer(4) ]],
+                                       const device uint32_t* counter3 [[ buffer(5) ]],
+                                       constant XfbBuildParams& p [[ buffer(6) ]],
+                                       device ulong* queryStats [[ buffer(7) ]],
+                                       const device uint32_t* drawCounter [[ buffer(8) ]],
+                                       device uint32_t* capArgs [[ buffer(9) ]],
+                                       constant XfbByteCountCaptureParams& bc [[ buffer(10) ]],
+                                       uint pos [[thread_position_in_grid]]) {
+	if (pos != 0u) { return; }
+	uint32_t bytes = drawCounter[0];
+	uint32_t avail = (bytes > bc.counterOffset) ? (bytes - bc.counterOffset) : 0u;
+	uint32_t verts = (bc.vertexStride != 0u) ? (avail / bc.vertexStride) : 0u;
+	uint32_t capVerts = min(verts, bc.budgetVerts);
+	// MTLStageInRegionIndirectArguments {origin[3], size[3]} then MTLDispatchThreadgroupsIndirectArguments.
+	capArgs[0] = 0u;        capArgs[1] = bc.firstInstance;  capArgs[2] = 0u;
+	capArgs[3] = capVerts;  capArgs[4] = bc.instanceCount;  capArgs[5] = 1u;
+	capArgs[6] = (bc.threadExecWidth != 0u) ? ((capVerts + bc.threadExecWidth - 1u) / bc.threadExecWidth) : 0u;
+	capArgs[7] = bc.instanceCount;
+	capArgs[8] = 1u;
+	const device uint32_t* counters[4] = { counter0, counter1, counter2, counter3 };
+	ulong writtenVerts = ~0ul;
+	bool queryHasBuffer = false;
+	for (uint32_t b = 0u; b < 4u; b++) {
+		ulong start = ulong(running[b]);
+		if (p.loadCounterMask & (1u << b)) { start += ulong(counters[b][0]); }
+		if (p.activeMask & (1u << b)) {
+			ulong cap = ulong(p.capacity[b]);
+			start = min(start, cap);
+			xfbParams[b] = start;
+			xfbParams[4u + b] = cap;
+			ulong drawBytes = ulong(capVerts) * ulong(bc.instanceCount) * ulong(p.stride[b]);
+			ulong end = min(start + drawBytes, cap);
+			running[b] = uint32_t(end);
+			if (p.stride[b] != 0u && p.bufferStream[b] == p.queryStream) {
+				writtenVerts = min(writtenVerts, (end - start) / ulong(p.stride[b]));
+				queryHasBuffer = true;
+			}
+		} else {
+			xfbParams[b] = 0ul;
+			xfbParams[4u + b] = 0ul;
+			running[b] = uint32_t(min(start, ulong(0xFFFFFFFFu)));
+		}
+	}
+	if (p.queryVertsPerPrim != 0u) {
+		ulong drawVerts = ulong(capVerts);	// GPU-derived; the CPU could not fill queryDrawVerts
+		ulong vertsPerPrim = ulong(p.queryVertsPerPrim);
+		ulong primsPerInstance = drawVerts / vertsPerPrim;
+		if ( !queryHasBuffer ) { writtenVerts = 0ul; }
+		writtenVerts = min(writtenVerts, drawVerts * ulong(p.queryInstanceCount));
+		ulong fullInstances = (drawVerts != 0ul) ? (writtenVerts / drawVerts) : 0ul;
+		ulong leftoverVerts = (drawVerts != 0ul) ? (writtenVerts % drawVerts) : 0ul;
+		queryStats[0] += fullInstances * primsPerInstance + leftoverVerts / vertsPerPrim;
+		queryStats[1] += primsPerInstance * ulong(p.queryInstanceCount);
+	}
+}
+
+typedef struct {
+	uint32_t argBase;			// uint index of this draw's VkDrawIndirectCommand in drawArgs
+	uint32_t budgetRecs;		// total capture-record budget (bounds capVerts * capInsts)
+	uint32_t threadExecWidth;	// the capture pipeline's threadgroup width (dispatch group math)
+} XfbIndirectCaptureParams;
+
+// Transform feedback: cmdXfbByteCountBuildParams' general-indirect sibling — a capturing
+// vkCmdDrawIndirect(/Count) draw on a plain xfb pipeline, whose per-draw
+// {vertexCount, instanceCount, firstVertex, firstInstance} exist only GPU-side. Reads the draw's
+// VkDrawIndirectCommand, emits the capture dispatch's indirect args (stage-in region carries the
+// draw's own origin so gl_VertexIndex/gl_InstanceIndex match the raster draw; sizes clamped to the
+// encode-time record budget — out-of-window vertices store nothing, so the clamp is unobservable),
+// then performs cmdXfbBuildParams' bookkeeping with drawBytes = capVerts * capInsts * stride.
+// A zeroed argument block (an indirect-count draw past *countBuffer) yields 0-sized dispatch args
+// and 0 drawBytes: a GPU-encoded no-op. Unlike the ByteCount kernel the instance count is
+// GPU-side, so the record budget splits between the two dims here: capInsts first, then
+// capVerts = budget / capInsts (floor — the product may never exceed the capture buffer).
+// Query statistics: "needed" counts the draw's UNCLAMPED primitives (the direct path's
+// queryDrawVerts semantics — overflow must report needed > written); the written split uses the
+// per-instance record count the dispatch actually stores (capVerts).
+kernel void cmdXfbIndirectBuildParams(device ulong* xfbParams [[ buffer(0) ]],
+                                      device uint32_t* running [[ buffer(1) ]],
+                                      const device uint32_t* counter0 [[ buffer(2) ]],
+                                      const device uint32_t* counter1 [[ buffer(3) ]],
+                                      const device uint32_t* counter2 [[ buffer(4) ]],
+                                      const device uint32_t* counter3 [[ buffer(5) ]],
+                                      constant XfbBuildParams& p [[ buffer(6) ]],
+                                      device ulong* queryStats [[ buffer(7) ]],
+                                      const device uint32_t* drawArgs [[ buffer(8) ]],
+                                      device uint32_t* capArgs [[ buffer(9) ]],
+                                      constant XfbIndirectCaptureParams& ic [[ buffer(10) ]],
+                                      uint pos [[thread_position_in_grid]]) {
+	if (pos != 0u) { return; }
+	uint32_t verts     = drawArgs[ulong(ic.argBase) + 0ul];
+	uint32_t insts     = drawArgs[ulong(ic.argBase) + 1ul];
+	uint32_t firstVtx  = drawArgs[ulong(ic.argBase) + 2ul];
+	uint32_t firstInst = drawArgs[ulong(ic.argBase) + 3ul];
+	uint32_t capInsts = min(insts, ic.budgetRecs);
+	uint32_t capVerts = (capInsts != 0u) ? min(verts, ic.budgetRecs / capInsts) : 0u;
+	// MTLStageInRegionIndirectArguments {origin[3], size[3]} then MTLDispatchThreadgroupsIndirectArguments.
+	capArgs[0] = firstVtx;  capArgs[1] = firstInst; capArgs[2] = 0u;
+	capArgs[3] = capVerts;  capArgs[4] = capInsts;  capArgs[5] = 1u;
+	capArgs[6] = (ic.threadExecWidth != 0u) ? ((capVerts + ic.threadExecWidth - 1u) / ic.threadExecWidth) : 0u;
+	capArgs[7] = capInsts;
+	capArgs[8] = 1u;
+	const device uint32_t* counters[4] = { counter0, counter1, counter2, counter3 };
+	ulong writtenVerts = ~0ul;
+	bool queryHasBuffer = false;
+	for (uint32_t b = 0u; b < 4u; b++) {
+		ulong start = ulong(running[b]);
+		if (p.loadCounterMask & (1u << b)) { start += ulong(counters[b][0]); }
+		if (p.activeMask & (1u << b)) {
+			ulong cap = ulong(p.capacity[b]);
+			start = min(start, cap);
+			xfbParams[b] = start;
+			xfbParams[4u + b] = cap;
+			ulong drawBytes = ulong(capVerts) * ulong(capInsts) * ulong(p.stride[b]);
+			ulong end = min(start + drawBytes, cap);
+			running[b] = uint32_t(end);
+			if (p.stride[b] != 0u && p.bufferStream[b] == p.queryStream) {
+				writtenVerts = min(writtenVerts, (end - start) / ulong(p.stride[b]));
+				queryHasBuffer = true;
+			}
+		} else {
+			xfbParams[b] = 0ul;
+			xfbParams[4u + b] = 0ul;
+			running[b] = uint32_t(min(start, ulong(0xFFFFFFFFu)));
+		}
+	}
+	if (p.queryVertsPerPrim != 0u) {
+		ulong storedVertsPerInst = ulong(capVerts);	// records each dispatched instance stores
+		ulong vertsPerPrim = ulong(p.queryVertsPerPrim);
+		if ( !queryHasBuffer ) { writtenVerts = 0ul; }
+		writtenVerts = min(writtenVerts, storedVertsPerInst * ulong(capInsts));
+		ulong fullInstances = (storedVertsPerInst != 0ul) ? (writtenVerts / storedVertsPerInst) : 0ul;
+		ulong leftoverVerts = (storedVertsPerInst != 0ul) ? (writtenVerts % storedVertsPerInst) : 0ul;
+		queryStats[0] += fullInstances * (storedVertsPerInst / vertsPerPrim) + leftoverVerts / vertsPerPrim;
+		queryStats[1] += (ulong(verts) / vertsPerPrim) * ulong(insts);
+	}
+}
+
+typedef struct {
+	uint32_t mode;			// 0 = line strip, 1 = triangle strip (MVKGSGatherMode; fans keep the reject)
+	uint32_t srcIndex32;	// 1 = 32-bit app indices (else 16-bit)
+	uint32_t srcIndexBase;	// element offset of the draw's first index within the bound stream
+} XfbRestartEmitParams;
+
+// Transform feedback: pass 2 of the restart-aware strip xfb capture — expands the app's index
+// stream to cut-aware primitive-assembly order. primSrc[] and the primitive count come from
+// cmdDrawGSRestartScan (pass 1, shared with the GS restart gather): primSrc[prim] =
+// {firstSlotPos, windowStartPos} in stream order, so the dense output preserves Vulkan's capture
+// order. Each thread fills one output slot with the APP INDEX VALUE at its assembled position
+// (the indexed capture dispatch consumes the result as a synthesized uint32 stream, exactly like
+// cmdXfbExpandIndices' output); the strip winding parity counts WITHIN the cut window — assembly
+// restarts at each cut, so the even/odd swap rule does too. Thread 0 also publishes the expanded
+// vertex count into the synthesized VkDrawIndirectCommand block the capture build kernel reads
+// (the CPU pre-fills the other three fields AND a zero count, so a stream with no surviving
+// primitives — a dispatch of zero threadgroups where thread 0 never runs — stays a GPU no-op).
+kernel void cmdXfbRestartEmitIndices(const device uint2* primSrc [[ buffer(0) ]],
+                                     const device uint32_t* scanCounts [[ buffer(1) ]],
+                                     const device uchar* srcIdxRaw [[ buffer(2) ]],
+                                     device uint32_t* dst [[ buffer(3) ]],
+                                     device uint32_t* drawArgs [[ buffer(4) ]],
+                                     constant XfbRestartEmitParams& p [[ buffer(5) ]],
+                                     uint pos [[thread_position_in_grid]]) {
+	uint32_t primCount = scanCounts[0];		// GSMeshDrawParams.primCount
+	uint32_t ivp = (p.mode == 0u) ? 2u : 3u;
+	if (pos == 0u) { drawArgs[0] = primCount * ivp; }
+	uint32_t prim = pos / ivp;
+	if (prim >= primCount) { return; }
+	uint32_t k = pos - prim * ivp;
+	uint2 ps = primSrc[prim];
+	uint32_t rel = ps.x - ps.y;				// primitive ordinal within its cut window
+	uint32_t slot = ps.x + (((p.mode == 1u) && (rel & 1u) && k > 0u) ? (3u - k) : k);
+	ulong elem = ulong(p.srcIndexBase) + ulong(slot);
+	dst[pos] = p.srcIndex32 ? reinterpret_cast<const device uint32_t*>(srcIdxRaw)[elem]
+	                        : uint32_t(reinterpret_cast<const device ushort*>(srcIdxRaw)[elem]);
+}
+
+// GPU-driven GS transform-feedback parameter/counter/query builder for both
+// indirect GS-XFB and restart-enabled GS-XFB (static-emit and dynamic-emit). Reads the exact
+// GPU-computed primCount (from GSMeshDrawParams) and instanceCount (from meshArgs.y):
+// - Static-emit (isDynamic == 0): builds xfbParams [start, cap], advances running[] by whole
+//   primitives that fit, and updates optional stream queryStats.
+// - Dynamic-emit (isDynamic != 0): loads any resume beginCounters into running[], snapshots
+//   xfbParams [start, cap] without advancing running[] (cmdXfbGSDynScan advances post-draw),
+//   and patches word 0 (threadCount) of dynScanParams & dynCompactParams.
+typedef struct {
+	uint32_t capacity[4];
+	uint32_t stride[4];
+	uint32_t recsPerInputPrim[4];
+	uint32_t vertsPerOutPrim[4];
+	uint32_t bufferStream[4];
+	uint32_t activeMask;
+	uint32_t loadCounterMask;
+	uint32_t queryVertsPerPrim;
+	uint32_t queryRecsPerInputPrim;
+	uint32_t queryStream;
+	uint32_t isDynamic;
+	uint32_t gsInvocations;
+	uint32_t maxDynThreads;
+} XfbGSIndirectParams;
+
 static inline uint32_t mvkXfbSelectCounter(uint32_t b,
                                            const device uint32_t* c0,
                                            const device uint32_t* c1,
                                            const device uint32_t* c2,
                                            const device uint32_t* c3) {
 	return (b == 0u) ? c0[0] : (b == 1u) ? c1[0] : (b == 2u) ? c2[0] : c3[0];
+}
+
+kernel void cmdXfbGSIndirectBuildParams(device ulong* xfbParams [[ buffer(0) ]],
+                                        device uint32_t* running [[ buffer(1) ]],
+                                        const device uint32_t* counter0 [[ buffer(2) ]],
+                                        const device uint32_t* counter1 [[ buffer(3) ]],
+                                        const device uint32_t* counter2 [[ buffer(4) ]],
+                                        const device uint32_t* counter3 [[ buffer(5) ]],
+                                        constant XfbGSIndirectParams& p [[ buffer(6) ]],
+                                        device ulong* queryStats [[ buffer(7) ]],
+                                        const device GSMeshDrawParams& meshParams [[ buffer(8) ]],
+                                        const device MTLDispatchThreadgroupsIndirectArguments& meshArgs [[ buffer(9) ]],
+                                        device uint32_t* dynScanParams [[ buffer(10) ]],
+                                        device uint32_t* dynCompactParams [[ buffer(11) ]],
+                                        uint pos [[thread_position_in_grid]]) {
+	if (pos != 0u) { return; }
+	uint32_t primCount = meshParams.primCount;
+	uint32_t insts = meshArgs.threadgroupsPerGrid[1];
+	if (p.isDynamic != 0u) {
+		for (uint32_t b = 0u; b < 4u; b++) {
+			ulong start = ulong(running[b]);
+			if (p.loadCounterMask & (1u << b)) {
+				start += ulong(mvkXfbSelectCounter(b, counter0, counter1, counter2, counter3));
+			}
+			if (p.activeMask & (1u << b)) {
+				ulong cap = ulong(p.capacity[b]);
+				start = min(start, cap);
+				xfbParams[b] = start;
+				xfbParams[4u + b] = cap;
+				running[b] = uint32_t(start);
+			} else {
+				xfbParams[b] = 0ul;
+				xfbParams[4u + b] = 0ul;
+				running[b] = uint32_t(min(start, ulong(0xFFFFFFFFu)));
+			}
+		}
+		uint32_t dynThreads = uint32_t(min(ulong(primCount) * ulong(max(1u, p.gsInvocations)) * ulong(insts), ulong(p.maxDynThreads)));
+		dynScanParams[0] = dynThreads;
+		dynCompactParams[0] = dynThreads;
+		return;
+	}
+	ulong writtenVerts = ~0ul;
+	bool queryHasBuffer = false;
+	for (uint32_t b = 0u; b < 4u; b++) {
+		ulong start = ulong(running[b]);
+		if (p.loadCounterMask & (1u << b)) {
+			start += ulong(mvkXfbSelectCounter(b, counter0, counter1, counter2, counter3));
+		}
+		if (p.activeMask & (1u << b)) {
+			uint32_t cap32 = p.capacity[b];
+			uint32_t start32 = uint32_t(min(start, ulong(cap32)));
+			xfbParams[b] = ulong(start32);
+			xfbParams[4u + b] = ulong(cap32);
+			uint32_t stride32 = p.stride[b];
+			uint32_t vpp32 = max(1u, p.vertsPerOutPrim[b]);
+			uint32_t rem32 = cap32 - start32;
+			ulong primBytes64 = ulong(vpp32) * ulong(stride32);
+			uint32_t fitPrims = (primBytes64 != 0ul && primBytes64 <= ulong(rem32)) ? (rem32 / uint32_t(primBytes64)) : 0u;
+			ulong totalRecs = ulong(primCount) * ulong(p.recsPerInputPrim[b]) * ulong(insts);
+			ulong fitRecs = ulong(fitPrims) * ulong(vpp32);
+			ulong written = min(totalRecs, fitRecs);
+			running[b] = uint32_t(ulong(start32) + written * ulong(stride32));
+			if (stride32 != 0u && p.bufferStream[b] == p.queryStream) {
+				writtenVerts = min(writtenVerts, written);
+				queryHasBuffer = true;
+			}
+		} else {
+			xfbParams[b] = 0ul;
+			xfbParams[4u + b] = 0ul;
+			running[b] = uint32_t(min(start, ulong(0xFFFFFFFFu)));
+		}
+	}
+	if (p.queryVertsPerPrim != 0u) {
+		uint32_t vpp = p.queryVertsPerPrim;
+		uint32_t primsPerInPrim = p.queryRecsPerInputPrim / vpp;
+		ulong primsPerInstance = ulong(primCount) * ulong(primsPerInPrim);
+		ulong drawVerts = ulong(primCount) * ulong(p.queryRecsPerInputPrim);
+		if (!queryHasBuffer) { writtenVerts = 0ul; }
+		writtenVerts = min(writtenVerts, drawVerts * ulong(insts));
+		uint32_t wv32 = uint32_t(min(writtenVerts, ulong(0xFFFFFFFFu)));
+		ulong writtenPrims = 0ul;
+		if (drawVerts != 0ul) {
+			if (ulong(wv32) < drawVerts) {
+				writtenPrims = ulong(wv32 / vpp);
+			} else {
+				uint32_t dv32 = uint32_t(drawVerts);
+				uint32_t fullInsts = wv32 / dv32;
+				uint32_t remVerts = wv32 - fullInsts * dv32;
+				writtenPrims = ulong(fullInsts) * primsPerInstance + ulong(remVerts / vpp);
+			}
+		}
+		queryStats[0] += writtenPrims;
+		queryStats[1] += primsPerInstance * ulong(insts);
+	}
 }
 
 #if __METAL_VERSION__ >= 300

@@ -874,6 +874,10 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectGSConve
 									  : "cmdDrawIndirectGSConvertBuffers", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectGSGatherZeroDivisorMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdDrawIndirectGSGatherZeroDivisor", owner);
+}
+
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSCopyIndexBufferMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner) {
 	return newMTLComputePipelineState(type == MTLIndexTypeUInt16
 									  ? "cmdDrawGSCopyIndex16Buffer"
@@ -926,6 +930,22 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartScatterMTL
 	return newMTLComputePipelineState("cmdGSRestartScatter", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbBuildParams", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbExpandIndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbExpandIndices", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbStoreCountersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbStoreCounters", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbGSDynScan", owner);
+}
+
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynBlockScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	return newMTLComputePipelineState("cmdXfbGSDynBlockScan", owner);
 }
@@ -936,6 +956,30 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynSpineMTLCom
 
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	return newMTLComputePipelineState("cmdXfbGSDynAddBlockOffsets", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynCompactMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbGSDynCompactActual", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectByteCountConvertMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdDrawIndirectByteCountConvert", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbByteCountBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbByteCountBuildParams", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbIndirectBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbIndirectBuildParams", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSIndirectBuildParamsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbGSIndirectBuildParams", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbRestartEmitIndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbRestartEmitIndices", owner);
 }
 
 

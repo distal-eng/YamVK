@@ -51,7 +51,8 @@ public:
 	VkResult setContent(MVKCommandBuffer* cmdBuff,
 						VkQueryPool queryPool,
 						uint32_t query,
-						VkQueryControlFlags flags);
+						VkQueryControlFlags flags,
+						uint32_t streamIndex = 0);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
     MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
@@ -61,6 +62,7 @@ protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
     VkQueryControlFlags _flags;
+	uint32_t _streamIndex;	/**< Transform feedback: vkCmdBeginQueryIndexedEXT's index (0 for plain begins). */
 };
 
 

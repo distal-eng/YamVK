@@ -40,6 +40,7 @@ class MVKRenderPass;
 class MVKFramebuffer;
 class MVKRenderSubpass;
 class MVKQueryPool;
+class MVKTransformFeedbackQueryPool;
 class MVKPipeline;
 class MVKGraphicsPipeline;
 class MVKComputePipeline;
@@ -1562,6 +1563,9 @@ public:
 		kMVKGSIndirectScratchBlockWins = 8,
 		kMVKGSIndirectScratchSlotCount = 9,
 	};
+	const MVKMTLBufferAllocation* acquireGSIndirectScratchBuffer(uint32_t slot, NSUInteger minBytes,
+																 NSUInteger fallbackBytes = 0,
+																 id<MTLComputeCommandEncoder> mtlEncoder = nil);
 
 	/**
 	 * MoltenVK : whether a MoltenVK-internal producer->consumer pair in the live compute encoder must be
@@ -1650,8 +1654,104 @@ public:
 		uint32_t queryStream = 0;
 	} MVKXfbEncoderState;
 
+	/**
+	 * Binds transform-feedback capture buffers for a subsequent BeginTransformFeedback.
+	 * Tier A slice 1 tracks this state only; the draw-time capture encode (slice 3) consumes it.
+	 */
+	void bindXfbBuffers(uint32_t firstBinding, uint32_t bindingCount, const MVKXfbMTLBufferBinding* pBindings);
+
+	/** Marks transform feedback active and remembers the counter buffers whose counters are loaded. */
+	void beginTransformFeedback(uint32_t firstCounterBuffer, uint32_t counterBufferCount, const MVKXfbCounterMTLBufferBinding* pCounters);
+
+	/** Marks transform feedback inactive; counters are stored to the given counter buffers. */
+	void endTransformFeedback(uint32_t firstCounterBuffer, uint32_t counterBufferCount, const MVKXfbCounterMTLBufferBinding* pCounters);
+
 	/** Returns the transform-feedback encoder state (consumed, and advanced, by the capture encode). */
 	MVKXfbEncoderState& getXfbState() { return _xfbState; }
+
+	/**
+	 * Moves the running capture byte counters from the CPU totals to a GPU buffer, so that a
+	 * GPU-side value can feed them. No-op once promoted. Returns false (having reported) if the
+	 * buffer could not be allocated.
+	 */
+	bool promoteXfbCountersToGPU();
+
+	/**
+	 * Encodes the dispatch that builds the capture-parameter block for one xfb draw from the
+	 * GPU-side running counters, and advances them by drawBytes. `strides` gives each capture
+	 * buffer's stride (null = no buffer captured to, e.g. the End-with-no-draws counter fold);
+	 * a nonzero stride marks the buffers whose running total the window clamps and this draw
+	 * advances — other buffers only carry any resume counter through untouched.
+	 * While a transform-feedback stream query is active, the same dispatch accumulates the draw's
+	 * primitive statistics; `queryVertsPerPrim` (0 = no query), `queryDrawVerts` (per-instance
+	 * vertex count) and `queryInstanceCount` describe the draw for that arithmetic.
+	 * Must be encoded BEFORE the draw's finalizeDrawState(), which rebinds the compute encoder for
+	 * the capture shader. Returns false (having reported) if the dispatch could not be encoded.
+	 */
+	bool encodeXfbBuildParams(id<MTLComputeCommandEncoder> mtlEncoder, const VkDeviceSize* drawBytes,
+							  const uint32_t* strides, uint32_t queryVertsPerPrim, uint32_t queryDrawVerts, uint32_t queryInstanceCount,
+							  uint32_t queryStream = 0, const uint32_t* bufferStreams = nullptr);
+
+	/**
+	 * encodeXfbBuildParams' sibling for a capturing vkCmdDrawIndirectByteCountEXT draw, whose
+	 * vertex count exists only GPU-side (the app counter). The cmdXfbByteCountBuildParams kernel
+	 * derives it, writes the capture dispatch's indirect args (stage-in region + threadgroups,
+	 * clamped to budgetVerts) into capArgsBuff (9 uint32s), and performs the standard
+	 * counter/window/query bookkeeping with drawBytes computed GPU-side. Same encode-ordering
+	 * contract as encodeXfbBuildParams.
+	 */
+	bool encodeXfbByteCountBuildParams(id<MTLComputeCommandEncoder> mtlEncoder, const uint32_t* strides,
+									   uint32_t queryVertsPerPrim, uint32_t queryInstanceCount,
+									   id<MTLBuffer> drawCounterBuff, NSUInteger drawCounterBuffOffset,
+									   uint32_t counterOffset, uint32_t vertexStride,
+									   uint32_t instanceCount, uint32_t firstInstance,
+									   uint32_t budgetVerts, uint32_t threadExecWidth,
+									   const MVKMTLBufferAllocation* capArgsBuff);
+
+	/**
+	 * encodeXfbByteCountBuildParams' general-indirect sibling for one capturing
+	 * vkCmdDrawIndirect(/Count) draw on a plain xfb pipeline: the cmdXfbIndirectBuildParams kernel
+	 * reads the draw's VkDrawIndirectCommand at uint index `argBase` into `drawArgsBuff`, writes the
+	 * capture dispatch's indirect args (stage-in region at the draw's own origin + threadgroups,
+	 * the vertex × instance product clamped to budgetRecs) into capArgsBuff (9 uint32s), and
+	 * performs the standard counter/window/query bookkeeping with drawBytes computed GPU-side.
+	 * A zeroed argument block (an indirect-count draw past the count) is a GPU-encoded no-op.
+	 * Same encode-ordering contract as encodeXfbBuildParams.
+	 */
+	bool encodeXfbIndirectBuildParams(id<MTLComputeCommandEncoder> mtlEncoder, const uint32_t* strides,
+									  uint32_t queryVertsPerPrim,
+									  id<MTLBuffer> drawArgsBuff, NSUInteger drawArgsBuffOffset, uint32_t argBase,
+									  uint32_t budgetRecs, uint32_t threadExecWidth,
+									  const MVKMTLBufferAllocation* capArgsBuff);
+
+	/**
+	 *  GPU-driven GS transform-feedback parameter/counter/query builder for indirect
+	 * and restart-enabled GS-XFB draws (static-emit and dynamic-emit). Reads GPU-written
+	 * GSMeshDrawParams::primCount and meshArgs.threadgroupsPerGrid[1] (instanceCount).
+	 */
+	bool encodeXfbGSIndirectBuildParams(id<MTLComputeCommandEncoder> mtlEncoder,
+										MVKGraphicsPipeline* pipeline,
+										id<MTLBuffer> meshParamsBuff, NSUInteger meshParamsOffset,
+										id<MTLBuffer> meshArgsBuff, NSUInteger meshArgsOffset,
+										const MVKMTLBufferAllocation* dynScanParamsBuff,
+										const MVKMTLBufferAllocation* dynCompactParamsBuff,
+										uint32_t maxDynThreads);
+
+	/** Encodes the dispatch storing the running counters back to an End's counter buffers. */
+	void encodeXfbStoreCounters(uint32_t firstCounterBuffer, uint32_t counterBufferCount, const MVKXfbCounterMTLBufferBinding* pCounters);
+
+	/** Marks a transform-feedback stream query active, accumulating into the given pool's slot. */
+	void beginXfbStreamQuery(MVKTransformFeedbackQueryPool* pQueryPool, uint32_t query);
+
+	/** Marks the transform-feedback stream query inactive. */
+	void endXfbStreamQuery();
+
+	/**
+	 * Transform feedback: stages the stream index the NEXT beginXfbStreamQuery consumes
+	 * (vkCmdBeginQueryIndexedEXT's index — the query-pool begin hook's signature cannot carry it).
+	 * MVKCmdBeginQuery sets this unconditionally (0 for plain vkCmdBeginQuery), so it never goes stale.
+	 */
+	void setXfbQueryStream(uint32_t stream) { _xfbPendingQueryStream = stream; }
 
 #pragma mark Indirect-count draw prep hoist
 

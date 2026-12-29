@@ -20,6 +20,7 @@
 #pragma once
 
 #include "MVKBitArray.h"
+#include "MVKMTLResourceBindings.h"		// kMVKMaxTransformFeedbackBuffers
 
 #pragma mark -
 #pragma mark MVKMTLDepthStencilDescriptorData
@@ -223,6 +224,14 @@ enum class MVKImplicitBuffer : uint32_t {
 	XfbParams,
 	Count,
 };
+
+/** Transform feedback: the implicit buffer entry carrying the Metal index of xfb capture buffer b. */
+static constexpr MVKImplicitBuffer getXfbCaptureImplicitBuffer(uint32_t xfbBuffer) {
+	static_assert(kMVKMaxTransformFeedbackBuffers == 4, "Xfb capture implicit buffer entries must cover every xfb buffer.");
+	static_assert(static_cast<uint32_t>(MVKImplicitBuffer::XfbBuffer3) - static_cast<uint32_t>(MVKImplicitBuffer::XfbBuffer0) == 3,
+				  "Xfb capture implicit buffer entries must be adjacent and in xfb buffer order.");
+	return static_cast<MVKImplicitBuffer>(static_cast<uint32_t>(MVKImplicitBuffer::XfbBuffer0) + xfbBuffer);
+}
 
 typedef MVKFlagList<MVKImplicitBuffer> MVKImplicitBufferList;
 static constexpr MVKImplicitBufferList MVKNonVolatileImplicitBuffers = MVKImplicitBufferList::fromBits(MVKFlagList<MVKNonVolatileImplicitBuffer>::all().bits);

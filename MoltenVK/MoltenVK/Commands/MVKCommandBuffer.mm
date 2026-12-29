@@ -4725,6 +4725,49 @@ void MVKCommandEncoder::flushTempAllocObservations() {
 	}
 }
 
+const MVKMTLBufferAllocation* MVKCommandEncoder::acquireGSIndirectScratchBuffer(
+	uint32_t slot, NSUInteger minBytes, NSUInteger fallbackBytes, id<MTLComputeCommandEncoder> mtlEncoder) {
+	if (!_mtlCmdBuffer || slot >= kMVKGSIndirectScratchSlotCount) { return nullptr; }
+	minBytes = std::max<NSUInteger>(minBytes, 16u);
+	if (_pDeferredEncodeState && _pDeferredEncodeState->gsIndirectScratchBufs[slot] &&
+		_pDeferredEncodeState->gsIndirectScratchBufs[slot]->_length >= minBytes) {
+		if (mtlEncoder && _pDeferredEncodeState->gsIndirectScratchLastEnc[slot] == mtlEncoder && needsInternalComputeBarrier()) {
+			[mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers];
+		}
+		_pDeferredEncodeState->gsIndirectScratchLastEnc[slot] = mtlEncoder;
+		return _pDeferredEncodeState->gsIndirectScratchBufs[slot];
+	}
+	auto cacheSlot = [&](const MVKMTLBufferAllocation* a) {
+		if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+		_pDeferredEncodeState->gsIndirectScratchBufs[slot] = a;
+		_pDeferredEncodeState->gsIndirectScratchLastEnc[slot] = mtlEncoder;
+		_pDeferredEncodeState->hasGSIndirectScratch = true;
+	};
+	// Graceful OOM step-down: if an expanded (> defaultArenaBytes) request is
+	// refused under memory pressure, try fallbackBytes before letting getTempMTLBuffer() latch
+	// noteEncodingOutOfMemory().
+	if (fallbackBytes > 0 && minBytes > fallbackBytes) {
+		if (const MVKMTLBufferAllocation* expAlloc = tryGetTempMTLBuffer(minBytes, true, false)) {
+			cacheSlot(expAlloc);
+			return expAlloc;
+		}
+		minBytes = std::max<NSUInteger>(fallbackBytes, 16u);
+		if (_pDeferredEncodeState && _pDeferredEncodeState->gsIndirectScratchBufs[slot] &&
+			_pDeferredEncodeState->gsIndirectScratchBufs[slot]->_length >= minBytes) {
+			if (mtlEncoder && _pDeferredEncodeState->gsIndirectScratchLastEnc[slot] == mtlEncoder && needsInternalComputeBarrier()) {
+				[mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers];
+			}
+			_pDeferredEncodeState->gsIndirectScratchLastEnc[slot] = mtlEncoder;
+			return _pDeferredEncodeState->gsIndirectScratchBufs[slot];
+		}
+	}
+	const MVKMTLBufferAllocation* alloc = getTempMTLBuffer(minBytes, true);
+	if (alloc && !alloc->isEmergency()) {
+		cacheSlot(alloc);
+	}
+	return alloc;
+}
+
 const MVKMTLBufferAllocation* MVKCommandEncoder::getTempMTLBuffer(NSUInteger length, bool isPrivate, bool isDedicated,
                                                                   const char* siteFile, int siteLine, bool latchOnOOM) {
     MVKMTLBufferAllocation* mtlBuffAlloc = getCommandEncodingPool()->acquireMTLBufferAllocation(length, isPrivate, isDedicated);
@@ -4957,6 +5000,499 @@ const MVKMTLBufferAllocation* MVKCommandEncoder::copyToTempMTLBufferAllocation(c
     memcpy(pBuffData, bytes, length);
 
     return mtlBuffAlloc;
+}
+
+
+#pragma mark Transform feedback (VK_EXT_transform_feedback)
+
+void MVKCommandEncoder::bindXfbBuffers(uint32_t firstBinding, uint32_t bindingCount, const MVKXfbMTLBufferBinding* pBindings) {
+	for (uint32_t bindIdx = 0; bindIdx < bindingCount; bindIdx++) {
+		_xfbState.buffers[firstBinding + bindIdx] = pBindings[bindIdx];
+	}
+}
+
+// Returns whether any of the given counter buffers is real, i.e. whether the app is asking to
+// resume a capture from, or store one back to, a byte offset held in GPU memory.
+static bool mvkHasXfbCounterBuffer(uint32_t counterBufferCount, const MVKXfbCounterMTLBufferBinding* pCounters) {
+	for (uint32_t cbIdx = 0; cbIdx < counterBufferCount; cbIdx++) {
+		if (pCounters[cbIdx].mtlBuffer) { return true; }
+	}
+	return false;
+}
+
+// Transform feedback slice 3b: the running capture byte counters normally live on the CPU, advanced as
+// each draw is encoded. Once a GPU-side value has to feed them — a Begin resume counter — they must
+// move to a buffer the GPU can read and advance. Seeding from capturedBytes is exact: promotion
+// only ever happens BEFORE the first build-params dispatch is encoded, so nothing on the GPU has
+// written the buffer, and the CPU totals accumulated so far are its whole history.
+bool MVKCommandEncoder::promoteXfbCountersToGPU() {
+	if (_xfbState.gpuCounters) { return true; }
+
+	uint32_t seed[kMVKMaxTransformFeedbackBuffers];
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		// A Vulkan counter value is a uint32, so a capture offset can never exceed one anyway.
+		seed[xfbBuff] = uint32_t(std::min(_xfbState.capturedBytes[xfbBuff], VkDeviceSize(UINT32_MAX)));
+	}
+	_xfbState.runningCounters = copyToTempMTLBufferAllocation(seed, sizeof(seed));
+	_xfbState.paramsBuffer = getTempMTLBuffer(2 * kMVKMaxTransformFeedbackBuffers * sizeof(uint64_t), true);
+	if ( !_xfbState.runningCounters || !_xfbState.paramsBuffer ) {
+		reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the transform-feedback capture byte counters.");
+		return false;
+	}
+	_xfbState.gpuCounters = true;
+	return true;
+}
+
+bool MVKCommandEncoder::encodeXfbBuildParams(id<MTLComputeCommandEncoder> mtlEncoder, const VkDeviceSize* drawBytes,
+											 const uint32_t* strides, uint32_t queryVertsPerPrim, uint32_t queryDrawVerts, uint32_t queryInstanceCount,
+											 uint32_t queryStream, const uint32_t* bufferStreams) {
+	id<MTLComputePipelineState> buildCPS = getCommandEncodingPool()->getCmdXfbBuildParamsMTLComputePipelineState();
+	if ( !buildCPS ) {
+		reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that builds the transform-feedback capture parameters.");
+		return false;
+	}
+
+	// Must match the XfbBuildParams struct the cmdXfbBuildParams kernel consumes.
+	struct {
+		uint32_t capacity[kMVKMaxTransformFeedbackBuffers];
+		uint32_t drawBytes[kMVKMaxTransformFeedbackBuffers];
+		uint32_t activeMask;
+		uint32_t loadCounterMask;
+		uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+		uint32_t queryVertsPerPrim;
+		uint32_t queryDrawVerts;
+		uint32_t queryInstanceCount;
+		uint32_t queryStream;
+		uint32_t bufferStream[kMVKMaxTransformFeedbackBuffers];
+	} buildParams = {};
+	buildParams.queryStream = queryStream;
+	if (bufferStreams) {
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			buildParams.bufferStream[xfbBuff] = bufferStreams[xfbBuff];
+		}
+	}
+	// A nonzero stride marks a buffer the shader captures to; those are the ones the window clamps
+	// and this draw advances. A bound-but-uncaptured buffer must NOT be clamped — the kernel's
+	// inactive branch carries its resume counter through untouched — so the mask derives from the
+	// strides, never from whether a buffer happens to be bound.
+	buildParams.queryVertsPerPrim = queryVertsPerPrim;
+	buildParams.queryDrawVerts = queryDrawVerts;
+	buildParams.queryInstanceCount = queryInstanceCount;
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		auto& binding = _xfbState.buffers[xfbBuff];
+		if (strides && strides[xfbBuff]) {
+			buildParams.stride[xfbBuff] = strides[xfbBuff];
+			buildParams.activeMask |= (1u << xfbBuff);
+		}
+		if ( !binding.mtlBuffer ) { continue; }
+		// Flooring to 4 (or 2 for 16-bit odd-2B XfbStride) keeps capacity aligned to the capture ABI;
+		// a capture window past UINT32_MAX is unreachable through a uint32 counter in the first place.
+		// The draw byte count is already capacity-clamped, so it fits the same uint32.
+		uint32_t capAlign = (strides && strides[xfbBuff] && (strides[xfbBuff] & 3u) != 0u) ? 2u : 4u;
+		buildParams.capacity[xfbBuff] = uint32_t(std::min(mvkAlignByteCount(binding.size, capAlign, true), VkDeviceSize(UINT32_MAX)));
+		buildParams.drawBytes[xfbBuff] = uint32_t(std::min(drawBytes[xfbBuff], VkDeviceSize(UINT32_MAX)));
+	}
+	// The resume counters fold in exactly once per Begin: on every later draw the running counters
+	// already carry them, and adding them again would skip the capture forward by that much.
+	if (_xfbState.needsCounterLoad) {
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			if (_xfbState.beginCounters[xfbBuff].mtlBuffer) { buildParams.loadCounterMask |= (1u << xfbBuff); }
+		}
+	}
+
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	state.bindPipeline(mtlEncoder, buildCPS);
+	state.bindBuffer(mtlEncoder, _xfbState.paramsBuffer->_mtlBuffer, _xfbState.paramsBuffer->_offset, 0);
+	state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 1);
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		auto& counter = _xfbState.beginCounters[xfbBuff];
+		// Metal requires every argument bound; loadCounterMask keeps the kernel from reading a
+		// counter this Begin never supplied, so an absent one ALIASES the running counters.
+		if (counter.mtlBuffer) {
+			state.bindBuffer(mtlEncoder, counter.mtlBuffer, counter.offset, 2 + xfbBuff);
+		} else {
+			state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 2 + xfbBuff);
+		}
+	}
+	state.bindStructBytes(mtlEncoder, &buildParams, 6);
+	// The stream-query stats slot; absent one, an ALIASED placeholder that queryVertsPerPrim (0
+	// whenever no query is active) keeps the kernel from writing.
+	if (_xfbState.queryResultsBuffer && queryVertsPerPrim) {
+		state.bindBuffer(mtlEncoder, _xfbState.queryResultsBuffer, _xfbState.queryResultsOffset, 7);
+	} else {
+		state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 7);
+	}
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+	_xfbState.needsCounterLoad = false;
+	return true;
+}
+
+// Transform feedback: encodeXfbBuildParams' ByteCount sibling — the same params fill and bind layout
+// (buffers 0..7), plus the app draw counter (8), the capture dispatch args block (9) and the
+// ByteCount constants (10) the cmdXfbByteCountBuildParams kernel consumes. drawBytes and
+// queryDrawVerts stay 0 in the CPU-filled struct: both derive from the GPU-side vertex count.
+bool MVKCommandEncoder::encodeXfbByteCountBuildParams(id<MTLComputeCommandEncoder> mtlEncoder, const uint32_t* strides,
+													  uint32_t queryVertsPerPrim, uint32_t queryInstanceCount,
+													  id<MTLBuffer> drawCounterBuff, NSUInteger drawCounterBuffOffset,
+													  uint32_t counterOffset, uint32_t vertexStride,
+													  uint32_t instanceCount, uint32_t firstInstance,
+													  uint32_t budgetVerts, uint32_t threadExecWidth,
+													  const MVKMTLBufferAllocation* capArgsBuff) {
+	id<MTLComputePipelineState> buildCPS = getCommandEncodingPool()->getCmdXfbByteCountBuildParamsMTLComputePipelineState();
+	if ( !buildCPS ) {
+		reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that builds the transform-feedback capture parameters for a byte-count draw.");
+		return false;
+	}
+
+	// Must match the XfbBuildParams struct the kernel consumes (the cmdXfbBuildParams fill, with
+	// the GPU-derived fields zero).
+	struct {
+		uint32_t capacity[kMVKMaxTransformFeedbackBuffers];
+		uint32_t drawBytes[kMVKMaxTransformFeedbackBuffers];
+		uint32_t activeMask;
+		uint32_t loadCounterMask;
+		uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+		uint32_t queryVertsPerPrim;
+		uint32_t queryDrawVerts;
+		uint32_t queryInstanceCount;
+		uint32_t queryStream;
+		uint32_t bufferStream[kMVKMaxTransformFeedbackBuffers];
+	} buildParams = {};
+	buildParams.queryVertsPerPrim = queryVertsPerPrim;
+	buildParams.queryInstanceCount = queryInstanceCount;
+	buildParams.queryStream = _xfbState.queryStream;
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		auto& binding = _xfbState.buffers[xfbBuff];
+		if (strides && strides[xfbBuff]) {
+			buildParams.stride[xfbBuff] = strides[xfbBuff];
+			buildParams.activeMask |= (1u << xfbBuff);
+		}
+		if ( !binding.mtlBuffer ) { continue; }
+		buildParams.capacity[xfbBuff] = uint32_t(std::min(mvkAlignByteCount(binding.size, 4, true), VkDeviceSize(UINT32_MAX)));
+	}
+	if (_xfbState.needsCounterLoad) {
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			if (_xfbState.beginCounters[xfbBuff].mtlBuffer) { buildParams.loadCounterMask |= (1u << xfbBuff); }
+		}
+	}
+
+	// Must match the XfbByteCountCaptureParams struct the kernel consumes.
+	struct {
+		uint32_t counterOffset, vertexStride, instanceCount, firstInstance, budgetVerts, threadExecWidth;
+	} bcParams = { counterOffset, vertexStride, instanceCount, firstInstance, budgetVerts, threadExecWidth };
+
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	state.bindPipeline(mtlEncoder, buildCPS);
+	state.bindBuffer(mtlEncoder, _xfbState.paramsBuffer->_mtlBuffer, _xfbState.paramsBuffer->_offset, 0);
+	state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 1);
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		auto& counter = _xfbState.beginCounters[xfbBuff];
+		// Metal requires every argument bound; loadCounterMask keeps the kernel from reading a
+		// counter this Begin never supplied, so an absent one ALIASES the running counters.
+		if (counter.mtlBuffer) {
+			state.bindBuffer(mtlEncoder, counter.mtlBuffer, counter.offset, 2 + xfbBuff);
+		} else {
+			state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 2 + xfbBuff);
+		}
+	}
+	state.bindStructBytes(mtlEncoder, &buildParams, 6);
+	// The stream-query stats slot; absent one, an ALIASED placeholder that queryVertsPerPrim (0
+	// whenever no query is active) keeps the kernel from writing.
+	if (_xfbState.queryResultsBuffer && queryVertsPerPrim) {
+		state.bindBuffer(mtlEncoder, _xfbState.queryResultsBuffer, _xfbState.queryResultsOffset, 7);
+	} else {
+		state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 7);
+	}
+	state.bindBuffer(mtlEncoder, drawCounterBuff, drawCounterBuffOffset, 8);
+	state.bindBuffer(mtlEncoder, capArgsBuff->_mtlBuffer, capArgsBuff->_offset, 9);
+	state.bindStructBytes(mtlEncoder, &bcParams, 10);
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+	_xfbState.needsCounterLoad = false;
+	return true;
+}
+
+// Transform feedback: encodeXfbByteCountBuildParams' general-indirect sibling — the same params fill and
+// bind layout (buffers 0..7), plus the draw's indirect-argument block (8), the capture dispatch
+// args block (9) and the indirect-capture constants (10) the cmdXfbIndirectBuildParams kernel
+// consumes. drawBytes, queryDrawVerts and queryInstanceCount stay 0 in the CPU-filled struct:
+// all three derive from the GPU-side VkDrawIndirectCommand.
+bool MVKCommandEncoder::encodeXfbIndirectBuildParams(id<MTLComputeCommandEncoder> mtlEncoder, const uint32_t* strides,
+													 uint32_t queryVertsPerPrim,
+													 id<MTLBuffer> drawArgsBuff, NSUInteger drawArgsBuffOffset, uint32_t argBase,
+													 uint32_t budgetRecs, uint32_t threadExecWidth,
+													 const MVKMTLBufferAllocation* capArgsBuff) {
+	id<MTLComputePipelineState> buildCPS = getCommandEncodingPool()->getCmdXfbIndirectBuildParamsMTLComputePipelineState();
+	if ( !buildCPS ) {
+		reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that builds the transform-feedback capture parameters for an indirect draw.");
+		return false;
+	}
+
+	// Must match the XfbBuildParams struct the kernel consumes (the cmdXfbBuildParams fill, with
+	// the GPU-derived fields zero).
+	struct {
+		uint32_t capacity[kMVKMaxTransformFeedbackBuffers];
+		uint32_t drawBytes[kMVKMaxTransformFeedbackBuffers];
+		uint32_t activeMask;
+		uint32_t loadCounterMask;
+		uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+		uint32_t queryVertsPerPrim;
+		uint32_t queryDrawVerts;
+		uint32_t queryInstanceCount;
+		uint32_t queryStream;
+		uint32_t bufferStream[kMVKMaxTransformFeedbackBuffers];
+	} buildParams = {};
+	buildParams.queryVertsPerPrim = queryVertsPerPrim;
+	buildParams.queryStream = _xfbState.queryStream;
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		auto& binding = _xfbState.buffers[xfbBuff];
+		if (strides && strides[xfbBuff]) {
+			buildParams.stride[xfbBuff] = strides[xfbBuff];
+			buildParams.activeMask |= (1u << xfbBuff);
+		}
+		if ( !binding.mtlBuffer ) { continue; }
+		buildParams.capacity[xfbBuff] = uint32_t(std::min(mvkAlignByteCount(binding.size, 4, true), VkDeviceSize(UINT32_MAX)));
+	}
+	if (_xfbState.needsCounterLoad) {
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			if (_xfbState.beginCounters[xfbBuff].mtlBuffer) { buildParams.loadCounterMask |= (1u << xfbBuff); }
+		}
+	}
+
+	// Must match the XfbIndirectCaptureParams struct the kernel consumes.
+	struct {
+		uint32_t argBase, budgetRecs, threadExecWidth;
+	} icParams = { argBase, budgetRecs, threadExecWidth };
+
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	state.bindPipeline(mtlEncoder, buildCPS);
+	state.bindBuffer(mtlEncoder, _xfbState.paramsBuffer->_mtlBuffer, _xfbState.paramsBuffer->_offset, 0);
+	state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 1);
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		auto& counter = _xfbState.beginCounters[xfbBuff];
+		// Metal requires every argument bound; loadCounterMask keeps the kernel from reading a
+		// counter this Begin never supplied, so an absent one ALIASES the running counters.
+		if (counter.mtlBuffer) {
+			state.bindBuffer(mtlEncoder, counter.mtlBuffer, counter.offset, 2 + xfbBuff);
+		} else {
+			state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 2 + xfbBuff);
+		}
+	}
+	state.bindStructBytes(mtlEncoder, &buildParams, 6);
+	// The stream-query stats slot; absent one, an ALIASED placeholder that queryVertsPerPrim (0
+	// whenever no query is active) keeps the kernel from writing.
+	if (_xfbState.queryResultsBuffer && queryVertsPerPrim) {
+		state.bindBuffer(mtlEncoder, _xfbState.queryResultsBuffer, _xfbState.queryResultsOffset, 7);
+	} else {
+		state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 7);
+	}
+	state.bindBuffer(mtlEncoder, drawArgsBuff, drawArgsBuffOffset, 8);
+	state.bindBuffer(mtlEncoder, capArgsBuff->_mtlBuffer, capArgsBuff->_offset, 9);
+	state.bindStructBytes(mtlEncoder, &icParams, 10);
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+	_xfbState.needsCounterLoad = false;
+	return true;
+}
+
+bool MVKCommandEncoder::encodeXfbGSIndirectBuildParams(id<MTLComputeCommandEncoder> mtlEncoder,
+													   MVKGraphicsPipeline* pipeline,
+													   id<MTLBuffer> meshParamsBuff, NSUInteger meshParamsOffset,
+													   id<MTLBuffer> meshArgsBuff, NSUInteger meshArgsOffset,
+													   const MVKMTLBufferAllocation* dynScanParamsBuff,
+													   const MVKMTLBufferAllocation* dynCompactParamsBuff,
+													   uint32_t maxDynThreads) {
+	id<MTLComputePipelineState> buildCPS = getCommandEncodingPool()->getCmdXfbGSIndirectBuildParamsMTLComputePipelineState();
+	if ( !buildCPS ) {
+		reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that builds transform-feedback parameters for an indirect/restart geometry-shader draw.");
+		return false;
+	}
+
+	const bool isDynamic = pipeline->isGSXfbDynamic();
+	const bool queryActive = (_xfbState.queryResultsBuffer != nil);
+	const uint32_t rasterStream = pipeline->getGSRasterizationStream();
+	const uint32_t xfbK = pipeline->getGSXfbVertsPerOutPrim();
+
+	// Must match XfbGSIndirectParams in MVKCommandPipelineStateFactoryShaderSource.h.
+	struct {
+		uint32_t capacity[kMVKMaxTransformFeedbackBuffers];
+		uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+		uint32_t recsPerInputPrim[kMVKMaxTransformFeedbackBuffers];
+		uint32_t vertsPerOutPrim[kMVKMaxTransformFeedbackBuffers];
+		uint32_t bufferStream[kMVKMaxTransformFeedbackBuffers];
+		uint32_t activeMask;
+		uint32_t loadCounterMask;
+		uint32_t queryVertsPerPrim;
+		uint32_t queryRecsPerInputPrim;
+		uint32_t queryStream;
+		uint32_t isDynamic;
+		uint32_t gsInvocations;
+		uint32_t maxDynThreads;
+	} params = {};
+	params.queryStream = _xfbState.queryStream;
+	params.isDynamic = isDynamic ? 1u : 0u;
+	params.gsInvocations = std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+	params.maxDynThreads = maxDynThreads;
+	if (queryActive && !isDynamic) {
+		params.queryVertsPerPrim = (_xfbState.queryStream == rasterStream) ? xfbK : 1u;
+		params.queryRecsPerInputPrim = pipeline->getGSXfbRecordsForStream(_xfbState.queryStream);
+	}
+	for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+		auto& binding = _xfbState.buffers[b];
+		uint32_t stride = pipeline->getXfbStride(b);
+		if (stride) {
+			params.stride[b] = stride;
+			params.recsPerInputPrim[b] = pipeline->getGSXfbRecordsForBuffer(b);
+			params.bufferStream[b] = pipeline->getGSXfbBufferStream(b);
+			params.vertsPerOutPrim[b] = (params.bufferStream[b] == rasterStream) ? xfbK : 1u;
+			params.activeMask |= (1u << b);
+		}
+		if ( !binding.mtlBuffer ) { continue; }
+		uint32_t capAlign = (stride && (stride & 3u) != 0u) ? 2u : 4u;
+		params.capacity[b] = uint32_t(std::min(mvkAlignByteCount(binding.size, capAlign, true), VkDeviceSize(UINT32_MAX)));
+	}
+	if (_xfbState.needsCounterLoad) {
+		for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+			if (_xfbState.beginCounters[b].mtlBuffer) { params.loadCounterMask |= (1u << b); }
+		}
+	}
+
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	state.bindPipeline(mtlEncoder, buildCPS);
+	state.bindBuffer(mtlEncoder, _xfbState.paramsBuffer->_mtlBuffer, _xfbState.paramsBuffer->_offset, 0);
+	state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 1);
+	for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+		auto& counter = _xfbState.beginCounters[b];
+		if (counter.mtlBuffer) {
+			state.bindBuffer(mtlEncoder, counter.mtlBuffer, counter.offset, 2 + b);
+		} else {
+			state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 2 + b);
+		}
+	}
+	state.bindStructBytes(mtlEncoder, &params, 6);
+	if (queryActive && !isDynamic && params.queryVertsPerPrim) {
+		state.bindBuffer(mtlEncoder, _xfbState.queryResultsBuffer, _xfbState.queryResultsOffset, 7);
+	} else {
+		state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 7);
+	}
+	state.bindBuffer(mtlEncoder, meshParamsBuff, meshParamsOffset, 8);
+	state.bindBuffer(mtlEncoder, meshArgsBuff, meshArgsOffset, 9);
+	if (isDynamic && dynScanParamsBuff && dynCompactParamsBuff) {
+		state.bindBuffer(mtlEncoder, dynScanParamsBuff->_mtlBuffer, dynScanParamsBuff->_offset, 10);
+		state.bindBuffer(mtlEncoder, dynCompactParamsBuff->_mtlBuffer, dynCompactParamsBuff->_offset, 11);
+	} else {
+		state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 10);
+		state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 11);
+	}
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+	_xfbState.needsCounterLoad = false;
+	return true;
+}
+
+void MVKCommandEncoder::beginXfbStreamQuery(MVKTransformFeedbackQueryPool* pQueryPool, uint32_t query) {
+	if (_xfbState.queryResultsBuffer) {
+		// Transform feedback multi-stream bound: ONE active stream query at a time — the build/scan
+		// dispatches accumulate a single {written, needed} slot. Reject rather than mis-count
+		// (Vulkan allows concurrent indexed queries; revisit if a real consumer needs them).
+		// The dropped query must STILL be activated: without it the query never becomes
+		// available and a vkGetQueryPoolResults WAIT on it deadlocks (review-caught) — this way
+		// it finalizes available with its reset {0, 0} value.
+		reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdBeginQueryIndexedEXT(): only one transform-feedback stream query can be active at a time.");
+		addActivatedQueries(pQueryPool, query, 1);
+		return;
+	}
+	_xfbState.queryResultsBuffer = pQueryPool->getResultsMTLBuffer();
+	_xfbState.queryResultsOffset = MVKTransformFeedbackQueryPool::getResultOffset(query);
+	_xfbState.queryStream = _xfbPendingQueryStream;	// staged by MVKCmdBeginQuery (0 for plain vkCmdBeginQuery)
+	addActivatedQueries(pQueryPool, query, 1);
+}
+
+void MVKCommandEncoder::endXfbStreamQuery() {
+	_xfbState.queryResultsBuffer = nil;
+	_xfbState.queryResultsOffset = 0;
+	_xfbState.queryStream = 0;
+}
+
+void MVKCommandEncoder::beginTransformFeedback(uint32_t firstCounterBuffer, uint32_t counterBufferCount, const MVKXfbCounterMTLBufferBinding* pCounters) {
+	// Counters not supplied to this Begin start capture at 0, so clear all before applying.
+	for (auto& c : _xfbState.beginCounters) { c = {}; }
+	for (auto& capturedBytes : _xfbState.capturedBytes) { capturedBytes = 0; }
+	_xfbState.runningCounters = nullptr;
+	_xfbState.paramsBuffer = nullptr;
+	_xfbState.gpuCounters = false;
+	_xfbState.needsCounterLoad = false;
+	for (uint32_t cbIdx = 0; cbIdx < counterBufferCount; cbIdx++) {
+		_xfbState.beginCounters[firstCounterBuffer + cbIdx] = pCounters[cbIdx];
+	}
+	if (mvkHasXfbCounterBuffer(counterBufferCount, pCounters)) {
+		// Resuming: the start offset lives in GPU memory, so the running counters must too. The
+		// first build-params dispatch folds the counter values in (needsCounterLoad).
+		if ( !promoteXfbCountersToGPU() ) { return; }
+		_xfbState.needsCounterLoad = true;
+	}
+	_xfbState.isActive = true;
+}
+
+void MVKCommandEncoder::endTransformFeedback(uint32_t firstCounterBuffer, uint32_t counterBufferCount, const MVKXfbCounterMTLBufferBinding* pCounters) {
+	if (mvkHasXfbCounterBuffer(counterBufferCount, pCounters)) { encodeXfbStoreCounters(firstCounterBuffer, counterBufferCount, pCounters); }
+	_xfbState.isActive = false;
+	_xfbState.needsCounterLoad = false;
+	_xfbState.gpuCounters = false;
+	_xfbState.runningCounters = nullptr;
+	_xfbState.paramsBuffer = nullptr;
+}
+
+// Transform feedback slice 3b: stores the running capture byte counters back to this End's counter
+// buffers, so a later Begin can resume where this capture stopped.
+void MVKCommandEncoder::encodeXfbStoreCounters(uint32_t firstCounterBuffer, uint32_t counterBufferCount, const MVKXfbCounterMTLBufferBinding* pCounters) {
+	// A capture driven entirely by CPU-known draw counts never needed GPU counters; promoting now
+	// seeds them with the exact totals, which keeps this one store-back path for both cases.
+	if ( !promoteXfbCountersToGPU() ) { return; }
+
+	id<MTLComputePipelineState> storeCPS = getCommandEncodingPool()->getCmdXfbStoreCountersMTLComputePipelineState();
+	if ( !storeCPS ) {
+		reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that stores the transform-feedback capture byte counters.");
+		return;
+	}
+
+	// The pending render-pass store actions must be flushed before switching to compute.
+	encodeStoreActions(true);
+	id<MTLComputeCommandEncoder> mtlEncoder = getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+
+	// A Begin..End that captured nothing never reached a draw's build-params dispatch, so the
+	// resume counters it loaded are still only in the app's counter buffers. Fold them in with a
+	// zero-length, no-capture dispatch (activeMask 0: nothing is clamped, every counter is carried
+	// through), or the store-back below would overwrite them with this Begin's 0 start.
+	if (_xfbState.needsCounterLoad) {
+		VkDeviceSize noDrawBytes[kMVKMaxTransformFeedbackBuffers] = {};
+		if ( !encodeXfbBuildParams(mtlEncoder, noDrawBytes, nullptr, 0, 0, 0) ) { return; }
+	}
+
+	// pCounters is indexed within [firstCounterBuffer, +count); spread it over xfb buffer indices,
+	// the way beginTransformFeedback does, so a counter always lines up with the buffer it counts.
+	MVKXfbCounterMTLBufferBinding endCounters[kMVKMaxTransformFeedbackBuffers] = {};
+	for (uint32_t cbIdx = 0; cbIdx < counterBufferCount; cbIdx++) {
+		endCounters[firstCounterBuffer + cbIdx] = pCounters[cbIdx];
+	}
+
+	uint32_t storeMask = 0;
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	state.bindPipeline(mtlEncoder, storeCPS);
+	state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 0);
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		auto& counter = endCounters[xfbBuff];
+		if (counter.mtlBuffer) {
+			storeMask |= (1u << xfbBuff);
+			state.bindBuffer(mtlEncoder, counter.mtlBuffer, counter.offset, 1 + xfbBuff);
+		} else {
+			// Absent counter: an ALIASED placeholder storeMask keeps the kernel from writing.
+			state.bindBuffer(mtlEncoder, _xfbState.runningCounters->_mtlBuffer, _xfbState.runningCounters->_offset, 1 + xfbBuff);
+		}
+	}
+	state.bindStructBytes(mtlEncoder, &storeMask, 5);
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+
+	// The store ran on a compute encoder, which ended the render pass; restart it so the enclosing
+	// render pass stays live for whatever the app encodes next (as the capture pass itself does).
+	restartInternalMetalRenderPass();
 }
 
 

@@ -43,11 +43,13 @@ VkResult MVKCmdQuery::setContent(MVKCommandBuffer* cmdBuff,
 VkResult MVKCmdBeginQuery::setContent(MVKCommandBuffer* cmdBuff,
 									  VkQueryPool queryPool,
 									  uint32_t query,
-									  VkQueryControlFlags flags) {
+									  VkQueryControlFlags flags,
+									  uint32_t streamIndex) {
 
     VkResult rslt = MVKCmdQuery::setContent(cmdBuff, queryPool, query);
 
 	_flags = flags;
+	_streamIndex = streamIndex;
 	_queryPool->beginQueryAddedTo(_query, cmdBuff);
 
 	return rslt;
@@ -60,6 +62,9 @@ void MVKCmdBeginQuery::encode(MVKCommandEncoder* cmdEncoder) {
     uint32_t query = _query;
     if (cmdEncoder->getMultiviewPassIndex() > 0)
         query += cmdEncoder->getSubpass()->getViewCountUpToMetalPass(cmdEncoder->getMultiviewPassIndex() - 1);
+	// Transform feedback: stage the stream index for the xfb query hook (the pool's beginQuery
+	// signature cannot carry it). Set unconditionally so a plain begin resets it to 0.
+	cmdEncoder->setXfbQueryStream(_streamIndex);
     _queryPool->beginQuery(query, _flags, cmdEncoder);
 }
 

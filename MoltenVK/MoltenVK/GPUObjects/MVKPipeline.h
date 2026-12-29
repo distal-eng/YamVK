@@ -532,6 +532,14 @@ public:
 	 */
 	bool isXfbPipeline() const { return _isXfbPipeline; }
 
+	/**
+	 * Transform feedback: whether the tessellation-evaluation module carries the Xfb execution
+	 * mode. Capture from the tese is a documented gap (Metal's tessellator does not expose its
+	 * primitive enumeration); capture-ACTIVE draws on such a pipeline are structured-rejected at
+	 * encode, never silently un-captured.
+	 */
+	bool teseCarriesXfb() { return _teseCarriesXfb; }
+
 	/** Returns true if any rasterized stage may write BuiltInLayer (fail-closed default: true). */
 	bool writesLayer() const { return _writesLayer; }
 
@@ -587,8 +595,21 @@ public:
 	/** For a GS xfb pipeline: capture records one input primitive produces per draw instance. */
 	uint32_t getGSXfbRecordsPerInputPrim() { return _gsXfbRecordsPerInputPrim; }
 
+	/**
+	 * Transform feedback: capture records one input primitive produces per draw instance INTO
+	 * the given xfb buffer — its stream's records (multi-stream SO partitions the buffers by
+	 * stream; single-stream pipelines report the same records for every captured-to buffer).
+	 */
+	uint32_t getGSXfbRecordsForBuffer(uint32_t xfbBuff) { return _gsXfbStreamRecordsPerInputPrim[_gsXfbBufferStream[xfbBuff]]; }
+
 	/** Transform feedback: capture records per input primitive on the given vertex stream. */
 	uint32_t getGSXfbRecordsForStream(uint32_t stream) { return _gsXfbStreamRecordsPerInputPrim[stream]; }
+
+	/** Transform feedback: the vertex stream captured to the given xfb buffer. */
+	uint32_t getGSXfbBufferStream(uint32_t xfbBuff) { return _gsXfbBufferStream[xfbBuff]; }
+
+	/** Transform feedback: the vertex stream that rasterizes (default 0). */
+	uint32_t getGSRasterizationStream() { return _gsRasterizationStream; }
 
 	/** Returns the number of output tessellation patch control points. */
 	uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
@@ -721,6 +742,7 @@ protected:
 	MTLComputePipelineDescriptor* newMTLTessControlStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB, const VkPipelineShaderStageCreateInfo* pVertexSS, const VkPipelineShaderStageCreateInfo* pTessEvalSS);
 	MTLRenderPipelineDescriptor* newMTLTessRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS);
 	MTLComputePipelineDescriptor* newMTLGSFeederStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, MVKMTLFunction* pVtxFunctions);
+	MTLComputePipelineDescriptor* newMTLXfbCaptureStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, MVKMTLFunction* pVtxFunctions);
 	MTLMeshRenderPipelineDescriptor* newMTLGSMeshRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pGeometrySS, VkPipelineCreationFeedback* pGeometryFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
 	bool addVertexShaderToPipeline(MTLRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo*& pFragmentSS);
 	bool addVertexShaderToPipeline(MTLComputePipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, SPIRVShaderInputs& nextInputs, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, MVKMTLFunction* pVtxFunctions);
@@ -848,6 +870,7 @@ protected:
 	bool _isGeometryPipeline = false;
 	bool _isMeshShaderPipeline = false;
 	bool _isXfbPipeline = false;
+	bool _teseCarriesXfb = false;
 	bool _writesLayer = true;
 	bool _registeredObjectMeshPipeline = false;
 	uint32_t _xfbStrides[kMVKMaxTransformFeedbackBuffers] = {};

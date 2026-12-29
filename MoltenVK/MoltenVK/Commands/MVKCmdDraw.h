@@ -220,6 +220,7 @@ public:
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 	void encodeIndexedIndirect(MVKCommandEncoder* cmdEncoder);
+	void encodeLoop(MVKCommandEncoder* cmdEncoder);
 
 	id<MTLBuffer> _mtlIndirectBuffer;
 	VkDeviceSize _mtlIndirectBufferOffset;
@@ -273,6 +274,11 @@ public:
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+	void encodeLoop(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig);
+	// Emulated geometry shader: vkCmdDrawIndexedIndirect through the emulated geometry-shader chain (non-restart);
+	// the restart variant adds a GPU copy+sanitize + segmented scan (gatherMode is MVKGSGatherMode).
+	void encodeGeometry(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibb);
+	void encodeGeometryRestart(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibb, uint32_t gatherMode);
 
 	id<MTLBuffer> _mtlIndirectBuffer;
 	VkDeviceSize _mtlIndirectBufferOffset;
@@ -285,6 +291,45 @@ protected:
 	uint32_t _drawCount;
 	uint32_t _directCmdFirstInstance = 0;
 	bool _hasSparseAliasedBuffer = false;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdDrawIndirectByteCount
+
+/**
+ * Vulkan command for vkCmdDrawIndirectByteCountEXT (D3D DrawAuto — VK_EXT_transform_feedback).
+ * A compute prepass turns the captured byte count held in a counter buffer (put
+ * there by a prior vkCmdEndTransformFeedbackEXT store-back) into a draw-primitives indirect-args
+ * block, then the base MVKCmdDrawIndirect draws it as a single indirect draw.
+ */
+class MVKCmdDrawIndirectByteCount : public MVKCmdDrawIndirect {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						uint32_t instanceCount,
+						uint32_t firstInstance,
+						VkBuffer counterBuffer,
+						VkDeviceSize counterBufferOffset,
+						uint32_t counterOffset,
+						uint32_t vertexStride);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	// Allocates a compute conversion prepass and restarts the render pass before encoding via MVKCmdDrawIndirect,
+	// so lookahead scans must treat it as an opaque pass-restarting command rather than a plain indirect draw.
+	MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
+	bool mayRestartMetalRenderPass() const override { return true; }
+	bool encodesMetalRenderDraw() const override { return _vertexStride > 0; }
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	id<MTLBuffer> _counterMTLBuffer;
+	VkDeviceSize _counterMTLBufferOffset;
+	uint32_t _counterOffset;
+	uint32_t _vertexStride;
+	uint32_t _instanceCount;
+	uint32_t _firstInstance;
 };
 
 
@@ -308,6 +353,8 @@ public:
 						VkDeviceSize countBufferOffset,
 						uint32_t maxDrawCount,
 						uint32_t stride);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCommandKind getKind() const override { return kMVKCommandKindDrawIndirectCount; }
 	bool encodesMetalRenderDraw() const override { return _maxDrawCount > 0; }
 
@@ -343,6 +390,8 @@ public:
 						VkDeviceSize countBufferOffset,
 						uint32_t maxDrawCount,
 						uint32_t stride);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCommandKind getKind() const override { return kMVKCommandKindDrawIndexedIndirectCount; }
 	bool encodesMetalRenderDraw() const override { return _maxDrawCount > 0; }
 
@@ -463,6 +512,99 @@ protected:
 	id<MTLBuffer> _mtlCountBuffer;
 	VkDeviceSize _mtlCountBufferOffset;
 	uint32_t _maxDrawCount;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdBindTransformFeedbackBuffers
+
+/** Vulkan command to bind transform-feedback capture buffers (VK_EXT_transform_feedback, Transform feedback). */
+class MVKCmdBindTransformFeedbackBuffers : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						uint32_t firstBinding,
+						uint32_t bindingCount,
+						const VkBuffer* pBuffers,
+						const VkDeviceSize* pOffsets,
+						const VkDeviceSize* pSizes);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	MVKXfbMTLBufferBinding _bindings[kMVKMaxTransformFeedbackBuffers];
+	uint32_t _firstBinding;
+	uint32_t _bindingCount;
+	uint8_t _sparseAliasedMask = 0;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdBeginTransformFeedback
+
+/**
+ * Abstract Vulkan command holding the counter-buffer set shared by the
+ * begin/end transform-feedback commands (VK_EXT_transform_feedback, Transform feedback).
+ */
+class MVKCmdTransformFeedbackCounters : public MVKCommand {
+
+protected:
+	VkResult setCounterContent(MVKCommandBuffer* cmdBuff,
+							   const char* cmdName,
+							   uint32_t firstCounterBuffer,
+							   uint32_t counterBufferCount,
+							   const VkBuffer* pCounterBuffers,
+							   const VkDeviceSize* pCounterBufferOffsets);
+
+	MVKXfbCounterMTLBufferBinding _counters[kMVKMaxTransformFeedbackBuffers];
+	uint32_t _firstCounterBuffer;
+	uint32_t _counterBufferCount;
+	bool _hasSparseAliasedCounter = false;
+};
+
+/** Vulkan command to begin transform feedback (VK_EXT_transform_feedback, Transform feedback). */
+class MVKCmdBeginTransformFeedback : public MVKCmdTransformFeedbackCounters {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						uint32_t firstCounterBuffer,
+						uint32_t counterBufferCount,
+						const VkBuffer* pCounterBuffers,
+						const VkDeviceSize* pCounterBufferOffsets);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdEndTransformFeedback
+
+/** Vulkan command to end transform feedback (VK_EXT_transform_feedback, Transform feedback). */
+class MVKCmdEndTransformFeedback : public MVKCmdTransformFeedbackCounters {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						uint32_t firstCounterBuffer,
+						uint32_t counterBufferCount,
+						const VkBuffer* pCounterBuffers,
+						const VkDeviceSize* pCounterBufferOffsets);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindTransformFeedbackRestart; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 };
 
 

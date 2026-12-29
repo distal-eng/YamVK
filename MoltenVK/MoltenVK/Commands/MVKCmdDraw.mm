@@ -308,6 +308,16 @@ uint8_t MVKCmdBindIndexBuffer::applyToGSHoistShadow(MVKVulkanGraphicsCommandEnco
 	return kMVKGSHoistDirtyNone;
 }
 
+
+#pragma mark -
+#pragma mark Geometry-shader draw support
+
+// This is totally arbitrary, but we're forced to do this because we don't know how many vertices
+// there are at encoding time. And this will probably be inadequate for large instanced draws.
+// TODO: Consider breaking up such draws using different base instance values. But this will
+// require yet more munging of the indirect buffers...
+static const uint32_t kMVKMaxDrawIndirectVertexCount = 128 * KIBI;
+
 // Authoritative GS topology gather modes; numeric values MUST match
 // cmdDrawGSGatherStripToList, cmdDrawGSRestartScan, cmdDrawGSGatherRestartToList, and
 // mvkGSConvertOne in MVKCommandPipelineStateFactoryShaderSource.h.
@@ -324,6 +334,90 @@ enum MVKGSGatherMode : uint32_t {
 	kMVKGSGatherTriangleListRestart        = 9,
 	kMVKGSGatherNone                       = ~0u,
 };
+
+// Transform feedback tier A: validates that a transform-feedback draw is within the emulation's supported
+// class; reports VK_ERROR_FEATURE_NOT_PRESENT and returns false otherwise (never a silent
+// mis-capture). Like mvkValidateGSDraw this must run BEFORE the stage loop: once the loop opens a
+// compute encoder the render pass has ended, and bailing out from inside it would leave the render
+// pass un-restarted.
+//
+// Vulkan captures vertices as primitive assembly generates them, so a strip or fan repeats shared
+// vertices in the capture. This pass writes one record per capture-dispatch vertex, which matches
+// only for list topologies; strips and fans run through the cmdXfbExpandIndices pre-pass instead
+// (tier B), which synthesizes a primitive-order index stream the INDEXED capture path consumes —
+// `xfbGatherMode` reports which expansion the draw needs (kMVKGSGatherNone for lists).
+static bool mvkValidateXfbDraw(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
+							   bool indexed, const char* cmdName, MVKGSGatherMode& xfbGatherMode,
+							   bool* pXfbRestart = nullptr) {
+	xfbGatherMode = kMVKGSGatherNone;
+	if (pXfbRestart) { *pXfbRestart = false; }
+	if ( !cmdEncoder->getXfbState().isActive ) {
+		// The shader stores through the capture buffers unconditionally, so with no active capture
+		// there is no bound state to write into and nothing sensible to bind.
+		cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): a transform-feedback pipeline requires an active vkCmdBeginTransformFeedbackEXT.", cmdName);
+		return false;
+	}
+
+	// Classify on the ENCODE-TIME topology. A dynamic-topology pipeline used to be a blanket
+	// reject because the MTL render state collapses fans/adjacency to plain MTLPrimitiveTypes —
+	// the encoder's Vulkan-value shadow (set by MVKCmdSetPrimitiveTopology) now classifies it as
+	// precisely as a static one. Drawing before any set is invalid usage; structured reject.
+	VkPrimitiveTopology xfbTopology = cmdEncoder->getVkGraphics().getVkPrimitiveTopology();
+	if (xfbTopology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM) {
+		cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): a transform-feedback draw on a dynamic-topology pipeline requires a prior vkCmdSetPrimitiveTopology.", cmdName);
+		return false;
+	}
+	switch (xfbTopology) {
+		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+			break;
+		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+			xfbGatherMode = kMVKGSGatherLineStrip;
+			break;
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+			xfbGatherMode = kMVKGSGatherTriangleStrip;
+			break;
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+			// The capture side expands fans fine, but the rasterization stage of a tier B
+			// capture-while-rasterizing pipeline draws the ORIGINAL topology, and Metal has no
+			// fans (the non-xfb fan rewrite runs through the indirect path this emulation
+			// refuses). D3D has no fans at all, so DXVK never produces this shape.
+			if ( !pipeline->isRasterizationDisabled() ) {
+				cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): a triangle-fan topology is not supported with transform feedback while rasterizing.", cmdName);
+				return false;
+			}
+			xfbGatherMode = kMVKGSGatherTriangleFan;
+			break;
+		default:
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): adjacency and patch primitive topologies are not supported with transform feedback.", cmdName);
+			return false;
+	}
+
+	// Restart cuts change the primitive stream data-dependently. A STRIP capture follows the cuts
+	// through the restart-aware expansion (cmdDrawGSRestartScan + cmdXfbRestartEmitIndices; the
+	// primitive count is then GPU-computed via the indirect-capture machinery). The
+	// fan expansion does not compose with cuts, and a list topology never legally restarts
+	// (no primitive_topology_list_restart); those refuse rather than mis-capture.
+	if (indexed && cmdEncoder->getVkGraphics().isPrimitiveRestartEnabled()) {
+		bool stripRestart = (xfbGatherMode == kMVKGSGatherLineStrip || xfbGatherMode == kMVKGSGatherTriangleStrip);
+		if (stripRestart && pXfbRestart) {
+			*pXfbRestart = true;
+		} else {
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): primitive restart is not supported with transform feedback.", cmdName);
+			return false;
+		}
+	}
+
+	// Every buffer the shader captures to must be bound, or its store would land nowhere.
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		if (pipeline->getXfbStride(xfbBuff) && !cmdEncoder->getXfbState().buffers[xfbBuff].mtlBuffer) {
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): the vertex shader captures to transform-feedback buffer %u, but no buffer is bound there.", cmdName, xfbBuff);
+			return false;
+		}
+	}
+	return true;
+}
 
 // Primitives a strip/fan/adjacency/list-restart draw assembles from the given vertex count
 // (shared by the GS gather and the transform-feedback expansion — one formula, so the raster and capture
@@ -358,6 +452,300 @@ static uint32_t mvkStripFanPrimCount(MVKGSGatherMode mode, uint32_t vtxCount) {
 		default:                                     return 0;
 	}
 }
+static uint64_t mvkXfbExpandedVertexCount(MVKGSGatherMode mode, uint32_t vtxCount) {
+	if (mode == kMVKGSGatherNone) { return vtxCount; }
+	return uint64_t(mvkStripFanPrimCount(mode, vtxCount)) * mvkGSGatherIVP(mode);
+}
+
+// Transform feedback tier A: the per-buffer capture capacity, measured from the bound offset — which is
+// where the capture shader's pointer starts, so a buffer's Vulkan size IS its capacity. Flooring to
+// 4 (or 2 for 16-bit odd-2B XfbStride) keeps capacity aligned to the capture ABI.
+static VkDeviceSize mvkXfbCapacity(const MVKXfbMTLBufferBinding& binding, uint32_t stride = 0) {
+	uint32_t align = (stride && (stride & 3u) != 0u) ? 2u : 4u;
+	return mvkAlignByteCount(binding.size, align, true);
+}
+
+// Transform feedback tier A: bytes this draw captures to each xfb buffer, saturated at the capacity —
+// beyond it the shader's whole-vertex guard captures nothing, so the running counters must not run
+// away (or overflow) either.
+static void mvkXfbDrawBytes(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
+							uint32_t vertexCount, uint32_t instanceCount, VkDeviceSize* drawBytes) {
+	auto& xfbState = cmdEncoder->getXfbState();
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		uint32_t stride = pipeline->getXfbStride(xfbBuff);
+		VkDeviceSize bytes = VkDeviceSize(vertexCount) * instanceCount * stride;
+		drawBytes[xfbBuff] = std::min(bytes, mvkXfbCapacity(xfbState.buffers[xfbBuff], stride));
+	}
+}
+
+// Transform feedback: the GS sibling of mvkXfbDrawBytes — each buffer accounts by ITS stream's
+// records (a multi-stream GS partitions the buffers by stream; a single-stream pipeline reports
+// the same records for every captured-to buffer).
+static void mvkGSXfbDrawBytes(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
+							  uint32_t gsPrimCount, uint32_t instanceCount, VkDeviceSize* drawBytes) {
+	auto& xfbState = cmdEncoder->getXfbState();
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		uint32_t stride = pipeline->getXfbStride(xfbBuff);
+		VkDeviceSize bytes = VkDeviceSize(gsPrimCount) * pipeline->getGSXfbRecordsForBuffer(xfbBuff)
+						   * instanceCount * stride;
+		drawBytes[xfbBuff] = std::min(bytes, mvkXfbCapacity(xfbState.buffers[xfbBuff], stride));
+	}
+}
+
+// Transform feedback tier B: vertices per assembled primitive for the topologies the capture supports
+// (mvkValidateXfbDraw already rejected everything else). Strips and fans report their expanded
+// list equivalent — the capture dispatch consumes the primitive-order expansion, whose record
+// stream is whole primitives of exactly this many vertices.
+static uint32_t mvkXfbVertsPerPrimitive(VkPrimitiveTopology topology) {
+	switch (topology) {
+		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:     return 1;
+		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:     return 2;
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:   return 3;
+		default:                                   return 0;
+	}
+}
+
+// Transform feedback slice 3b: encodes the capture-parameter build for a transform-feedback draw whose
+// running byte counters live GPU-side (a resumed capture, or a draw a stream query must count —
+// the statistics accumulate in the same dispatch, so a query forces the GPU-counter path). MUST
+// run BEFORE finalizeDrawState(), which rebinds the compute encoder with the capture shader's own
+// pipeline and buffers. Returns false (having reported) if the draw must be skipped.
+static bool mvkEncodeXfbPreDraw(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
+								uint32_t vertexCount, uint32_t gsPrimCount, uint32_t instanceCount) {
+	auto& xfbState = cmdEncoder->getXfbState();
+	bool queryActive = (xfbState.queryResultsBuffer != nil);
+	bool isGS = pipeline->isGSXfbPipeline();
+	// Transform feedback: a dynamic-emit GS capture's byte totals are GPU-computed after the
+	// draw, so the running counters must live GPU-side for the post-draw scan to advance them —
+	// this dispatch then only publishes the window (drawBytes = 0), and the query statistics
+	// accumulate in the scan instead (data-dependent counts).
+	bool dynGSCapture = isGS && pipeline->isGSXfbDynamic();
+	if ((queryActive || dynGSCapture) && !cmdEncoder->promoteXfbCountersToGPU()) { return false; }
+	if ( !xfbState.gpuCounters ) { return true; }	// CPU counters need no dispatch.
+
+	VkDeviceSize drawBytes[kMVKMaxTransformFeedbackBuffers];
+	if (isGS) { mvkGSXfbDrawBytes(cmdEncoder, pipeline, gsPrimCount, instanceCount, drawBytes); }
+	else      { mvkXfbDrawBytes(cmdEncoder, pipeline, vertexCount, instanceCount, drawBytes); }
+	if (dynGSCapture) { for (auto& db : drawBytes) { db = 0; } }
+	// The buffers this shader actually captures to (stride != 0) are the ones whose running total
+	// the window clamps and this draw advances; encodeXfbBuildParams derives that set from these.
+	// The per-buffer streams restrict the query's written-min to the query stream's buffers.
+	uint32_t strides[kMVKMaxTransformFeedbackBuffers];
+	uint32_t bufferStreams[kMVKMaxTransformFeedbackBuffers];
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		strides[xfbBuff] = pipeline->getXfbStride(xfbBuff);
+		bufferStreams[xfbBuff] = isGS ? pipeline->getGSXfbBufferStream(xfbBuff) : 0;
+	}
+	// A capturing GS's records are whole assembled OUTPUT primitives ON THE QUERY'S STREAM (a
+	// non-rasterized stream is points-only, records == primitives; a stream this module never
+	// emits to reports 0 records -> statistics {0, 0}); a VS capture divides by the draw's
+	// (list-equivalent) input topology and only stream 0 ever has primitives.
+	uint32_t queryStream = xfbState.queryStream;
+	uint32_t queryVertsPerPrim = 0, queryDrawVerts = 0;
+	if (queryActive && !dynGSCapture) {
+		if (isGS) {
+			queryVertsPerPrim = (queryStream == pipeline->getGSRasterizationStream()) ? pipeline->getGSXfbVertsPerOutPrim() : 1;
+			// Saturating: a stream that is emitted to but not captured escapes the per-buffer
+			// overflow guards, and a wrapped product would mis-report the statistics (review-caught).
+			queryDrawVerts = uint32_t(std::min<uint64_t>(uint64_t(gsPrimCount) * pipeline->getGSXfbRecordsForStream(queryStream), UINT32_MAX));
+		} else {
+			// The ENCODE-TIME topology: a dynamic-topology pipeline's static value can even be an
+			// adjacency (never assemblable here) while the set value is a plain strip/list.
+			queryVertsPerPrim = mvkXfbVertsPerPrimitive(cmdEncoder->getVkGraphics().getVkPrimitiveTopology());
+			queryDrawVerts = (queryStream == 0) ? vertexCount : 0;
+		}
+	}
+
+	// The pending render-pass store actions must be flushed before switching to compute.
+	cmdEncoder->encodeStoreActions(true);
+	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+	return cmdEncoder->encodeXfbBuildParams(mtlEncoder, drawBytes, strides, queryVertsPerPrim, queryDrawVerts, instanceCount,
+											queryStream, bufferStreams);
+}
+
+// Transform feedback tier B: encodes the strip/fan -> primitive-order index expansion for a
+// transform-feedback draw, returning the synthesized uint32 index buffer the INDEXED capture
+// dispatch consumes in place of one record per input vertex. The primitive and expanded counts
+// are derived HERE from the draw's input vertex count — the same derivation the caller sized the
+// capture with — so the index buffer and the dispatch can never disagree. MUST run BEFORE
+// finalizeDrawState() for the same reason as mvkEncodeXfbPreDraw. For an indexed draw, `pIbb` is
+// the (uint8-converted) app index binding and `idxBuffOffset` the byte offset of the draw's first
+// index: the buffer is bound 4-byte aligned — a uint16 stream's odd-element offset cannot ride a
+// Metal buffer offset — with the remainder folded into the kernel's element base. Returns nullptr
+// (having reported) if the draw must be skipped.
+static const MVKMTLBufferAllocation* mvkEncodeXfbExpandIndices(MVKCommandEncoder* cmdEncoder,
+															   MVKGSGatherMode mode, uint32_t inputVtxCount,
+															   const MVKIndexMTLBufferBinding* pIbb,
+															   VkDeviceSize idxBuffOffset) {
+	id<MTLComputePipelineState> cps = cmdEncoder->getCommandEncodingPool()->getCmdXfbExpandIndicesMTLComputePipelineState();
+	if ( !cps ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that expands a strip or fan transform-feedback draw to primitive order.");
+		return nullptr;
+	}
+	uint32_t primCount = mvkStripFanPrimCount(mode, inputVtxCount);
+	uint64_t expandedCount = mvkXfbExpandedVertexCount(mode, inputVtxCount);
+	auto* idxBuff = cmdEncoder->getTempMTLBuffer(size_t(expandedCount) * sizeof(uint32_t), true);
+	if ( !idxBuff ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the primitive-order index stream for a strip or fan transform-feedback draw.");
+		return nullptr;
+	}
+
+	// Must match the XfbExpandIndicesParams struct the cmdXfbExpandIndices kernel consumes.
+	struct { uint32_t primCount, mode, srcIndexed, srcIndex32, srcIndexBase; } params
+		= { primCount, uint32_t(mode), 0, 0, 0 };
+
+	// The pending render-pass store actions must be flushed before switching to compute.
+	cmdEncoder->encodeStoreActions(true);
+	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	state.bindPipeline(mtlEncoder, cps);
+	state.bindBuffer(mtlEncoder, idxBuff->_mtlBuffer, idxBuff->_offset, 0);
+	if (pIbb) {
+		VkDeviceSize alignedOffset = idxBuffOffset & ~VkDeviceSize(3);
+		size_t idxSize = mvkMTLIndexTypeSizeInBytes((MTLIndexType)pIbb->mtlIndexType);
+		params.srcIndexed = 1;
+		params.srcIndex32 = (pIbb->mtlIndexType == MTLIndexTypeUInt32) ? 1 : 0;
+		params.srcIndexBase = uint32_t((idxBuffOffset - alignedOffset) / idxSize);
+		state.bindBuffer(mtlEncoder, pIbb->mtlBuffer, alignedOffset, 1);
+	} else {
+		// Non-indexed draw: the source stream is unread (srcIndexed guards), but Metal still
+		// requires every argument bound, so ALIAS the destination.
+		state.bindBuffer(mtlEncoder, idxBuff->_mtlBuffer, idxBuff->_offset, 1);
+	}
+	state.bindStructBytes(mtlEncoder, &params, 2);
+	if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
+		[mtlEncoder dispatchThreads: MTLSizeMake(expandedCount, 1, 1)
+			  threadsPerThreadgroup: MTLSizeMake(cps.threadExecutionWidth, 1, 1)];
+	} else {
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(expandedCount, cps.threadExecutionWidth), 1, 1)
+					threadsPerThreadgroup: MTLSizeMake(cps.threadExecutionWidth, 1, 1)];
+	}
+	return idxBuff;
+}
+
+// Transform feedback tier A: binds the transform-feedback capture buffers and the ulong[8] parameter
+// array for a VS-as-compute capture dispatch, then advances the encoder's capture byte counters
+// past the vertices this draw captures (Vulkan accumulates the capture across every draw between
+// Begin and End). The draw must already have passed mvkValidateXfbDraw(), and — on the GPU-counter
+// path — mvkEncodeXfbPreDraw() must already have built the parameters.
+//
+// The parameter ABI is the one documented on CompilerMSL::Options::capture_xfb_outputs: [0..3] are
+// per-buffer start bytes, [4..7] per-buffer capacities measured from the SAME base as the start and
+// the bound pointer. The shader's own whole-vertex guard drops any capture that would exceed it.
+//
+// Every bind here goes through the compute encoder state TRACKER rather than a raw setBuffer:
+// implicit buffer indices descend as a pipeline's vertex bindings grow (down to 0 at the ~19
+// bindings), so they can collide with the low indices cmdXfbBuildParams
+// binds. The tracker caches buffer binds by index, so a raw bind behind its back would let a later
+// tracked bind of the same index be skipped — leaving the shader reading the build kernel's
+// operands as capture state.
+static void mvkEncodeXfbCaptureBindings(MVKCommandEncoder* cmdEncoder,
+										id<MTLComputeCommandEncoder> mtlEncoder,
+										MVKGraphicsPipeline* pipeline,
+										uint32_t vertexCount, uint32_t instanceCount) {
+	auto& xfbState = cmdEncoder->getXfbState();
+	const auto& implicit = pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids;
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		if ( !pipeline->getXfbStride(xfbBuff) ) { continue; }	// Not captured to; not bound in the MSL.
+		auto& binding = xfbState.buffers[xfbBuff];
+		state.bindBuffer(mtlEncoder, binding.mtlBuffer, binding.offset, implicit[getXfbCaptureImplicitBuffer(xfbBuff)]);
+	}
+
+	if (xfbState.gpuCounters) {
+		// cmdXfbBuildParams wrote this draw's parameters, and already advanced the counters.
+		state.bindBuffer(mtlEncoder, xfbState.paramsBuffer->_mtlBuffer, xfbState.paramsBuffer->_offset,
+						 implicit[MVKImplicitBuffer::XfbParams]);
+		return;
+	}
+
+	VkDeviceSize drawBytes[kMVKMaxTransformFeedbackBuffers];
+	mvkXfbDrawBytes(cmdEncoder, pipeline, vertexCount, instanceCount, drawBytes);
+	uint64_t xfbParams[2 * kMVKMaxTransformFeedbackBuffers] = {};
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		uint32_t stride = pipeline->getXfbStride(xfbBuff);
+		if ( !stride ) { continue; }
+		VkDeviceSize capacity = mvkXfbCapacity(xfbState.buffers[xfbBuff], stride);
+		xfbParams[xfbBuff] = xfbState.capturedBytes[xfbBuff];
+		xfbParams[kMVKMaxTransformFeedbackBuffers + xfbBuff] = capacity;
+		xfbState.capturedBytes[xfbBuff] = std::min(xfbState.capturedBytes[xfbBuff] + drawBytes[xfbBuff], capacity);
+	}
+	cmdEncoder->setComputeBytes(mtlEncoder, xfbParams, sizeof(xfbParams), implicit[MVKImplicitBuffer::XfbParams]);
+}
+
+// Transform feedback: validates a transform-feedback draw through a capturing geometry
+// pipeline, and derives its capture accounting. Same contract as mvkValidateXfbDraw (run BEFORE
+// the stage loop; never garbage). The INPUT topology needs no restriction — capture happens on
+// the GS's OUTPUT stream and the strip/fan input expansion is the gather's business — but a
+// restart-gather draw's primitive count is GPU-computed, which the capture byte accounting
+// cannot follow yet. A draw OUTSIDE an active Begin/End window is LEGAL and must rasterize with
+// capture simply inactive (review-caught: the draw used to be dropped whole): `captureActive`
+// comes back false and the raster stage binds inert zero-capacity capture state instead.
+static bool mvkValidateGSXfbDraw(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
+								 bool gsRestart, uint32_t gsPrimCount, uint32_t instanceCount,
+								 const char* cmdName, bool& captureActive, uint32_t& accountRecs) {
+	captureActive = false;
+	accountRecs = 0;
+	auto& xfbState = cmdEncoder->getXfbState();
+	// A dynamic-emit module's per-thread count store is UNGUARDED and runs on EVERY draw —
+	// including capture-inactive ones — so its thread-ordinal bound must hold regardless of the
+	// window state (review-caught: the isActive early-return used to skip this, letting a
+	// wrapped gsPrimCount*gsInvocations*instanceCount undersize the counts buffer under unguarded stores).
+	const uint32_t gsInvocations = std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+	const uint64_t primInv = uint64_t(gsPrimCount) * gsInvocations;
+	if (pipeline->isGSXfbDynamic() &&
+		(primInv > UINT32_MAX || primInv * instanceCount > UINT32_MAX / sizeof(uint32_t))) {
+		cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): the geometry shader's emitted-primitive count records overflow the transform-feedback accounting.", cmdName);
+		return false;
+	}
+	if ( !xfbState.isActive ) { return true; }	// Legal: rasterize without capturing.
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		if (pipeline->getXfbStride(xfbBuff) && !xfbState.buffers[xfbBuff].mtlBuffer) {
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): the geometry shader captures to transform-feedback buffer %u, but no buffer is bound there.", cmdName, xfbBuff);
+			return false;
+		}
+	}
+	// The mesh shader computes the record byte address in uint32 INCLUDING the instance term
+	// ((wgY*primCount + gid) * recordsPerInputPrim[stream] * stride), so the guard must bound the
+	// whole draw's record bytes PER BUFFER (each buffer addresses by its own stream's records —
+	// across all streams), not just one instance's records — a wrapped address could land back inside the window
+	// and corrupt earlier records (review-caught).
+	uint64_t recs = uint64_t(gsPrimCount) * pipeline->getGSXfbRecordsPerInputPrim();
+	if (recs > UINT32_MAX) {
+		cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): the geometry shader's capture record bytes overflow the transform-feedback accounting.", cmdName);
+		return false;
+	}
+	for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+		uint32_t stride = pipeline->getXfbStride(b);
+		if ( !stride ) { continue; }
+		uint64_t bufBytes = uint64_t(gsPrimCount) * pipeline->getGSXfbRecordsForBuffer(b) * instanceCount * stride;
+		if (bufBytes > UINT32_MAX) {
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): the geometry shader's capture record bytes overflow the transform-feedback accounting.", cmdName);
+			return false;
+		}
+	}
+	captureActive = true;
+	accountRecs = uint32_t(recs);
+	return true;
+}
+
+// Transform feedback: per-draw state of a dynamic-emit GS capture, produced by
+// mvkPrepareGSXfbDynDrawState / mvkEncodeGSXfbCaptureBindings and consumed by the post-draw
+// scan/compact chain.
+typedef struct MVKGSXfbDynDrawState {
+	const MVKMTLBufferAllocation* scratch[kMVKMaxTransformFeedbackBuffers] = {};	// worst-case capture scratch, per used buffer
+	const MVKMTLBufferAllocation* counts = nullptr;				// per-thread emitted-primitive counts
+	const MVKMTLBufferAllocation* dynScanParamsBuff = nullptr;	// GPU-patched XfbGSDynScanParams (indirect / restart)
+	const MVKMTLBufferAllocation* dynCompactParamsBuff = nullptr;	// GPU-patched XfbGSDynCompactParams (indirect / restart)
+	size_t scratchBytes[kMVKMaxTransformFeedbackBuffers] = {};	// byte capacity of each scratch[b]
+	uint32_t threadCount = 0;									// max live mesh threads (counts[] / prefix[] length)
+	bool needsCompact = false;									// capture active: run the post-draw chain
+	bool preAllocated = false;									// counts/scratch already allocated up front
+} MVKGSXfbDynDrawState;
 
 // Reject both nullptr (> 64 KiB OOM) and shared 64 KiB emergency buffers
 // (isEmergency()) before encoding any GPU compute/mesh write against GS temp buffers.
@@ -365,6 +753,414 @@ static uint32_t mvkStripFanPrimCount(MVKGSGatherMode mode, uint32_t vtxCount) {
 static inline bool mvkValidWritableTempAlloc(const MVKMTLBufferAllocation* alloc) {
 	if (!alloc || !alloc->_mtlBuffer) { return false; }
 	return !alloc->isEmergency() || false;
+}
+
+// Validates an indirect GS-XFB draw and promotes counters to GPU when capture is active.
+static bool mvkValidateGSXfbIndirectDraw(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
+										 const char* cmdName, bool& captureActive) {
+	captureActive = false;
+	auto& xfbState = cmdEncoder->getXfbState();
+	if ( !xfbState.isActive ) { return true; }	// Legal: rasterize without capturing.
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		if (pipeline->getXfbStride(xfbBuff) && !xfbState.buffers[xfbBuff].mtlBuffer) {
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): the geometry shader captures to transform-feedback buffer %u, but no buffer is bound there.", cmdName, xfbBuff);
+			return false;
+		}
+	}
+	if ( !cmdEncoder->promoteXfbCountersToGPU() ) { return false; }
+	if ( !mvkValidWritableTempAlloc(xfbState.runningCounters) || !mvkValidWritableTempAlloc(xfbState.paramsBuffer) ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "%s(): transform-feedback GPU counter buffers unavailable.", cmdName);
+		return false;
+	}
+	captureActive = true;
+	return true;
+}
+
+// Up-front OOM-safe allocator for dynamic-emit GS-XFB buffers (and GPU-patched
+// scan/compact params when gpuThreadCount is true on indirect or restart GS-XFB draws).
+static bool mvkPrepareGSXfbDynDrawState(MVKCommandEncoder* cmdEncoder,
+										MVKGraphicsPipeline* pipeline,
+										uint32_t maxDynThreads,
+										bool captureActive,
+										bool gpuThreadCount,
+										MVKGSXfbDynDrawState& dynState) {
+	dynState = {};
+	if (maxDynThreads == 0) { captureActive = false; }
+	const uint32_t gsInvocations = std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+	const uint32_t wcRecs = pipeline->getGSXfbRecordsPerInputPrim() / gsInvocations;
+	dynState.threadCount = maxDynThreads;
+	dynState.counts = cmdEncoder->getTempMTLBuffer(std::max<size_t>(size_t(maxDynThreads) * sizeof(uint32_t), 16), true);
+	if ( !mvkValidWritableTempAlloc(dynState.counts) ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the emitted-primitive count buffer for a dynamic-emit geometry-shader transform-feedback draw.");
+		return false;
+	}
+	if (captureActive) {
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			uint32_t stride = pipeline->getXfbStride(xfbBuff);
+			if ( !stride ) { continue; }
+			size_t sb = std::max<size_t>(size_t(maxDynThreads) * wcRecs * stride, 16);
+			dynState.scratch[xfbBuff] = cmdEncoder->getTempMTLBuffer(sb, true);
+			if ( !mvkValidWritableTempAlloc(dynState.scratch[xfbBuff]) ) {
+				cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the capture scratch buffer for a dynamic-emit geometry-shader transform-feedback draw.");
+				return false;
+			}
+			dynState.scratchBytes[xfbBuff] = sb;
+		}
+		if (gpuThreadCount) {
+			id<MTLComputePipelineState> compactCPS = cmdEncoder->getCommandEncodingPool()->getCmdXfbGSDynCompactMTLComputePipelineState();
+			if ( !compactCPS ) {
+				cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the dynamic-emit transform-feedback compact compute pipeline.");
+				return false;
+			}
+			auto& xfbState = cmdEncoder->getXfbState();
+			const uint32_t xfbK = pipeline->getGSXfbVertsPerOutPrim();
+			bool queryCounts = (xfbState.queryResultsBuffer != nil) &&
+							   (pipeline->getGSXfbRecordsForStream(xfbState.queryStream) != 0);
+			struct {
+				uint32_t threadCount, vertsPerPrim;
+				uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+				uint32_t queryActive, compactTGWidth, wcRecsPerThread;
+			} scanParams = { 0u, xfbK, {}, queryCounts ? 1u : 0u,
+							 (uint32_t)compactCPS.threadExecutionWidth, wcRecs };
+			struct {
+				uint32_t threadCount, vertsPerPrim, wcRecsPerThread, recsPerThreadRegion;
+				uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+			} compactParams = { 0u, xfbK, wcRecs, wcRecs, {} };
+			for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+				scanParams.stride[b] = pipeline->getXfbStride(b);
+				compactParams.stride[b] = pipeline->getXfbStride(b);
+			}
+			dynState.dynScanParamsBuff = cmdEncoder->getTempMTLBuffer(sizeof(scanParams));
+			dynState.dynCompactParamsBuff = cmdEncoder->getTempMTLBuffer(sizeof(compactParams));
+			if ( !mvkValidWritableTempAlloc(dynState.dynScanParamsBuff) ||
+				 !mvkValidWritableTempAlloc(dynState.dynCompactParamsBuff) ) {
+				cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate GPU-patched dynamic GS-XFB parameter buffers.");
+				return false;
+			}
+			memcpy((char*)[dynState.dynScanParamsBuff->_mtlBuffer contents] + dynState.dynScanParamsBuff->_offset,
+				   &scanParams, sizeof(scanParams));
+			memcpy((char*)[dynState.dynCompactParamsBuff->_mtlBuffer contents] + dynState.dynCompactParamsBuff->_offset,
+				   &compactParams, sizeof(compactParams));
+		}
+	}
+	dynState.needsCompact = captureActive;
+	dynState.preAllocated = true;
+	return true;
+}
+
+static bool mvkEncodeGSXfbCaptureBindings(MVKCommandEncoder* cmdEncoder,
+										  MVKGraphicsPipeline* pipeline,
+										  uint32_t gsPrimCount,
+										  uint32_t recordsPerInstance, uint32_t instanceCount,
+										  bool captureActive,
+										  MVKGSXfbDynDrawState& dynState) {
+	auto& xfbState = cmdEncoder->getXfbState();
+	auto* mvkDev = cmdEncoder->getDevice();
+	id<MTLRenderCommandEncoder> mtlRendEnc = cmdEncoder->_mtlRenderEncoder;
+	MVKMetalGraphicsCommandEncoderState& gfxState = cmdEncoder->getMtlGraphics();
+	// The converter maps capture buffer b ASCENDING from the Metal index of the HIGHEST reserved
+	// xfb binding (reserved Metal indices DESCEND as bindings rise), so bind with the same base.
+	NSUInteger xfbBufBase = mvkDev->getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshXfbBufferBindingBase + 3);
+	NSUInteger paramsIdx = mvkDev->getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshXfbParamsBufferBinding);
+	bool dynamic = pipeline->isGSXfbDynamic();
+
+	if (dynamic) {
+		// The counts store is unguarded in the module, so bind the real-sized counts buffer for
+		// EVERY dynamic draw; the capture stores are window-guarded, so an inactive draw's scratch
+		// can be an inert placeholder behind a zero-capacity window. An instanceCount of 0
+		// dispatches no mesh threads at all, so it degrades to the inactive shape (nothing is
+		// written or captured) rather than allocating zero-sized temp buffers.
+		if (!dynState.preAllocated) {
+			if (instanceCount == 0) { captureActive = false; }
+			const uint32_t gsInvocations = std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+			dynState.threadCount = gsPrimCount * gsInvocations * instanceCount;	// bounded by the dyn guard in mvkValidateGSXfbDraw
+			dynState.counts = cmdEncoder->getTempMTLBuffer(std::max<size_t>(size_t(dynState.threadCount) * sizeof(uint32_t), 16), true);
+			if ( !mvkValidWritableTempAlloc(dynState.counts) ) {
+				cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the emitted-primitive count buffer for a dynamic-emit geometry-shader transform-feedback draw.");
+				return false;
+			}
+		} else {
+			captureActive = dynState.needsCompact;
+		}
+		gfxState.bindMeshBuffer(mtlRendEnc, dynState.counts->_mtlBuffer, dynState.counts->_offset,
+								mvkDev->getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshXfbCountsBufferBinding));
+		uint64_t scratchParams[2 * kMVKMaxTransformFeedbackBuffers] = {};
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			uint32_t stride = pipeline->getXfbStride(xfbBuff);
+			if ( !stride ) { continue; }
+			if (captureActive) {
+				size_t scratchBytes = 0;
+				if (!dynState.preAllocated) {
+					// Worst-case scratch: every live thread's full record region (validated <= UINT32_MAX bytes).
+					scratchBytes = size_t(recordsPerInstance) * instanceCount * stride;
+					dynState.scratch[xfbBuff] = cmdEncoder->getTempMTLBuffer(scratchBytes, true);
+					if ( !mvkValidWritableTempAlloc(dynState.scratch[xfbBuff]) ) {
+						cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the capture scratch buffer for a dynamic-emit geometry-shader transform-feedback draw.");
+						return false;
+					}
+					dynState.scratchBytes[xfbBuff] = scratchBytes;
+				} else {
+					scratchBytes = dynState.scratchBytes[xfbBuff];
+				}
+				scratchParams[kMVKMaxTransformFeedbackBuffers + xfbBuff] = scratchBytes;	// start = 0, cap = whole scratch
+				gfxState.bindMeshBuffer(mtlRendEnc, dynState.scratch[xfbBuff]->_mtlBuffer, dynState.scratch[xfbBuff]->_offset, xfbBufBase + xfbBuff);
+			} else {
+				// Inactive window: zero-capacity params drop every capture store, so the already-
+				// bound counts buffer serves as the inert scratch placeholder (no extra allocation).
+				gfxState.bindMeshBuffer(mtlRendEnc, dynState.counts->_mtlBuffer, dynState.counts->_offset, xfbBufBase + xfbBuff);
+			}
+		}
+		gfxState.bindMeshBytes(mtlRendEnc, scratchParams, sizeof(scratchParams), paramsIdx);
+		dynState.needsCompact = captureActive;
+		return true;
+	}
+
+	if ( !captureActive ) {
+		// Legal draw outside a Begin/End window (or the End-fold case): the mesh shader still
+		// dereferences its capture arguments, so bind an inert placeholder everywhere and a
+		// zero-capacity params block — the whole-primitive guard then drops every store.
+		const MVKMTLBufferAllocation* placeholder = cmdEncoder->getTempMTLBuffer(16);
+		if ( !mvkValidWritableTempAlloc(placeholder) ) {
+			cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the inactive-capture placeholder for a geometry-shader transform-feedback draw.");
+			return false;
+		}
+		uint64_t zeroParams[2 * kMVKMaxTransformFeedbackBuffers] = {};
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			if ( !pipeline->getXfbStride(xfbBuff) ) { continue; }
+			gfxState.bindMeshBuffer(mtlRendEnc, placeholder->_mtlBuffer, placeholder->_offset, xfbBufBase + xfbBuff);
+		}
+		gfxState.bindMeshBytes(mtlRendEnc, zeroParams, sizeof(zeroParams), paramsIdx);
+		return true;
+	}
+
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		if ( !pipeline->getXfbStride(xfbBuff) ) { continue; }
+		auto& binding = xfbState.buffers[xfbBuff];
+		gfxState.bindMeshBuffer(mtlRendEnc, binding.mtlBuffer, binding.offset, xfbBufBase + xfbBuff);
+	}
+	if (xfbState.gpuCounters) {
+		// mvkEncodeXfbPreDraw's build dispatch wrote this draw's parameters and advanced the counters.
+		gfxState.bindMeshBuffer(mtlRendEnc, xfbState.paramsBuffer->_mtlBuffer, xfbState.paramsBuffer->_offset, paramsIdx);
+		return true;
+	}
+	VkDeviceSize drawBytes[kMVKMaxTransformFeedbackBuffers];
+	mvkGSXfbDrawBytes(cmdEncoder, pipeline, gsPrimCount, instanceCount, drawBytes);
+	uint64_t xfbParams[2 * kMVKMaxTransformFeedbackBuffers] = {};
+	const uint32_t xfbK = pipeline->getGSXfbVertsPerOutPrim();
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		uint32_t stride = pipeline->getXfbStride(xfbBuff);
+		if ( !stride ) { continue; }
+		// A capture offset/capacity travels as a uint32 (the mesh module reads the params block's
+		// LOW words), so clamp — matching encodeXfbBuildParams' convention (review-caught).
+		VkDeviceSize capacity = std::min(mvkXfbCapacity(xfbState.buffers[xfbBuff], stride), VkDeviceSize(UINT32_MAX));
+		VkDeviceSize start = std::min(xfbState.capturedBytes[xfbBuff], capacity);
+		// The shader drops whole PRIMITIVES that don't fit; floor the advance the same way so the
+		// counter never claims partially-captured primitive bytes (review-caught). A buffer on a
+		// non-rasterized stream is points-only: its primitive is one record.
+		uint32_t bufK = (pipeline->getGSXfbBufferStream(xfbBuff) == pipeline->getGSRasterizationStream()) ? xfbK : 1;
+		VkDeviceSize primBytes = VkDeviceSize(bufK) * stride;
+		VkDeviceSize fitBytes = primBytes ? ((capacity - start) / primBytes) * primBytes : 0;
+		xfbParams[xfbBuff] = start;
+		xfbParams[kMVKMaxTransformFeedbackBuffers + xfbBuff] = capacity;
+		xfbState.capturedBytes[xfbBuff] = start + std::min(drawBytes[xfbBuff], fitBytes);
+	}
+	gfxState.bindMeshBytes(mtlRendEnc, xfbParams, sizeof(xfbParams), paramsIdx);
+	return true;
+}
+
+// The threadgroup width of the cmdXfbGSDynScan kernel. MUST match MVK_XFB_GS_DYN_SCAN_TG_WIDTH
+// in MVKCommandPipelineStateFactoryShaderSource.h (the scan is dispatched as one threadgroup).
+static const uint32_t kMVKXfbGSDynScanTGWidth = 256;
+
+// Transform feedback: encodes the post-draw chain of a dynamic-emit GS capture — the per-thread
+// count prefix scan (which also advances the running byte counters, accumulates the stream-query
+// statistics, and writes the compaction's indirect dispatch args) and the scratch->real record
+// compaction. Runs AFTER the mesh draw: it ends the render pass for its compute encoder and
+// restarts it, exactly the feeder's dance in reverse. The running counters were promoted to the
+// GPU in mvkEncodeXfbPreDraw and this draw's params were built with drawBytes = 0, so the scan's
+// advance is the ONLY counter movement for this draw (a failed chain leaves counters and query
+// stats unadvanced and captures nothing — consistent, never garbage).
+static void mvkEncodeGSXfbDynScanCompact(MVKCommandEncoder* cmdEncoder,
+										 MVKGraphicsPipeline* pipeline,
+										 const MVKGSXfbDynDrawState& dynState) {
+	auto& xfbState = cmdEncoder->getXfbState();
+	auto* pool = cmdEncoder->getCommandEncodingPool();
+	const bool useMultiTG = (dynState.threadCount > 1024u);
+	id<MTLComputePipelineState> scanCPS = nil;
+	id<MTLComputePipelineState> blockScanCPS = nil;
+	id<MTLComputePipelineState> spineCPS = nil;
+	id<MTLComputePipelineState> addOffCPS = nil;
+	if (useMultiTG) {
+		blockScanCPS = pool->getCmdXfbGSDynBlockScanMTLComputePipelineState();
+		spineCPS = pool->getCmdXfbGSDynSpineMTLComputePipelineState();
+		addOffCPS = pool->getCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState();
+	} else {
+		scanCPS = pool->getCmdXfbGSDynScanMTLComputePipelineState();
+	}
+	id<MTLComputePipelineState> compactCPS = pool->getCmdXfbGSDynCompactMTLComputePipelineState();
+	if ( (!useMultiTG && !scanCPS) || (useMultiTG && (!blockScanCPS || !spineCPS || !addOffCPS)) || !compactCPS ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the dynamic-emit transform-feedback scan/compact compute pipelines for an emulated geometry-shader draw.");
+		return;
+	}
+	const uint32_t xfbK = pipeline->getGSXfbVertsPerOutPrim();
+	const uint32_t gsInvocations = std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+	const uint32_t recsPerRegion = pipeline->getGSXfbRecordsPerInputPrim() / gsInvocations;
+	const uint32_t wcRecs = recsPerRegion;	// scratchless dynamic emit (zero +1 scratch prim slot)
+	// : excl[0..threadCount] stores totalPrims at excl[threadCount] for actual-count binary-search compact.
+	auto* prefixBuff = cmdEncoder->getTempMTLBuffer(std::max<size_t>((size_t(dynState.threadCount) + 1u) * sizeof(uint32_t), 16), true);
+	auto* argsBuff = cmdEncoder->getTempMTLBuffer(sizeof(MTLDispatchThreadgroupsIndirectArguments), true);
+	const uint32_t numBlocks = useMultiTG ? ((dynState.threadCount + kMVKXfbGSDynScanTGWidth - 1u) / kMVKXfbGSDynScanTGWidth) : 0u;
+	const MVKMTLBufferAllocation* blockSumsBuff = useMultiTG
+		? cmdEncoder->getTempMTLBuffer(std::max<size_t>(size_t(numBlocks) * sizeof(uint32_t), 16), true)
+		: nullptr;
+	if ( !mvkValidWritableTempAlloc(prefixBuff) || !mvkValidWritableTempAlloc(argsBuff) ||
+		 (useMultiTG && !mvkValidWritableTempAlloc(blockSumsBuff)) ) {
+		// Nothing is compacted and the counters stay unadvanced — consistent (nothing captured).
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the scan buffers for a dynamic-emit transform-feedback capture.");
+		return;
+	}
+
+	// The pending render-pass store actions must be flushed before switching to compute.
+	cmdEncoder->encodeStoreActions(true);
+	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+
+	// Must match the XfbGSDynScanParams struct the cmdXfbGSDyn* scan kernels consume.
+	// A dynamic-emit module is single-stream (multi-stream + dynamic emit rejects), so a stream
+	// query only counts when it targets the module's one (rasterized) stream — a query on a
+	// stream this module never emits to must stay {0, 0}.
+	bool queryCounts = (xfbState.queryResultsBuffer != nil) &&
+					   (pipeline->getGSXfbRecordsForStream(xfbState.queryStream) != 0);
+	struct {
+		uint32_t threadCount, vertsPerPrim;
+		uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+		uint32_t queryActive, compactTGWidth, wcRecsPerThread;
+	} scanParams = { dynState.threadCount, xfbK, {}, queryCounts ? 1u : 0u,
+					 (uint32_t)compactCPS.threadExecutionWidth, wcRecs };
+	for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) { scanParams.stride[b] = pipeline->getXfbStride(b); }
+	const bool needBar = cmdEncoder->needsInternalComputeBarrier();
+	if (!useMultiTG) {
+		state.bindPipeline(mtlEncoder, scanCPS);
+		state.bindBuffer(mtlEncoder, dynState.counts->_mtlBuffer, dynState.counts->_offset, 0);
+		state.bindBuffer(mtlEncoder, prefixBuff->_mtlBuffer, prefixBuff->_offset, 1);
+		state.bindBuffer(mtlEncoder, xfbState.paramsBuffer->_mtlBuffer, xfbState.paramsBuffer->_offset, 2);
+		state.bindBuffer(mtlEncoder, xfbState.runningCounters->_mtlBuffer, xfbState.runningCounters->_offset, 3);
+		if (xfbState.queryResultsBuffer) {
+			state.bindBuffer(mtlEncoder, xfbState.queryResultsBuffer, xfbState.queryResultsOffset, 4);
+		} else {
+			state.bindBuffer(mtlEncoder, xfbState.runningCounters->_mtlBuffer, xfbState.runningCounters->_offset, 4);
+		}
+		state.bindBuffer(mtlEncoder, argsBuff->_mtlBuffer, argsBuff->_offset, 5);
+		if (dynState.dynScanParamsBuff) {
+			state.bindBuffer(mtlEncoder, dynState.dynScanParamsBuff->_mtlBuffer, dynState.dynScanParamsBuff->_offset, 6);
+		} else {
+			state.bindStructBytes(mtlEncoder, &scanParams, 6);
+		}
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+				   threadsPerThreadgroup: MTLSizeMake(kMVKXfbGSDynScanTGWidth, 1, 1)];
+	} else {
+		// 3-pass multi-TG SIMD exclusive scan over > 1024 dynamic XFB threads (P-10(b,d)).
+		state.bindPipeline(mtlEncoder, blockScanCPS);
+		state.bindBuffer(mtlEncoder, dynState.counts->_mtlBuffer, dynState.counts->_offset, 0);
+		state.bindBuffer(mtlEncoder, prefixBuff->_mtlBuffer, prefixBuff->_offset, 1);
+		state.bindBuffer(mtlEncoder, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 2);
+		if (dynState.dynScanParamsBuff) {
+			state.bindBuffer(mtlEncoder, dynState.dynScanParamsBuff->_mtlBuffer, dynState.dynScanParamsBuff->_offset, 3);
+		} else {
+			state.bindStructBytes(mtlEncoder, &scanParams, 3);
+		}
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(numBlocks, 1, 1)
+				   threadsPerThreadgroup: MTLSizeMake(kMVKXfbGSDynScanTGWidth, 1, 1)];
+		if (needBar) { [mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlEncoder, spineCPS);
+		state.bindBuffer(mtlEncoder, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 0);
+		state.bindBuffer(mtlEncoder, prefixBuff->_mtlBuffer, prefixBuff->_offset, 1);
+		state.bindBuffer(mtlEncoder, xfbState.paramsBuffer->_mtlBuffer, xfbState.paramsBuffer->_offset, 2);
+		state.bindBuffer(mtlEncoder, xfbState.runningCounters->_mtlBuffer, xfbState.runningCounters->_offset, 3);
+		if (xfbState.queryResultsBuffer) {
+			state.bindBuffer(mtlEncoder, xfbState.queryResultsBuffer, xfbState.queryResultsOffset, 4);
+		} else {
+			state.bindBuffer(mtlEncoder, xfbState.runningCounters->_mtlBuffer, xfbState.runningCounters->_offset, 4);
+		}
+		state.bindBuffer(mtlEncoder, argsBuff->_mtlBuffer, argsBuff->_offset, 5);
+		if (dynState.dynScanParamsBuff) {
+			state.bindBuffer(mtlEncoder, dynState.dynScanParamsBuff->_mtlBuffer, dynState.dynScanParamsBuff->_offset, 6);
+		} else {
+			state.bindStructBytes(mtlEncoder, &scanParams, 6);
+		}
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+				   threadsPerThreadgroup: MTLSizeMake(kMVKXfbGSDynScanTGWidth, 1, 1)];
+		if (needBar) { [mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlEncoder, addOffCPS);
+		state.bindBuffer(mtlEncoder, prefixBuff->_mtlBuffer, prefixBuff->_offset, 0);
+		state.bindBuffer(mtlEncoder, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 1);
+		if (dynState.dynScanParamsBuff) {
+			state.bindBuffer(mtlEncoder, dynState.dynScanParamsBuff->_mtlBuffer, dynState.dynScanParamsBuff->_offset, 2);
+		} else {
+			state.bindStructBytes(mtlEncoder, &scanParams, 2);
+		}
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(numBlocks, 1, 1)
+				   threadsPerThreadgroup: MTLSizeMake(kMVKXfbGSDynScanTGWidth, 1, 1)];
+	}
+	if (needBar) { [mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+	// Must match the XfbGSDynCompactParams struct cmdXfbGSDynCompactActual consumes.
+	struct {
+		uint32_t threadCount, vertsPerPrim, wcRecsPerThread, recsPerThreadRegion;
+		uint32_t stride[kMVKMaxTransformFeedbackBuffers];
+	} compactParams = { dynState.threadCount, xfbK, wcRecs, recsPerRegion, {} };
+	for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) { compactParams.stride[b] = pipeline->getXfbStride(b); }
+	state.bindPipeline(mtlEncoder, compactCPS);
+	for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+		// Metal requires every argument bound; a buffer this pipeline never captures to ALIASES
+		// the counts buffer, guarded by stride[b] == 0 in the kernel.
+		if (dynState.scratch[b]) {
+			state.bindBuffer(mtlEncoder, dynState.scratch[b]->_mtlBuffer, dynState.scratch[b]->_offset, b);
+			auto& binding = xfbState.buffers[b];
+			state.bindBuffer(mtlEncoder, binding.mtlBuffer, binding.offset, 4 + b);
+		} else {
+			state.bindBuffer(mtlEncoder, dynState.counts->_mtlBuffer, dynState.counts->_offset, b);
+			state.bindBuffer(mtlEncoder, dynState.counts->_mtlBuffer, dynState.counts->_offset, 4 + b);
+		}
+	}
+	state.bindBuffer(mtlEncoder, prefixBuff->_mtlBuffer, prefixBuff->_offset, 8);
+	state.bindBuffer(mtlEncoder, dynState.counts->_mtlBuffer, dynState.counts->_offset, 9);
+	state.bindBuffer(mtlEncoder, xfbState.paramsBuffer->_mtlBuffer, xfbState.paramsBuffer->_offset, 10);
+	if (dynState.dynCompactParamsBuff) {
+		state.bindBuffer(mtlEncoder, dynState.dynCompactParamsBuff->_mtlBuffer, dynState.dynCompactParamsBuff->_offset, 11);
+	} else {
+		state.bindStructBytes(mtlEncoder, &compactParams, 11);
+	}
+	[mtlEncoder dispatchThreadgroupsWithIndirectBuffer: argsBuff->_mtlBuffer
+								  indirectBufferOffset: argsBuff->_offset
+								 threadsPerThreadgroup: MTLSizeMake(compactCPS.threadExecutionWidth, 1, 1)];
+
+	// The compute chain ended the render pass; restart it so the enclosing pass stays live.
+	cmdEncoder->restartInternalMetalRenderPass();
+}
+
+// Transform feedback tier A: refuses an indirect draw on a transform-feedback pipeline. The capture start
+// is the running byte counter this emulation keeps on the CPU as it encodes each draw, so it cannot
+// advance past a draw whose vertex count only exists in GPU memory: the next draw of the capture
+// would silently overwrite this one. Returns false (having reported) if the draw must be skipped.
+static bool mvkValidateXfbIndirectDraw(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline, const char* cmdName) {
+	if ( !pipeline->isXfbPipeline() ) { return true; }
+	cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): indirect draws are not supported with transform feedback; the capture byte counter cannot advance past a GPU-side vertex count.", cmdName);
+	return false;
+}
+
+// Transform feedback: refuses a capture-active draw whose pipeline captures from the
+// tessellation-evaluation stage — a documented gap (Metal's fixed-function tessellator does not
+// expose its primitive enumeration, so a conformant capture record order would need software
+// re-tessellation). Draws outside a capture window rasterize
+// normally. Returns false (having reported) if the draw must be skipped — this replaces a
+// SILENT no-capture whose counters read plausibly (never garbage).
+static bool mvkValidateTeseXfbDraw(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline, const char* cmdName) {
+	if ( !pipeline->teseCarriesXfb() || !cmdEncoder->getXfbState().isActive ) { return true; }
+	cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "%s(): transform feedback from the tessellation-evaluation stage is not supported (the Metal tessellator does not expose its primitive order).", cmdName);
+	return false;
 }
 
 // Validates that a geometry-pipeline draw is within the emulation's supported class, and derives
@@ -648,6 +1444,319 @@ static inline bool mvkGSRestartModeIs3Pass(uint32_t mode) {
 		   mode == kMVKGSGatherPointListRestart;
 }
 
+static bool mvkEncodeGSRestartScanGather(MVKCommandEncoder* cmdEncoder,
+										 id<MTLComputeCommandEncoder> mtlComputeEnc,
+										 MVKGraphicsPipeline* pipeline,
+										 uint32_t maxPrimCount,
+										 MVKGSGatherMode gatherMode,
+										 uint32_t indexCount,
+										 uint32_t srcRowVerts,
+										 uint32_t instanceCount,
+										 const MVKMTLBufferAllocation* validBuff,
+										 const MVKMTLBufferAllocation*& vtxOutBuff,
+										 const MVKMTLBufferAllocation*& gsMeshParamsBuff,
+										 const MVKMTLBufferAllocation*& gsDispatchArgsBuff,
+										 const MVKMTLBufferAllocation* preallocListBuff = nullptr,
+										 const MVKMTLBufferAllocation* preallocPrimSrcBuff = nullptr) {
+	auto* pool = cmdEncoder->getCommandEncodingPool();
+	const bool useMultiTG = (indexCount > 1024u);
+	const bool use3Pass = mvkGSRestartModeIs3Pass((uint32_t)gatherMode);
+	id<MTLComputePipelineState> scanCPS = nil;
+	id<MTLComputePipelineState> coreBlockCPS = nil, dualSpineCPS = nil;
+	id<MTLComputePipelineState> modWinBlockCPS = nil, modWinSpineCPS = nil, modCountBlockCPS = nil, modSumSpineCPS = nil;
+	id<MTLComputePipelineState> scatterCPS = nil;
+	if (!useMultiTG) {
+		scanCPS = pool->getCmdDrawGSRestartScanMTLComputePipelineState();
+	} else if (use3Pass) {
+		coreBlockCPS = pool->getCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState();
+		dualSpineCPS = pool->getCmdGSRestartFusedDualSpineMTLComputePipelineState();
+		scatterCPS = pool->getCmdGSRestartScatterMTLComputePipelineState();
+	} else {
+		modWinBlockCPS = pool->getCmdGSRestartModWinBlockMTLComputePipelineState();
+		modWinSpineCPS = pool->getCmdGSRestartModWinSpineMTLComputePipelineState();
+		modCountBlockCPS = pool->getCmdGSRestartModCountBlockMTLComputePipelineState();
+		modSumSpineCPS = pool->getCmdGSRestartModSumSpineMTLComputePipelineState();
+		scatterCPS = pool->getCmdGSRestartScatterMTLComputePipelineState();
+	}
+	id<MTLComputePipelineState> gatherCPS = pool->getCmdDrawGSGatherRestartToListMTLComputePipelineState();
+	if ( (!useMultiTG && !scanCPS) ||
+		 (useMultiTG && use3Pass && (!coreBlockCPS || !dualSpineCPS || !scatterCPS)) ||
+		 (useMultiTG && !use3Pass && (!modWinBlockCPS || !modWinSpineCPS || !modCountBlockCPS || !modSumSpineCPS || !scatterCPS)) ||
+		 !gatherCPS ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the restart-aware gather compute pipelines for an emulated geometry-shader draw.");
+		return false;
+	}
+	uint32_t ivp = pipeline->getGSInputVertsPerPrim();
+	uint32_t stride = pipeline->getGSInputRecordStride();
+	uint32_t stride16 = std::max<uint32_t>(stride / 16u, 1u);
+	uint32_t batchSize = pipeline->getGSMeshThreadsPerThreadgroup();
+	uint32_t gatherTGWidth = (uint32_t)gatherCPS.threadExecutionWidth;
+	const MVKMTLBufferAllocation* listBuff = preallocListBuff
+		? preallocListBuff
+		: cmdEncoder->getTempMTLBuffer(size_t(maxPrimCount) * ivp * instanceCount * stride, true);
+	const MVKMTLBufferAllocation* primSrcBuff = preallocPrimSrcBuff
+		? preallocPrimSrcBuff
+		: cmdEncoder->getTempMTLBuffer(size_t(maxPrimCount) * 2 * sizeof(uint32_t), true);
+	if ( !gsMeshParamsBuff )   { gsMeshParamsBuff   = cmdEncoder->getTempMTLBuffer(4 * sizeof(uint32_t), true); }
+	// [0] = the mesh-stage draw args, [1] = the coalesced 2D uint4 gather dispatch args.
+	if ( !gsDispatchArgsBuff ) { gsDispatchArgsBuff = cmdEncoder->getTempMTLBuffer(2 * sizeof(MTLDispatchThreadgroupsIndirectArguments), true); }
+	if ( !mvkValidWritableTempAlloc(listBuff) || !mvkValidWritableTempAlloc(primSrcBuff) ||
+		 !mvkValidWritableTempAlloc(gsMeshParamsBuff) || !mvkValidWritableTempAlloc(gsDispatchArgsBuff) ) {
+		return false;
+	}
+
+	const uint32_t numBlocks = useMultiTG ? ((indexCount + kMVKGSRestartScanTGWidth - 1u) / kMVKGSRestartScanTGWidth) : 0u;
+	const MVKMTLBufferAllocation* exclMetaBuff = nullptr;
+	const MVKMTLBufferAllocation* localWinBuff = nullptr;
+	const MVKMTLBufferAllocation* blockSumsBuff = nullptr;
+	const MVKMTLBufferAllocation* blockWinsBuff = nullptr;
+	if (useMultiTG) {
+		exclMetaBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+			MVKCommandEncoder::kMVKGSIndirectScratchExclMeta, size_t(indexCount) * sizeof(uint32_t), 0, mtlComputeEnc);
+		localWinBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+			MVKCommandEncoder::kMVKGSIndirectScratchLocalWin, size_t(indexCount) * sizeof(uint32_t), 0, mtlComputeEnc);
+		blockSumsBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+			MVKCommandEncoder::kMVKGSIndirectScratchBlockSums, size_t(numBlocks) * sizeof(uint32_t), 0, mtlComputeEnc);
+		blockWinsBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+			MVKCommandEncoder::kMVKGSIndirectScratchBlockWins, size_t(numBlocks) * sizeof(uint32_t), 0, mtlComputeEnc);
+		if ( !mvkValidWritableTempAlloc(exclMetaBuff) || !mvkValidWritableTempAlloc(localWinBuff) ||
+			 !mvkValidWritableTempAlloc(blockSumsBuff) || !mvkValidWritableTempAlloc(blockWinsBuff) ) {
+			return false;
+		}
+	}
+
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	const bool needBar = cmdEncoder->needsInternalComputeBarrier();
+	uint32_t gsInvocations = std::clamp<uint32_t>(pipeline->getGSInvocations(), 1u, 255u);
+	uint32_t provLastBit = cmdEncoder->getVkGraphics().getProvokingVertexMode() ? 1u : 0u;
+	uint32_t packedGatherTG = (gatherTGWidth & 0xFFFFu) | ((stride16 & 0xFFFFu) << 16u);
+	struct { uint32_t indexCount, mode, batchSize, instanceCount, gatherTGWidth; } scanParams =
+		{ indexCount, (uint32_t(gatherMode) & 0xFFu) | (gsInvocations << 8u) | (provLastBit << 16u), batchSize, instanceCount, packedGatherTG };
+
+	if (!useMultiTG) {
+		state.bindPipeline(mtlComputeEnc, scanCPS);
+		state.bindBuffer(mtlComputeEnc, validBuff->_mtlBuffer, validBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, primSrcBuff->_mtlBuffer, primSrcBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, gsMeshParamsBuff->_mtlBuffer, gsMeshParamsBuff->_offset, 2);
+		state.bindBuffer(mtlComputeEnc, gsDispatchArgsBuff->_mtlBuffer, gsDispatchArgsBuff->_offset, 3);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 4);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+	} else if (use3Pass) {
+		// 3-pass fused core multi-TG SIMD scan (modes {0, 1, 2, 4, 7}).
+		state.bindPipeline(mtlComputeEnc, coreBlockCPS);
+		state.bindBuffer(mtlComputeEnc, validBuff->_mtlBuffer, validBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, exclMetaBuff->_mtlBuffer, exclMetaBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, localWinBuff->_mtlBuffer, localWinBuff->_offset, 2);
+		state.bindBuffer(mtlComputeEnc, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 3);
+		state.bindBuffer(mtlComputeEnc, blockWinsBuff->_mtlBuffer, blockWinsBuff->_offset, 4);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 5);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(numBlocks, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+		if (needBar) { [mtlComputeEnc memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlComputeEnc, dualSpineCPS);
+		state.bindBuffer(mtlComputeEnc, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, blockWinsBuff->_mtlBuffer, blockWinsBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, gsMeshParamsBuff->_mtlBuffer, gsMeshParamsBuff->_offset, 2);
+		state.bindBuffer(mtlComputeEnc, gsDispatchArgsBuff->_mtlBuffer, gsDispatchArgsBuff->_offset, 3);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 4);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+		if (needBar) { [mtlComputeEnc memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlComputeEnc, scatterCPS);
+		state.bindBuffer(mtlComputeEnc, exclMetaBuff->_mtlBuffer, exclMetaBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, localWinBuff->_mtlBuffer, localWinBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 2);
+		state.bindBuffer(mtlComputeEnc, blockWinsBuff->_mtlBuffer, blockWinsBuff->_offset, 3);
+		state.bindBuffer(mtlComputeEnc, primSrcBuff->_mtlBuffer, primSrcBuff->_offset, 4);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 5);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(numBlocks, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+	} else {
+		// 5-pass modulo-phase multi-TG SIMD scan (modes {3, 5, 6, 8, 9}).
+		state.bindPipeline(mtlComputeEnc, modWinBlockCPS);
+		state.bindBuffer(mtlComputeEnc, validBuff->_mtlBuffer, validBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, localWinBuff->_mtlBuffer, localWinBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, blockWinsBuff->_mtlBuffer, blockWinsBuff->_offset, 2);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 3);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(numBlocks, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+		if (needBar) { [mtlComputeEnc memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlComputeEnc, modWinSpineCPS);
+		state.bindBuffer(mtlComputeEnc, blockWinsBuff->_mtlBuffer, blockWinsBuff->_offset, 0);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 1);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+		if (needBar) { [mtlComputeEnc memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlComputeEnc, modCountBlockCPS);
+		state.bindBuffer(mtlComputeEnc, validBuff->_mtlBuffer, validBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, localWinBuff->_mtlBuffer, localWinBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, blockWinsBuff->_mtlBuffer, blockWinsBuff->_offset, 2);
+		state.bindBuffer(mtlComputeEnc, exclMetaBuff->_mtlBuffer, exclMetaBuff->_offset, 3);
+		state.bindBuffer(mtlComputeEnc, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 4);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 5);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(numBlocks, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+		if (needBar) { [mtlComputeEnc memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlComputeEnc, modSumSpineCPS);
+		state.bindBuffer(mtlComputeEnc, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, gsMeshParamsBuff->_mtlBuffer, gsMeshParamsBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, gsDispatchArgsBuff->_mtlBuffer, gsDispatchArgsBuff->_offset, 2);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 3);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+		if (needBar) { [mtlComputeEnc memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+		state.bindPipeline(mtlComputeEnc, scatterCPS);
+		state.bindBuffer(mtlComputeEnc, exclMetaBuff->_mtlBuffer, exclMetaBuff->_offset, 0);
+		state.bindBuffer(mtlComputeEnc, localWinBuff->_mtlBuffer, localWinBuff->_offset, 1);
+		state.bindBuffer(mtlComputeEnc, blockSumsBuff->_mtlBuffer, blockSumsBuff->_offset, 2);
+		state.bindBuffer(mtlComputeEnc, blockWinsBuff->_mtlBuffer, blockWinsBuff->_offset, 3);
+		state.bindBuffer(mtlComputeEnc, primSrcBuff->_mtlBuffer, primSrcBuff->_offset, 4);
+		state.bindStructBytes(mtlComputeEnc, &scanParams, 5);
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(numBlocks, 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+	}
+	if (needBar) { [mtlComputeEnc memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+	state.bindPipeline(mtlComputeEnc, gatherCPS);
+	state.bindBuffer(mtlComputeEnc, vtxOutBuff->_mtlBuffer, vtxOutBuff->_offset, 0);
+	state.bindBuffer(mtlComputeEnc, listBuff->_mtlBuffer, listBuff->_offset, 1);
+	state.bindBuffer(mtlComputeEnc, primSrcBuff->_mtlBuffer, primSrcBuff->_offset, 2);
+	state.bindBuffer(mtlComputeEnc, gsMeshParamsBuff->_mtlBuffer, gsMeshParamsBuff->_offset, 3);
+	struct { uint32_t mode, stride16, srcRowVerts, instanceCount; } gatherParams =
+		{ gatherMode, stride16, srcRowVerts, instanceCount };
+	state.bindStructBytes(mtlComputeEnc, &gatherParams, 4);
+	[mtlComputeEnc dispatchThreadgroupsWithIndirectBuffer: gsDispatchArgsBuff->_mtlBuffer
+									 indirectBufferOffset: gsDispatchArgsBuff->_offset + sizeof(MTLDispatchThreadgroupsIndirectArguments)
+									threadsPerThreadgroup: MTLSizeMake(gatherTGWidth, 1, 1)];
+	vtxOutBuff = listBuff;
+	return true;
+}
+
+// Transform feedback: encodes the restart-aware strip expansion for a transform-feedback capture
+// draw: sanitize (the validity map) -> cmdDrawGSRestartScan (the cut-aware primitive table + the
+// GPU-side primitive count, shared with the GS restart gather) -> cmdXfbRestartEmitIndices (the
+// synthesized primitive-order uint32 index stream, plus the expanded vertex count published into
+// a synthesized VkDrawIndirectCommand block) -> encodeXfbIndirectBuildParams (this draw's
+// params/counter/query bookkeeping and the capture dispatch's indirect args, all GPU-derived —
+// the P1 indirect-capture machinery). MUST run BEFORE finalizeDrawState(), same contract as
+// mvkEncodeXfbPreDraw. On success returns the synthesized index stream and sets capArgsBuff (the
+// capture dispatch then reads its stage-in region and threadgroup counts from it); returns
+// nullptr (having reported) if the draw must be skipped.
+static const MVKMTLBufferAllocation* mvkEncodeXfbRestartExpandIndices(
+		MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
+		MVKGSGatherMode mode, uint32_t indexCount,
+		const MVKIndexMTLBufferBinding& ibb, VkDeviceSize idxBuffOffset,
+		uint32_t instanceCount, uint32_t firstInstance, uint32_t vertexOffset,
+		uint32_t queryVertsPerPrim,
+		const MVKMTLBufferAllocation*& capArgsBuff) {
+	auto* pool = cmdEncoder->getCommandEncodingPool();
+	id<MTLComputePipelineState> scanCPS = pool->getCmdDrawGSRestartScanMTLComputePipelineState();
+	id<MTLComputePipelineState> emitCPS = pool->getCmdXfbRestartEmitIndicesMTLComputePipelineState();
+	if ( !scanCPS || !emitCPS ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the restart-aware expansion compute pipelines for a transform-feedback draw.");
+		return nullptr;
+	}
+	if ( !cmdEncoder->promoteXfbCountersToGPU() ) { return nullptr; }
+
+	uint32_t ivp = (mode == kMVKGSGatherLineStrip) ? 2 : 3;
+	uint32_t maxPrims = mvkStripFanPrimCount(mode, indexCount);
+	auto* idxOutBuff = cmdEncoder->getTempMTLBuffer(size_t(maxPrims) * ivp * sizeof(uint32_t), true);
+	auto* primSrcBuff = cmdEncoder->getTempMTLBuffer(size_t(maxPrims) * 2 * sizeof(uint32_t), true);
+	auto* scanCountsBuff = cmdEncoder->getTempMTLBuffer(4 * sizeof(uint32_t), true);		// GSMeshDrawParams (16 B)
+	auto* scanArgsBuff = cmdEncoder->getTempMTLBuffer(2 * sizeof(MTLDispatchThreadgroupsIndirectArguments), true);
+	// SHARED storage (not private): the CPU pre-fills this block below, then the GPU overwrites
+	// field 0 and the build kernel reads it — a private allocation here is a CPU-write into
+	// GPU-only memory (caught by the Metal debug layer; garbage args without it).
+	auto* drawArgsBuff = cmdEncoder->getTempMTLBuffer(4 * sizeof(uint32_t));
+	capArgsBuff = cmdEncoder->getTempMTLBuffer(9 * sizeof(uint32_t), true);
+	if ( !idxOutBuff || !primSrcBuff || !scanCountsBuff || !scanArgsBuff || !drawArgsBuff || !capArgsBuff ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the restart-aware expansion buffers for a transform-feedback draw.");
+		return nullptr;
+	}
+	// The synthesized VkDrawIndirectCommand: the CPU knows everything but the surviving vertex
+	// count, which emit's thread 0 overwrites — unless NO primitive survives, in which case the
+	// zero-threadgroup emit dispatch never runs and this pre-filled zero makes the whole capture
+	// a GPU no-op (nothing stored, counters and query statistics unchanged).
+	uint32_t* drawArgs = (uint32_t*)drawArgsBuff->getContents();
+	drawArgs[0] = 0; drawArgs[1] = instanceCount; drawArgs[2] = vertexOffset; drawArgs[3] = firstInstance;
+
+	// The pending render-pass store actions must be flushed before switching to compute.
+	cmdEncoder->encodeStoreActions(true);
+	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+
+	const MVKMTLBufferAllocation* sanIdxBuff = nullptr;
+	const MVKMTLBufferAllocation* validBuff = nullptr;
+	if ( !mvkEncodeGSRestartSanitize(cmdEncoder, mtlEncoder, ibb, idxBuffOffset, indexCount, sanIdxBuff, validBuff) ) { return nullptr; }
+
+	// Pass 1: the shared restart scan. batchSize only shapes the (unused) mesh dispatch args;
+	// instanceCount = 1 makes dispatchArgs[1] exactly the emit pass's thread count.
+	state.bindPipeline(mtlEncoder, scanCPS);
+	state.bindBuffer(mtlEncoder, validBuff->_mtlBuffer, validBuff->_offset, 0);
+	state.bindBuffer(mtlEncoder, primSrcBuff->_mtlBuffer, primSrcBuff->_offset, 1);
+	state.bindBuffer(mtlEncoder, scanCountsBuff->_mtlBuffer, scanCountsBuff->_offset, 2);
+	state.bindBuffer(mtlEncoder, scanArgsBuff->_mtlBuffer, scanArgsBuff->_offset, 3);
+	struct { uint32_t indexCount, mode, batchSize, instanceCount, gatherTGWidth; } scanParams =
+		{ indexCount, mode, 1, 1, (uint32_t)emitCPS.threadExecutionWidth };
+	state.bindStructBytes(mtlEncoder, &scanParams, 4);
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+			   threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+
+	// Pass 2: emit the primitive-order stream from the ORIGINAL app indices (every surviving
+	// primitive's positions are provably non-sentinel). The bind is 4-byte aligned — a uint16
+	// stream's odd-element offset cannot ride a Metal buffer offset — with the remainder folded
+	// into the kernel's element base (the mvkEncodeXfbExpandIndices convention).
+	VkDeviceSize alignedOffset = idxBuffOffset & ~VkDeviceSize(3);
+	size_t idxSize = mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibb.mtlIndexType);
+	// Must match the XfbRestartEmitParams struct the cmdXfbRestartEmitIndices kernel consumes.
+	struct { uint32_t mode, srcIndex32, srcIndexBase; } emitParams = {
+		mode,
+		(ibb.mtlIndexType == MTLIndexTypeUInt32) ? 1u : 0u,
+		uint32_t((idxBuffOffset - alignedOffset) / idxSize),
+	};
+	state.bindPipeline(mtlEncoder, emitCPS);
+	state.bindBuffer(mtlEncoder, primSrcBuff->_mtlBuffer, primSrcBuff->_offset, 0);
+	state.bindBuffer(mtlEncoder, scanCountsBuff->_mtlBuffer, scanCountsBuff->_offset, 1);
+	state.bindBuffer(mtlEncoder, ibb.mtlBuffer, alignedOffset, 2);
+	state.bindBuffer(mtlEncoder, idxOutBuff->_mtlBuffer, idxOutBuff->_offset, 3);
+	state.bindBuffer(mtlEncoder, drawArgsBuff->_mtlBuffer, drawArgsBuff->_offset, 4);
+	state.bindStructBytes(mtlEncoder, &emitParams, 5);
+	[mtlEncoder dispatchThreadgroupsWithIndirectBuffer: scanArgsBuff->_mtlBuffer
+									 indirectBufferOffset: scanArgsBuff->_offset + sizeof(MTLDispatchThreadgroupsIndirectArguments)
+									threadsPerThreadgroup: MTLSizeMake(emitCPS.threadExecutionWidth, 1, 1)];
+
+	// The capture budget (the P1 policy: records that could ever land in the bound windows,
+	// capped by the worst-case temp-buffer policy) + this draw's build dispatch. The capture
+	// dispatch consumes the synthesized stream, so its PSO is always the Index32 variant.
+	auto& xfbState = cmdEncoder->getXfbState();
+	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+	uint32_t vtxOutRecordBytes = 4 * dvcLimits.maxVertexOutputComponents;
+	uint32_t budgetRecs = std::min(kMVKMaxDrawIndirectVertexCount, (uint32_t)((64u * MEBI) / std::max(vtxOutRecordBytes, 1u)));
+	uint32_t strides[kMVKMaxTransformFeedbackBuffers];
+	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+		strides[xfbBuff] = pipeline->getXfbStride(xfbBuff);
+		if ( !strides[xfbBuff] ) { continue; }
+		budgetRecs = uint32_t(std::min<VkDeviceSize>(budgetRecs, mvkXfbCapacity(xfbState.buffers[xfbBuff], strides[xfbBuff]) / strides[xfbBuff]));
+	}
+	id<MTLComputePipelineState> xfbVtxState = pipeline->getTessVertexStageIndex32State();
+	if (!xfbVtxState || xfbVtxState.threadExecutionWidth == 0) {
+		cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex capture compute pipeline for a restart transform-feedback draw.");
+		return nullptr;
+	}
+	uint32_t tew = (uint32_t)xfbVtxState.threadExecutionWidth;
+	if ( !cmdEncoder->encodeXfbIndirectBuildParams(mtlEncoder, strides, queryVertsPerPrim,
+												   drawArgsBuff->_mtlBuffer, drawArgsBuff->_offset, 0,
+												   budgetRecs, tew, capArgsBuff) ) { return nullptr; }
+	return idxOutBuff;
+}
+
 // Encodes the mesh-stage dispatch of an emulated geometry-shader draw: the captured vertex
 // records + draw params at the reserved mesh buffer indices, then one mesh threadgroup per B
 // input primitives (grid x) per draw instance (grid y) — the ABI the GS->mesh transform
@@ -696,6 +1805,40 @@ static void mvkEncodeGSMeshDispatch(MVKCommandEncoder* cmdEncoder,
 	}
 }
 
+// Shared direct/indexed/indirect GS raster phase: binds optional XFB capture resources, dispatches
+// the lowered mesh shader, and runs dynamic-emit XFB compaction if active.
+static void mvkEncodeGSMeshRasterWithXfb(MVKCommandEncoder* cmdEncoder,
+										 MVKGraphicsPipeline* pipeline,
+										 const MVKMTLBufferAllocation* vtxOutBuff,
+										 uint32_t gsPrimCount,
+										 uint32_t xfbAccountRecs,
+										 uint32_t instanceCount,
+										 uint32_t vertsPerInstance,
+										 bool xfbGSCaptureActive,
+										 const MVKMTLBufferAllocation* gsMeshParamsBuff,
+										 const MVKMTLBufferAllocation* gsDispatchArgsBuff,
+										 NSUInteger paramsExtraOfst = 0,
+										 NSUInteger argsExtraOfst = 0,
+										 uint32_t drawIdx = 0,
+										 MVKGSXfbDynDrawState* pPreDynState = nullptr) {
+	MVKGSXfbDynDrawState localDynState;
+	MVKGSXfbDynDrawState& gsXfbDynState = pPreDynState ? *pPreDynState : localDynState;
+	if (!cmdEncoder->getMtlGraphics()._pipeline ||
+	    !cmdEncoder->getMtlGraphics()._flags.has(MVKMetalRenderEncoderStateFlag::PipelineReady)) {
+		return;
+	}
+	if (pipeline->isGSXfbPipeline()) {
+		// Mesh binds are sticky: the capture binds must precede the dispatch's draw.
+		if ( !mvkEncodeGSXfbCaptureBindings(cmdEncoder, pipeline, gsPrimCount, xfbAccountRecs, instanceCount, xfbGSCaptureActive, gsXfbDynState) ) { return; }
+	}
+	mvkEncodeGSMeshDispatch(cmdEncoder, pipeline, vtxOutBuff, gsPrimCount, instanceCount, vertsPerInstance,
+							gsMeshParamsBuff, gsDispatchArgsBuff, paramsExtraOfst, argsExtraOfst, drawIdx);
+	if (gsXfbDynState.needsCompact) {
+		// Dynamic-emit capture: pack the scratch records gapless + advance the counters.
+		mvkEncodeGSXfbDynScanCompact(cmdEncoder, pipeline, gsXfbDynState);
+	}
+}
+
 // CPU-side mirrors of the GSIndirectArgs / GSConvertParams structs the
 // cmdDrawIndirectGSConvertBuffers kernel writes/consumes (MVKCommandPipelineStateFactoryShaderSource.h)
 // — sizes and member order MUST match. The kernel's per-draw params land in TWO separate
@@ -733,6 +1876,15 @@ struct MVKGSConvertParams {
 	uint32_t flags;			// bit 0 = (provokingVertexMode == MTLProvokingVertexModeLast)
 };
 
+// Platform-tiered indirect GS scratch arena caps (Jetsam-safe on mobile).
+#if MVK_MACOS
+static constexpr uint64_t kMVKGSIndirectDefaultArenaBytes = 64ull * MEBI;
+static constexpr uint64_t kMVKGSIndirectMaxArenaBytesCap  = 256ull * MEBI;
+#else
+static constexpr uint64_t kMVKGSIndirectDefaultArenaBytes = 16ull * MEBI;
+static constexpr uint64_t kMVKGSIndirectMaxArenaBytesCap  = 64ull * MEBI;
+#endif
+
 struct MVKGSIndirectArena {
 	const MVKMTLBufferAllocation* vtxOutBuff    = nullptr;
 	const MVKMTLBufferAllocation* gsListBuff    = nullptr;
@@ -747,6 +1899,303 @@ struct MVKGSIndirectArena {
 	uint32_t capIndices    = 0;
 	uint32_t srcIndexCount = 0;
 };
+
+// Acquires right-sized, encoder-cached reusable indirect GS scratch
+static bool mvkAcquireGSIndirectArena(MVKCommandEncoder* cmdEncoder,
+									  MVKGraphicsPipeline* pipeline,
+									  bool hasGather,
+									  bool isRestart,
+									  const MVKIndexMTLBufferBinding* pIbb,
+									  bool xfbGSCaptureActive,
+									  MVKGSIndirectArena& out) {
+	out = {};
+	const uint32_t stride = std::max<uint32_t>(pipeline->getGSInputRecordStride(), 16u);
+	const uint32_t ivp = std::max<uint32_t>(pipeline->getGSInputVertsPerPrim(), 1u);
+	const uint32_t ivpForBudget = hasGather ? (1u + ivp) : 1u;
+	const uint64_t maxArenaBytes = std::min<uint64_t>(kMVKGSIndirectMaxArenaBytesCap,
+													  cmdEncoder->getMetalFeatures().maxMTLBufferSize / 2);
+	const uint64_t defaultArenaBytes = std::min<uint64_t>(kMVKGSIndirectDefaultArenaBytes, maxArenaBytes);
+
+	const size_t idxSize = pIbb ? mvkMTLIndexTypeSizeInBytes((MTLIndexType)pIbb->mtlIndexType) : 0;
+	uint64_t totalRecBytes = uint64_t(stride) * ivpForBudget;
+	if (pIbb) {
+		totalRecBytes += uint64_t(idxSize);
+		if (isRestart) {
+			// valid (1 B) + primSrc (8 B) + exclMeta (4 B) + localWin (4 B) + blockSums/Wins (~0.03 B)
+			totalRecBytes += 1ull + 4ull * sizeof(uint32_t);
+		}
+	}
+	const bool isDynGSXfb = pipeline->isGSXfbPipeline() && pipeline->isGSXfbDynamic();
+	const uint32_t gsInvocations = std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+	if (isDynGSXfb) {
+		// Budget both per-thread counts[] and prefixBuff[] (2 * gsInvocations * 4 B per input record).
+		totalRecBytes += 2ull * uint64_t(gsInvocations) * sizeof(uint32_t);
+		if (xfbGSCaptureActive) {
+			for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+				uint32_t xfbStride = pipeline->getXfbStride(b);
+				if (xfbStride) { totalRecBytes += uint64_t(pipeline->getGSXfbRecordsForBuffer(b)) * xfbStride; }
+			}
+		}
+	}
+	totalRecBytes = std::max<uint64_t>(totalRecBytes, 16u);
+
+	uint32_t maxArenaRecords = uint32_t(std::min<uint64_t>(maxArenaBytes / totalRecBytes, UINT32_MAX));
+	if (isDynGSXfb) {
+		maxArenaRecords = std::min<uint32_t>(maxArenaRecords, uint32_t((UINT32_MAX / sizeof(uint32_t)) / gsInvocations));
+		uint32_t recsPerPrim = std::max<uint32_t>(pipeline->getGSXfbRecordsPerInputPrim(), 1u);
+		maxArenaRecords = std::min<uint32_t>(maxArenaRecords, UINT32_MAX / recsPerPrim);
+		if (xfbGSCaptureActive) {
+			for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+				uint64_t bytesPerPrim = uint64_t(pipeline->getGSXfbRecordsForBuffer(b)) * pipeline->getXfbStride(b);
+				if (bytesPerPrim > 0) {
+					maxArenaRecords = std::min<uint32_t>(maxArenaRecords, uint32_t(std::min<uint64_t>(UINT32_MAX / bytesPerPrim, UINT32_MAX)));
+				}
+			}
+		}
+	}
+	if (false) {
+		maxArenaRecords = std::min<uint32_t>(maxArenaRecords, kMVKMaxDrawIndirectVertexCount);
+	}
+	maxArenaRecords = std::max<uint32_t>(maxArenaRecords, 1u);
+
+	uint32_t defaultCapRecs = uint32_t(std::min<uint64_t>(defaultArenaBytes / totalRecBytes, maxArenaRecords));
+	defaultCapRecs = std::max<uint32_t>(defaultCapRecs, 1u);
+
+	uint32_t desiredRecs = defaultCapRecs;
+	uint32_t desiredIndices = defaultCapRecs;
+	if (pIbb) {
+		uint64_t remBytes = (pIbb->mtlBuffer && pIbb->offset < pIbb->mtlBuffer.length)
+			? (pIbb->mtlBuffer.length - pIbb->offset) : 0ull;
+		uint64_t rangeBytes = (pIbb->size > 0) ? std::min<uint64_t>(pIbb->size, remBytes) : remBytes;
+		uint32_t maxBoundIndices = uint32_t(std::min<uint64_t>(idxSize ? (rangeBytes / idxSize) : 0ull, UINT32_MAX));
+		out.srcIndexCount = maxBoundIndices;
+		desiredIndices = std::clamp<uint32_t>(maxBoundIndices, 1u, maxArenaRecords);
+		desiredRecs = std::clamp<uint32_t>(std::max<uint32_t>(defaultCapRecs, desiredIndices), 1u, maxArenaRecords);
+	} else {
+		uint64_t maxVbRecs = 0;
+		const bool dynStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+		const auto& vkVBs = pipeline->getVkVertexBuffers();
+		const auto& boundVBs = cmdEncoder->getVkGraphics()._vertexBuffers;
+		for (uint32_t b = 0; b < kMVKMaxBufferCount; b++) {
+			if (!vkVBs.get(b)) { continue; }
+			const auto& vb = boundVBs[b];
+			if (!vb.mtlBuffer) { continue; }
+			uint64_t remBytes = (vb.offset < vb.mtlBuffer.length) ? (vb.mtlBuffer.length - vb.offset) : 0ull;
+			uint64_t rangeBytes = (vb.size > 0) ? std::min<uint64_t>(vb.size, remBytes) : remBytes;
+			uint32_t rawStride = dynStride ? vb.stride : pipeline->getVkVertexBufferStride(b);
+			uint32_t effStride = (rawStride > 0u) ? rawStride : 4u;
+			maxVbRecs = std::max<uint64_t>(maxVbRecs, rangeBytes / effStride);
+		}
+		desiredRecs = std::clamp<uint32_t>(std::max<uint32_t>(defaultCapRecs, uint32_t(std::min<uint64_t>(maxVbRecs, maxArenaRecords))),
+										   1u, maxArenaRecords);
+		desiredIndices = desiredRecs;
+	}
+
+	out.vtxOutBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+		MVKCommandEncoder::kMVKGSIndirectScratchVtxOut,
+		NSUInteger(uint64_t(desiredRecs) * stride),
+		NSUInteger(uint64_t(defaultCapRecs) * stride));
+	if ( !mvkValidWritableTempAlloc(out.vtxOutBuff) ) { return false; }
+
+	if (hasGather) {
+		out.gsListBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+			MVKCommandEncoder::kMVKGSIndirectScratchList,
+			NSUInteger(uint64_t(desiredRecs) * ivp * stride),
+			NSUInteger(uint64_t(defaultCapRecs) * ivp * stride));
+		if ( !mvkValidWritableTempAlloc(out.gsListBuff) ) { return false; }
+	}
+	if (pIbb) {
+		uint32_t fallbackIdx = std::min<uint32_t>(desiredIndices, defaultCapRecs);
+		out.gsIdxCopyBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+			MVKCommandEncoder::kMVKGSIndirectScratchIdxCopy,
+			NSUInteger(uint64_t(desiredIndices) * idxSize),
+			NSUInteger(uint64_t(fallbackIdx) * idxSize));
+		if ( !mvkValidWritableTempAlloc(out.gsIdxCopyBuff) ) { return false; }
+		if (isRestart) {
+			uint32_t desiredBlocks = std::max<uint32_t>((desiredIndices + kMVKGSRestartScanTGWidth - 1u) / kMVKGSRestartScanTGWidth, 1u);
+			uint32_t fallbackBlocks = std::max<uint32_t>((fallbackIdx + kMVKGSRestartScanTGWidth - 1u) / kMVKGSRestartScanTGWidth, 1u);
+			out.validBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+				MVKCommandEncoder::kMVKGSIndirectScratchValid,
+				NSUInteger(desiredIndices),
+				NSUInteger(fallbackIdx));
+			out.primSrcBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+				MVKCommandEncoder::kMVKGSIndirectScratchPrimSrc,
+				NSUInteger(uint64_t(desiredIndices) * 2 * sizeof(uint32_t)),
+				NSUInteger(uint64_t(fallbackIdx) * 2 * sizeof(uint32_t)));
+			out.exclMetaBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+				MVKCommandEncoder::kMVKGSIndirectScratchExclMeta,
+				NSUInteger(uint64_t(desiredIndices) * sizeof(uint32_t)),
+				NSUInteger(uint64_t(fallbackIdx) * sizeof(uint32_t)));
+			out.localWinBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+				MVKCommandEncoder::kMVKGSIndirectScratchLocalWin,
+				NSUInteger(uint64_t(desiredIndices) * sizeof(uint32_t)),
+				NSUInteger(uint64_t(fallbackIdx) * sizeof(uint32_t)));
+			out.blockSumsBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+				MVKCommandEncoder::kMVKGSIndirectScratchBlockSums,
+				NSUInteger(uint64_t(desiredBlocks) * sizeof(uint32_t)),
+				NSUInteger(uint64_t(fallbackBlocks) * sizeof(uint32_t)));
+			out.blockWinsBuff = cmdEncoder->acquireGSIndirectScratchBuffer(
+				MVKCommandEncoder::kMVKGSIndirectScratchBlockWins,
+				NSUInteger(uint64_t(desiredBlocks) * sizeof(uint32_t)),
+				NSUInteger(uint64_t(fallbackBlocks) * sizeof(uint32_t)));
+			if ( !mvkValidWritableTempAlloc(out.validBuff) || !mvkValidWritableTempAlloc(out.primSrcBuff) ||
+				 !mvkValidWritableTempAlloc(out.exclMetaBuff) || !mvkValidWritableTempAlloc(out.localWinBuff) ||
+				 !mvkValidWritableTempAlloc(out.blockSumsBuff) || !mvkValidWritableTempAlloc(out.blockWinsBuff) ) {
+				return false;
+			}
+		}
+	}
+
+	// Re-derive exact GPU clamp counts from actual allocated lengths (safe under OOM step-down & reuse).
+	uint64_t capFromVtx = out.vtxOutBuff->_length / stride;
+	uint64_t capFromList = out.gsListBuff ? (out.gsListBuff->_length / (uint64_t(stride) * ivp)) : UINT64_MAX;
+	out.capRecords = uint32_t(std::min<uint64_t>({ uint64_t(desiredRecs), capFromVtx, capFromList }));
+	if (pIbb) {
+		uint64_t capFromIdx = idxSize ? (out.gsIdxCopyBuff->_length / idxSize) : 0ull;
+		uint64_t capFromValid = out.validBuff ? out.validBuff->_length : UINT64_MAX;
+		uint64_t capFromPrim = out.primSrcBuff ? (out.primSrcBuff->_length / (2 * sizeof(uint32_t))) : UINT64_MAX;
+		uint64_t capFromExcl = out.exclMetaBuff ? (out.exclMetaBuff->_length / sizeof(uint32_t)) : UINT64_MAX;
+		uint64_t capFromLWin = out.localWinBuff ? (out.localWinBuff->_length / sizeof(uint32_t)) : UINT64_MAX;
+		uint64_t capFromBSum = out.blockSumsBuff ? ((out.blockSumsBuff->_length / sizeof(uint32_t)) * uint64_t(kMVKGSRestartScanTGWidth)) : UINT64_MAX;
+		uint64_t capFromBWin = out.blockWinsBuff ? ((out.blockWinsBuff->_length / sizeof(uint32_t)) * uint64_t(kMVKGSRestartScanTGWidth)) : UINT64_MAX;
+		out.capIndices = uint32_t(std::min<uint64_t>({ uint64_t(desiredIndices), uint64_t(out.capRecords),
+													   capFromIdx, capFromValid, capFromPrim,
+													   capFromExcl, capFromLWin, capFromBSum, capFromBWin }));
+	} else {
+		out.capIndices = out.capRecords;
+	}
+	return true;
+}
+
+// GPU-safe divisor-0 (MTLStepFunctionConstant) firstInstance gather state.
+struct MVKGSZeroDivisorGatherBinding {
+	uint32_t mtlBuffIdx = 0;
+	id<MTLBuffer> srcMTLBuffer = nil;
+	VkDeviceSize srcOffset = 0;
+	uint64_t vbRemLength = 0;
+	uint32_t elemStride = 0;
+	uint32_t copyBytes = 0;
+	uint32_t slotStride = 0;
+	uint32_t dynAttrStride = 0;
+	const MVKMTLBufferAllocation* scratch = nullptr;
+};
+struct MVKGSZeroDivisorGatherState {
+	MVKSmallVector<MVKGSZeroDivisorGatherBinding, 4> bindings;
+	bool dynStride = false;
+	id<MTLComputePipelineState> gatherCPS = nil;
+};
+
+static bool mvkPreflightXfbGSIndirectBuildCPS(MVKCommandEncoder* cmdEncoder) {
+	if (!cmdEncoder->getCommandEncodingPool()->getCmdXfbGSIndirectBuildParamsMTLComputePipelineState()) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that builds transform-feedback parameters for an indirect/restart geometry-shader draw.");
+		return false;
+	}
+	return true;
+}
+
+static bool mvkPrepareGSZeroDivisorGather(MVKCommandEncoder* cmdEncoder,
+										  MVKGraphicsPipeline* pipeline,
+										  uint32_t drawCount,
+										  MVKGSZeroDivisorGatherState& out) {
+	out.bindings.clear();
+	out.dynStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+	out.gatherCPS = nil;
+	auto zeroDivs = pipeline->getZeroDivisorVertexBindings();
+	if (zeroDivs.size() == 0 || drawCount == 0) { return true; }
+	const auto& boundVBs = cmdEncoder->getVkGraphics()._vertexBuffers;
+	for (const auto& zd : zeroDivs) {
+		if (zd.srcBinding >= kMVKMaxBufferCount) { continue; }
+		const auto& vb = boundVBs[zd.srcBinding];
+		if (!vb.mtlBuffer) { continue; }
+		uint32_t elemStride = out.dynStride ? vb.stride : zd.stride;
+		if (elemStride == 0) { continue; }
+		uint64_t copyBytes64 = std::max<uint64_t>(elemStride, zd.maxAttrEnd);
+		uint64_t slotStride64 = mvkAlignByteCount(std::max<uint64_t>(copyBytes64, 4ull), 16ull);
+		if (copyBytes64 > UINT32_MAX || slotStride64 > UINT32_MAX) {
+			cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Divisor-0 vertex gather stride exceeds 32-bit range for an indirect geometry-shader draw.");
+			return false;
+		}
+		uint32_t copyBytes = uint32_t(copyBytes64);
+		uint32_t slotStride = uint32_t(slotStride64);
+		const MVKMTLBufferAllocation* scratch = cmdEncoder->getTempMTLBuffer(size_t(drawCount) * slotStride, true);
+		if ( !mvkValidWritableTempAlloc(scratch) ) { return false; }
+		NSUInteger bufLen = vb.mtlBuffer.length;
+		uint64_t baseOffset = uint64_t(vb.offset) + uint64_t(zd.translationOffset);
+		uint64_t vbRangeEnd = (vb.offset < bufLen)
+			? (uint64_t(vb.offset) + std::min<uint64_t>(vb.size ? vb.size : (bufLen - vb.offset), bufLen - vb.offset))
+			: 0ull;
+		VkDeviceSize bindOfst = (baseOffset < bufLen) ? VkDeviceSize(baseOffset) : 0;
+		uint64_t remLen = (baseOffset < vbRangeEnd) ? (vbRangeEnd - baseOffset) : 0ull;
+		out.bindings.push_back({
+			pipeline->getMetalBufferIndexForVertexAttributeBinding(zd.binding),
+			vb.mtlBuffer,
+			bindOfst,
+			remLen,
+			elemStride,
+			copyBytes,
+			slotStride,
+			vb.stride,
+			scratch,
+		});
+	}
+	if (!out.bindings.empty()) {
+		out.gatherCPS = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectGSGatherZeroDivisorMTLComputePipelineState();
+		if ( !out.gatherCPS ) {
+			cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the divisor-0 vertex gather compute pipeline for an indirect geometry-shader draw.");
+			return false;
+		}
+	}
+	return true;
+}
+
+static void mvkEncodeGSZeroDivisorGather(MVKCommandEncoder* cmdEncoder,
+										 id<MTLComputeCommandEncoder> mtlComputeEnc,
+										 const MVKGSZeroDivisorGatherState& zState,
+										 id<MTLBuffer> indBuff,
+										 VkDeviceSize indOffset,
+										 uint32_t indStride,
+										 uint32_t firstInstByteOffset,
+										 uint32_t drawCount) {
+	if (zState.bindings.empty()) { return; }
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	state.bindPipeline(mtlComputeEnc, zState.gatherCPS);
+	state.bindBuffer(mtlComputeEnc, indBuff, indOffset, 0);
+	bool nonUniform = cmdEncoder->getMetalFeatures().nonUniformThreadgroups;
+	NSUInteger tew = zState.gatherCPS.threadExecutionWidth;
+	for (const auto& b : zState.bindings) {
+		struct {
+			uint32_t drawCount, indirectStride, firstInstByteOffset, elemStride, copyBytes, slotStride, srcAlignMask, _pad;
+			uint64_t vbRemLength;
+		} params = { drawCount, indStride, firstInstByteOffset, b.elemStride, b.copyBytes, b.slotStride, uint32_t(b.srcOffset & 3u), 0u, b.vbRemLength };
+		state.bindBuffer(mtlComputeEnc, b.srcMTLBuffer, b.srcOffset, 1);
+		state.bindBuffer(mtlComputeEnc, b.scratch->_mtlBuffer, b.scratch->_offset, 2);
+		state.bindStructBytes(mtlComputeEnc, &params, 3);
+		if (nonUniform) {
+			[mtlComputeEnc dispatchThreads: MTLSizeMake(drawCount, 1, 1)
+					 threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+		} else {
+			[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(drawCount, tew), 1, 1)
+						  threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+		}
+	}
+}
+
+static void mvkBindGSZeroDivisorGatherSlice(MVKCommandEncoder* cmdEncoder,
+											id<MTLComputeCommandEncoder> mtlComputeEnc,
+											const MVKGSZeroDivisorGatherState& zState,
+											uint32_t drawIdx) {
+	if (zState.bindings.empty()) { return; }
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	for (const auto& b : zState.bindings) {
+		VkDeviceSize ofst = b.scratch->_offset + VkDeviceSize(drawIdx) * b.slotStride;
+		if (zState.dynStride) {
+			[mtlComputeEnc setBuffer: b.scratch->_mtlBuffer offset: ofst attributeStride: b.dynAttrStride atIndex: b.mtlBuffIdx];
+		} else {
+			[mtlComputeEnc setBuffer: b.scratch->_mtlBuffer offset: ofst atIndex: b.mtlBuffIdx];
+		}
+		state._bindings.buffers[b.mtlBuffIdx] = MVKStageResourceBindings::InvalidBuffer();
+	}
+}
 
 // Shared indirect GS convert dispatch (non-indexed, indexed, and indexed-restart).
 static void mvkEncodeGSIndirectConvert(MVKCommandEncoder* cmdEncoder,
@@ -917,16 +2366,89 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
 
 	if (_vertexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
 
+	const int useLowered = 0; (void)useLowered;
+
 	cmdEncoder->restartMetalRenderPassIfNeeded();
+	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
 
 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
 
-	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+	// Emulated geometry shader: an emulated geometry-shader draw — validate the supported class up front
+	// (never garbage), and derive the input-primitive count the mesh dispatch consumes plus the
+	// strip/fan gather mode. (Primitive restart applies only to indexed draws.)
+	uint32_t gsPrimCount = 0;
+	uint32_t gsMeshRowVerts = 0;
+	MVKGSGatherMode gsGatherMode = kMVKGSGatherNone;
+	bool gsRestart = false;
+	// Transform feedback: xfbCaptureVerts is the capture dispatch width (a strip/fan VS
+	// capture expands it); xfbAccountRecs is what the byte/query accounting sees per instance —
+	// for a capturing GEOMETRY pipeline that is output RECORDS (primCount × recordsPerInputPrim),
+	// while the feeder still dispatches the plain vertex count.
+	MVKGSGatherMode xfbGatherMode = kMVKGSGatherNone;
+	uint32_t xfbCaptureVerts = _vertexCount;
+	uint32_t xfbAccountRecs = _vertexCount;
+	bool xfbGSCaptureActive = false;
+	const MVKMTLBufferAllocation* xfbIdxBuff = nullptr;
+	if (pipeline->isGeometryPipeline()) {
+		if (!mvkValidateGSDraw(cmdEncoder, _instanceCount, _vertexCount, false, "vkCmdDraw", gsGatherMode, gsPrimCount, gsRestart)) { return; }
+		if (gsPrimCount == 0) { return; }
+		if (pipeline->isGSXfbPipeline() &&
+			!mvkValidateGSXfbDraw(cmdEncoder, pipeline, gsRestart, gsPrimCount, _instanceCount, "vkCmdDraw", xfbGSCaptureActive, xfbAccountRecs)) { return; }
+	}
+	if (!mvkValidateTeseXfbDraw(cmdEncoder, pipeline, "vkCmdDraw")) { return; }
+	if (pipeline->isXfbPipeline()) {
+		if (!mvkValidateXfbDraw(cmdEncoder, pipeline, false, "vkCmdDraw", xfbGatherMode)) { return; }
+		uint64_t xfbExpanded = mvkXfbExpandedVertexCount(xfbGatherMode, _vertexCount);
+		if (xfbExpanded > UINT32_MAX) {
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDraw(): the primitive-order expansion of this strip or fan overflows the transform-feedback capture dispatch.");
+			return;
+		}
+		xfbCaptureVerts = uint32_t(xfbExpanded);
+		xfbAccountRecs = xfbCaptureVerts;	// a VS capture accounts one record per dispatch vertex
+		// A strip/fan too short to assemble a primitive captures nothing AND rasterizes nothing.
+		if (xfbCaptureVerts == 0) { return; }
+	}
+
+	// Metal doesn't support triangle fans or adjacency topologies natively on raster pipelines,
+	// so encode them via an indexed indirect command instead — except on the geometry path, whose
+	// gather pass consumes them directly, and on the transform-feedback path.
+	VkPrimitiveTopology vkTopology = cmdEncoder->getVkGraphics().getVkPrimitiveTopology();
+	if (__builtin_expect(vkTopology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || mvkGetAdjacencyMode(vkTopology) != 0, 0) &&
+		!pipeline->isGeometryPipeline() && !pipeline->isXfbPipeline()) {
 		encodeIndexedIndirect(cmdEncoder);
 		return;
+	}
+
+	// : if this GS draw's Feeder VS (+ optional Gather) was hoisted into
+	// the subpass's pre-pass compute encoder and live state matches every predicted field, skip
+	// kMVKGraphicsStageVertex and encode the GS->Mesh raster draw directly in the live render pass.
+	if (__builtin_expect(pipeline->isGeometryPipeline(), 0)) {
+		if (auto* hoisted = cmdEncoder->takeHoistedGSDraw(this)) {
+			const auto& vkGfx = cmdEncoder->getVkGraphics();
+			const bool match = !hoisted->indexed &&
+							   !gsRestart &&
+							   !xfbGSCaptureActive &&
+							   hoisted->pipeline == pipeline &&
+							   0 == useLowered &&
+							   hoisted->vkTopology == vkTopology &&
+							   hoisted->provokingVertexMode == vkGfx.getProvokingVertexMode() &&
+							   hoisted->primitiveRestart == false &&
+							   hoisted->vertexBuffersGeneration == vkGfx._vertexBuffersGeneration &&
+							   hoisted->gsPrimCount == gsPrimCount &&
+							   hoisted->meshInputBuff != nullptr;
+			if (match) {
+				cmdEncoder->_isIndexedDraw = false;
+				cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
+				if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+				if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+				mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline, hoisted->meshInputBuff,
+											 hoisted->gsPrimCount, xfbAccountRecs, _instanceCount,
+											 hoisted->gsMeshRowVerts, false, nullptr, nullptr);
+				return;
+			}
+		}
 	}
 
     cmdEncoder->_isIndexedDraw = false;
@@ -935,6 +2457,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
     pipeline->getStages(stages);
 
     const MVKMTLBufferAllocation* vtxOutBuff = nullptr;
+    const MVKMTLBufferAllocation* gsListBuff = nullptr;
     const MVKMTLBufferAllocation* tcOutBuff = nullptr;
     const MVKMTLBufferAllocation* tcPatchOutBuff = nullptr;
     const MVKMTLBufferAllocation* tcLevelBuff = nullptr;
@@ -951,12 +2474,37 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
     }
     if (pipeline->needsDrawIdBuffer()) {
         tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(sizeof(uint32_t));
+        if (!tempDrawIDBuff || !tempDrawIDBuff->_mtlBuffer ||
+            (pipeline->isGeometryPipeline() && !mvkValidWritableTempAlloc(tempDrawIDBuff))) { return; }
 
         // We don't currently support non-indirect multi-draw commands, so just 0.
-        memset([tempDrawIDBuff->_mtlBuffer contents], 0, sizeof(uint32_t));
+        memset((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset, 0, sizeof(uint32_t));
+    }
+    // Acquire and validate all GS temp allocations up front BEFORE encodeStoreActions(true) /
+    // getMTLComputeEncoder so OOM / emergency-region refusal never dispatches GPU compute writes.
+    if (__builtin_expect(pipeline->isGeometryPipeline(), 0)) {
+        gsMeshRowVerts = mvkGSFeederRowVerts(_vertexCount);
+        if (pipeline->needsVertexOutputBuffer()) {
+            size_t vtxOutSize = size_t(gsMeshRowVerts) * _instanceCount * pipeline->getGSInputRecordStride();
+            vtxOutBuff = cmdEncoder->getTempMTLBuffer(vtxOutSize, true);
+            if (!mvkValidWritableTempAlloc(vtxOutBuff)) { return; }
+        }
+        if (gsGatherMode != kMVKGSGatherNone) {
+            size_t outVtxCount = size_t(gsPrimCount) * pipeline->getGSInputVertsPerPrim();
+            gsListBuff = cmdEncoder->getTempMTLBuffer(outVtxCount * _instanceCount * pipeline->getGSInputRecordStride(), true);
+            if (!mvkValidWritableTempAlloc(gsListBuff)) { return; }
+        }
     }
     for (uint32_t s : stages) {
         auto stage = MVKGraphicsStage(s);
+        if (stage == kMVKGraphicsStageVertex &&
+            (pipeline->isXfbPipeline() || (pipeline->isGSXfbPipeline() && xfbGSCaptureActive && !gsRestart))) {
+            if (xfbGatherMode != kMVKGSGatherNone) {
+                xfbIdxBuff = mvkEncodeXfbExpandIndices(cmdEncoder, xfbGatherMode, _vertexCount, nullptr, 0);
+                if ( !xfbIdxBuff ) { return; }
+            }
+            if ( !mvkEncodeXfbPreDraw(cmdEncoder, pipeline, xfbAccountRecs, gsPrimCount, _instanceCount) ) { return; }
+        }
         cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
 		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
@@ -967,7 +2515,12 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
             case kMVKGraphicsStageVertex: {
                 mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
                 if (pipeline->needsVertexOutputBuffer()) {
-                    vtxOutBuff = cmdEncoder->getTempMTLBuffer(_vertexCount * _instanceCount * 4 * dvcLimits.maxVertexOutputComponents, true);
+                    if (!pipeline->isGeometryPipeline()) {
+                        // An xfb/tess capture pass writes one record per DISPATCH vertex — the
+                        // strip/fan expansion widens that past the draw's own vertex count.
+                        size_t vtxOutSize = size_t(xfbCaptureVerts) * _instanceCount * 4 * dvcLimits.maxVertexOutputComponents;
+                        vtxOutBuff = cmdEncoder->getTempMTLBuffer(vtxOutSize, true);
+                    }
                     [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                           offset: vtxOutBuff->_offset
                                          atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
@@ -977,18 +2530,58 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
                                           offset: tempDrawIDBuff->_offset
                                          atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
                 }
-				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_firstVertex, _firstInstance, _vertexCount, _instanceCount)];
+                if (pipeline->isXfbPipeline()) {
+                    mvkEncodeXfbCaptureBindings(cmdEncoder, mtlTessCtlEncoder, pipeline, xfbCaptureVerts, _instanceCount);
+                }
+				id<MTLComputePipelineState> vtxState = xfbIdxBuff ? pipeline->getTessVertexStageIndex32State()
+																  : pipeline->getTessVertexStageState();
+				if (!vtxState || vtxState.threadExecutionWidth == 0) {
+					cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex compute pipeline for a draw.");
+					if (pipeline->isGeometryPipeline() || pipeline->isXfbPipeline()) { cmdEncoder->restartInternalMetalRenderPass(); }
+					return;
+				}
+                if (xfbIdxBuff) {
+                    // The synthesized primitive-order stream makes this an INDEXED capture
+                    // dispatch: bind the uint32 stream and override the non-indexed compute state
+                    // finalizeDrawState picked. BOTH go through the tracker — the implicit Index
+                    // id descends into the range the xfb pre-pass kernels bind (see the tracker
+                    // invariant on mvkEncodeXfbCaptureBindings), so a raw bind here would let a
+                    // later draw's tracked bind of the same index be skipped.
+                    cmdEncoder->getMtlCompute().bindPipeline(mtlTessCtlEncoder, vtxState);
+                    cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder, xfbIdxBuff->_mtlBuffer, xfbIdxBuff->_offset,
+                                                           pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]);
+                }
+				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_firstVertex, _firstInstance, xfbCaptureVerts, _instanceCount)];
 				// If there are vertex bindings with a zero vertex divisor, I need to offset them by
 				// _firstInstance * stride, since that is the expected behaviour for a divisor of 0.
                 cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _firstInstance);
-				id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState();
 				if (mtlFeats.nonUniformThreadgroups) {
-					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(_vertexCount, _instanceCount, 1)
+					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(xfbCaptureVerts, _instanceCount, 1)
 					             threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
 				} else {
-					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(_vertexCount, vtxState.threadExecutionWidth), _instanceCount, 1)
+					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(xfbCaptureVerts, vtxState.threadExecutionWidth), _instanceCount, 1)
                                       threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
 				}
+                if (pipeline->isGeometryPipeline()) {
+                    if (gsGatherMode != kMVKGSGatherNone) {
+                        // Strip/fan input: expand the captured records to list order before
+                        // the mesh stage consumes them.
+                        vtxOutBuff = mvkEncodeGSGatherStripToList(cmdEncoder, mtlTessCtlEncoder, pipeline, vtxOutBuff, gsPrimCount, gsGatherMode, gsMeshRowVerts, _instanceCount, gsListBuff);
+                        if ( !vtxOutBuff ) { return; }	// Abort: gather pipeline or buffer unavailable.
+                        gsMeshRowVerts = gsPrimCount * pipeline->getGSInputVertsPerPrim();
+                    }
+                    // The feeder ran on a compute encoder, which ended the render pass; unlike
+                    // tessellation there is no further compute stage, so restart it here for
+                    // the mesh-stage draw.
+                    cmdEncoder->restartInternalMetalRenderPass();
+                }
+                if (pipeline->isXfbPipeline()) {
+                    // The capture pass ran on a compute encoder, which ended the render pass. Restart
+                    // it: under rasterizerDiscardEnable (tier A) so the enclosing render pass stays
+                    // live for whatever the app encodes next, and when the pipeline also rasterizes
+                    // (tier B) so the rasterization stage that follows draws into it.
+                    cmdEncoder->restartInternalMetalRenderPass();
+                }
                 break;
 			}
             case kMVKGraphicsStageTessControl: {
@@ -1018,7 +2611,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
                                           offset: vtxOutBuff->_offset
                                          atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessCtlInputBufferBinding)];
                 }
-				
+
 				NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
 				NSUInteger wgSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
 				while (wgSize > dvcLimits.maxComputeWorkGroupSize[0]) {
@@ -1034,11 +2627,14 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
 				}
                 // Running this stage prematurely ended the render pass, so we have to start it up again.
                 // TODO: On iOS, maybe we could use a tile shader to avoid this.
-                cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+                cmdEncoder->restartInternalMetalRenderPass();
                 break;
 			}
             case kMVKGraphicsStageRasterization:
-                if (pipeline->isTessellationPipeline()) {
+                if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+                if (pipeline->isGeometryPipeline()) {
+                    mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline, vtxOutBuff, gsPrimCount, xfbAccountRecs, _instanceCount, gsMeshRowVerts, xfbGSCaptureActive, nullptr, nullptr);
+                } else if (pipeline->isTessellationPipeline()) {
                     if (pipeline->needsTessCtlOutputBuffer()) {
                         [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcOutBuff->_mtlBuffer
                                                                 offset: tcOutBuff->_offset
@@ -1202,16 +2798,100 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 
 	if (_indexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
 
+	const int useLowered = 0; (void)useLowered;
+
 	cmdEncoder->restartMetalRenderPassIfNeeded();
+	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
 
 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
 
-	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+	// Emulated geometry shader: an emulated geometry-shader draw — validate the supported class up front
+	// (never garbage), and derive the input-primitive count the mesh dispatch consumes plus the
+	// strip/fan gather mode. The feeder writes records in index-buffer position order, so the
+	// captured stream of a list draw is already primitive-ordered. Restart-enabled strip/fan
+	// draws take the restart-aware gather (gsPrimCount is then the no-restart upper bound; the
+	// true data-dependent count is GPU-computed by the scan).
+	uint32_t gsPrimCount = 0;
+	uint32_t gsMeshRowVerts = 0;
+	MVKGSGatherMode gsGatherMode = kMVKGSGatherNone;
+	bool gsRestart = false;
+	const MVKMTLBufferAllocation* gsValidBuff = nullptr;
+	const MVKMTLBufferAllocation* gsMeshParamsBuff = nullptr;
+	const MVKMTLBufferAllocation* gsDispatchArgsBuff = nullptr;
+	// Transform feedback: a strip/fan xfb draw captures through a primitive-order expansion
+	// of the app's index stream (see mvkEncodeXfbExpandIndices); a capturing GEOMETRY pipeline
+	// accounts output RECORDS while the feeder still dispatches the plain index count.
+	MVKGSGatherMode xfbGatherMode = kMVKGSGatherNone;
+	uint32_t xfbCaptureVerts = _indexCount;
+	uint32_t xfbAccountRecs = _indexCount;
+	bool xfbGSCaptureActive = false;
+	bool xfbRestart = false;
+	const MVKMTLBufferAllocation* xfbIdxBuff = nullptr;
+	const MVKMTLBufferAllocation* xfbCapArgsBuff = nullptr;
+	if (!mvkValidateTeseXfbDraw(cmdEncoder, pipeline, "vkCmdDrawIndexed")) { return; }
+	if (pipeline->isXfbPipeline()) {
+		if (!mvkValidateXfbDraw(cmdEncoder, pipeline, true, "vkCmdDrawIndexed", xfbGatherMode, &xfbRestart)) { return; }
+		uint64_t xfbExpanded = mvkXfbExpandedVertexCount(xfbGatherMode, _indexCount);
+		if (xfbExpanded > UINT32_MAX) {
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawIndexed(): the primitive-order expansion of this strip or fan overflows the transform-feedback capture dispatch.");
+			return;
+		}
+		xfbCaptureVerts = uint32_t(xfbExpanded);
+		xfbAccountRecs = xfbCaptureVerts;	// a VS capture accounts one record per dispatch vertex
+		// A strip/fan too short to assemble a primitive captures nothing AND rasterizes nothing.
+		if (xfbCaptureVerts == 0) { return; }
+	}
+	if (pipeline->isGeometryPipeline()) {
+		if (!mvkValidateGSDraw(cmdEncoder, _instanceCount, _indexCount, true, "vkCmdDrawIndexed", gsGatherMode, gsPrimCount, gsRestart)) { return; }
+		if (gsPrimCount == 0) { return; }
+		if (pipeline->isGSXfbPipeline() &&
+			!mvkValidateGSXfbDraw(cmdEncoder, pipeline, gsRestart, gsPrimCount, _instanceCount, "vkCmdDrawIndexed", xfbGSCaptureActive, xfbAccountRecs)) { return; }
+	}
+
+	// Metal doesn't support triangle fans or adjacency topologies natively on raster pipelines,
+	// so encode them via an indexed indirect command instead — except on the geometry path, whose
+	// gather pass consumes them directly, and on the transform-feedback path.
+	VkPrimitiveTopology vkTopology = cmdEncoder->getVkGraphics().getVkPrimitiveTopology();
+	if ((vkTopology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || mvkGetAdjacencyMode(vkTopology) != 0) &&
+		!pipeline->isGeometryPipeline() && !pipeline->isXfbPipeline()) {
 		encodeIndexedIndirect(cmdEncoder);
 		return;
+	}
+
+	// : check hoisted GS draw BEFORE convertUint8IndexBuffer so hoisted
+	// UINT8 indexed GS draws avoid an unnecessary mid-pass compute conversion + render-pass split.
+	if (pipeline->isGeometryPipeline()) {
+		if (auto* hoisted = cmdEncoder->takeHoistedGSDraw(this)) {
+			const auto& vkGfx = cmdEncoder->getVkGraphics();
+			const auto& liveIB = vkGfx._indexBuffer;
+			const bool match = hoisted->indexed &&
+							   !gsRestart &&
+							   !xfbGSCaptureActive &&
+							   hoisted->pipeline == pipeline &&
+							   0 == useLowered &&
+							   hoisted->vkTopology == vkTopology &&
+							   hoisted->provokingVertexMode == vkGfx.getProvokingVertexMode() &&
+							   hoisted->primitiveRestart == vkGfx.isPrimitiveRestartEnabled() &&
+							   hoisted->vertexBuffersGeneration == vkGfx._vertexBuffersGeneration &&
+							   hoisted->gsPrimCount == gsPrimCount &&
+							   hoisted->meshInputBuff != nullptr &&
+							   liveIB.mtlBuffer == hoisted->indexBuffer.mtlBuffer &&
+							   liveIB.offset == hoisted->indexBuffer.offset &&
+							   liveIB.size == hoisted->indexBuffer.size &&
+							   liveIB.vkIndexType == hoisted->indexBuffer.vkIndexType;
+			if (match) {
+				cmdEncoder->_isIndexedDraw = true;
+				cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
+				if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+				if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+				mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline, hoisted->meshInputBuff,
+											 hoisted->gsPrimCount, xfbAccountRecs, _instanceCount,
+											 hoisted->gsMeshRowVerts, false, nullptr, nullptr);
+				return;
+			}
+		}
 	}
 
     cmdEncoder->_isIndexedDraw = true;
@@ -1222,6 +2902,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
     MVKIndexMTLBufferBinding ibb = cmdEncoder->getVkGraphics()._indexBuffer;
     if (ibb.vkIndexType == VK_INDEX_TYPE_UINT8) {
         auto* converted = convertUint8IndexBuffer(cmdEncoder, ibb);
+        if (!converted || cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
         ibb.mtlBuffer = converted->_mtlBuffer;
         ibb.offset = converted->_offset;
     }
@@ -1230,10 +2911,13 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
     VkDeviceSize idxBuffOffset = ibb.offset + (_firstIndex * idxSize);
 
     const MVKMTLBufferAllocation* vtxOutBuff = nullptr;
+    const MVKMTLBufferAllocation* gsListBuff = nullptr;
+    const MVKMTLBufferAllocation* gsPrimSrcBuff = nullptr;
     const MVKMTLBufferAllocation* tcOutBuff = nullptr;
     const MVKMTLBufferAllocation* tcPatchOutBuff = nullptr;
     const MVKMTLBufferAllocation* tcLevelBuff = nullptr;
     const MVKMTLBufferAllocation* tempDrawIDBuff = nullptr;
+	const MVKMTLBufferAllocation* gsSanIdxBuff = nullptr;
 	struct {
 		uint32_t inControlPointCount = 0;
 		uint32_t patchCount = 0;
@@ -1246,13 +2930,91 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
     }
     if (pipeline->needsDrawIdBuffer()) {
         tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(sizeof(uint32_t));
+        if (!tempDrawIDBuff || !tempDrawIDBuff->_mtlBuffer ||
+            (pipeline->isGeometryPipeline() && !mvkValidWritableTempAlloc(tempDrawIDBuff))) { return; }
 
         // We don't currently support non-indirect multi-draw commands, so just 0.
-        memset([tempDrawIDBuff->_mtlBuffer contents], 0, sizeof(uint32_t));
+        memset((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset, 0, sizeof(uint32_t));
     }
+    MVKGSXfbDynDrawState gsRestartXfbDynState;
+    // Acquire and validate all GS temp allocations up front BEFORE gsRestart's
+    // encodeStoreActions(true) / getMTLComputeEncoder so OOM / emergency refusal never dispatches
+    // compute writes or flushes/ends the render pass unnecessarily.
+    if (pipeline->isGeometryPipeline()) {
+        gsMeshRowVerts = mvkGSFeederRowVerts(_indexCount);
+        uint32_t gsStride = pipeline->getGSInputRecordStride();
+        uint32_t gsIVP = pipeline->getGSInputVertsPerPrim();
+        if (pipeline->needsVertexOutputBuffer()) {
+            vtxOutBuff = cmdEncoder->getTempMTLBuffer(size_t(gsMeshRowVerts) * _instanceCount * gsStride, true);
+            if (!mvkValidWritableTempAlloc(vtxOutBuff)) { return; }
+        }
+        if (gsRestart) {
+            gsSanIdxBuff = cmdEncoder->getTempMTLBuffer(size_t(_indexCount) * idxSize, true);
+            gsValidBuff = cmdEncoder->getTempMTLBuffer(_indexCount, true);
+            gsListBuff = cmdEncoder->getTempMTLBuffer(size_t(gsPrimCount) * gsIVP * _instanceCount * gsStride, true);
+            gsPrimSrcBuff = cmdEncoder->getTempMTLBuffer(size_t(gsPrimCount) * 2 * sizeof(uint32_t), true);
+            gsMeshParamsBuff = cmdEncoder->getTempMTLBuffer(4 * sizeof(uint32_t), true);
+            gsDispatchArgsBuff = cmdEncoder->getTempMTLBuffer(2 * sizeof(MTLDispatchThreadgroupsIndirectArguments), true);
+            if (!mvkValidWritableTempAlloc(gsSanIdxBuff) || !mvkValidWritableTempAlloc(gsValidBuff) ||
+                !mvkValidWritableTempAlloc(gsListBuff) || !mvkValidWritableTempAlloc(gsPrimSrcBuff) ||
+                !mvkValidWritableTempAlloc(gsMeshParamsBuff) || !mvkValidWritableTempAlloc(gsDispatchArgsBuff)) {
+                return;
+            }
+            if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+                if (!mvkPreflightXfbGSIndirectBuildCPS(cmdEncoder)) { return; }
+                if (!cmdEncoder->promoteXfbCountersToGPU()) { return; }
+                auto& xfbState = cmdEncoder->getXfbState();
+                if (!mvkValidWritableTempAlloc(xfbState.runningCounters) || !mvkValidWritableTempAlloc(xfbState.paramsBuffer)) { return; }
+                if (pipeline->isGSXfbDynamic()) {
+                    const uint32_t gsInv = std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+                    uint32_t maxDynThreads = gsPrimCount * gsInv * _instanceCount;
+                    if (!mvkPrepareGSXfbDynDrawState(cmdEncoder, pipeline, maxDynThreads, true, /*gpuThreadCount=*/true, gsRestartXfbDynState)) { return; }
+                }
+            }
+        } else if (gsGatherMode != kMVKGSGatherNone) {
+            gsListBuff = cmdEncoder->getTempMTLBuffer(size_t(gsPrimCount) * gsIVP * _instanceCount * gsStride, true);
+            if (!mvkValidWritableTempAlloc(gsListBuff)) { return; }
+        }
+    }
+
+	// A restart-enabled geometry draw sanitizes the index stream (sentinels -> 0, plus the
+	// validity map the scan consumes) BEFORE the feeder runs, on the same compute encoder the
+	// feeder will use: a stage-in fetch through a sentinel index would read vertex attributes
+	// out of bounds. The feeder then consumes the sanitized copy in place of the app's indices;
+	// the later finalizeDrawState re-binds the feeder's own pipeline and resources over these.
+	if (gsRestart) {
+		// Same contract as finalizeDrawState's vertex stage: the render pass attachments must
+		// be STORED before switching to a compute encoder, or the pending clear/content is
+		// discarded and the post-feeder render pass restart loads garbage.
+		if ( !false ) {			// gate-only skip; indirect draw check
+			cmdEncoder->encodeStoreActions(true);
+		}
+		id<MTLComputeCommandEncoder> mtlSanitizeEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+		if (!mvkEncodeGSRestartSanitize(cmdEncoder, mtlSanitizeEnc, ibb, idxBuffOffset, _indexCount, gsSanIdxBuff, gsValidBuff)) { return; }
+	}
     for (uint32_t s : stages) {
         auto stage = MVKGraphicsStage(s);
         id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
+        if (stage == kMVKGraphicsStageVertex &&
+            (pipeline->isXfbPipeline() || (pipeline->isGSXfbPipeline() && xfbGSCaptureActive && !gsRestart))) {
+            if (xfbRestart) {
+                // Restart-cut strip capture: the surviving primitive count is data-dependent,
+                // so the whole prelude — expansion, params, capture dispatch args — is GPU-derived;
+                // mvkEncodeXfbPreDraw's CPU accounting must NOT also run for this draw.
+                uint32_t xfbQueryVpp = (cmdEncoder->getXfbState().queryResultsBuffer != nil)
+                    ? mvkXfbVertsPerPrimitive(cmdEncoder->getVkGraphics().getVkPrimitiveTopology()) : 0;
+                xfbIdxBuff = mvkEncodeXfbRestartExpandIndices(cmdEncoder, pipeline, xfbGatherMode, _indexCount,
+                                                              ibb, idxBuffOffset, _instanceCount, _firstInstance,
+                                                              (uint32_t)_vertexOffset, xfbQueryVpp, xfbCapArgsBuff);
+                if ( !xfbIdxBuff ) { return; }
+            } else {
+                if (xfbGatherMode != kMVKGSGatherNone) {
+                    xfbIdxBuff = mvkEncodeXfbExpandIndices(cmdEncoder, xfbGatherMode, _indexCount, &ibb, idxBuffOffset);
+                    if ( !xfbIdxBuff ) { return; }
+                }
+                if ( !mvkEncodeXfbPreDraw(cmdEncoder, pipeline, xfbAccountRecs, gsPrimCount, _instanceCount) ) { return; }
+            }
+        }
         cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
 		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
@@ -1261,7 +3023,12 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
             case kMVKGraphicsStageVertex: {
                 mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
                 if (pipeline->needsVertexOutputBuffer()) {
-                    vtxOutBuff = cmdEncoder->getTempMTLBuffer(_indexCount * _instanceCount * 4 * dvcLimits.maxVertexOutputComponents, true);
+                    if (!pipeline->isGeometryPipeline()) {
+                        // An xfb/tess capture pass writes one record per DISPATCH vertex — the
+                        // strip/fan expansion widens that past the draw's own index count.
+                        size_t vtxOutSize = size_t(xfbCaptureVerts) * _instanceCount * 4 * dvcLimits.maxVertexOutputComponents;
+                        vtxOutBuff = cmdEncoder->getTempMTLBuffer(vtxOutSize, true);
+                    }
                     [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                           offset: vtxOutBuff->_offset
                                          atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
@@ -1271,21 +3038,91 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
                                           offset: tempDrawIDBuff->_offset
                                          atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
                 }
-				[mtlTessCtlEncoder setBuffer: ibb.mtlBuffer
-                                      offset: idxBuffOffset
-                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]];
-				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_vertexOffset, _firstInstance, _indexCount, _instanceCount)];
+				// Restart-enabled geometry draws feed on the sanitized index copy (offset 0); a
+				// strip/fan xfb draw feeds on the synthesized primitive-order uint32 stream. The
+				// bind goes through the TRACKER: the implicit Index id descends into the range the
+				// xfb pre-pass kernels tracked-bind (see the invariant on
+				// mvkEncodeXfbCaptureBindings), and a raw bind behind the tracker's back would let
+				// a later draw's tracked bind of the same index be skipped.
+				cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
+													   xfbIdxBuff ? xfbIdxBuff->_mtlBuffer : (gsSanIdxBuff ? gsSanIdxBuff->_mtlBuffer : ibb.mtlBuffer),
+													   xfbIdxBuff ? xfbIdxBuff->_offset : (gsSanIdxBuff ? gsSanIdxBuff->_offset : idxBuffOffset),
+													   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]);
+                if (pipeline->isXfbPipeline()) {
+                    mvkEncodeXfbCaptureBindings(cmdEncoder, mtlTessCtlEncoder, pipeline, xfbCaptureVerts, _instanceCount);
+                }
+				id<MTLComputePipelineState> vtxState = xfbIdxBuff ? pipeline->getTessVertexStageIndex32State()
+					: (ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State());
+				if (!vtxState || vtxState.threadExecutionWidth == 0) {
+					cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the indexed vertex compute pipeline for a draw.");
+					if (pipeline->isGeometryPipeline() || pipeline->isXfbPipeline()) { cmdEncoder->restartInternalMetalRenderPass(); }
+					return;
+				}
+                if (xfbIdxBuff) {
+                    // The synthesized stream is uint32 regardless of the app's index type, so
+                    // override the compute state finalizeDrawState picked from the app binding
+                    // (through the tracker, so a later draw rebinds).
+                    cmdEncoder->getMtlCompute().bindPipeline(mtlTessCtlEncoder, vtxState);
+                }
+				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_vertexOffset, _firstInstance, xfbCaptureVerts, _instanceCount)];
 				// If there are vertex bindings with a zero vertex divisor, I need to offset them by
 				// _firstInstance * stride, since that is the expected behaviour for a divisor of 0.
                 cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _firstInstance);
-				id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State();
-				if (mtlFeats.nonUniformThreadgroups) {
-					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(_indexCount, _instanceCount, 1)
+				if (xfbCapArgsBuff) {
+					// Restart capture: the surviving vertex count is GPU-computed, so the
+					// region set above is the belt-and-braces CPU upper bound and the real region
+					// + threadgroup counts come from the args the build dispatch wrote.
+					[mtlTessCtlEncoder setStageInRegionWithIndirectBuffer: xfbCapArgsBuff->_mtlBuffer
+													 indirectBufferOffset: xfbCapArgsBuff->_offset];
+					[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: xfbCapArgsBuff->_mtlBuffer
+														 indirectBufferOffset: xfbCapArgsBuff->_offset + 6 * sizeof(uint32_t)
+														threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
+				} else if (mtlFeats.nonUniformThreadgroups) {
+					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(xfbCaptureVerts, _instanceCount, 1)
 					             threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
 				} else {
-					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(_indexCount, vtxState.threadExecutionWidth), _instanceCount, 1)
+					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(xfbCaptureVerts, vtxState.threadExecutionWidth), _instanceCount, 1)
                                       threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
 				}
+                if (pipeline->isGeometryPipeline()) {
+                    if (gsRestart) {
+                        // Restart-cut strip/fan input: segmented scan over the cut windows +
+                        // indirect gather to list order; the mesh dispatch then consumes the
+                        // GPU-written params/args (the primitive count is data-dependent).
+                        if (!mvkEncodeGSRestartScanGather(cmdEncoder, mtlTessCtlEncoder, pipeline, gsPrimCount, gsGatherMode,
+                                                          _indexCount, gsMeshRowVerts, _instanceCount, gsValidBuff,
+                                                          vtxOutBuff, gsMeshParamsBuff, gsDispatchArgsBuff,
+                                                          gsListBuff, gsPrimSrcBuff)) { return; }
+                        if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+                            if (!cmdEncoder->encodeXfbGSIndirectBuildParams(mtlTessCtlEncoder, pipeline,
+                                                                            gsMeshParamsBuff->_mtlBuffer, gsMeshParamsBuff->_offset,
+                                                                            gsDispatchArgsBuff->_mtlBuffer, gsDispatchArgsBuff->_offset,
+                                                                            gsRestartXfbDynState.dynScanParamsBuff,
+                                                                            gsRestartXfbDynState.dynCompactParamsBuff,
+                                                                            gsRestartXfbDynState.threadCount)) {
+                                cmdEncoder->restartInternalMetalRenderPass();
+                                return;
+                            }
+                        }
+                    } else if (gsGatherMode != kMVKGSGatherNone) {
+                        // Strip/fan input: expand the captured records to list order before
+                        // the mesh stage consumes them.
+                        vtxOutBuff = mvkEncodeGSGatherStripToList(cmdEncoder, mtlTessCtlEncoder, pipeline, vtxOutBuff, gsPrimCount, gsGatherMode, gsMeshRowVerts, _instanceCount, gsListBuff);
+                        if ( !vtxOutBuff ) { return; }	// Abort: gather pipeline or buffer unavailable.
+                        gsMeshRowVerts = gsPrimCount * pipeline->getGSInputVertsPerPrim();
+                    }
+                    // The feeder ran on a compute encoder, which ended the render pass; unlike
+                    // tessellation there is no further compute stage, so restart it here for
+                    // the mesh-stage draw.
+                    cmdEncoder->restartInternalMetalRenderPass();
+                }
+                if (pipeline->isXfbPipeline()) {
+                    // The capture pass ran on a compute encoder, which ended the render pass. Restart
+                    // it: under rasterizerDiscardEnable (tier A) so the enclosing render pass stays
+                    // live for whatever the app encodes next, and when the pipeline also rasterizes
+                    // (tier B) so the rasterization stage that follows draws into it.
+                    cmdEncoder->restartInternalMetalRenderPass();
+                }
                 break;
 			}
             case kMVKGraphicsStageTessControl: {
@@ -1332,11 +3169,18 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 				}
                 // Running this stage prematurely ended the render pass, so we have to start it up again.
                 // TODO: On iOS, maybe we could use a tile shader to avoid this.
-                cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+                cmdEncoder->restartInternalMetalRenderPass();
                 break;
 			}
             case kMVKGraphicsStageRasterization:
-                if (pipeline->isTessellationPipeline()) {
+                if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+                if (pipeline->isGeometryPipeline()) {
+                    // The feeder wrote records in index-buffer position order (list-expanded by
+                    // the gather pass for strips/fans), so the mesh stage consumes them directly;
+                    // no index buffer is needed here.
+                    mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline, vtxOutBuff, gsPrimCount, xfbAccountRecs, _instanceCount, gsMeshRowVerts, xfbGSCaptureActive, gsMeshParamsBuff, gsDispatchArgsBuff,
+                                                 0, 0, 0, gsRestartXfbDynState.preAllocated ? &gsRestartXfbDynState : nullptr);
+                } else if (pipeline->isTessellationPipeline()) {
                     if (pipeline->needsTessCtlOutputBuffer()) {
                         [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcOutBuff->_mtlBuffer
                                                                 offset: tcOutBuff->_offset
@@ -1396,11 +3240,90 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 }
 
 
-// This is totally arbitrary, but we're forced to do this because we don't know how many vertices
-// there are at encoding time. And this will probably be inadequate for large instanced draws.
-// TODO: Consider breaking up such draws using different base instance values. But this will
-// require yet more munging of the indirect buffers...
-static const uint32_t kMVKMaxDrawIndirectVertexCount = 128 * KIBI;
+// A zero-divisor vertex binding is emulated by offsetting the bound vertex buffer by firstInstance,
+// but for an indirect draw firstInstance lives in the indirect COMMAND, not in the encoder state.
+// Read it back CPU-side from whichever buffer we hold that is host-visible: normally the app's own
+// indirect buffer, and on the *IndirectCount paths the app buffer behind the GPU-compacted temp
+// (that temp is MTLStorageModePrivate, so `contents` is nil and the fallback is the correct choice
+// — the compaction is identity-mapped, so block i still describes draw i). Returns
+// fallbackFirstInstance when nothing readable covers this draw.
+//
+// ⚠ BOUNDS-CHECKED, and that is DEFENSIVE rather than load-bearing — this comment asserted the
+// opposite previously and rested it on a VUID that does not exist . A CONFORMING app
+// must size the indirect VkBuffer for the FULL maxDrawCount footprint:
+// VUID-vkCmdDrawIndirectCount-maxDrawCount-03111 requires
+//     stride x (maxDrawCount - 1) + offset + sizeof(VkDrawIndirectCommand) <= the size of buffer
+// (indexed twin VUID-vkCmdDrawIndexedIndirectCount-maxDrawCount-03143), so the tail indices do NOT
+// legitimately address past the allocation and a conforming app can never trip this guard.
+// ⚠ VUID-vkCmdDrawIndirectCount-countBuffer-03121, cited here for the opposite claim, IS NOT IN
+// validusage.json 1.4.350: 0 hits as an id and 0 for the bare string 03121. The real countBuffer
+// family is 02714 / 02715 / 02717 / -parameter, and 02717 is a maxDrawIndirectCount LIMIT rule,
+// not an extent rule. What the check actually buys is hardening against a NON-conforming app:
+// with maxDrawCount at the 2^20 budget cap an out-of-VkBuffer read would be a multi-MB overread of
+// the host address space. Those tail draws are no-ops anyway (the compacted temp zeroes their
+// instanceCount), so the fallback is never observable.
+//
+// The bound is the caller-supplied END OF THE APP'S VkBuffer RANGE, not [buff length]: a VkBuffer is
+// routinely suballocated out of a much larger heap MTLBuffer, so [buff length] would admit reads of
+// unrelated buffers sharing the heap — which is the whole reason to narrow it, and it needs no VU.
+// ⚠ Both VUIDs cited here for that previously were wrong :
+// VUID-vkCmdDrawIndirect-firstInstance-00501 does not exist at all — the real 00501 is
+// VUID-VkDrawIndirectCommand-firstInstance-00501, a rule about the drawIndirectFirstInstance
+// FEATURE and not about buffer extents — and -03153 is absent from the file entirely. The extent
+// rules are 03111 / 03143 above. [buff length] is still applied as a hard backstop.
+//
+// ⚠ Encode-time read: a GPU-filled indirect buffer is not yet written when this runs. MoltenVK
+// encodes at submit, so host writes are visible and that is the case the divisor tests exercise;
+// a buffer filled by an earlier GPU command in the same submission falls back, as it must.
+//
+// ⚠⚠ "FALLS BACK" IS mvkIndirectCmdHostReadable's JOB, AND [buff contents] CANNOT DO IT.
+// On Apple Silicon GPUs, an MTLStorageModePrivate buffer returns a NON-NULL pointer from -contents, so
+// the `![buff contents]` test this function used to make never fired for the one buffer class
+// it was written for. Every temp reaching mtlIndBuff — encodeClampIndirectDrawCount's compacted
+// buffer, the multiview/tess/GS convert temps — is private AND written by a kernel encoded into
+// the same command buffer, so trusting contents made the encode-time read return the POOLED
+// REGION'S STALE BYTES (a recycled temp's previous tenancy; zeros on a cold pool) instead of the
+// app buffer's real command. Consequence before the fix: a divisor-0 binding on an
+// *IndirectCount draw offset its vertex buffer by a firstInstance that came from whatever the
+// pool last held. The storage mode is the property that actually answers "may the CPU read
+// this", so that is what is tested.
+static inline bool mvkIndirectCmdHostReadable(id<MTLBuffer> buff) {
+	return buff && [buff storageMode] != MTLStorageModePrivate && [buff contents];
+}
+
+static uint32_t mvkIndirectCmdFirstInstance(id<MTLBuffer> mtlIndBuff, VkDeviceSize mtlOfst, uint32_t mtlStride,
+										   id<MTLBuffer> appIndBuff, VkDeviceSize appOfst, uint32_t appStride,
+										   VkDeviceSize appBuffEnd,
+										   uint32_t drawIdx, size_t cmdSize, size_t firstInstanceOfst,
+										   uint32_t fallbackFirstInstance) {
+	id<MTLBuffer> buff = mtlIndBuff;
+	VkDeviceSize ofst = mtlOfst;
+	uint32_t stride = mtlStride;
+	VkDeviceSize limit = 0;		// 0 == no range known beyond [buff length]
+	// When the Metal indirect buffer IS the app's own (a plain vkCmdDrawIndirect), the VkBuffer
+	// range is the contract here too; it used to be applied on the fallback branch only, so this read
+	// was bounded by [buff length] and a suballocated neighbour's bytes were readable. this diagnostic knob
+	// restores the [buff length]-only bound on both branches.
+	if (mtlIndBuff == appIndBuff && !false) { limit = appBuffEnd; }
+	if ( !mvkIndirectCmdHostReadable(buff) ) {
+		buff = appIndBuff; ofst = appOfst; stride = appStride;
+		limit = false ? 0 : appBuffEnd;	// indirect-range check: 0 restores the [buff length]-only bound
+	}
+	if ( !mvkIndirectCmdHostReadable(buff) ) { return fallbackFirstInstance; }
+
+	// [buff length] is the hard backstop; the VkBuffer range (when known) is the real contract.
+	VkDeviceSize end = [buff length];
+	if (limit && limit < end) { end = limit; }
+
+	VkDeviceSize cmdOfst = ofst + (VkDeviceSize)drawIdx * stride;
+	// Subtracting form, as at MVKPipelineLayout::boundsCheckBindOp and getShaderGroupHandles: this
+	// guard is the only thing between an application-supplied offset/stride pair and the raw
+	// `[buff contents] + cmdOfst` read below, so it must be total. 64-bit operands make the wrap
+	// far harder to reach than the uint32_t cases, which is why this is hardening rather than a
+	// live-bug fix — but a guard that protects a raw pointer read is not the place for "hard".
+	if (cmdOfst > end || cmdSize > end - cmdOfst) { return fallbackFirstInstance; }
+	return *(const uint32_t*)((const char*)[buff contents] + cmdOfst + firstInstanceOfst);
+}
 
 #pragma mark -
 #pragma mark MVKCmdDrawIndirect
@@ -1484,16 +3407,63 @@ void MVKCmdDrawIndirect::encodeIndexedIndirect(MVKCommandEncoder* cmdEncoder) {
 	diiCmd.encode(cmdEncoder, ibb);
 }
 
-void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
 
-	cmdEncoder->restartMetalRenderPassIfNeeded();
+	int useLowered = 0;
 
 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+	if ( !pipeline ) { return; }
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
 
-	// Metal doesn't support triangle fans, so encode it as indexed indirect triangles instead.
-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+	// Emulated geometry shader: an indirect emulated geometry-shader draw. The vertex/instance counts are
+	// GPU-side, so a convert kernel (cmdDrawIndirectGSConvertBuffers) computes everything the
+	// direct path derives on the CPU — feeder dispatch + stage-in region, strip/fan gather
+	// dispatch + params, mesh dispatch args, and the mesh params UBO — into per-draw GPU
+	// buffers, with counts clamped to the worst-case temp-buffer budget (never garbage).
+	MVKGSGatherMode gsGatherMode = kMVKGSGatherNone;
+	bool gsRestartUnused = false;
+	uint32_t gsPrimCountUnused = 0;
+	bool xfbGSCaptureActive = false;
+	if (pipeline->isGeometryPipeline()) {
+		// Class validation only — the counts (and the derived primCount) are GPU-side.
+		if (!mvkValidateGSDraw(cmdEncoder, 1, 0, false, "vkCmdDrawIndirect", gsGatherMode, gsPrimCountUnused, gsRestartUnused)) { return; }
+		if (pipeline->isGSXfbPipeline() &&
+			!mvkValidateGSXfbIndirectDraw(cmdEncoder, pipeline, "vkCmdDrawIndirect", xfbGSCaptureActive)) { return; }
+	}
+	// Transform feedback: a capturing indirect draw on a plain (non-GS/non-tess) xfb pipeline — the dEQP
+	// backward_dependency_indirect shape (a DrawIndirectCount FIRST draw inside the window). The
+	// per-draw counts exist only GPU-side, so a per-draw build kernel (cmdXfbIndirectBuildParams)
+	// derives each draw's capture dispatch args and byte accounting from its argument block; the
+	// vertex (capture) stage below dispatches from them. Everything else keeps the structured
+	// reject: GS xfb was rejected above, a tess pipeline has no capture stage wired at all (the
+	// tess+xfb gap), and a capture-INACTIVE draw has no bound window to write into (the direct
+	// path's semantics). Validate BEFORE any encoding so a reject never leaves partial work.
+	if ( !_xfbCaptureEncoded && !mvkValidateTeseXfbDraw(cmdEncoder, pipeline, "vkCmdDrawIndirect") ) { return; }
+	bool xfbCapture = false;
+	if ( !_xfbCaptureEncoded && pipeline->isXfbPipeline() &&
+		 !pipeline->isGeometryPipeline() && !pipeline->isTessellationPipeline() &&
+		 cmdEncoder->getXfbState().isActive) {
+		MVKGSGatherMode xfbGatherMode = kMVKGSGatherNone;
+		if ( !mvkValidateXfbDraw(cmdEncoder, pipeline, false, "vkCmdDrawIndirect", xfbGatherMode) ) { return; }
+		if (xfbGatherMode != kMVKGSGatherNone) {
+			// The strip/fan primitive-order expansion sizes its index stream from a CPU-known
+			// vertex count; this draw's counts are GPU-side. Structured reject, never garbage.
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawIndirect(): strip and fan topologies are not supported with transform feedback (the primitive-order expansion needs a CPU-known vertex count).");
+			return;
+		}
+		if ( !cmdEncoder->promoteXfbCountersToGPU() ) { return; }
+		xfbCapture = true;
+	}
+	if ( !xfbCapture && !_xfbCaptureEncoded && !mvkValidateXfbIndirectDraw(cmdEncoder, pipeline, "vkCmdDrawIndirect") ) { return; }
+
+	if (_drawCount == 0) { return; }
+
+	// Metal doesn't support triangle fans or adjacency topologies natively on raster pipelines,
+	// so encode them as indexed indirect primitives instead — except on the geometry path.
+	VkPrimitiveTopology vkTopology = cmdEncoder->getVkGraphics().getVkPrimitiveTopology();
+	if ((vkTopology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || mvkGetAdjacencyMode(vkTopology) != 0) &&
+		!pipeline->isGeometryPipeline()) {
 		encodeIndexedIndirect(cmdEncoder);
 		return;
 	}
@@ -1551,7 +3521,12 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
         }
         tcLevelBuff = cmdEncoder->getTempMTLBuffer(patchCount * sizeof(MTLQuadTessellationFactorsHalf), true);
 
-        vtxThreadExecWidth = pipeline->getTessVertexStageState().threadExecutionWidth;
+        id<MTLComputePipelineState> tessVtxState = pipeline->getTessVertexStageState();
+        if (!tessVtxState || tessVtxState.threadExecutionWidth == 0) {
+            cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the tessellation vertex compute pipeline for an indirect draw.");
+            return;
+        }
+        vtxThreadExecWidth = tessVtxState.threadExecutionWidth;
         NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
         tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
         while (tcWorkgroupSize > dvcLimits.maxComputeWorkGroupSize[0]) {
@@ -1566,22 +3541,252 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
         mtlIndBuffOfst = tempIndirectBuff->_offset;
     }
 
+	// Right-sized reusable temp buffers for an indirect geometry-shader draw :
+	// platform-tiered arena (64/256 MiB macOS, 16/64 MiB mobile) cached on MVKCommandEncoder,
+	const MVKMTLBufferAllocation* gsParamsBuff = nullptr;
+	const MVKMTLBufferAllocation* gsGatherParamsBuff = nullptr;
+	const MVKMTLBufferAllocation* gsListBuff = nullptr;
+	VkDeviceSize gsParamsIncr = 0;
+	MVKGSIndirectArena gsArena;
+	MVKGSZeroDivisorGatherState gsZeroDivState;
+	MVKGSXfbDynDrawState gsXfbDynState;
+	id<MTLComputePipelineState> gsGatherCPS = nil;
+	if (pipeline->isGeometryPipeline()) {
+		if (gsGatherMode != kMVKGSGatherNone) {
+			gsGatherCPS = cmdEncoder->getCommandEncodingPool()->getCmdDrawGSGatherStripToListMTLComputePipelineState();
+			if ( !gsGatherCPS ) {
+				cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the strip/fan gather compute pipeline for an emulated geometry-shader draw.");
+				return;
+			}
+		}
+		tempIndirectBuff = cmdEncoder->getTempMTLBuffer(sizeof(MVKGSIndirectArgs) * _drawCount, true);
+		// Mesh + gather params in SEPARATE per-draw-strided buffers: every setBuffer bind stays
+		// on the constant-buffer offset alignment (a combined struct would bind the gather block
+		// at +8 — tolerated by Apple-family GPUs, a contract violation everywhere else).
+		gsParamsIncr = std::max<VkDeviceSize>(dvcLimits.minUniformBufferOffsetAlignment, 16);
+		gsParamsBuff = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);
+		if (gsGatherMode != kMVKGSGatherNone) {
+			gsGatherParamsBuff = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);
+		}
+		if (!mvkAcquireGSIndirectArena(cmdEncoder, pipeline, gsGatherMode != kMVKGSGatherNone, false,
+									   nullptr, xfbGSCaptureActive, gsArena)) { return; }
+		vtxOutBuff = gsArena.vtxOutBuff;
+		gsListBuff = gsArena.gsListBuff;
+		if (!mvkPrepareGSZeroDivisorGather(cmdEncoder, pipeline, _drawCount, gsZeroDivState)) { return; }
+		if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+			if (!mvkPreflightXfbGSIndirectBuildCPS(cmdEncoder)) { return; }
+		}
+		if (pipeline->isGSXfbPipeline() && pipeline->isGSXfbDynamic()) {
+			uint32_t maxDynThreads = gsArena.capRecords * std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+			if (!mvkPrepareGSXfbDynDrawState(cmdEncoder, pipeline, maxDynThreads, xfbGSCaptureActive,
+											 /*gpuThreadCount=*/true, gsXfbDynState)) { return; }
+		}
+		// Validate all GS temp buffers up front before dereferencing _mtlBuffer or entering compute.
+		if (!mvkValidWritableTempAlloc(tempIndirectBuff) || !mvkValidWritableTempAlloc(gsParamsBuff) ||
+			(gsGatherMode != kMVKGSGatherNone && !mvkValidWritableTempAlloc(gsGatherParamsBuff))) {
+			return;
+		}
+		mtlIndBuff = tempIndirectBuff->_mtlBuffer;
+		mtlIndBuffOfst = tempIndirectBuff->_offset;
+	}
+
+	// Transform feedback: capture budget + shared capture-output buffer for a capturing plain-path
+	// indirect draw (the ByteCount budget policy: records that could ever land in the bound
+	// windows — a window bounds what the whole-vertex guard stores, so clamping the DISPATCH to
+	// it is unobservable — capped by the worst-case temp-buffer policy the other indirect paths
+	// use). The build kernel clamps each draw's vertex x instance product to this budget.
+	uint32_t xfbBudgetRecs = 0;
+	uint32_t xfbStrides[kMVKMaxTransformFeedbackBuffers] = {};
+	uint32_t xfbQueryVertsPerPrim = 0;
+	if (xfbCapture) {
+		auto& xfbState = cmdEncoder->getXfbState();
+		uint32_t vtxOutRecordBytes = 4 * dvcLimits.maxVertexOutputComponents;
+		xfbBudgetRecs = std::min(kMVKMaxDrawIndirectVertexCount, (uint32_t)((64u * MEBI) / std::max(vtxOutRecordBytes, 1u)));
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			xfbStrides[xfbBuff] = pipeline->getXfbStride(xfbBuff);
+			if ( !xfbStrides[xfbBuff] ) { continue; }
+			xfbBudgetRecs = uint32_t(std::min<VkDeviceSize>(xfbBudgetRecs, mvkXfbCapacity(xfbState.buffers[xfbBuff], xfbStrides[xfbBuff]) / xfbStrides[xfbBuff]));
+		}
+		if (xfbState.queryResultsBuffer != nil) {
+			xfbQueryVertsPerPrim = mvkXfbVertsPerPrimitive(cmdEncoder->getVkGraphics().getVkPrimitiveTopology());
+		}
+		if (pipeline->needsVertexOutputBuffer()) {
+			// One buffer for every draw's capture dispatch: draw i+1's build kernel is ordered
+			// after draw i's capture dispatch (successive compute encoders), so reuse is safe.
+			vtxOutBuff = cmdEncoder->getTempMTLBuffer(size_t(xfbBudgetRecs) * vtxOutRecordBytes, true);
+			if ( !vtxOutBuff ) {
+				cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the vertex output buffer for a transform-feedback indirect draw.");
+				return;
+			}
+		}
+	}
+
 	MVKPiplineStages stages;
     pipeline->getStages(stages);
 
     if (pipeline->needsDrawIdBuffer()) {
         tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(_drawCount * sizeof(uint32_t));
+        if (!tempDrawIDBuff || !tempDrawIDBuff->_mtlBuffer ||
+            (pipeline->isGeometryPipeline() && !mvkValidWritableTempAlloc(tempDrawIDBuff))) { return; }
 
         auto* drawIDs = (uint32_t*)((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset);
         for (uint32_t i = 0; i < _drawCount; i++) {
             drawIDs[i] = i;
         }
     }
+
+    if ( !pipeline->isTessellationPipeline() && !pipeline->isGeometryPipeline() && !xfbCapture && needsInstanceAdjustment ) {
+        // For multiview on plain raster, adjust the instance count once BEFORE finalizing draw
+        // state, then switch back to rendering for the entire loop.
+        cmdEncoder->encodeStoreActions(true);
+        id<MTLComputeCommandEncoder> mtlConvertEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
+        id<MTLComputePipelineState> mtlConvertState = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectConvertBuffersMTLComputePipelineState(false);
+        uint32_t viewCount = cmdEncoder->getSubpass()->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex());
+        MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+        state.bindPipeline(mtlConvertEncoder, mtlConvertState);
+        state.bindBuffer(mtlConvertEncoder, _mtlIndirectBuffer,           _mtlIndirectBufferOffset,  0);
+        state.bindBuffer(mtlConvertEncoder, tempIndirectBuff->_mtlBuffer, tempIndirectBuff->_offset, 1);
+        state.bindStructBytes(mtlConvertEncoder, &_mtlIndirectBufferStride, 2);
+        state.bindStructBytes(mtlConvertEncoder, &_drawCount,               3);
+        state.bindStructBytes(mtlConvertEncoder, &viewCount,                4);
+        if (mtlFeats.nonUniformThreadgroups) {
+            [mtlConvertEncoder dispatchThreads: MTLSizeMake(_drawCount, 1, 1)
+                         threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
+        } else {
+            [mtlConvertEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_drawCount, mtlConvertState.threadExecutionWidth), 1, 1)
+                              threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
+        }
+        cmdEncoder->restartInternalMetalRenderPass();
+        if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+    }
+
+    const bool isPlainSingleStageRaster = !pipeline->isTessellationPipeline() &&
+                                          !pipeline->isGeometryPipeline() &&
+                                          !xfbCapture &&
+                                          stages.size() == 1 &&
+                                          stages[0] == kMVKGraphicsStageRasterization;
+    const bool hoistFinalizeState = isPlainSingleStageRaster && !false;
+    if (hoistFinalizeState) {
+        cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
+        if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+        if (cmdEncoder->shouldSkipOOMPass() || cmdEncoder->_mtlRenderEncoder == nil) { return; }
+    }
+
     for (uint32_t drawIdx = 0; drawIdx < _drawCount; drawIdx++) {
         for (uint32_t s : stages) {
             auto stage = MVKGraphicsStage(s);
+            // The ByteCount subclass already encoded the xfb capture (vertex) stage; the plain
+            // vertex-stage code below would misread the raster draw args as tess-layout structs.
+            if (stage == kMVKGraphicsStageVertex && _xfbCaptureEncoded) { continue; }
+            if (stage == kMVKGraphicsStageVertex && xfbCapture) {
+                // Per-draw capture: the build kernel reads THIS draw's argument block, performs the
+                // draw's params/counter bookkeeping, and writes the capture dispatch's indirect
+                // args; the capture dispatch then runs from them (the ByteCount pattern, once per
+                // draw so the counters advance in draw order). The raster stage below draws the
+                // same argument block.
+                cmdEncoder->encodeStoreActions(true);
+                auto* capArgsBuff = cmdEncoder->getTempMTLBuffer(9 * sizeof(uint32_t), true);
+                if ( !capArgsBuff ) {
+                    cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the capture dispatch arguments for a transform-feedback indirect draw.");
+                    return;
+                }
+                id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState();
+                if (!vtxState || vtxState.threadExecutionWidth == 0) {
+                    cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex capture compute pipeline for a transform-feedback indirect draw.");
+                    return;
+                }
+                id<MTLComputeCommandEncoder> mtlBuildEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+                if ( !cmdEncoder->encodeXfbIndirectBuildParams(mtlBuildEncoder, xfbStrides, xfbQueryVertsPerPrim,
+                                                               _mtlIndirectBuffer, _mtlIndirectBufferOffset,
+                                                               drawIdx * (_mtlIndirectBufferStride / (uint32_t)sizeof(uint32_t)),
+                                                               xfbBudgetRecs, (uint32_t)vtxState.threadExecutionWidth,
+                                                               capArgsBuff) ) { return; }
+
+                cmdEncoder->finalizeDrawState(stage);
+                if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+                id<MTLComputeCommandEncoder> mtlCapEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+                if (pipeline->needsVertexOutputBuffer()) {
+                    [mtlCapEncoder setBuffer: vtxOutBuff->_mtlBuffer
+                                      offset: vtxOutBuff->_offset
+                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                }
+                if (pipeline->needsDrawIdBuffer()) {
+                    [mtlCapEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
+                                      offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
+                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                }
+                mvkEncodeXfbCaptureBindings(cmdEncoder, mtlCapEncoder, pipeline, 0, 0);
+                // The belt-and-braces max region, then the GPU-side one (the tess indirect pattern).
+                [mtlCapEncoder setStageInRegion: MTLRegionMake2D(0, 0, xfbBudgetRecs, xfbBudgetRecs)];
+                [mtlCapEncoder setStageInRegionWithIndirectBuffer: capArgsBuff->_mtlBuffer
+                                             indirectBufferOffset: capArgsBuff->_offset];
+                if (pipeline->getZeroDivisorVertexBindings().size() > 0) {
+                    // The divisor-0 offset needs a CPU-known baseInstance: the same host peek the
+                    // raster stage below uses (its documented staleness caveat included).
+                    uint32_t xfbFirstInstance = mvkIndirectCmdFirstInstance(_mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+                                                                            _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+                                                                            _appIndirectBufferEnd,
+                                                                            drawIdx, sizeof(VkDrawIndirectCommand),
+                                                                            offsetof(VkDrawIndirectCommand, firstInstance),
+                                                                            _directCmdFirstInstance);
+                    cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, xfbFirstInstance);
+                }
+                [mtlCapEncoder dispatchThreadgroupsWithIndirectBuffer: capArgsBuff->_mtlBuffer
+                                                 indirectBufferOffset: capArgsBuff->_offset + 6 * sizeof(uint32_t)
+                                                threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
+                // The capture ran on a compute encoder, which ended the render pass; restart it for
+                // the raster stage that follows.
+                cmdEncoder->restartInternalMetalRenderPass();
+                continue;
+            }
             id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
-            if (drawIdx == 0 && stage == kMVKGraphicsStageVertex && pipeline->isTessellationPipeline()) {
+            if (drawIdx == 0 && stage == kMVKGraphicsStageVertex && pipeline->isGeometryPipeline()) {
+                // Convert the app's indirect arguments into the GS chain's per-draw dispatch
+                // args + params. A compute encoder acquired before finalizeDrawState must flush
+                // the render pass's store actions first, or a pending clear is DISCARDED.
+                // NOTE for the multiview+GS future extension: this branch preempts the
+                // needsInstanceAdjustment convert below, and cmdDrawIndirectGSConvertBuffers
+                // does NOT apply the viewCount instance multiplier — unreachable today
+                // (multiviewGeometryShader is not exposed), but multiview emulation must fold viewCount into
+                // the GS convert kernel. Divisor-0 vertex bindings with a GPU-side
+                // baseInstance are likewise unhandled — shared with the tess/plain indirect
+                // paths (the direct GS path handles them CPU-side).
+				cmdEncoder->encodeStoreActions(true);
+				mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+				id<MTLComputePipelineState> gsConvertCPS = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(false);
+				if ( !gsConvertCPS ) {
+					cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the indirect-draw convert compute pipeline for an emulated geometry-shader draw.");
+					return;
+				}
+				id<MTLComputePipelineState> gsVtxState = pipeline->getTessVertexStageState();
+				if ( !gsVtxState || gsVtxState.threadExecutionWidth == 0 ) {
+					cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader draw.");
+					cmdEncoder->restartInternalMetalRenderPass();
+					return;
+				}
+				uint32_t provLastBit = cmdEncoder->getVkGraphics().getProvokingVertexMode() ? 1u : 0u;
+				MVKGSConvertParams gsConvertParams = {
+					_mtlIndirectBufferStride,
+					_drawCount,
+					gsGatherMode,
+					pipeline->getGSInputVertsPerPrim(),
+					(uint32_t)gsVtxState.threadExecutionWidth,
+					pipeline->getGSMeshThreadsPerThreadgroup(),
+					gsGatherCPS ? (uint32_t)gsGatherCPS.threadExecutionWidth : 1u,
+					pipeline->getGSInputRecordStride() / 16,
+					gsArena.capRecords,
+					gsArena.capIndices,
+					std::clamp<uint32_t>(pipeline->getGSInvocations(), 1u, 255u),
+					provLastBit,
+				};
+				mvkEncodeGSIndirectConvert(cmdEncoder, mtlTessCtlEncoder, gsConvertCPS,
+										   _mtlIndirectBuffer, _mtlIndirectBufferOffset,
+										   tempIndirectBuff, gsParamsBuff, gsGatherParamsBuff,
+										   gsConvertParams, (uint32_t)gsParamsIncr, _drawCount);
+				mvkEncodeGSZeroDivisorGather(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState,
+											 _mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+											 (uint32_t)offsetof(VkDrawIndirectCommand, firstInstance), _drawCount);
+            } else if (drawIdx == 0 && stage == kMVKGraphicsStageVertex && pipeline->isTessellationPipeline()) {
                 // We need the indirect buffers now. This must be done before finalizing
                 // draw state, or the pipeline will get overridden. This is a good time
                 // to do it, since it will require switching to compute anyway. Do it all
@@ -1607,7 +3812,7 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
 					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_drawCount, mtlConvertState.threadExecutionWidth), 1, 1)
 									  threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
 				}
-            } else if (drawIdx == 0 && needsInstanceAdjustment) {
+            } else if (drawIdx == 0 && needsInstanceAdjustment && (pipeline->isTessellationPipeline() || pipeline->isGeometryPipeline() || xfbCapture)) {
                 // Similarly, for multiview, we need to adjust the instance count now.
                 // Unfortunately, this requires switching to compute.
                 // TODO: Consider using tile shaders to avoid this cost.
@@ -1630,12 +3835,14 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
                                       threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
                 }
                 // Switch back to rendering now, since we don't have compute stages to run anyway.
-                cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+                cmdEncoder->restartInternalMetalRenderPass();
             }
 
-            cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
+            if ( !hoistFinalizeState ) {
+                cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
-			if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+                if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+            }
 
             switch (stage) {
                 case kMVKGraphicsStageVertex:
@@ -1646,9 +3853,46 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
                                              atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
                     }
                     if (pipeline->needsDrawIdBuffer()) {
-                        [mtlTessCtlEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
-                                              offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                        cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
+                                                               tempDrawIDBuff->_mtlBuffer,
+                                                               tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t),
+                                                               pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]);
+                    }
+                    if (pipeline->isGeometryPipeline()) {
+						// The GS feeder's dispatch args + stage-in region come from the per-draw
+						// GSIndirectArgs block the convert kernel wrote; the strip/fan gather
+						// (dispatched from the same block) expands the capture to list order.
+						NSUInteger gsArgsBase = tempIndirectBuff->_offset + drawIdx * sizeof(MVKGSIndirectArgs);
+						id<MTLComputePipelineState> gsVtxState = pipeline->getTessVertexStageState();
+						if ( !gsVtxState || gsVtxState.threadExecutionWidth == 0 ) {
+							cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader draw.");
+							cmdEncoder->restartInternalMetalRenderPass();
+							return;
+						}
+						mvkBindGSZeroDivisorGatherSlice(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState, drawIdx);
+						// Output buffer already bound above; dispatch feeder using indirect args.
+						mvkEncodeGSIndirectFeederDispatch(cmdEncoder, mtlTessCtlEncoder, pipeline, useLowered,
+														  nullptr, nullptr, tempIndirectBuff,
+														  gsArgsBase, gsArena.capRecords, gsVtxState.threadExecutionWidth);
+						if (gsGatherMode != kMVKGSGatherNone) {
+							mvkEncodeGSIndirectGatherDispatch(cmdEncoder, mtlTessCtlEncoder, gsGatherCPS,
+															  vtxOutBuff, gsListBuff,
+															  gsGatherParamsBuff, gsGatherParamsBuff->_offset + drawIdx * gsParamsIncr,
+															  tempIndirectBuff, gsArgsBase);
+						}
+						if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+							if (!cmdEncoder->encodeXfbGSIndirectBuildParams(mtlTessCtlEncoder, pipeline,
+																			gsParamsBuff->_mtlBuffer, gsParamsBuff->_offset + drawIdx * gsParamsIncr,
+																			tempIndirectBuff->_mtlBuffer, gsArgsBase + offsetof(MVKGSIndirectArgs, mesh),
+																			gsXfbDynState.dynScanParamsBuff, gsXfbDynState.dynCompactParamsBuff,
+																			gsXfbDynState.threadCount)) {
+								cmdEncoder->restartInternalMetalRenderPass();
+								return;
+							}
+						}
+						// No further compute stage: restart the render pass for the mesh draw.
+						cmdEncoder->restartInternalMetalRenderPass();
+						break;
                     }
 					// We must assume we can read up to the maximum number of vertices.
 					[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(0, 0, vertexCount, vertexCount)];
@@ -1690,9 +3934,10 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
                     mtlIndBuffOfst += sizeof(MTLDispatchThreadgroupsIndirectArguments);
                     // Running this stage prematurely ended the render pass, so we have to start it up again.
                     // TODO: On iOS, maybe we could use a tile shader to avoid this.
-                    cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+                    cmdEncoder->restartInternalMetalRenderPass();
                     break;
                 case kMVKGraphicsStageRasterization:
+                    if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
                     if (pipeline->isTessellationPipeline()) {
 						if (mtlFeats.indirectTessellationDrawing) {
 							if (pipeline->needsTessCtlOutputBuffer()) {
@@ -1719,7 +3964,29 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
 						}
 
 						mtlIndBuffOfst += sizeof(MTLDrawPatchIndirectArguments);
+                    } else if (pipeline->isGeometryPipeline()) {
+						// The mesh params UBO and draw threadgroups are the convert kernel's
+						// per-draw GPU-written blocks (the same GPU-driven dispatch shape the
+						// restart-aware gather uses).
+						mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline,
+													 (gsGatherMode != kMVKGSGatherNone) ? gsListBuff : vtxOutBuff,
+													 0, 0, 0, 0, xfbGSCaptureActive,
+													 gsParamsBuff, tempIndirectBuff,
+													 drawIdx * gsParamsIncr,
+													 drawIdx * sizeof(MVKGSIndirectArgs) + offsetof(MVKGSIndirectArgs, mesh),
+													 drawIdx,
+													 gsXfbDynState.preAllocated ? &gsXfbDynState : nullptr);
                     } else {
+						uint32_t firstInstance = _directCmdFirstInstance;
+						if (pipeline->getZeroDivisorVertexBindings().size() > 0) {
+							firstInstance = mvkIndirectCmdFirstInstance(_mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+																	   _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+																	   _appIndirectBufferEnd,
+																	   drawIdx, sizeof(VkDrawIndirectCommand),
+																	   offsetof(VkDrawIndirectCommand, firstInstance),
+																	   _directCmdFirstInstance);
+						}
+						cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, firstInstance);
                         if (pipeline->needsDrawIdBuffer()) {
                             [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
                                                                     offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
@@ -1801,6 +4068,853 @@ VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,
 	}
 
 	return VK_SUCCESS;
+}
+
+// Emulated geometry shader: vkCmdDrawIndexedIndirect through the emulated geometry-shader chain. Mirror of the
+// non-indexed indirect GS path (MVKCmdDrawIndirect::encode) with two differences: an index-copy
+// pass applies the GPU-side firstIndex (Metal cannot offset a bound index buffer by a GPU value),
+// and the indexed convert kernel drives the feeder stage-in origin from baseVertex. All dispatch
+// quantities are GPU-computed from the app's indirect buffer and clamped to the worst-case temp
+// budget (never garbage). Restart is a separate GPU sanitize/scan chain — a structured reject here.
+void MVKCmdDrawIndexedIndirect::encodeGeometry(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibb) {
+	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+	int useLowered = 0;
+
+	// Class validation only — the counts (and the derived primCount) are GPU-side. gsRestart is
+	// CPU-known (per-pipeline) and selects the GPU sanitize/scan chain below.
+	MVKGSGatherMode gsGatherMode = kMVKGSGatherNone;
+	uint32_t gsPrimCountUnused = 0;
+	bool gsRestart = false;
+	if (!mvkValidateGSDraw(cmdEncoder, 1, 0, true, "vkCmdDrawIndexedIndirect", gsGatherMode, gsPrimCountUnused, gsRestart)) { return; }
+	bool xfbGSCaptureActive = false;
+	if (pipeline->isGSXfbPipeline() &&
+		!mvkValidateGSXfbIndirectDraw(cmdEncoder, pipeline, "vkCmdDrawIndexedIndirect", xfbGSCaptureActive)) { return; }
+	if (_drawCount == 0) { return; }	// No draws — nothing to encode (temp buffers below size on _drawCount).
+
+	cmdEncoder->_isIndexedDraw = true;
+
+	uint32_t stride = pipeline->getGSInputRecordStride();
+	id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State()
+																				  : pipeline->getTessVertexStageIndex32State();
+	if ( !vtxState || vtxState.threadExecutionWidth == 0 ) {
+		cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader indexed indirect draw.");
+		return;
+	}
+	NSUInteger feederTEW = vtxState.threadExecutionWidth;
+
+	if (gsRestart) { encodeGeometryRestart(cmdEncoder, ibb, (uint32_t)gsGatherMode); return; }
+
+	// Right-sized reusable temp buffers : per-draw GSIndirectArgs blocks, mesh +
+	// gather params in SEPARATE per-draw-strided buffers (constant-buffer offset alignment),
+	// encoder-cached reusable feeder/gather/index-copy scratch, optional DrawId & zero-divisor
+	// gather scratch, and optional dynamic GS-XFB scratch.
+	id<MTLComputePipelineState> gsGatherCPS = nil;
+	if (gsGatherMode != kMVKGSGatherNone) {
+		gsGatherCPS = cmdEncoder->getCommandEncodingPool()->getCmdDrawGSGatherStripToListMTLComputePipelineState();
+		if ( !gsGatherCPS ) {
+			cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the strip/fan gather compute pipeline for an emulated geometry-shader draw.");
+			return;
+		}
+	}
+	auto* tempIndirectBuff = cmdEncoder->getTempMTLBuffer(sizeof(MVKGSIndirectArgs) * _drawCount, true);
+	VkDeviceSize gsParamsIncr = std::max<VkDeviceSize>(dvcLimits.minUniformBufferOffsetAlignment, 16);
+	auto* gsParamsBuff = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);
+	const MVKMTLBufferAllocation* gsGatherParamsBuff = nullptr;
+	if (gsGatherMode != kMVKGSGatherNone) {
+		gsGatherParamsBuff = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);
+	}
+	MVKGSIndirectArena gsArena;
+	if (!mvkAcquireGSIndirectArena(cmdEncoder, pipeline, gsGatherMode != kMVKGSGatherNone, false,
+								   &ibb, xfbGSCaptureActive, gsArena)) { return; }
+	const MVKMTLBufferAllocation* tempDrawIDBuff = nullptr;
+	if (pipeline->needsDrawIdBuffer()) {
+		tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(_drawCount * sizeof(uint32_t));
+		if (!mvkValidWritableTempAlloc(tempDrawIDBuff)) { return; }
+		auto* drawIDs = (uint32_t*)((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset);
+		for (uint32_t i = 0; i < _drawCount; i++) { drawIDs[i] = i; }
+	}
+	MVKGSZeroDivisorGatherState gsZeroDivState;
+	if (!mvkPrepareGSZeroDivisorGather(cmdEncoder, pipeline, _drawCount, gsZeroDivState)) { return; }
+	if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+		if (!mvkPreflightXfbGSIndirectBuildCPS(cmdEncoder)) { return; }
+	}
+	MVKGSXfbDynDrawState gsXfbDynState;
+	if (pipeline->isGSXfbPipeline() && pipeline->isGSXfbDynamic()) {
+		uint32_t maxDynThreads = gsArena.capRecords * std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+		if (!mvkPrepareGSXfbDynDrawState(cmdEncoder, pipeline, maxDynThreads, xfbGSCaptureActive,
+										 /*gpuThreadCount=*/true, gsXfbDynState)) { return; }
+	}
+	// Validate all GS temp allocations up front before encodeStoreActions(true) / compute.
+	if (!mvkValidWritableTempAlloc(tempIndirectBuff) || !mvkValidWritableTempAlloc(gsParamsBuff) ||
+		(gsGatherMode != kMVKGSGatherNone && !mvkValidWritableTempAlloc(gsGatherParamsBuff))) {
+		return;
+	}
+
+	MVKPiplineStages stages;
+	pipeline->getStages(stages);
+
+	for (uint32_t drawIdx = 0; drawIdx < _drawCount; drawIdx++) {
+		for (uint32_t s : stages) {
+			auto stage = MVKGraphicsStage(s);
+			id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
+			NSUInteger gsArgsBase = tempIndirectBuff->_offset + drawIdx * sizeof(MVKGSIndirectArgs);
+
+			if (stage == kMVKGraphicsStageVertex) {
+				// Convert (once, all draws) + per-draw 1D index copy, BEFORE finalizeDrawState — both
+				// bind their own compute pipeline, which finalizeDrawState then replaces with the
+				// feeder's. A compute encoder acquired before finalizeDrawState must flush the
+				// render pass's store actions first, or a pending clear is DISCARDED.
+				cmdEncoder->encodeStoreActions(true);
+				mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+				MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+				if (drawIdx == 0) {
+					id<MTLComputePipelineState> gsConvertCPS = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(true);
+					if ( !gsConvertCPS ) {
+						cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the indexed-indirect convert compute pipeline for an emulated geometry-shader draw.");
+						return;
+					}
+					uint32_t provLastBit = cmdEncoder->getVkGraphics().getProvokingVertexMode() ? 1u : 0u;
+					MVKGSConvertParams gsConvertParams = {
+						_mtlIndirectBufferStride,
+						_drawCount,
+						gsGatherMode,
+						pipeline->getGSInputVertsPerPrim(),
+						(uint32_t)feederTEW,
+						pipeline->getGSMeshThreadsPerThreadgroup(),
+						gsGatherCPS ? (uint32_t)gsGatherCPS.threadExecutionWidth : 1u,
+						stride / 16,
+						gsArena.capRecords,
+						gsArena.capIndices,
+						std::clamp<uint32_t>(pipeline->getGSInvocations(), 1u, 255u),
+						provLastBit,
+					};
+					mvkEncodeGSIndirectConvert(cmdEncoder, mtlTessCtlEncoder, gsConvertCPS,
+											   _mtlIndirectBuffer, _mtlIndirectBufferOffset,
+											   tempIndirectBuff, gsParamsBuff, gsGatherParamsBuff,
+											   gsConvertParams, (uint32_t)gsParamsIncr, _drawCount);
+					mvkEncodeGSZeroDivisorGather(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState,
+												 _mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+												 (uint32_t)offsetof(VkDrawIndexedIndirectCommand, firstInstance), _drawCount);
+				}
+				// Copy this draw's [indexStart, indexStart+indexCount) range to gsIdxCopyBuff[0..]:
+				// Metal can't offset a bound index buffer by the GPU-side firstIndex. Dispatched
+				// via 1D (y=1) copyIdx args, bounds-guarded on capIndices & srcIndexCount.
+				id<MTLComputePipelineState> gsCopyCPS = cmdEncoder->getCommandEncodingPool()->getCmdDrawGSCopyIndexBufferMTLComputePipelineState((MTLIndexType)ibb.mtlIndexType);
+				if ( !gsCopyCPS ) {
+					cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the index-copy compute pipeline for an emulated geometry-shader draw.");
+					return;
+				}
+				state.bindPipeline(mtlTessCtlEncoder, gsCopyCPS);
+				state.bindBuffer(mtlTessCtlEncoder, ibb.mtlBuffer, ibb.offset, 0);
+				state.bindBuffer(mtlTessCtlEncoder, gsArena.gsIdxCopyBuff->_mtlBuffer, gsArena.gsIdxCopyBuff->_offset, 1);
+				state.bindBuffer(mtlTessCtlEncoder, _mtlIndirectBuffer, _mtlIndirectBufferOffset + drawIdx * _mtlIndirectBufferStride, 2);
+				struct { uint32_t capIndices, srcIndexCount; } copyIdxParams = { gsArena.capIndices, gsArena.srcIndexCount };
+				state.bindStructBytes(mtlTessCtlEncoder, &copyIdxParams, 3);
+				[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+													 indirectBufferOffset: gsArgsBase + offsetof(MVKGSIndirectArgs, copyIdx)
+													threadsPerThreadgroup: MTLSizeMake(feederTEW, 1, 1)];
+			}
+
+			cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
+
+			if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+
+			switch (stage) {
+				case kMVKGraphicsStageVertex: {
+					mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+					if (pipeline->needsDrawIdBuffer()) {
+						cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
+															   tempDrawIDBuff->_mtlBuffer,
+															   tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t),
+															   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]);
+					}
+					mvkBindGSZeroDivisorGatherSlice(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState, drawIdx);
+					// The feeder reads the index-copied buffer from position 0; its stage-in ORIGIN
+					// (baseVertex) + dispatch args come from the per-draw GSIndirectArgs block.
+					mvkEncodeGSIndirectFeederDispatch(cmdEncoder, mtlTessCtlEncoder, pipeline, useLowered,
+													  gsArena.vtxOutBuff, gsArena.gsIdxCopyBuff, tempIndirectBuff,
+													  gsArgsBase, gsArena.capRecords, feederTEW);
+					if (gsGatherMode != kMVKGSGatherNone) {
+						mvkEncodeGSIndirectGatherDispatch(cmdEncoder, mtlTessCtlEncoder, gsGatherCPS,
+														  gsArena.vtxOutBuff, gsArena.gsListBuff,
+														  gsGatherParamsBuff, gsGatherParamsBuff->_offset + drawIdx * gsParamsIncr,
+														  tempIndirectBuff, gsArgsBase);
+					}
+					if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+						if (!cmdEncoder->encodeXfbGSIndirectBuildParams(mtlTessCtlEncoder, pipeline,
+																		gsParamsBuff->_mtlBuffer, gsParamsBuff->_offset + drawIdx * gsParamsIncr,
+																		tempIndirectBuff->_mtlBuffer, gsArgsBase + offsetof(MVKGSIndirectArgs, mesh),
+																		gsXfbDynState.dynScanParamsBuff, gsXfbDynState.dynCompactParamsBuff,
+																		gsXfbDynState.threadCount)) {
+							cmdEncoder->restartInternalMetalRenderPass();
+							return;
+						}
+					}
+					// No further compute stage: restart the render pass for the mesh draw.
+					cmdEncoder->restartInternalMetalRenderPass();
+					break;
+				}
+				case kMVKGraphicsStageRasterization:
+					if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+					// The mesh params UBO and draw threadgroups are the convert kernel's per-draw
+					// GPU-written blocks (the same GPU-driven dispatch shape the restart-aware
+					// gather and the non-indexed indirect path use).
+					mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline,
+												 (gsGatherMode != kMVKGSGatherNone) ? gsArena.gsListBuff : gsArena.vtxOutBuff,
+												 0, 0, 0, 0, xfbGSCaptureActive,
+												 gsParamsBuff, tempIndirectBuff,
+												 drawIdx * gsParamsIncr,
+												 drawIdx * sizeof(MVKGSIndirectArgs) + offsetof(MVKGSIndirectArgs, mesh),
+												 drawIdx,
+												 gsXfbDynState.preAllocated ? &gsXfbDynState : nullptr);
+					break;
+				default:
+					break;
+			}
+		}
+	}
+}
+
+// Emulated geometry shader: the restart-enabled variant of encodeGeometry (vkCmdDrawIndexedIndirect + GS with
+// primitive restart). Folds the GPU index copy and the sentinel sanitize into ONE pass, then feeds
+// the existing restart scan + restart gather the GPU-side indexCount/instanceCount through
+// GPU-written params (the restart convert kernel writes them, the setBuffer-for-setBytes trick).
+// The mesh + gather dispatch args and the mesh params are GPU-written by the SCAN (the primitive
+// count is data-dependent after cuts). gatherMode is an MVKGSGatherMode (passed as uint32_t — the
+// enum is file-local).
+void MVKCmdDrawIndexedIndirect::encodeGeometryRestart(MVKCommandEncoder* cmdEncoder,
+													  const MVKIndexMTLBufferBinding& ibb,
+													  uint32_t gatherMode) {
+	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+	auto* pool = cmdEncoder->getCommandEncodingPool();
+	int useLowered = 0;
+	// encodeGeometry already validated mvkValidateGSXfbIndirectDraw and promoted counters to GPU.
+	const bool xfbGSCaptureActive = pipeline->isGSXfbPipeline() && cmdEncoder->getXfbState().isActive;
+
+	uint32_t stride = pipeline->getGSInputRecordStride();
+	uint32_t ivp = pipeline->getGSInputVertsPerPrim();
+	id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State()
+																				  : pipeline->getTessVertexStageIndex32State();
+	if ( !vtxState || vtxState.threadExecutionWidth == 0 ) {
+		cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader indexed indirect restart draw.");
+		return;
+	}
+	NSUInteger feederTEW = vtxState.threadExecutionWidth;
+
+	const bool use3Pass = mvkGSRestartModeIs3Pass(gatherMode);
+	id<MTLComputePipelineState> convertCPS = pool->getCmdDrawIndexedIndirectGSConvertBuffersRestartMTLComputePipelineState();
+	id<MTLComputePipelineState> copySanCPS = pool->getCmdDrawGSCopySanitizeIndexBufferMTLComputePipelineState((MTLIndexType)ibb.mtlIndexType);
+	id<MTLComputePipelineState> coreBlockCPS = use3Pass ? pool->getCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState() : nil;
+	id<MTLComputePipelineState> dualSpineCPS = use3Pass ? pool->getCmdGSRestartFusedDualSpineMTLComputePipelineState() : nil;
+	id<MTLComputePipelineState> modWinBlockCPS = !use3Pass ? pool->getCmdGSRestartModWinBlockMTLComputePipelineState() : nil;
+	id<MTLComputePipelineState> modWinSpineCPS = !use3Pass ? pool->getCmdGSRestartModWinSpineMTLComputePipelineState() : nil;
+	id<MTLComputePipelineState> modCountBlockCPS = !use3Pass ? pool->getCmdGSRestartModCountBlockMTLComputePipelineState() : nil;
+	id<MTLComputePipelineState> modSumSpineCPS = !use3Pass ? pool->getCmdGSRestartModSumSpineMTLComputePipelineState() : nil;
+	id<MTLComputePipelineState> scatterCPS = pool->getCmdGSRestartScatterMTLComputePipelineState();
+	id<MTLComputePipelineState> gatherCPS  = pool->getCmdDrawGSGatherRestartToListMTLComputePipelineState();
+	if ( !convertCPS || !copySanCPS || !scatterCPS || !gatherCPS ||
+		 (use3Pass && (!coreBlockCPS || !dualSpineCPS)) ||
+		 (!use3Pass && (!modWinBlockCPS || !modWinSpineCPS || !modCountBlockCPS || !modSumSpineCPS)) ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the restart-aware compute pipelines for an emulated geometry-shader indexed indirect draw.");
+		return;
+	}
+
+	// Restart always gathers into list order; acquire right-sized reusable indirect scratch.
+	MVKGSIndirectArena gsArena;
+	if (!mvkAcquireGSIndirectArena(cmdEncoder, pipeline, /*hasGather=*/true, /*isRestart=*/true,
+								   &ibb, xfbGSCaptureActive, gsArena)) { return; }
+
+	auto* tempIndirectBuff = cmdEncoder->getTempMTLBuffer(sizeof(MVKGSRestartIndirectArgsV2) * _drawCount, true);
+	// GSRestartScanParams is 5 uints (20 B) — floor the per-draw stride at 32 so consecutive draws'
+	// param blocks never overlap (the non-restart path's 16 B floor would).
+	// The 32-byte stride is pinned both statically and at runtime
+	// the 16 at run time so a gate can watch the overlap happen (stride check).
+	VkDeviceSize gsParamsIncr = std::max<VkDeviceSize>(dvcLimits.minUniformBufferOffsetAlignment,
+													   false ? 16 : 32);
+	auto* scanParamsBuff   = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);	// convert-written GSRestartScanParams (@2)
+	auto* gatherParamsBuff = cmdEncoder->getTempMTLBuffer(gsParamsIncr * _drawCount, true);	// convert-written GSGatherRestartParams (@5)
+	auto* meshParamsBuff   = cmdEncoder->getTempMTLBuffer(4 * sizeof(uint32_t), true);		// spine-written GSMeshDrawParams (16 B, reused across draws)
+	const MVKMTLBufferAllocation* tempDrawIDBuff = nullptr;
+	if (pipeline->needsDrawIdBuffer()) {
+		tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(_drawCount * sizeof(uint32_t));
+		if (!mvkValidWritableTempAlloc(tempDrawIDBuff)) { return; }
+		auto* drawIDs = (uint32_t*)((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset);
+		for (uint32_t i = 0; i < _drawCount; i++) { drawIDs[i] = i; }
+	}
+	MVKGSZeroDivisorGatherState gsZeroDivState;
+	if (!mvkPrepareGSZeroDivisorGather(cmdEncoder, pipeline, _drawCount, gsZeroDivState)) { return; }
+	if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+		if (!mvkPreflightXfbGSIndirectBuildCPS(cmdEncoder)) { return; }
+	}
+	MVKGSXfbDynDrawState gsXfbDynState;
+	if (pipeline->isGSXfbPipeline() && pipeline->isGSXfbDynamic()) {
+		uint32_t maxDynThreads = gsArena.capRecords * std::max<uint32_t>(pipeline->getGSInvocations(), 1u);
+		if (!mvkPrepareGSXfbDynDrawState(cmdEncoder, pipeline, maxDynThreads, xfbGSCaptureActive,
+										 /*gpuThreadCount=*/true, gsXfbDynState)) { return; }
+	}
+	// Validate all restart GS temp allocations up front before encodeStoreActions(true) / compute.
+	if (!mvkValidWritableTempAlloc(tempIndirectBuff) || !mvkValidWritableTempAlloc(scanParamsBuff) ||
+		!mvkValidWritableTempAlloc(gatherParamsBuff) || !mvkValidWritableTempAlloc(meshParamsBuff)) {
+		return;
+	}
+
+	// The restart sentinel VALUE in this stream (see mvkEncodeGSRestartSanitize).
+	uint32_t sentinel = (ibb.mtlIndexType == MTLIndexTypeUInt16) ? 0xFFFFu : 0xFFFFFFFFu;
+#if MVK_USE_METAL_PRIVATE_API
+	if (ibb.vkIndexType == VK_INDEX_TYPE_UINT8 && cmdEncoder->getMVKConfig().useMetalPrivateAPI) { sentinel = 0xFFu; }
+#endif
+
+	MVKPiplineStages stages;
+	pipeline->getStages(stages);
+
+	for (uint32_t drawIdx = 0; drawIdx < _drawCount; drawIdx++) {
+		for (uint32_t s : stages) {
+			auto stage = MVKGraphicsStage(s);
+			id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
+			const NSUInteger drawArgsRelOff = drawIdx * sizeof(MVKGSRestartIndirectArgsV2);
+			const NSUInteger gsArgsBase = tempIndirectBuff->_offset + drawArgsRelOff;
+			const NSUInteger scanBlocksArgsOff = gsArgsBase + offsetof(MVKGSRestartIndirectArgsV2, scanBlocksArgs);
+			const NSUInteger meshArgsOff = gsArgsBase + offsetof(MVKGSRestartIndirectArgsV2, meshAndGather);
+			const NSUInteger gatherArgsOff = meshArgsOff + sizeof(MTLDispatchThreadgroupsIndirectArguments);
+
+			if (stage == kMVKGraphicsStageVertex) {
+				// Convert (once) + per-draw 1D copy+sanitize, BEFORE finalizeDrawState (both bind
+				// their own compute pipeline, which finalizeDrawState replaces with the feeder's;
+				// the pending render-pass store actions must be flushed before switching to compute).
+				cmdEncoder->encodeStoreActions(true);
+				mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+				MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+				const bool needBar = cmdEncoder->needsInternalComputeBarrier();
+				if (drawIdx == 0) {
+					uint32_t provLastBit = cmdEncoder->getVkGraphics().getProvokingVertexMode() ? 1u : 0u;
+					MVKGSConvertParams gsConvertParams = {
+						_mtlIndirectBufferStride, _drawCount, gatherMode, ivp,
+						(uint32_t)feederTEW, pipeline->getGSMeshThreadsPerThreadgroup(),
+						(uint32_t)gatherCPS.threadExecutionWidth, std::max<uint32_t>(stride / 16u, 1u),
+						gsArena.capRecords, gsArena.capIndices,
+						std::clamp<uint32_t>(pipeline->getGSInvocations(), 1u, 255u),
+						provLastBit,
+					};
+					mvkEncodeGSIndirectConvert(cmdEncoder, mtlTessCtlEncoder, convertCPS,
+											   _mtlIndirectBuffer, _mtlIndirectBufferOffset,
+											   tempIndirectBuff, scanParamsBuff, gatherParamsBuff,
+											   gsConvertParams, (uint32_t)gsParamsIncr, _drawCount);
+					mvkEncodeGSZeroDivisorGather(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState,
+												 _mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+												 (uint32_t)offsetof(VkDrawIndexedIndirectCommand, firstInstance), _drawCount);
+					if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+				}
+				// Copy + sanitize this draw's [indexStart, indexStart+indexCount) range into
+				// sanIdxBuff[0..] + validBuff. Dispatched via 1D (y=1) copyIdx args,
+				// bounds-guarded on min(indexCount, capIndices) and srcIndexCount.
+				state.bindPipeline(mtlTessCtlEncoder, copySanCPS);
+				state.bindBuffer(mtlTessCtlEncoder, ibb.mtlBuffer, ibb.offset, 0);
+				state.bindBuffer(mtlTessCtlEncoder, gsArena.gsIdxCopyBuff->_mtlBuffer, gsArena.gsIdxCopyBuff->_offset, 1);
+				state.bindBuffer(mtlTessCtlEncoder, gsArena.validBuff->_mtlBuffer, gsArena.validBuff->_offset, 2);
+				state.bindBuffer(mtlTessCtlEncoder, _mtlIndirectBuffer, _mtlIndirectBufferOffset + drawIdx * _mtlIndirectBufferStride, 3);
+				struct { uint32_t capIndices, sentinel, srcIndexCount; } copySanParams = { gsArena.capIndices, sentinel, gsArena.srcIndexCount };
+				state.bindStructBytes(mtlTessCtlEncoder, &copySanParams, 4);
+				[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+													 indirectBufferOffset: gsArgsBase + offsetof(MVKGSRestartIndirectArgsV2, copyIdx)
+													threadsPerThreadgroup: MTLSizeMake(feederTEW, 1, 1)];
+				if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+			}
+
+			cmdEncoder->finalizeDrawState(stage);
+			if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+
+			switch (stage) {
+				case kMVKGraphicsStageVertex: {
+					mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+					const bool needBar = cmdEncoder->needsInternalComputeBarrier();
+					if (pipeline->needsDrawIdBuffer()) {
+						cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
+															   tempDrawIDBuff->_mtlBuffer,
+															   tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t),
+															   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]);
+					}
+					mvkBindGSZeroDivisorGatherSlice(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState, drawIdx);
+					// Feeder consumes the sanitized index copy from position 0; stage-in origin
+					// (baseVertex) + dispatch args come from the per-draw GSRestartIndirectArgsV2 block.
+					mvkEncodeGSIndirectFeederDispatch(cmdEncoder, mtlTessCtlEncoder, pipeline, useLowered,
+													  gsArena.vtxOutBuff, gsArena.gsIdxCopyBuff, tempIndirectBuff,
+													  gsArgsBase, gsArena.capRecords, feederTEW);
+					// Multi-TG SIMD restart scan (3-pass fused core or 5-pass modulo) dispatched
+					// indirectly via scanBlocksArgs, writing primSrc + meshParamsBuff + meshAndGather[0..1].
+					MVKMetalComputeCommandEncoderState& gsState = cmdEncoder->getMtlCompute();
+					const NSUInteger drawScanParamsOff = scanParamsBuff->_offset + drawIdx * gsParamsIncr;
+					if (use3Pass) {
+						gsState.bindPipeline(mtlTessCtlEncoder, coreBlockCPS);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.validBuff->_mtlBuffer, gsArena.validBuff->_offset, 0);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.exclMetaBuff->_mtlBuffer, gsArena.exclMetaBuff->_offset, 1);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.localWinBuff->_mtlBuffer, gsArena.localWinBuff->_offset, 2);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockSumsBuff->_mtlBuffer, gsArena.blockSumsBuff->_offset, 3);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockWinsBuff->_mtlBuffer, gsArena.blockWinsBuff->_offset, 4);
+						gsState.bindBuffer(mtlTessCtlEncoder, scanParamsBuff->_mtlBuffer, drawScanParamsOff, 5);
+						[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+															 indirectBufferOffset: scanBlocksArgsOff
+															threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+						if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+						gsState.bindPipeline(mtlTessCtlEncoder, dualSpineCPS);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockSumsBuff->_mtlBuffer, gsArena.blockSumsBuff->_offset, 0);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockWinsBuff->_mtlBuffer, gsArena.blockWinsBuff->_offset, 1);
+						gsState.bindBuffer(mtlTessCtlEncoder, meshParamsBuff->_mtlBuffer, meshParamsBuff->_offset, 2);
+						gsState.bindBuffer(mtlTessCtlEncoder, tempIndirectBuff->_mtlBuffer, meshArgsOff, 3);
+						gsState.bindBuffer(mtlTessCtlEncoder, scanParamsBuff->_mtlBuffer, drawScanParamsOff, 4);
+						[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+										  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+						if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+					} else {
+						gsState.bindPipeline(mtlTessCtlEncoder, modWinBlockCPS);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.validBuff->_mtlBuffer, gsArena.validBuff->_offset, 0);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.localWinBuff->_mtlBuffer, gsArena.localWinBuff->_offset, 1);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockWinsBuff->_mtlBuffer, gsArena.blockWinsBuff->_offset, 2);
+						gsState.bindBuffer(mtlTessCtlEncoder, scanParamsBuff->_mtlBuffer, drawScanParamsOff, 3);
+						[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+															 indirectBufferOffset: scanBlocksArgsOff
+															threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+						if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+						gsState.bindPipeline(mtlTessCtlEncoder, modWinSpineCPS);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockWinsBuff->_mtlBuffer, gsArena.blockWinsBuff->_offset, 0);
+						gsState.bindBuffer(mtlTessCtlEncoder, scanParamsBuff->_mtlBuffer, drawScanParamsOff, 1);
+						[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+										  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+						if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+						gsState.bindPipeline(mtlTessCtlEncoder, modCountBlockCPS);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.validBuff->_mtlBuffer, gsArena.validBuff->_offset, 0);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.localWinBuff->_mtlBuffer, gsArena.localWinBuff->_offset, 1);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockWinsBuff->_mtlBuffer, gsArena.blockWinsBuff->_offset, 2);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.exclMetaBuff->_mtlBuffer, gsArena.exclMetaBuff->_offset, 3);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockSumsBuff->_mtlBuffer, gsArena.blockSumsBuff->_offset, 4);
+						gsState.bindBuffer(mtlTessCtlEncoder, scanParamsBuff->_mtlBuffer, drawScanParamsOff, 5);
+						[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+															 indirectBufferOffset: scanBlocksArgsOff
+															threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+						if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+						gsState.bindPipeline(mtlTessCtlEncoder, modSumSpineCPS);
+						gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockSumsBuff->_mtlBuffer, gsArena.blockSumsBuff->_offset, 0);
+						gsState.bindBuffer(mtlTessCtlEncoder, meshParamsBuff->_mtlBuffer, meshParamsBuff->_offset, 1);
+						gsState.bindBuffer(mtlTessCtlEncoder, tempIndirectBuff->_mtlBuffer, meshArgsOff, 2);
+						gsState.bindBuffer(mtlTessCtlEncoder, scanParamsBuff->_mtlBuffer, drawScanParamsOff, 3);
+						[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+										  threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+						if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+					}
+
+					gsState.bindPipeline(mtlTessCtlEncoder, scatterCPS);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.exclMetaBuff->_mtlBuffer, gsArena.exclMetaBuff->_offset, 0);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.localWinBuff->_mtlBuffer, gsArena.localWinBuff->_offset, 1);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockSumsBuff->_mtlBuffer, gsArena.blockSumsBuff->_offset, 2);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.blockWinsBuff->_mtlBuffer, gsArena.blockWinsBuff->_offset, 3);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.primSrcBuff->_mtlBuffer, gsArena.primSrcBuff->_offset, 4);
+					gsState.bindBuffer(mtlTessCtlEncoder, scanParamsBuff->_mtlBuffer, drawScanParamsOff, 5);
+					[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+														 indirectBufferOffset: scanBlocksArgsOff
+														threadsPerThreadgroup: MTLSizeMake(kMVKGSRestartScanTGWidth, 1, 1)];
+					if (needBar) { [mtlTessCtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+					gsState.bindPipeline(mtlTessCtlEncoder, gatherCPS);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.vtxOutBuff->_mtlBuffer, gsArena.vtxOutBuff->_offset, 0);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.gsListBuff->_mtlBuffer, gsArena.gsListBuff->_offset, 1);
+					gsState.bindBuffer(mtlTessCtlEncoder, gsArena.primSrcBuff->_mtlBuffer, gsArena.primSrcBuff->_offset, 2);
+					gsState.bindBuffer(mtlTessCtlEncoder, meshParamsBuff->_mtlBuffer, meshParamsBuff->_offset, 3);
+					gsState.bindBuffer(mtlTessCtlEncoder, gatherParamsBuff->_mtlBuffer, gatherParamsBuff->_offset + drawIdx * gsParamsIncr, 4);
+					[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+														 indirectBufferOffset: gatherArgsOff
+														threadsPerThreadgroup: MTLSizeMake(gatherCPS.threadExecutionWidth, 1, 1)];
+					if (pipeline->isGSXfbPipeline() && xfbGSCaptureActive) {
+						if (!cmdEncoder->encodeXfbGSIndirectBuildParams(mtlTessCtlEncoder, pipeline,
+																		meshParamsBuff->_mtlBuffer, meshParamsBuff->_offset,
+																		tempIndirectBuff->_mtlBuffer, meshArgsOff,
+																		gsXfbDynState.dynScanParamsBuff, gsXfbDynState.dynCompactParamsBuff,
+																		gsXfbDynState.threadCount)) {
+							cmdEncoder->restartInternalMetalRenderPass();
+							return;
+						}
+					}
+					cmdEncoder->restartInternalMetalRenderPass();
+					break;
+				}
+				case kMVKGraphicsStageRasterization:
+					if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+					// Mesh params + draw threadgroups are the spine's GPU-written blocks
+					// (meshAndGather[0] = mesh; the primitive count is data-dependent after cuts).
+					mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline, gsArena.gsListBuff,
+												 0, 0, 0, 0, xfbGSCaptureActive,
+												 meshParamsBuff, tempIndirectBuff,
+												 0, drawArgsRelOff + offsetof(MVKGSRestartIndirectArgsV2, meshAndGather),
+												 drawIdx,
+												 gsXfbDynState.preAllocated ? &gsXfbDynState : nullptr);
+					break;
+				default:
+					break;
+			}
+		}
+	}
+}
+
+void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig) {
+	encodeLoop(cmdEncoder, ibbOrig);
+}
+
+void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig) {
+
+	int useLowered = 0;
+
+    cmdEncoder->_isIndexedDraw = true;
+
+    auto* pipeline = cmdEncoder->getGraphicsPipeline();
+	if ( !pipeline ) { return; }
+	auto& mtlFeats = cmdEncoder->getMetalFeatures();
+	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+
+	if ( !mvkValidateTeseXfbDraw(cmdEncoder, pipeline, "vkCmdDrawIndexedIndirect") ) { return; }
+	if ( !mvkValidateXfbIndirectDraw(cmdEncoder, pipeline, "vkCmdDrawIndexedIndirect") ) { return; }
+
+    MVKIndexMTLBufferBinding ibb = ibbOrig;
+    if (ibb.vkIndexType == VK_INDEX_TYPE_UINT8 && _drawCount > 0) {
+        auto* converted = convertUint8IndexBuffer(cmdEncoder, ibb);
+        if (!converted || cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+        ibb.mtlBuffer = converted->_mtlBuffer;
+        ibb.offset = converted->_offset;
+    }
+
+	MVKIndexMTLBufferBinding ibbTriFan = ibb;
+
+	// Emulated geometry shader: INDEXED indirect draws through the emulated geometry pipeline. The direct path
+	// honors firstIndex as a CPU-side index-buffer offset; the indirect version applies it GPU-side
+	// via an index-copy pass (the tess vtxIdxBuff pattern) before the feeder. Self-contained encode
+	// (mirror of the non-indexed indirect GS path in MVKCmdDrawIndirect::encode), then done.
+	if (pipeline->isGeometryPipeline()) {
+		encodeGeometry(cmdEncoder, ibb);
+		return;
+	}
+
+	if (_drawCount == 0) { return; }
+
+	MVKVertexAdjustments vtxAdjmts{};
+	vtxAdjmts.mtlIndexType = ibb.mtlIndexType;
+	vtxAdjmts.isMultiView = (cmdEncoder->getSubpass()->isMultiview() &&
+							 cmdEncoder->getPhysicalDevice()->canUseInstancingForMultiview());
+	VkPrimitiveTopology vkTopology = cmdEncoder->getVkGraphics().getVkPrimitiveTopology();
+	vtxAdjmts.isTriangleFan = vkTopology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+	vtxAdjmts.adjacencyMode = mvkGetAdjacencyMode(vkTopology);
+	// Primitive-restart state is plain render state (MVKRenderStateFlag::PrimitiveRestartEnable) and is
+	// readable on EVERY build — it must NOT ride the private-API guard below. The remap treats the
+	// sentinel as a restart whenever this is true, so leaving it defaulted to true on a build without
+	// MVK_USE_METAL_PRIVATE_API silently DROPS any list-adjacency primitive whose indices legitimately
+	// contain 0xFFFF/0xFFFFFFFF. Metal does not restart on a list primitive type in the first place, so
+	// that is pure data loss with nothing on the Metal side to justify it.
+	vtxAdjmts.isPrimRestart = cmdEncoder->getState().vkGraphics().isPrimitiveRestartEnabled();
+#if MVK_USE_METAL_PRIVATE_API
+	// These two genuinely depend on the private APIs: without them Metal cannot be told to use a raw
+	// Uint8 index type (indices are widened to Uint16 first) or a last provoking vertex.
+	vtxAdjmts.isUint8Index = ibb.vkIndexType == VK_INDEX_TYPE_UINT8;
+	vtxAdjmts.isProvokingVertexLast = cmdEncoder->getState().vkGraphics().getProvokingVertexMode() == MTLProvokingVertexModeLast;
+#endif
+
+	// The indirect calls for dispatchThreadgroups:... and drawPatches:... have different formats.
+    // We have to convert from the drawIndexedPrimitives:... format to them.
+    // While we're at it, we can create the temporary output buffers once and reuse them
+    // for each draw.
+    const MVKMTLBufferAllocation* tempIndirectBuff = nullptr;
+    const MVKMTLBufferAllocation* tcParamsBuff = nullptr;
+    const MVKMTLBufferAllocation* vtxOutBuff = nullptr;
+    const MVKMTLBufferAllocation* tcOutBuff = nullptr;
+    const MVKMTLBufferAllocation* tcPatchOutBuff = nullptr;
+    const MVKMTLBufferAllocation* tcLevelBuff = nullptr;
+    const MVKMTLBufferAllocation* vtxIndexBuff = nullptr;
+    const MVKMTLBufferAllocation* tempDrawIDBuff = nullptr;
+    uint32_t patchCount = 0, vertexCount = 0;
+    uint32_t inControlPointCount = 0, outControlPointCount = 0;
+	VkDeviceSize paramsIncr = 0;
+
+	id<MTLBuffer> mtlIndBuff = _mtlIndirectBuffer;
+    VkDeviceSize mtlIndBuffOfst = _mtlIndirectBufferOffset;
+    VkDeviceSize mtlTempIndBuffOfst = _mtlIndirectBufferOffset;
+    VkDeviceSize mtlParmBuffOfst = 0;
+    NSUInteger vtxThreadExecWidth = 0;
+    NSUInteger tcWorkgroupSize = 0;
+
+    if (pipeline->isTessellationPipeline()) {
+        // We can't read the indirect buffer CPU-side, since it may change between
+        // encoding and execution. So we don't know how big to make the buffers.
+        // We must assume an arbitrarily large number of vertices may be submitted.
+        // But not too many, or we'll exhaust available VRAM.
+        inControlPointCount = cmdEncoder->getVkGraphics().getPatchControlPoints();
+        outControlPointCount = pipeline->getOutputControlPointCount();
+        vertexCount = kMVKMaxDrawIndirectVertexCount;
+        patchCount = mvkCeilingDivide(vertexCount, inControlPointCount);
+        VkDeviceSize indirectSize = (sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
+		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 2);
+		VkDeviceSize paramsSize = paramsIncr * _drawCount;
+        tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
+        mtlIndBuff = tempIndirectBuff->_mtlBuffer;
+        mtlTempIndBuffOfst = tempIndirectBuff->_offset;
+        tcParamsBuff = cmdEncoder->getTempMTLBuffer(paramsSize, true);
+        mtlParmBuffOfst = tcParamsBuff->_offset;
+        if (pipeline->needsVertexOutputBuffer()) {
+            vtxOutBuff = cmdEncoder->getTempMTLBuffer(vertexCount * 4 * dvcLimits.maxVertexOutputComponents, true);
+        }
+        if (pipeline->needsTessCtlOutputBuffer()) {
+            tcOutBuff = cmdEncoder->getTempMTLBuffer(outControlPointCount * patchCount * 4 * dvcLimits.maxTessellationControlPerVertexOutputComponents, true);
+        }
+        if (pipeline->needsTessCtlPatchOutputBuffer()) {
+            tcPatchOutBuff = cmdEncoder->getTempMTLBuffer(patchCount * 4 * dvcLimits.maxTessellationControlPerPatchOutputComponents, true);
+        }
+        tcLevelBuff = cmdEncoder->getTempMTLBuffer(patchCount * sizeof(MTLQuadTessellationFactorsHalf), true);
+        vtxIndexBuff = cmdEncoder->getTempMTLBuffer(ibb.size, true);
+
+        id<MTLComputePipelineState> vtxState;
+        vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State();
+        if (!vtxState || vtxState.threadExecutionWidth == 0) {
+            cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the tessellation indexed vertex compute pipeline for an indirect draw.");
+            return;
+        }
+        vtxThreadExecWidth = vtxState.threadExecutionWidth;
+
+        NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
+        tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
+        while (tcWorkgroupSize > dvcLimits.maxComputeWorkGroupSize[0]) {
+            sgSize >>= 1;
+            tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
+        }
+    } else if (vtxAdjmts.needsAdjustment()) {
+        // In this case, we need to adjust the instance count for the views being drawn.
+        VkDeviceSize indirectSize = sizeof(MTLDrawIndexedPrimitivesIndirectArguments) * _drawCount;
+        tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
+        mtlIndBuff = tempIndirectBuff->_mtlBuffer;
+        mtlTempIndBuffOfst = tempIndirectBuff->_offset;
+		if (vtxAdjmts.isTriangleFan || vtxAdjmts.adjacencyMode != 0) {
+			auto* triVtxBuff = cmdEncoder->getTempMTLBuffer(mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibb.mtlIndexType) * kMVKMaxDrawIndirectVertexCount, true);
+			ibb.mtlBuffer = triVtxBuff->_mtlBuffer;
+			ibb.offset = triVtxBuff->_offset;
+		}
+    }
+
+	MVKPiplineStages stages;
+    pipeline->getStages(stages);
+
+    if (pipeline->needsDrawIdBuffer()) {
+        tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(_drawCount * sizeof(uint32_t));
+        if (!tempDrawIDBuff || !tempDrawIDBuff->_mtlBuffer) { return; }
+
+        auto* drawIDs = (uint32_t*)((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset);
+        for (uint32_t i = 0; i < _drawCount; i++) {
+            drawIDs[i] = i;
+        }
+    }
+
+    if ( !pipeline->isTessellationPipeline() && vtxAdjmts.needsAdjustment() ) {
+        // For multiview / triangle-fan / adjacency on plain raster, run the GPU conversion
+        // prepass once BEFORE finalizing draw state, then switch back to rendering.
+        cmdEncoder->encodeStoreActions(true);
+        MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+        id<MTLComputeCommandEncoder> mtlConvertEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
+        id<MTLComputePipelineState> mtlConvertState = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectConvertBuffersMTLComputePipelineState(true);
+        uint32_t viewCount = cmdEncoder->getSubpass()->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex());
+        state.bindPipeline(mtlConvertEncoder, mtlConvertState);
+        state.bindBuffer(mtlConvertEncoder, _mtlIndirectBuffer,           _mtlIndirectBufferOffset,  0);
+        state.bindBuffer(mtlConvertEncoder, tempIndirectBuff->_mtlBuffer, tempIndirectBuff->_offset, 1);
+        state.bindStructBytes(mtlConvertEncoder, &_mtlIndirectBufferStride, 2);
+        state.bindStructBytes(mtlConvertEncoder, &_drawCount,               3);
+        state.bindStructBytes(mtlConvertEncoder, &viewCount,                4);
+        state.bindStructBytes(mtlConvertEncoder, &vtxAdjmts,                5);
+        state.bindBuffer(mtlConvertEncoder, ibb.mtlBuffer,       ibb.offset,       6);
+        state.bindBuffer(mtlConvertEncoder, ibbTriFan.mtlBuffer, ibbTriFan.offset, 7);
+        // Capacity of the ibb temp, in index ENTRIES — see the kernel's rebase comment.
+        uint32_t maxOutIdxs = kMVKMaxDrawIndirectVertexCount;
+        state.bindStructBytes(mtlConvertEncoder, &maxOutIdxs,             8);
+        if (mtlFeats.nonUniformThreadgroups) {
+            [mtlConvertEncoder dispatchThreads: MTLSizeMake(_drawCount, 1, 1)
+                         threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
+        } else {
+            [mtlConvertEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_drawCount, mtlConvertState.threadExecutionWidth), 1, 1)
+                              threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
+        }
+        cmdEncoder->restartInternalMetalRenderPass();
+        if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+    }
+
+    const bool isPlainSingleStageRaster = !pipeline->isTessellationPipeline() &&
+                                          !pipeline->isGeometryPipeline() &&
+                                          stages.size() == 1 &&
+                                          stages[0] == kMVKGraphicsStageRasterization;
+    const bool hoistFinalizeState = isPlainSingleStageRaster && !false;
+    if (hoistFinalizeState) {
+        cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
+        if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+        if (cmdEncoder->shouldSkipOOMPass() || cmdEncoder->_mtlRenderEncoder == nil) { return; }
+    }
+
+    for (uint32_t drawIdx = 0; drawIdx < _drawCount; drawIdx++) {
+        for (uint32_t s : stages) {
+            auto stage = MVKGraphicsStage(s);
+            id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
+            if (stage == kMVKGraphicsStageVertex && pipeline->isTessellationPipeline()) {
+				cmdEncoder->encodeStoreActions(true);
+				MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+                mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+                // We need the indirect buffers now. This must be done before finalizing
+                // draw state, or the pipeline will get overridden. This is a good time
+                // to do it, since it will require switching to compute anyway. Do it all
+                // at once to get it over with.
+                if (drawIdx == 0) {
+                    id<MTLComputePipelineState> mtlConvertState = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(true);
+                    state.bindPipeline(mtlTessCtlEncoder, mtlConvertState);
+                    state.bindBuffer(mtlTessCtlEncoder, _mtlIndirectBuffer,           _mtlIndirectBufferOffset,  0);
+                    state.bindBuffer(mtlTessCtlEncoder, tempIndirectBuff->_mtlBuffer, tempIndirectBuff->_offset, 1);
+                    state.bindBuffer(mtlTessCtlEncoder, tcParamsBuff->_mtlBuffer,     tcParamsBuff->_offset,     2);
+                    state.bindStructBytes(mtlTessCtlEncoder, &_mtlIndirectBufferStride, 3);
+                    state.bindStructBytes(mtlTessCtlEncoder, &inControlPointCount,      4);
+                    state.bindStructBytes(mtlTessCtlEncoder, &outControlPointCount,     5);
+                    state.bindStructBytes(mtlTessCtlEncoder, &_drawCount,               6);
+                    state.bindStructBytes(mtlTessCtlEncoder, &vtxThreadExecWidth,       7);
+                    state.bindStructBytes(mtlTessCtlEncoder, &tcWorkgroupSize,          8);
+                    [mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_drawCount, mtlConvertState.threadExecutionWidth), 1, 1)
+                                      threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
+                }
+                // We actually need to make a copy of the index buffer, because there's no way to tell Metal to
+                // offset an index buffer from a value in an indirect buffer. This also
+                // means that, to make a copy, we have to use a compute shader.
+                state.bindPipeline(mtlTessCtlEncoder, cmdEncoder->getCommandEncodingPool()->getCmdDrawIndexedCopyIndexBufferMTLComputePipelineState((MTLIndexType)ibb.mtlIndexType));
+                state.bindBuffer(mtlTessCtlEncoder, ibb.mtlBuffer,            ibb.offset,            0);
+                state.bindBuffer(mtlTessCtlEncoder, vtxIndexBuff->_mtlBuffer, vtxIndexBuff->_offset, 1);
+                state.bindBuffer(mtlTessCtlEncoder, _mtlIndirectBuffer,       mtlIndBuffOfst,        2);
+                [mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
+													 indirectBufferOffset: mtlTempIndBuffOfst
+                                                    threadsPerThreadgroup: MTLSizeMake(vtxThreadExecWidth, 1, 1)];
+				mtlIndBuffOfst += sizeof(MTLDrawIndexedPrimitivesIndirectArguments);
+            }
+
+            if ( !hoistFinalizeState ) {
+                cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
+
+                if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+            }
+
+            switch (stage) {
+                case kMVKGraphicsStageVertex:
+                    mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+                    if (pipeline->needsVertexOutputBuffer()) {
+                        [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
+                                             offset: vtxOutBuff->_offset
+                                            atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                    }
+                    if (pipeline->needsDrawIdBuffer()) {
+                        [mtlTessCtlEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
+                                              offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                    }
+					[mtlTessCtlEncoder setBuffer: vtxIndexBuff->_mtlBuffer
+										  offset: vtxIndexBuff->_offset
+										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]];
+					[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(0, 0, vertexCount, vertexCount)];
+					[mtlTessCtlEncoder setStageInRegionWithIndirectBuffer: mtlIndBuff
+						                             indirectBufferOffset: mtlTempIndBuffOfst];
+					mtlTempIndBuffOfst += sizeof(MTLStageInRegionIndirectArguments);
+					// If this is a synthetic command that originated in a direct call, and there are vertex bindings with a zero vertex
+					// divisor, I need to offset them by _firstInstance * stride, since that is the expected behaviour for a divisor of 0.
+					cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _directCmdFirstInstance);
+					[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
+														 indirectBufferOffset: mtlTempIndBuffOfst
+														threadsPerThreadgroup: MTLSizeMake(vtxThreadExecWidth, 1, 1)];
+					mtlTempIndBuffOfst += sizeof(MTLDispatchThreadgroupsIndirectArguments);
+                    break;
+                case kMVKGraphicsStageTessControl:
+                    mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+                    if (pipeline->needsTessCtlOutputBuffer()) {
+                        [mtlTessCtlEncoder setBuffer: tcOutBuff->_mtlBuffer
+                                              offset: tcOutBuff->_offset
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::Output]];
+                    }
+                    if (pipeline->needsTessCtlPatchOutputBuffer()) {
+                        [mtlTessCtlEncoder setBuffer: tcPatchOutBuff->_mtlBuffer
+                                              offset: tcPatchOutBuff->_offset
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::PatchOutput]];
+                    }
+                    [mtlTessCtlEncoder setBuffer: tcLevelBuff->_mtlBuffer
+                                          offset: tcLevelBuff->_offset
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::TessLevel]];
+					[mtlTessCtlEncoder setBuffer: tcParamsBuff->_mtlBuffer
+										  offset: mtlParmBuffOfst
+										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::IndirectParams]];
+					mtlParmBuffOfst += paramsIncr;
+                    if (pipeline->needsVertexOutputBuffer()) {
+                        [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
+                                              offset: vtxOutBuff->_offset
+                                             atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessCtlInputBufferBinding)];
+                    }
+                    [mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
+                                                         indirectBufferOffset: mtlTempIndBuffOfst
+                                                        threadsPerThreadgroup: MTLSizeMake(tcWorkgroupSize, 1, 1)];
+                    mtlTempIndBuffOfst += sizeof(MTLDispatchThreadgroupsIndirectArguments);
+                    // Running this stage prematurely ended the render pass, so we have to start it up again.
+                    // TODO: On iOS, maybe we could use a tile shader to avoid this.
+                    cmdEncoder->restartInternalMetalRenderPass();
+                    break;
+                case kMVKGraphicsStageRasterization:
+                    if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+                    if (pipeline->isTessellationPipeline()) {
+						if (mtlFeats.indirectTessellationDrawing) {
+							if (pipeline->needsTessCtlOutputBuffer()) {
+								[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcOutBuff->_mtlBuffer
+																		offset: tcOutBuff->_offset
+																	   atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessEvalInputBufferBinding)];
+							}
+							if (pipeline->needsTessCtlPatchOutputBuffer()) {
+								[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcPatchOutBuff->_mtlBuffer
+																		offset: tcPatchOutBuff->_offset
+																	   atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessEvalPatchInputBufferBinding)];
+							}
+							[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcLevelBuff->_mtlBuffer
+																	offset: tcLevelBuff->_offset
+																   atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessEvalLevelBufferBinding)];
+							[cmdEncoder->_mtlRenderEncoder setTessellationFactorBuffer: tcLevelBuff->_mtlBuffer
+																				offset: tcLevelBuff->_offset
+																		instanceStride: 0];
+							[cmdEncoder->_mtlRenderEncoder drawPatches: outControlPointCount
+							                          patchIndexBuffer: nil
+							                    patchIndexBufferOffset: 0
+							                            indirectBuffer: mtlIndBuff
+							                      indirectBufferOffset: mtlTempIndBuffOfst];
+						}
+
+						mtlTempIndBuffOfst += sizeof(MTLDrawPatchIndirectArguments);
+                    } else {
+						uint32_t firstInstance = _directCmdFirstInstance;
+						if (pipeline->getZeroDivisorVertexBindings().size() > 0) {
+							firstInstance = mvkIndirectCmdFirstInstance(_mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+																	   _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+																	   _appIndirectBufferEnd,
+																	   drawIdx, sizeof(VkDrawIndexedIndirectCommand),
+																	   offsetof(VkDrawIndexedIndirectCommand, firstInstance),
+																	   _directCmdFirstInstance);
+						}
+						cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, firstInstance);
+                        if (pipeline->needsDrawIdBuffer()) {
+                            [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
+                                                                    offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
+                                                                   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                        }
+                        [cmdEncoder->_mtlRenderEncoder drawIndexedPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
+                                                                   indexType: (MTLIndexType)ibb.mtlIndexType
+                                                                 indexBuffer: ibb.mtlBuffer
+                                                           indexBufferOffset: ibb.offset
+                                                              indirectBuffer: mtlIndBuff
+                                                        indirectBufferOffset: mtlTempIndBuffOfst];
+                        mtlTempIndBuffOfst += vtxAdjmts.needsAdjustment() ? sizeof(MTLDrawIndexedPrimitivesIndirectArguments) : _mtlIndirectBufferStride;
+                    }
+                    break;
+            }
+        }
+    }
 }
 
 
@@ -1915,6 +5029,182 @@ static const MVKMTLBufferAllocation* encodeClampIndirectDrawCount(MVKCommandEnco
 	// the caller's restartMetalRenderPassIfNeeded() -> restartInternalMetalRenderPass() harvests
 	// _mtlComputeEncoderStageMask, closes encoding once, and records setInternalRestartBarriers once.
 	return tempBuff;
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdDrawIndirectByteCount
+
+VkResult MVKCmdDrawIndirectByteCount::setContent(MVKCommandBuffer* cmdBuff,
+												 uint32_t instanceCount,
+												 uint32_t firstInstance,
+												 VkBuffer counterBuffer,
+												 VkDeviceSize counterBufferOffset,
+												 uint32_t counterOffset,
+												 uint32_t vertexStride) {
+	MVKBuffer* mvkBuffer = (MVKBuffer*)counterBuffer;
+	_counterMTLBuffer = mvkBuffer->getMTLBuffer();
+	_counterMTLBufferOffset = mvkBuffer->getMTLBufferOffset() + counterBufferOffset;
+	_counterOffset = counterOffset;
+	_vertexStride = vertexStride;
+	_instanceCount = instanceCount;
+	_firstInstance = firstInstance;
+	if (instanceCount > 0u && vertexStride > 0u) {
+		if (auto* dynRP = cmdBuff->getActiveDynamicRenderingCmd()) { dynRP->noteIndirectOrMeshDraw(); }
+	}
+	return VK_SUCCESS;
+}
+
+void MVKCmdDrawIndirectByteCount::encode(MVKCommandEncoder* cmdEncoder) {
+	if (cmdEncoder->shouldSkipOOMOrFailedRenderPass()) { return; }
+	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
+	// A zero vertex stride would divide by zero (the kernel guards it, but the draw would be
+	// meaningless): the spec requires vertexStride > 0, so refuse rather than emit a garbage draw.
+	if (_vertexStride == 0) {
+		cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawIndirectByteCountEXT(): vertexStride must be non-zero.");
+		return;
+	}
+
+	const int useLowered = 0; (void)useLowered;
+
+	// Transform feedback: a ByteCount draw inside an active capture window (the dEQP backward_dependency
+	// shape — D3D DrawAuto while streaming out) must CAPTURE as well as draw. The plain-path
+	// capture machinery can follow it because the byte accounting moves GPU-side
+	// (cmdXfbByteCountBuildParams); GS/tess pipelines keep their existing behavior. Validate
+	// BEFORE any encoding so a reject never leaves partial work.
+	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+	bool xfbCapture = pipeline->isXfbPipeline() && !pipeline->isGeometryPipeline() &&
+					  !pipeline->isTessellationPipeline() && cmdEncoder->getXfbState().isActive;
+	if (xfbCapture) {
+		MVKGSGatherMode xfbGatherMode = kMVKGSGatherNone;
+		if ( !mvkValidateXfbDraw(cmdEncoder, pipeline, false, "vkCmdDrawIndirectByteCountEXT", xfbGatherMode) ) { return; }
+		if (xfbGatherMode != kMVKGSGatherNone) {
+			// The strip/fan primitive-order expansion sizes its index stream from a CPU-known
+			// vertex count; this draw's count is GPU-side. Structured reject, never garbage.
+			cmdEncoder->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawIndirectByteCountEXT(): strip and fan topologies are not supported with transform feedback (the primitive-order expansion needs a CPU-known vertex count).");
+			return;
+		}
+		if ( !cmdEncoder->promoteXfbCountersToGPU() ) { return; }
+	}
+
+	id<MTLComputePipelineState> convertCPS = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectByteCountConvertMTLComputePipelineState();
+	if ( !convertCPS ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the compute pipeline that converts a transform-feedback byte count to draw arguments.");
+		return;
+	}
+
+	// The byte count only exists GPU-side, so a compute prepass turns it into the indirect
+	// draw-primitives args the base MVKCmdDrawIndirect then draws (a single indirect draw).
+	uint32_t indirectStride = sizeof(MTLDrawPrimitivesIndirectArguments);
+	auto* tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectStride, true);
+
+	cmdEncoder->encodeStoreActions(true);
+	id<MTLComputeCommandEncoder> mtlConvertEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	state.bindPipeline(mtlConvertEncoder, convertCPS);
+	state.bindBuffer(mtlConvertEncoder, _counterMTLBuffer, _counterMTLBufferOffset, 0);
+	state.bindBuffer(mtlConvertEncoder, tempIndirectBuff->_mtlBuffer, tempIndirectBuff->_offset, 1);
+	struct { uint32_t counterOffset, vertexStride, instanceCount, firstInstance; } convertParams = {
+		_counterOffset, _vertexStride, _instanceCount, _firstInstance,
+	};
+	state.bindStructBytes(mtlConvertEncoder, &convertParams, 2);
+	[mtlConvertEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+
+	if (xfbCapture) {
+		auto& xfbState = cmdEncoder->getXfbState();
+		auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+
+		// Capture budget: records that could ever land in the bound windows (a window bounds what
+		// the whole-vertex guard stores, so clamping the DISPATCH to it is unobservable), capped by
+		// the worst-case temp-buffer policy the other indirect paths use. Ceil the per-instance
+		// vertex bound so a budget that doesn't divide evenly never starves a fitting record row.
+		uint32_t vtxOutRecordBytes = 4 * dvcLimits.maxVertexOutputComponents;
+		uint32_t budgetRecs = std::min(kMVKMaxDrawIndirectVertexCount, (uint32_t)((64u * MEBI) / std::max(vtxOutRecordBytes, 1u)));
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			uint32_t stride = pipeline->getXfbStride(xfbBuff);
+			if ( !stride ) { continue; }
+			budgetRecs = uint32_t(std::min<VkDeviceSize>(budgetRecs, mvkXfbCapacity(xfbState.buffers[xfbBuff], stride) / stride));
+		}
+		uint32_t budgetVerts = _instanceCount ? mvkCeilingDivide(budgetRecs, _instanceCount) : 0;
+
+		// Build-params + capture-args dispatch (mvkEncodeXfbPreDraw's ByteCount sibling; same
+		// MUST-run-before-finalizeDrawState contract). The stream-query fields mirror the direct
+		// VS-capture case; the per-instance vertex count is GPU-derived in the kernel.
+		auto* capArgsBuff = cmdEncoder->getTempMTLBuffer(9 * sizeof(uint32_t), true);
+		if ( !capArgsBuff ) {
+			cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the capture dispatch arguments for a transform-feedback byte-count draw.");
+			return;
+		}
+		uint32_t strides[kMVKMaxTransformFeedbackBuffers];
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			strides[xfbBuff] = pipeline->getXfbStride(xfbBuff);
+		}
+		bool queryActive = (xfbState.queryResultsBuffer != nil);
+		uint32_t queryVertsPerPrim = queryActive ? mvkXfbVertsPerPrimitive(cmdEncoder->getVkGraphics().getVkPrimitiveTopology()) : 0;
+		id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState();
+		if (!vtxState || vtxState.threadExecutionWidth == 0) {
+			cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex capture compute pipeline for a transform-feedback byte-count draw.");
+			return;
+		}
+		id<MTLComputeCommandEncoder> mtlBuildEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+		if ( !cmdEncoder->encodeXfbByteCountBuildParams(mtlBuildEncoder, strides,
+														queryVertsPerPrim, _instanceCount,
+														_counterMTLBuffer, _counterMTLBufferOffset,
+														_counterOffset, _vertexStride,
+														_instanceCount, _firstInstance,
+														budgetVerts, (uint32_t)vtxState.threadExecutionWidth,
+														capArgsBuff) ) { return; }
+
+		// The capture dispatch: the direct path's vertex-stage encode with the stage-in region and
+		// threadgroup counts read from the args the build dispatch just wrote.
+		cmdEncoder->_isIndexedDraw = false;
+		cmdEncoder->finalizeDrawState(kMVKGraphicsStageVertex);
+		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+		id<MTLComputeCommandEncoder> mtlCapEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+		if (pipeline->needsVertexOutputBuffer()) {
+			auto* vtxOutBuff = cmdEncoder->getTempMTLBuffer(size_t(budgetVerts) * std::max(_instanceCount, 1u) * vtxOutRecordBytes, true);
+			if ( !vtxOutBuff ) {
+				cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the vertex output buffer for a transform-feedback byte-count draw.");
+				return;
+			}
+			[mtlCapEncoder setBuffer: vtxOutBuff->_mtlBuffer
+							  offset: vtxOutBuff->_offset
+							 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+		}
+		if (pipeline->needsDrawIdBuffer()) {
+			auto* tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(sizeof(uint32_t));
+			memset([tempDrawIDBuff->_mtlBuffer contents], 0, sizeof(uint32_t));
+			[mtlCapEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
+							  offset: tempDrawIDBuff->_offset
+							 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+		}
+		mvkEncodeXfbCaptureBindings(cmdEncoder, mtlCapEncoder, pipeline, 0, _instanceCount);
+		// The belt-and-braces max region, then the GPU-side one (the tess indirect pattern).
+		[mtlCapEncoder setStageInRegion: MTLRegionMake2D(0, _firstInstance, budgetVerts, _instanceCount)];
+		[mtlCapEncoder setStageInRegionWithIndirectBuffer: capArgsBuff->_mtlBuffer
+									 indirectBufferOffset: capArgsBuff->_offset];
+		cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, kMVKGraphicsStageVertex, pipeline, _firstInstance);
+		[mtlCapEncoder dispatchThreadgroupsWithIndirectBuffer: capArgsBuff->_mtlBuffer
+										 indirectBufferOffset: capArgsBuff->_offset + 6 * sizeof(uint32_t)
+										threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
+		// The capture ran on a compute encoder, which ended the render pass; restart it for the
+		// raster part the base encode draws next.
+		cmdEncoder->restartInternalMetalRenderPass();
+	}
+
+	// Hand the generated args to the base indirect draw as one draw. The convert-written temp buffer
+	// is hazard-tracked, so the render draw that reads it is ordered after this compute prepass.
+	// _xfbCaptureEncoded is set UNCONDITIONALLY: command objects are pooled, so a stale true from a
+	// prior encode must not leak into a non-capturing reuse (it would skip a tess vertex stage).
+	_mtlIndirectBuffer = tempIndirectBuff->_mtlBuffer;
+	_mtlIndirectBufferOffset = tempIndirectBuff->_offset;
+	_mtlIndirectBufferStride = indirectStride;
+	_drawCount = 1;
+	_directCmdFirstInstance = _firstInstance;
+	_xfbCaptureEncoded = xfbCapture;
+	cmdEncoder->restartMetalRenderPassIfNeeded();
+	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+	MVKCmdDrawIndirect::encodeLoop(cmdEncoder);
 }
 
 
@@ -3512,305 +6802,135 @@ static bool mvkTakeHoistedMeshClamp(MVKCommandEncoder* cmdEncoder, MVKCommandEnc
 	return true;
 }
 
-void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_drawCount == 0) { return; }
+	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
+
+
+	MVKCommandEncoder::MVKHoistedCountDraw* h = cmdEncoder->takeHoistedCountDraw(this);
+	const bool trackHoist = h || mvkICBCountInRange(_drawCount);
+	MVKHoistDrawStatScope hoistStatScope(trackHoist);
+	if (h) {
+		if (h->viaICB && mvkExecuteHoistedDrawsICB(cmdEncoder, h, _appIndirectStride, false)) { return; }
+		MVK_HOIST_STAT(mispred);
+	}
+	if (trackHoist) { MVK_HOIST_STAT(legacy); }
+
+	if (mvkCanUseICBForPlainCountDraw(cmdEncoder, _drawCount, _appIndirectStride, false)) {
+		cmdEncoder->restartMetalRenderPassIfNeeded();
+		if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+		if (mvkEncodePlainDrawsICB(cmdEncoder, _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+								   nil, 0, _drawCount, nullptr)) { return; }
+	}
+
 	cmdEncoder->restartMetalRenderPassIfNeeded();
-	encode(cmdEncoder, cmdEncoder->getVkGraphics()._indexBuffer);
+	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+	encodeLoop(cmdEncoder);
 }
 
-void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig) {
+void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_drawCount == 0) { return; }
+	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
 
-    cmdEncoder->_isIndexedDraw = true;
 
-    MVKIndexMTLBufferBinding ibb = ibbOrig;
-    if (ibb.vkIndexType == VK_INDEX_TYPE_UINT8) {
-        auto* converted = convertUint8IndexBuffer(cmdEncoder, ibb);
-        ibb.mtlBuffer = converted->_mtlBuffer;
-        ibb.offset = converted->_offset;
-    }
+	MVKCommandEncoder::MVKHoistedCountDraw* h = cmdEncoder->takeHoistedCountDraw(this);
+	const bool trackHoist = h || mvkICBCountInRange(_drawCount);
+	MVKHoistDrawStatScope hoistStatScope(trackHoist);
+	if (h) {
+		if (h->viaICB && mvkExecuteHoistedDrawsICB(cmdEncoder, h, _appIndirectStride, true)) { return; }
+		MVK_HOIST_STAT(mispred);
+	}
+	if (trackHoist) { MVK_HOIST_STAT(legacy); }
 
-	MVKIndexMTLBufferBinding ibbTriFan = ibb;
-    auto* pipeline = cmdEncoder->getGraphicsPipeline();
-	auto& mtlFeats = cmdEncoder->getMetalFeatures();
-	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+	if (mvkCanUseICBForPlainCountDraw(cmdEncoder, _drawCount, _appIndirectStride, true)) {
+		const MVKIndexMTLBufferBinding& ibb = cmdEncoder->getVkGraphics()._indexBuffer;
+		cmdEncoder->restartMetalRenderPassIfNeeded();
+		if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+		if (mvkEncodePlainDrawsICB(cmdEncoder, _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+								   nil, 0, _drawCount, &ibb)) { return; }
+	}
 
-	MVKVertexAdjustments vtxAdjmts{};
-	vtxAdjmts.mtlIndexType = ibb.mtlIndexType;
-	vtxAdjmts.isMultiView = (cmdEncoder->getSubpass()->isMultiview() &&
-							 cmdEncoder->getPhysicalDevice()->canUseInstancingForMultiview());
-	vtxAdjmts.isTriangleFan = pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
-#if MVK_USE_METAL_PRIVATE_API
-	// With private APIs for primitive restart, we need to handle disabled restart and raw Uint8 indices.
-	vtxAdjmts.isPrimRestart = cmdEncoder->getState().vkGraphics().isPrimitiveRestartEnabled();
-	vtxAdjmts.isUint8Index = ibb.vkIndexType == VK_INDEX_TYPE_UINT8;
-	vtxAdjmts.isProvokingVertexLast = cmdEncoder->getState().vkGraphics().getProvokingVertexMode() == MTLProvokingVertexModeLast;
-#endif
+	cmdEncoder->restartMetalRenderPassIfNeeded();
+	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+	encodeLoop(cmdEncoder, cmdEncoder->getVkGraphics()._indexBuffer);
+}
 
-	// The indirect calls for dispatchThreadgroups:... and drawPatches:... have different formats.
-    // We have to convert from the drawIndexedPrimitives:... format to them.
-    // While we're at it, we can create the temporary output buffers once and reuse them
-    // for each draw.
-    const MVKMTLBufferAllocation* tempIndirectBuff = nullptr;
-    const MVKMTLBufferAllocation* tcParamsBuff = nullptr;
-    const MVKMTLBufferAllocation* vtxOutBuff = nullptr;
-    const MVKMTLBufferAllocation* tcOutBuff = nullptr;
-    const MVKMTLBufferAllocation* tcPatchOutBuff = nullptr;
-    const MVKMTLBufferAllocation* tcLevelBuff = nullptr;
-    const MVKMTLBufferAllocation* vtxIndexBuff = nullptr;
-    const MVKMTLBufferAllocation* tempDrawIDBuff = nullptr;
-    uint32_t patchCount = 0, vertexCount = 0;
-    uint32_t inControlPointCount = 0, outControlPointCount = 0;
-	VkDeviceSize paramsIncr = 0;
-
-	id<MTLBuffer> mtlIndBuff = _mtlIndirectBuffer;
-    VkDeviceSize mtlIndBuffOfst = _mtlIndirectBufferOffset;
-    VkDeviceSize mtlTempIndBuffOfst = _mtlIndirectBufferOffset;
-    VkDeviceSize mtlParmBuffOfst = 0;
-    NSUInteger vtxThreadExecWidth = 0;
-    NSUInteger tcWorkgroupSize = 0;
-
-    if (pipeline->isTessellationPipeline()) {
-        // We can't read the indirect buffer CPU-side, since it may change between
-        // encoding and execution. So we don't know how big to make the buffers.
-        // We must assume an arbitrarily large number of vertices may be submitted.
-        // But not too many, or we'll exhaust available VRAM.
-        inControlPointCount = cmdEncoder->getVkGraphics().getPatchControlPoints();
-        outControlPointCount = pipeline->getOutputControlPointCount();
-        vertexCount = kMVKMaxDrawIndirectVertexCount;
-        patchCount = mvkCeilingDivide(vertexCount, inControlPointCount);
-        VkDeviceSize indirectSize = (sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
-		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 2);
-		VkDeviceSize paramsSize = paramsIncr * _drawCount;
-        tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
-        mtlIndBuff = tempIndirectBuff->_mtlBuffer;
-        mtlTempIndBuffOfst = tempIndirectBuff->_offset;
-        tcParamsBuff = cmdEncoder->getTempMTLBuffer(paramsSize, true);
-        mtlParmBuffOfst = tcParamsBuff->_offset;
-        if (pipeline->needsVertexOutputBuffer()) {
-            vtxOutBuff = cmdEncoder->getTempMTLBuffer(vertexCount * 4 * dvcLimits.maxVertexOutputComponents, true);
-        }
-        if (pipeline->needsTessCtlOutputBuffer()) {
-            tcOutBuff = cmdEncoder->getTempMTLBuffer(outControlPointCount * patchCount * 4 * dvcLimits.maxTessellationControlPerVertexOutputComponents, true);
-        }
-        if (pipeline->needsTessCtlPatchOutputBuffer()) {
-            tcPatchOutBuff = cmdEncoder->getTempMTLBuffer(patchCount * 4 * dvcLimits.maxTessellationControlPerPatchOutputComponents, true);
-        }
-        tcLevelBuff = cmdEncoder->getTempMTLBuffer(patchCount * sizeof(MTLQuadTessellationFactorsHalf), true);
-        vtxIndexBuff = cmdEncoder->getTempMTLBuffer(ibb.size, true);
-
-        id<MTLComputePipelineState> vtxState;
-        vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State();
-        vtxThreadExecWidth = vtxState.threadExecutionWidth;
-
-        NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
-        tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
-        while (tcWorkgroupSize > dvcLimits.maxComputeWorkGroupSize[0]) {
-            sgSize >>= 1;
-            tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
-        }
-    } else if (vtxAdjmts.needsAdjustment()) {
-        // In this case, we need to adjust the instance count for the views being drawn.
-        VkDeviceSize indirectSize = sizeof(MTLDrawIndexedPrimitivesIndirectArguments) * _drawCount;
-        tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
-        mtlIndBuff = tempIndirectBuff->_mtlBuffer;
-        mtlTempIndBuffOfst = tempIndirectBuff->_offset;
-		if (vtxAdjmts.isTriangleFan) {
-			auto* triVtxBuff = cmdEncoder->getTempMTLBuffer(mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibb.mtlIndexType) * kMVKMaxDrawIndirectVertexCount, true);
-			ibb.mtlBuffer = triVtxBuff->_mtlBuffer;
-			ibb.offset = triVtxBuff->_offset;
+void MVKCmdDrawIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_maxDrawCount == 0) {
+		mvkNoteIndirectCountDraw(0, false);
+		MVKHoistDrawStatScope hoistStatScope;
+		if (cmdEncoder->isCountObsArmed()) {
+			cmdEncoder->observeZeroMaxIndirectCount(_countMTLBuffer, _countMTLBufferOffset);
 		}
-    }
+		return;
+	}
+	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
 
-	MVKPiplineStages stages;
-    pipeline->getStages(stages);
 
-    if (pipeline->needsDrawIdBuffer()) {
-        tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(_drawCount * sizeof(uint32_t));
+	bool forceMax = mvkShouldForceMaxIndirectDrawCount(getMVKConfig(), _maxDrawCount);
+	mvkNoteIndirectCountDraw(_maxDrawCount, forceMax);
+	if (forceMax) {
+		// Skip the count buffer entirely: draw the app's argument buffer as a plain
+		// maxDrawCount-wide multi-draw (MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT).
+		_mtlIndirectBuffer = _appIndirectBuffer;
+		_mtlIndirectBufferOffset = _appIndirectBufferOffset;
+		_mtlIndirectBufferStride = _appIndirectStride;
+		_drawCount = _maxDrawCount;
+		cmdEncoder->restartMetalRenderPassIfNeeded();
+		if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+		MVKCmdDrawIndirect::encodeLoop(cmdEncoder);
+		return;
+	}
+	MVKHoistDrawStatScope hoistStatScope;
 
-        auto* drawIDs = (uint32_t*)((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset);
-        for (uint32_t i = 0; i < _drawCount; i++) {
-            drawIDs[i] = i;
-        }
-    }
-    for (uint32_t drawIdx = 0; drawIdx < _drawCount; drawIdx++) {
-        for (uint32_t s : stages) {
-            auto stage = MVKGraphicsStage(s);
-            id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
-            if (stage == kMVKGraphicsStageVertex && pipeline->isTessellationPipeline()) {
-				cmdEncoder->encodeStoreActions(true);
-				MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
-                mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
-                // We need the indirect buffers now. This must be done before finalizing
-                // draw state, or the pipeline will get overridden. This is a good time
-                // to do it, since it will require switching to compute anyway. Do it all
-                // at once to get it over with.
-                if (drawIdx == 0) {
-                    id<MTLComputePipelineState> mtlConvertState = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(true);
-                    state.bindPipeline(mtlTessCtlEncoder, mtlConvertState);
-                    state.bindBuffer(mtlTessCtlEncoder, _mtlIndirectBuffer,           _mtlIndirectBufferOffset,  0);
-                    state.bindBuffer(mtlTessCtlEncoder, tempIndirectBuff->_mtlBuffer, tempIndirectBuff->_offset, 1);
-                    state.bindBuffer(mtlTessCtlEncoder, tcParamsBuff->_mtlBuffer,     tcParamsBuff->_offset,     2);
-                    state.bindStructBytes(mtlTessCtlEncoder, &_mtlIndirectBufferStride, 3);
-                    state.bindStructBytes(mtlTessCtlEncoder, &inControlPointCount,      4);
-                    state.bindStructBytes(mtlTessCtlEncoder, &outControlPointCount,     5);
-                    state.bindStructBytes(mtlTessCtlEncoder, &_drawCount,               6);
-                    state.bindStructBytes(mtlTessCtlEncoder, &vtxThreadExecWidth,       7);
-                    state.bindStructBytes(mtlTessCtlEncoder, &tcWorkgroupSize,          8);
-                    [mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_drawCount, mtlConvertState.threadExecutionWidth), 1, 1)
-                                      threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
-                }
-                // We actually need to make a copy of the index buffer, because there's no way to tell Metal to
-                // offset an index buffer from a value in an indirect buffer. This also
-                // means that, to make a copy, we have to use a compute shader.
-                state.bindPipeline(mtlTessCtlEncoder, cmdEncoder->getCommandEncodingPool()->getCmdDrawIndexedCopyIndexBufferMTLComputePipelineState((MTLIndexType)ibb.mtlIndexType));
-                state.bindBuffer(mtlTessCtlEncoder, ibb.mtlBuffer,            ibb.offset,            0);
-                state.bindBuffer(mtlTessCtlEncoder, vtxIndexBuff->_mtlBuffer, vtxIndexBuff->_offset, 1);
-                state.bindBuffer(mtlTessCtlEncoder, _mtlIndirectBuffer,       mtlIndBuffOfst,        2);
-                [mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
-													 indirectBufferOffset: mtlTempIndBuffOfst
-                                                    threadsPerThreadgroup: MTLSizeMake(vtxThreadExecWidth, 1, 1)];
-				mtlIndBuffOfst += sizeof(MTLDrawIndexedPrimitivesIndirectArguments);
-            } else if (drawIdx == 0 && vtxAdjmts.needsAdjustment()) {
-                // Similarly, for multiview, we need to adjust the instance count now.
-                // Unfortunately, this requires switching to compute. Luckily, we don't also
-                // have to copy the index buffer.
-                // TODO: Consider using tile shaders to avoid this cost.
-				cmdEncoder->encodeStoreActions(true);
-				MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
-				id<MTLComputeCommandEncoder> mtlConvertEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
-				id<MTLComputePipelineState> mtlConvertState = cmdEncoder->getCommandEncodingPool()->getCmdDrawIndirectConvertBuffersMTLComputePipelineState(true);
-				uint32_t viewCount = cmdEncoder->getSubpass()->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex());
-				state.bindPipeline(mtlConvertEncoder, mtlConvertState);
-				state.bindBuffer(mtlConvertEncoder, _mtlIndirectBuffer,           _mtlIndirectBufferOffset,  0);
-				state.bindBuffer(mtlConvertEncoder, tempIndirectBuff->_mtlBuffer, tempIndirectBuff->_offset, 1);
-				state.bindStructBytes(mtlConvertEncoder, &_mtlIndirectBufferStride, 2);
-				state.bindStructBytes(mtlConvertEncoder, &_drawCount,               3);
-				state.bindStructBytes(mtlConvertEncoder, &viewCount,                4);
-				state.bindStructBytes(mtlConvertEncoder, &vtxAdjmts,                5);
-				state.bindBuffer(mtlConvertEncoder, ibb.mtlBuffer,       ibb.offset,       6);
-				state.bindBuffer(mtlConvertEncoder, ibbTriFan.mtlBuffer, ibbTriFan.offset, 7);
-				if (mtlFeats.nonUniformThreadgroups) {
-					[mtlConvertEncoder dispatchThreads: MTLSizeMake(_drawCount, 1, 1)
-								 threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
-				} else {
-					[mtlConvertEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_drawCount, mtlConvertState.threadExecutionWidth), 1, 1)
-									  threadsPerThreadgroup: MTLSizeMake(mtlConvertState.threadExecutionWidth, 1, 1)];
-				}
-				// Switch back to rendering now, since we don't have compute stages to run anyway.
-                cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
-            }
+	// Prep hoist: this draw's clamp / ICB build was encoded at pass start (mvkPlanIndirectCountPrep).
+	// Verify the prediction and execute in-pass; on any disagreement fall through to the per-draw path.
+	if (MVKCommandEncoder::MVKHoistedCountDraw* h = cmdEncoder->takeHoistedCountDraw(this)) {
+		if (h->viaICB) {
+			if (mvkExecuteHoistedDrawsICB(cmdEncoder, h, _appIndirectStride, false)) { return; }
+		} else if (mvkTakeHoistedClamp(cmdEncoder, h, _appIndirectStride, false)) {
+			_mtlIndirectBuffer = h->tempBuff->_mtlBuffer;
+			_mtlIndirectBufferOffset = h->tempBuff->_offset;
+			_mtlIndirectBufferStride = h->argWords * (uint32_t)sizeof(uint32_t);	// 16 B, tightly packed
+			_drawCount = _maxDrawCount;
+			cmdEncoder->restartMetalRenderPassIfNeeded();
+			if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+			MVKCmdDrawIndirect::encodeLoop(cmdEncoder);
+			return;
+		}
+		MVK_HOIST_STAT(mispred);
+	}
+	MVK_HOIST_STAT(legacy);
 
-	        cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
+	// the no-adjustment plain class at ICB-worthy counts takes the GPU-encoded
+	// fast path; everything else (and any pooled-resource failure) keeps the clamp+loop below.
+	if (mvkCanUseICBForPlainCountDraw(cmdEncoder, _maxDrawCount, _appIndirectStride, false)) {
+		cmdEncoder->restartMetalRenderPassIfNeeded();
+		if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+		if (mvkEncodePlainDrawsICB(cmdEncoder, _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+								   _countMTLBuffer, _countMTLBufferOffset, _maxDrawCount, nullptr)) { return; }
+	}
 
-			if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+	if (cmdEncoder->shouldSkipOOMOrFailedRenderPass()) { return; }
+	// Mesh shader: compact the app buffer against min(*countBuffer, maxDrawCount) into a temp
+	// buffer of maxDrawCount tightly-packed 16 B blocks (VkDrawIndirectCommand; tail zeroed = no-op
+	// draws), then hand it to the base MVKCmdDrawIndirect as a maxDrawCount-wide multi-draw. The base
+	// restarts the render pass itself (restartMetalRenderPassIfNeeded) and composes the app buffer
+	// through the GS/tess/xfb/multiview convert chains exactly as a normal indirect buffer.
+	const uint32_t kArgWords = 4;	// VkDrawIndirectCommand = 4x uint32
+	const MVKMTLBufferAllocation* tempBuff = encodeClampIndirectDrawCount(cmdEncoder,
+		_appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+		_countMTLBuffer, _countMTLBufferOffset, _maxDrawCount, kArgWords);
+	if ( !tempBuff ) { return; }		// maxDrawCount over the budget cap — structured reject.
 
-            switch (stage) {
-                case kMVKGraphicsStageVertex:
-                    mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
-                    if (pipeline->needsVertexOutputBuffer()) {
-                        [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
-                                             offset: vtxOutBuff->_offset
-                                            atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
-                    }
-                    if (pipeline->needsDrawIdBuffer()) {
-                        [mtlTessCtlEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
-                                              offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
-                    }
-					[mtlTessCtlEncoder setBuffer: vtxIndexBuff->_mtlBuffer
-										  offset: vtxIndexBuff->_offset
-										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]];
-					[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(0, 0, vertexCount, vertexCount)];
-					[mtlTessCtlEncoder setStageInRegionWithIndirectBuffer: mtlIndBuff
-						                             indirectBufferOffset: mtlTempIndBuffOfst];
-					mtlTempIndBuffOfst += sizeof(MTLStageInRegionIndirectArguments);
-					// If this is a synthetic command that originated in a direct call, and there are vertex bindings with a zero vertex
-					// divisor, I need to offset them by _firstInstance * stride, since that is the expected behaviour for a divisor of 0.
-					cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _directCmdFirstInstance);
-					[mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
-														 indirectBufferOffset: mtlTempIndBuffOfst
-														threadsPerThreadgroup: MTLSizeMake(vtxThreadExecWidth, 1, 1)];
-					mtlTempIndBuffOfst += sizeof(MTLDispatchThreadgroupsIndirectArguments);
-                    break;
-                case kMVKGraphicsStageTessControl:
-                    mtlTessCtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
-                    if (pipeline->needsTessCtlOutputBuffer()) {
-                        [mtlTessCtlEncoder setBuffer: tcOutBuff->_mtlBuffer
-                                              offset: tcOutBuff->_offset
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::Output]];
-                    }
-                    if (pipeline->needsTessCtlPatchOutputBuffer()) {
-                        [mtlTessCtlEncoder setBuffer: tcPatchOutBuff->_mtlBuffer
-                                              offset: tcPatchOutBuff->_offset
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::PatchOutput]];
-                    }
-                    [mtlTessCtlEncoder setBuffer: tcLevelBuff->_mtlBuffer
-                                          offset: tcLevelBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::TessLevel]];
-					[mtlTessCtlEncoder setBuffer: tcParamsBuff->_mtlBuffer
-										  offset: mtlParmBuffOfst
-										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::IndirectParams]];
-					mtlParmBuffOfst += paramsIncr;
-                    if (pipeline->needsVertexOutputBuffer()) {
-                        [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
-                                              offset: vtxOutBuff->_offset
-                                             atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessCtlInputBufferBinding)];
-                    }
-                    [mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
-                                                         indirectBufferOffset: mtlTempIndBuffOfst
-                                                        threadsPerThreadgroup: MTLSizeMake(tcWorkgroupSize, 1, 1)];
-                    mtlTempIndBuffOfst += sizeof(MTLDispatchThreadgroupsIndirectArguments);
-                    // Running this stage prematurely ended the render pass, so we have to start it up again.
-                    // TODO: On iOS, maybe we could use a tile shader to avoid this.
-                    cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
-                    break;
-                case kMVKGraphicsStageRasterization:
-                    if (pipeline->isTessellationPipeline()) {
-						if (mtlFeats.indirectTessellationDrawing) {
-							if (pipeline->needsTessCtlOutputBuffer()) {
-								[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcOutBuff->_mtlBuffer
-																		offset: tcOutBuff->_offset
-																	   atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessEvalInputBufferBinding)];
-							}
-							if (pipeline->needsTessCtlPatchOutputBuffer()) {
-								[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcPatchOutBuff->_mtlBuffer
-																		offset: tcPatchOutBuff->_offset
-																	   atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessEvalPatchInputBufferBinding)];
-							}
-							[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcLevelBuff->_mtlBuffer
-																	offset: tcLevelBuff->_offset
-																   atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessEvalLevelBufferBinding)];
-							[cmdEncoder->_mtlRenderEncoder setTessellationFactorBuffer: tcLevelBuff->_mtlBuffer
-																				offset: tcLevelBuff->_offset
-																		instanceStride: 0];
-							[cmdEncoder->_mtlRenderEncoder drawPatches: outControlPointCount
-							                          patchIndexBuffer: nil
-							                    patchIndexBufferOffset: 0
-							                            indirectBuffer: mtlIndBuff
-							                      indirectBufferOffset: mtlTempIndBuffOfst];
-						}
-
-						mtlTempIndBuffOfst += sizeof(MTLDrawPatchIndirectArguments);
-                    } else {
-						cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _directCmdFirstInstance);
-                        if (pipeline->needsDrawIdBuffer()) {
-                            [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
-                                                                    offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
-                                                                   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
-                        }
-                        [cmdEncoder->_mtlRenderEncoder drawIndexedPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
-                                                                   indexType: (MTLIndexType)ibb.mtlIndexType
-                                                                 indexBuffer: ibb.mtlBuffer
-                                                           indexBufferOffset: ibb.offset
-                                                              indirectBuffer: mtlIndBuff
-                                                        indirectBufferOffset: mtlTempIndBuffOfst];
-                        mtlTempIndBuffOfst += vtxAdjmts.needsAdjustment() ? sizeof(MTLDrawIndexedPrimitivesIndirectArguments) : _mtlIndirectBufferStride;
-                    }
-                    break;
-            }
-        }
-    }
+	_mtlIndirectBuffer = tempBuff->_mtlBuffer;
+	_mtlIndirectBufferOffset = tempBuff->_offset;
+	_mtlIndirectBufferStride = kArgWords * (uint32_t)sizeof(uint32_t);	// 16 B, tightly packed
+	_drawCount = _maxDrawCount;
+	cmdEncoder->restartMetalRenderPassIfNeeded();
+	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+	MVKCmdDrawIndirect::encodeLoop(cmdEncoder);
 }
-
 
 
 #pragma mark -
@@ -3836,6 +6956,80 @@ VkResult MVKCmdDrawIndexedIndirectCount::setContent(MVKCommandBuffer* cmdBuff,
 		if (auto* dynRP = cmdBuff->getActiveDynamicRenderingCmd()) { dynRP->noteIndirectOrMeshDraw(); }
 	}
 	return VK_SUCCESS;
+}
+
+void MVKCmdDrawIndexedIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_maxDrawCount == 0) {
+		mvkNoteIndirectCountDraw(0, false);
+		MVKHoistDrawStatScope hoistStatScope;
+		if (cmdEncoder->isCountObsArmed()) {
+			cmdEncoder->observeZeroMaxIndirectCount(_countMTLBuffer, _countMTLBufferOffset);
+		}
+		return;
+	}
+	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
+
+
+	bool forceMax = mvkShouldForceMaxIndirectDrawCount(getMVKConfig(), _maxDrawCount);
+	mvkNoteIndirectCountDraw(_maxDrawCount, forceMax);
+	if (forceMax) {
+		// As MVKCmdDrawIndirectCount, against the bound index buffer.
+		_mtlIndirectBuffer = _appIndirectBuffer;
+		_mtlIndirectBufferOffset = _appIndirectBufferOffset;
+		_mtlIndirectBufferStride = _appIndirectStride;
+		_drawCount = _maxDrawCount;
+		cmdEncoder->restartMetalRenderPassIfNeeded();
+		if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+		MVKCmdDrawIndexedIndirect::encodeLoop(cmdEncoder, cmdEncoder->getVkGraphics()._indexBuffer);
+		return;
+	}
+	MVKHoistDrawStatScope hoistStatScope;
+
+	// Prep hoist (see MVKCmdDrawIndirectCount::encode).
+	if (MVKCommandEncoder::MVKHoistedCountDraw* h = cmdEncoder->takeHoistedCountDraw(this)) {
+		if (h->viaICB) {
+			if (mvkExecuteHoistedDrawsICB(cmdEncoder, h, _appIndirectStride, true)) { return; }
+		} else if (mvkTakeHoistedClamp(cmdEncoder, h, _appIndirectStride, true)) {
+			_mtlIndirectBuffer = h->tempBuff->_mtlBuffer;
+			_mtlIndirectBufferOffset = h->tempBuff->_offset;
+			_mtlIndirectBufferStride = h->argWords * (uint32_t)sizeof(uint32_t);	// 20 B, tightly packed
+			_drawCount = _maxDrawCount;
+			cmdEncoder->restartMetalRenderPassIfNeeded();
+			if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+			MVKCmdDrawIndexedIndirect::encodeLoop(cmdEncoder, cmdEncoder->getVkGraphics()._indexBuffer);
+			return;
+		}
+		MVK_HOIST_STAT(mispred);
+	}
+	MVK_HOIST_STAT(legacy);
+
+	// the indexed ICB fast path additionally requires a bound non-uint8 index
+	// buffer (uint8 keeps the loop path, which converts it; rare in modern content) — folded
+	// into the gate's indexed arm.
+	if (mvkCanUseICBForPlainCountDraw(cmdEncoder, _maxDrawCount, _appIndirectStride, true)) {
+		const MVKIndexMTLBufferBinding& ibb = cmdEncoder->getVkGraphics()._indexBuffer;
+		cmdEncoder->restartMetalRenderPassIfNeeded();
+		if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+		if (mvkEncodePlainDrawsICB(cmdEncoder, _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+								   _countMTLBuffer, _countMTLBufferOffset, _maxDrawCount, &ibb)) { return; }
+	}
+
+	if (cmdEncoder->shouldSkipOOMOrFailedRenderPass()) { return; }
+	// As MVKCmdDrawIndirectCount but with 20 B VkDrawIndexedIndirectCommand blocks; the base
+	// MVKCmdDrawIndexedIndirect draws them against the currently-bound index buffer.
+	const uint32_t kArgWords = 5;	// VkDrawIndexedIndirectCommand = 5x uint32
+	const MVKMTLBufferAllocation* tempBuff = encodeClampIndirectDrawCount(cmdEncoder,
+		_appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+		_countMTLBuffer, _countMTLBufferOffset, _maxDrawCount, kArgWords);
+	if ( !tempBuff ) { return; }		// maxDrawCount over the budget cap — structured reject.
+
+	_mtlIndirectBuffer = tempBuff->_mtlBuffer;
+	_mtlIndirectBufferOffset = tempBuff->_offset;
+	_mtlIndirectBufferStride = kArgWords * (uint32_t)sizeof(uint32_t);	// 20 B, tightly packed
+	_drawCount = _maxDrawCount;
+	cmdEncoder->restartMetalRenderPassIfNeeded();
+	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
+	MVKCmdDrawIndexedIndirect::encodeLoop(cmdEncoder, cmdEncoder->getVkGraphics()._indexBuffer);
 }
 
 #pragma mark -
@@ -4299,4 +7493,136 @@ void MVKCmdDrawMeshTasksIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 	if ( !tempBuff ) { return; }		// maxDrawCount over the budget cap — structured reject.
 	mvkEncodeMeshIndirectCountDrawFromTemp(cmdEncoder, pipeline, useLowered,
 										   tempBuff, tempStride, _maxDrawCount, useDualGrid);
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdBindTransformFeedbackBuffers
+
+VkResult MVKCmdBindTransformFeedbackBuffers::setContent(MVKCommandBuffer* cmdBuff,
+														uint32_t firstBinding,
+														uint32_t bindingCount,
+														const VkBuffer* pBuffers,
+														const VkDeviceSize* pOffsets,
+														const VkDeviceSize* pSizes) {
+	// Guard each operand separately: a single summed uint32 check can wrap and pass.
+	if (firstBinding > kMVKMaxTransformFeedbackBuffers || bindingCount > kMVKMaxTransformFeedbackBuffers - firstBinding) {
+		return cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT,
+									"vkCmdBindTransformFeedbackBuffersEXT(): binding range [%u, +%u) exceeds maxTransformFeedbackBuffers (%u).",
+									firstBinding, bindingCount, kMVKMaxTransformFeedbackBuffers);
+	}
+	_firstBinding = firstBinding;
+	_bindingCount = bindingCount;
+	_sparseAliasedMask = 0;
+	for (uint32_t bindIdx = 0; bindIdx < bindingCount; bindIdx++) {
+		MVKBuffer* mvkBuff = (MVKBuffer*)pBuffers[bindIdx];
+		if (pOffsets[bindIdx] > mvkBuff->getByteCount()) {
+			return cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT,
+										"vkCmdBindTransformFeedbackBuffersEXT(): pOffsets[%u] (%llu) exceeds the size of pBuffers[%u] (%llu).",
+										bindIdx, (unsigned long long)pOffsets[bindIdx], bindIdx, (unsigned long long)mvkBuff->getByteCount());
+		}
+		if (bindIdx < 4u && mvkBuff->isSparseAliased()) { _sparseAliasedMask |= (uint8_t)(1u << bindIdx); }
+		auto& b = _bindings[bindIdx];
+		b.mtlBuffer = mvkBuff->getMTLBuffer();
+		b.offset = mvkBuff->getMTLBufferOffset() + pOffsets[bindIdx];
+		// Clamp the capture window to the real buffer extent (never-garbage: overflow checks key off size).
+		VkDeviceSize maxSize = mvkBuff->getByteCount() - pOffsets[bindIdx];
+		b.size = (pSizes && pSizes[bindIdx] != VK_WHOLE_SIZE) ? std::min(pSizes[bindIdx], maxSize) : maxSize;
+	}
+	return VK_SUCCESS;
+}
+
+void MVKCmdBindTransformFeedbackBuffers::encode(MVKCommandEncoder* cmdEncoder) {
+	for (uint32_t i = 0; i < _bindingCount; ++i) {
+		const bool isSA = (i < 4u) && (((_sparseAliasedMask >> i) & 1u) != 0u);
+		cmdEncoder->noteBoundXfbBufferSparseAlias(_firstBinding + i, isSA);
+	}
+	cmdEncoder->bindXfbBuffers(_firstBinding, _bindingCount, _bindings);
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdBeginTransformFeedback
+
+VkResult MVKCmdTransformFeedbackCounters::setCounterContent(MVKCommandBuffer* cmdBuff,
+															const char* cmdName,
+															uint32_t firstCounterBuffer,
+															uint32_t counterBufferCount,
+															const VkBuffer* pCounterBuffers,
+															const VkDeviceSize* pCounterBufferOffsets) {
+	// Guard each operand separately: a single summed uint32 check can wrap and pass.
+	if (firstCounterBuffer > kMVKMaxTransformFeedbackBuffers ||
+		counterBufferCount > kMVKMaxTransformFeedbackBuffers - firstCounterBuffer) {
+		return cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT,
+									"%s(): counter buffer range [%u, +%u) exceeds maxTransformFeedbackBuffers (%u).",
+									cmdName, firstCounterBuffer, counterBufferCount, kMVKMaxTransformFeedbackBuffers);
+	}
+	_firstCounterBuffer = firstCounterBuffer;
+	_counterBufferCount = counterBufferCount;
+	_hasSparseAliasedCounter = false;
+	for (uint32_t cbIdx = 0; cbIdx < counterBufferCount; cbIdx++) {
+		auto& c = _counters[cbIdx];
+		MVKBuffer* mvkBuff = pCounterBuffers ? (MVKBuffer*)pCounterBuffers[cbIdx] : nullptr;
+		if (mvkBuff) {
+			if (mvkBuff->isSparseAliased()) { _hasSparseAliasedCounter = true; }
+			c.mtlBuffer = mvkBuff->getMTLBuffer();
+			c.offset = mvkBuff->getMTLBufferOffset() + (pCounterBufferOffsets ? pCounterBufferOffsets[cbIdx] : 0);
+		} else {
+			c.mtlBuffer = nil;		// commands are pooled and reused: always overwrite
+			c.offset = 0;
+		}
+	}
+	return VK_SUCCESS;
+}
+
+VkResult MVKCmdBeginTransformFeedback::setContent(MVKCommandBuffer* cmdBuff,
+												  uint32_t firstCounterBuffer,
+												  uint32_t counterBufferCount,
+												  const VkBuffer* pCounterBuffers,
+												  const VkDeviceSize* pCounterBufferOffsets) {
+	return setCounterContent(cmdBuff, "vkCmdBeginTransformFeedbackEXT",
+							 firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
+}
+
+void MVKCmdBeginTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_hasSparseAliasedCounter) { cmdEncoder->noteSparseAliasResourceTouched(); }
+	cmdEncoder->beginTransformFeedback(_firstCounterBuffer, _counterBufferCount, _counters);
+}
+
+uint8_t MVKCmdBeginTransformFeedback::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+														   MVKVulkanSharedCommandEncoderState& shared,
+														   bool& outIbUnknown,
+														   bool& outPushDescMutated,
+														   bool& outXfbActive) const {
+	(void)vk; (void)shared; (void)outIbUnknown; (void)outPushDescMutated;
+	outXfbActive = true;
+	return kMVKGSHoistDirtyNone;
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdEndTransformFeedback
+
+VkResult MVKCmdEndTransformFeedback::setContent(MVKCommandBuffer* cmdBuff,
+												uint32_t firstCounterBuffer,
+												uint32_t counterBufferCount,
+												const VkBuffer* pCounterBuffers,
+												const VkDeviceSize* pCounterBufferOffsets) {
+	return setCounterContent(cmdBuff, "vkCmdEndTransformFeedbackEXT",
+							 firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
+}
+
+void MVKCmdEndTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_hasSparseAliasedCounter) { cmdEncoder->noteSparseAliasResourceTouched(); }
+	cmdEncoder->endTransformFeedback(_firstCounterBuffer, _counterBufferCount, _counters);
+}
+
+uint8_t MVKCmdEndTransformFeedback::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+														 MVKVulkanSharedCommandEncoderState& shared,
+														 bool& outIbUnknown,
+														 bool& outPushDescMutated,
+														 bool& outXfbActive) const {
+	(void)vk; (void)shared; (void)outIbUnknown; (void)outPushDescMutated;
+	outXfbActive = false;
+	return kMVKGSHoistDirtyNone;
 }

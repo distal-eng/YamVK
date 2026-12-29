@@ -569,7 +569,11 @@ void MVKCmdSetLineWidth::encode(MVKCommandEncoder* cmdEncoder) {
 #pragma mark MVKCmdSetPrimitiveTopology
 
 void MVKCmdSetPrimitiveTopology::encode(MVKCommandEncoder* cmdEncoder) {
-	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveTopology)._renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_value);
+	auto& vkState = cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveTopology);
+	vkState._renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_value);
+	// Transform feedback: the MTL value above collapses fans/adjacency; the transform-feedback capture
+	// classifies on the exact Vulkan value, kept in this shadow.
+	vkState._dynamicVkPrimitiveTopology = _value;
 }
 
 uint8_t MVKCmdSetPrimitiveTopology::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,

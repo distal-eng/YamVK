@@ -931,9 +931,25 @@ void MVKGraphicsPipeline::wasBound(MVKCommandEncoder* cmdEncoder) {
 }
 
 void MVKGraphicsPipeline::getStages(MVKPiplineStages& stages) {
+    if (isXfbPipeline()) {
+        // Transform feedback: the VS-as-compute capture pass. Under rasterizerDiscardEnable (tier A) it is
+        // the whole draw; when the pipeline also rasterizes (tier B) a rasterization stage follows
+        // that draws the same geometry through the render pipeline built alongside the capture pass.
+        stages.push_back(kMVKGraphicsStageVertex);
+        if (_isRasterizing) { stages.push_back(kMVKGraphicsStageRasterization); }
+        return;
+    }
+    if (isMeshShaderPipeline()) {
+        // Mesh shader: a mesh pipeline has no pre-raster compute stage — the whole draw is one
+        // drawMeshThreadgroups on the render encoder (the rasterization stage).
+        stages.push_back(kMVKGraphicsStageRasterization);
+        return;
+    }
     if (isTessellationPipeline()) {
         stages.push_back(kMVKGraphicsStageVertex);
         stages.push_back(kMVKGraphicsStageTessControl);
+    } else if (isGeometryPipeline()) {
+        stages.push_back(kMVKGraphicsStageVertex);	// the VS-as-compute feeder pass
     }
     stages.push_back(kMVKGraphicsStageRasterization);
 }
@@ -1555,6 +1571,9 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 			// reflect ExecutionModeXfb before initReservedVertexAttributeBufferCount so
 			// non-XFB GS reserves 2 top slots (29..30) instead of 8 (23..30), freeing +6 direct slots.
 			// Fail-safe to 8 when SPIR-V is unavailable (direct MSL).
+			_gsHasXfb = (!code || wordCount == 0)
+				? true
+				: mvk::hasExecutionMode(code, wordCount, spv::ExecutionModelGeometry, epName, spv::ExecutionModeXfb);
 		} else if (pTessEvalSS || pTessCtlSS) {
 			// Vulkan §23.2 permits PointMode and the tessellation domain on either TCS or TES;
 			// scan both stages so PointMode on either stage takes precedence over domain.
@@ -1691,7 +1710,21 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Vertex shader stage is missing a shader module."));
 			return;
 		}
-
+		MVKScopedModuleSPIRV vtxSPV(_vertexModule);
+		if (!_isGeometryPipeline && !_isTessellationPipeline) {
+			std::string xfbErrorLog;
+			if ( !getShaderXfbCapture(vtxSPV.get(), spv::ExecutionModelVertex, pVertexSS->pName,
+									  _isXfbPipeline, _xfbStrides, kMVKMaxTransformFeedbackBuffers, xfbErrorLog) ) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to reflect vertex shader transform-feedback state: %s", xfbErrorLog.c_str()));
+				return;
+			}
+		} else if (mvk::hasExecutionMode(vtxSPV.get().data(), vtxSPV.get().size(),
+										 spv::ExecutionModelVertex,
+										 pVertexSS->pName ? pVertexSS->pName : "",
+										 spv::ExecutionModeXfb)) {
+			reportWarning(VK_ERROR_FEATURE_NOT_PRESENT,
+						  "Vertex shader declares ExecutionMode Xfb in a pipeline with tessellation or geometry stages (VUID-VkGraphicsPipelineCreateInfo-pStages-02317/02318); ignoring dead VS Xfb capture.");
+		}
 	}
 	// Transform feedback: a tessellation-evaluation shader can carry the Xfb execution mode
 	// (D3D11 DS->SO). Metal's fixed-function tessellator does not expose its primitive
@@ -1702,6 +1735,35 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 	if (pTessEvalSS) {
 		if (!_tessEvalModule) {
 			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Tessellation evaluation shader stage is missing a shader module."));
+			return;
+		}
+		std::string teseXfbErrorLog;
+		uint32_t teseXfbStrides[kMVKMaxTransformFeedbackBuffers];
+		MVKScopedModuleSPIRV teSPV(_tessEvalModule);
+		if ( !getShaderXfbCapture(teSPV.get(), spv::ExecutionModelTessellationEvaluation, pTessEvalSS->pName,
+								  _teseCarriesXfb, teseXfbStrides, kMVKMaxTransformFeedbackBuffers, teseXfbErrorLog) ) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to reflect tessellation-evaluation shader transform-feedback state: %s", teseXfbErrorLog.c_str()));
+			return;
+		}
+	}
+	if (_isXfbPipeline) {
+		if (_isTessellationPipeline || _isGeometryPipeline) {
+			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "Transform feedback combined with tessellation or geometry shaders is not supported by this transform-feedback emulation."));
+			return;
+		}
+		if (_dynamicStateFlags.has(MVKRenderStateFlag::RasterizerDiscardEnable)) {
+			// A dynamic VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE leaves _isRasterizing true (the
+			// discard cannot be proven at creation), so whether the draw captures only (tier A) or
+			// captures AND rasterizes (tier B) cannot be classified here — and the two build
+			// different pipeline-state sets. Refuse rather than guess.
+			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "Transform feedback with a dynamic rasterizerDiscardEnable is not supported by this transform-feedback emulation; set it statically."));
+			return;
+		}
+		// A statically-rasterizing xfb pipeline (tier B) captures AND rasterizes: the VS-as-compute
+		// capture pass runs, then a normal render pipeline rasterizes the same geometry. _isRasterizing
+		// drives building the render pipeline alongside the capture pass below.
+		if (mvkIsMultiview(getRenderingCreateInfo(pCreateInfo)->viewMask)) {
+			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "Transform feedback combined with multiview rendering is not supported by this transform-feedback emulation."));
 			return;
 		}
 	}
@@ -2351,6 +2413,39 @@ void MVKGraphicsPipeline::compileGraphicsPipeline(const VkGraphicsPipelineCreate
 		}
 		[feederPLDesc release];		// temp release
 		[meshPLDesc release];		// temp release
+	} else if (isXfbPipeline()) {
+		// Transform feedback: the VS-as-compute capture pass writes the Xfb-decorated outputs to the bound
+		// buffers, using the same three-index-variant machinery and state field as the tessellation
+		// vertex stage. Under rasterizerDiscardEnable (tier A) that pass IS the whole draw.
+		SPIRVToMSLConversionConfiguration shaderConfig;
+		initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData, ctx);
+
+		MVKMTLFunction vtxFunctions[3] = {};
+		MTLComputePipelineDescriptor* vtxPLDesc = newMTLXfbCaptureStageDescriptor(pCreateInfo, shaderConfig, ctx, pVertexSS, pVertexFB, vtxFunctions);	// temp retained
+		if (vtxPLDesc) {
+			compileTessVertexStageState(vtxPLDesc, vtxFunctions, pVertexFB, ctx);
+		} else {
+			ctx.hasValidPSOs = false;
+		}
+		[vtxPLDesc release];		// temp release
+
+		if (_isRasterizing) {
+			// Transform feedback tier B: the pipeline also rasterizes, so build a normal render pipeline
+			// alongside the capture pass. Its vertex shader is a separate compile with xfb capture
+			// OFF (newMTLRenderPipelineDescriptor's addVertexShaderToPipeline never sets it) that
+			// rasterizes the same geometry after it is captured. Multiview is rejected above, so only
+			// the single (non-view-adjusted) render pipeline is needed.
+			MTLRenderPipelineDescriptor* rastPLDesc = newMTLRenderPipelineDescriptor(pCreateInfo, reflectData, ctx, pVertexSS, pVertexFB, pFragmentSS, pFragmentFB);	// temp retained
+			if (rastPLDesc && !shouldAbortForFBFetchDemotion(ctx)) {
+				getOrCompilePipeline(rastPLDesc, ctx.mainPSO, ctx);
+			} else {
+				ctx.hasValidPSOs = false;
+			}
+			[rastPLDesc release];		// temp release
+		} else {
+			// Static rasterizerDiscardEnable XFB-only pipeline runs purely on compute and never rasterizes a layer.
+			ctx.writesLayer = false;
+		}
 	} else if (!isTessellationPipeline()) {
 		MTLRenderPipelineDescriptor* plDesc = newMTLRenderPipelineDescriptor(pCreateInfo, reflectData, ctx, pVertexSS, pVertexFB, pFragmentSS, pFragmentFB);	// temp retain
 		if (plDesc && !shouldAbortForFBFetchDemotion(ctx)) {
@@ -3283,6 +3378,45 @@ MTLComputePipelineDescriptor* MVKGraphicsPipeline::newMTLGSFeederStageDescriptor
 	return plDesc;
 }
 
+// Returns a retained MTLComputePipelineDescriptor for the VS-as-compute capture stage of a
+// transform-feedback draw (Transform feedback tier A), or nil if an error occurs. Unlike the tessellation
+// vertex stage and the GS feeder, nothing downstream consumes the captured records — the capture
+// buffer exists only because capture_output_to_buffer is what establishes the record index, which
+// doubles as the transform-feedback vertex index. So no next-stage input list is supplied, and
+// SPIRV-Cross shapes the record from the VS's own outputs.
+// It is the responsibility of the caller to release the returned descriptor.
+MTLComputePipelineDescriptor* MVKGraphicsPipeline::newMTLXfbCaptureStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo,
+																				   SPIRVToMSLConversionConfiguration& shaderConfig,
+																				   MVKGraphicsCompileContext& ctx,
+																				   const VkPipelineShaderStageCreateInfo* pVertexSS,
+																				   VkPipelineCreationFeedback* pVertexFB,
+																				   MVKMTLFunction* pVtxFunctions) {
+	MTLComputePipelineDescriptor* plDesc = [MTLComputePipelineDescriptor new];	// retained
+
+	SPIRVShaderInputs noNextStageInputs;
+	if (!addVertexShaderToPipeline(plDesc, pCreateInfo, shaderConfig, ctx, noNextStageInputs, pVertexSS, pVertexFB, pVtxFunctions)) {
+		[plDesc release];
+		return nil;
+	}
+
+	// Vertex input
+	plDesc.stageInputDescriptor = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+	if (!addVertexInputToPipeline(plDesc.stageInputDescriptor, pCreateInfo->pVertexInputState, shaderConfig, ctx)) {
+		[plDesc release];
+		return nil;
+	}
+	plDesc.stageInputDescriptor.indexBufferIndex = ctx.stageResources[kMVKShaderStageVertex].implicitBuffers.ids[MVKImplicitBuffer::Index];
+
+	plDesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+
+	// Metal does not allow the name of the pipeline to be changed after it has been created,
+	// and we need to create the Metal pipeline immediately to provide error feedback to app.
+	// The best we can do at this point is set the pipeline name from the layout.
+	((MVKPipelineLayout*)pCreateInfo->layout)->setMetalObjectDebugLabel(plDesc);
+
+	return plDesc;
+}
+
 // Returns a retained MTLMeshRenderPipelineDescriptor for the render stage of an emulated
 // geometry-shader draw (mesh function = the GS lowered by the GS->mesh transform), or nil if an
 // error occurs. It is the responsibility of the caller to release the returned descriptor.
@@ -3355,6 +3489,8 @@ static constexpr const char* getImplicitBufferName(MVKImplicitBuffer buffer) {
 		case MVKImplicitBuffer::DynamicOffset:  return "dynamic offset";
 		case MVKImplicitBuffer::ViewRange:      return "view range";
 		case MVKImplicitBuffer::EmulatedReversedDepthViewport: return "emulated reversed-depth viewport";
+		case MVKImplicitBuffer::Atomic64LockTable: return "atomic64 lock-table address";
+		case MVKImplicitBuffer::RobustZero:     return "robust zero";
 		case MVKImplicitBuffer::IndirectParams: return "indirect parameter";
 		case MVKImplicitBuffer::Output:         return "per-vertex output";
 		case MVKImplicitBuffer::PatchOutput:    return "per-patch output";
@@ -3362,6 +3498,12 @@ static constexpr const char* getImplicitBufferName(MVKImplicitBuffer buffer) {
 		case MVKImplicitBuffer::Index:          return "index";
 		case MVKImplicitBuffer::DispatchBase:   return "dispatch base";
 		case MVKImplicitBuffer::DrawId:         return "draw ID";
+		case MVKImplicitBuffer::VertexRobustness: return "vertex-input bounds";
+		case MVKImplicitBuffer::XfbBuffer0:     return "transform-feedback capture 0";
+		case MVKImplicitBuffer::XfbBuffer1:     return "transform-feedback capture 1";
+		case MVKImplicitBuffer::XfbBuffer2:     return "transform-feedback capture 2";
+		case MVKImplicitBuffer::XfbBuffer3:     return "transform-feedback capture 3";
+		case MVKImplicitBuffer::XfbParams:      return "transform-feedback parameter";
 		case MVKImplicitBuffer::Count:          break;
 	}
 	assert(0);
@@ -3508,6 +3650,18 @@ bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLComputePipelineDescriptor
 	// is the transform-feedback vertex index, which is why xfb rides this path and not the raster
 	// vertex stage. Buffer b is addressed at base + b — the assignment of these implicit buffer
 	// entries guarantees that contiguity.
+	shaderConfig.options.mslOptions.capture_xfb_outputs = _isXfbPipeline;
+	if (_isXfbPipeline) {
+		// The reflected stride set is a superset of the buffers the conversion declares, so
+		// reserving exactly it cannot leave a declared capture buffer unbound, and costs no
+		// binding space for buffers this shader never captures to.
+		for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+			ctx.stageResources[kMVKShaderStageVertex].implicitBuffers.needed.set(getXfbCaptureImplicitBuffer(xfbBuff), _xfbStrides[xfbBuff] != 0);
+		}
+		ctx.stageResources[kMVKShaderStageVertex].implicitBuffers.needed.add(MVKImplicitBuffer::XfbParams);
+		shaderConfig.options.mslOptions.xfb_buffer_index_base = implicit[getXfbCaptureImplicitBuffer(0)];
+		shaderConfig.options.mslOptions.xfb_params_buffer_index = implicit[MVKImplicitBuffer::XfbParams];
+	}
 	setEmulatedReversedDepthViewportConfig(shaderConfig, implicit, false);
     addVertexInputToShaderConversionConfig(shaderConfig, pCreateInfo, ctx);
 	addNextStageInputToShaderConversionConfig(shaderConfig, tcInputs);
@@ -3699,6 +3853,15 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 	// pipelines reserving only 2 top slots (29..30) never alias implicit/direct slots 23..28.
 	shaderConfig.options.gsMeshInputBufferIndex = getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshInputBufferBinding);
 	shaderConfig.options.gsMeshPrimCountBufferIndex = getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshPrimCountBufferBinding);
+	if (_gsHasXfb) {
+		shaderConfig.options.gsXfbParamsBufferIndex = getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshXfbParamsBufferBinding);
+		shaderConfig.options.gsXfbBufferIndexBase = getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshXfbBufferBindingBase + 3);
+		shaderConfig.options.gsXfbCountsBufferIndex = getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshXfbCountsBufferBinding);
+	} else {
+		shaderConfig.options.gsXfbParamsBufferIndex = 0;
+		shaderConfig.options.gsXfbBufferIndexBase = 0;
+		shaderConfig.options.gsXfbCountsBufferIndex = 0;
+	}
 	// Propagate static/dynamic VK_EXT_provoking_vertex mode into
 	// GS->MeshEXT lowering (elides runtime flags.bit0 select on static First/Last pipelines).
 	if (_dynamicStateFlags.has(MVKRenderStateFlag::ProvokingVertexMode)) {
@@ -3715,7 +3878,19 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 	}
 	// Transform feedback: the rasterizing vertex stream, from the rasterization state's pNext
 	// chain (default 0). The transform routes that stream's markers to the mesh outputs.
-	ctx.gsRasterizationStream = 0;
+	shaderConfig.options.gsRasterizationStream = 0;
+	if (pCreateInfo->pRasterizationState) {
+		for (const auto* next = (VkBaseInStructure*)pCreateInfo->pRasterizationState->pNext; next; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
+				shaderConfig.options.gsRasterizationStream = ((VkPipelineRasterizationStateStreamCreateInfoEXT*)next)->rasterizationStream;
+				break;
+			}
+		}
+	}
+	ctx.gsRasterizationStream = shaderConfig.options.gsRasterizationStream;
+	if (!ctx.isTwinCompile) {
+		_gsRasterizationStream = ctx.gsRasterizationStream;
+	}
 
 	// Stage-scoped direct Metal binding for GS->Mesh.
 	// Uses a Twin-invariant ceiling so Primary and lazy sampler-lowering twins always agree on
@@ -3879,6 +4054,13 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 		}
 		return false;
 	}
+	if (funcRslts.gsHasXfb && !_gsHasXfb) {
+		if (!ctx.isTwinCompile) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+			                                   "Geometry shader transform-feedback reflection disagreed with entry-point OpExecutionMode Xfb reservation."));
+		}
+		return false;
+	}
 	if (!ctx.isTwinCompile) {
 		_gsMeshThreadsPerThreadgroup = ctx.gsMeshThreadsPerThreadgroup;
 		_gsInputVertsPerPrim = ctx.gsInputVertsPerPrim;
@@ -3889,6 +4071,27 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 		_gsInputCullDistances = ctx.gsInputCullDistances;
 		_gsInputIsAdjacency = ctx.gsInputIsAdjacency;
 		_gsInvocations = ctx.gsInvocations;
+		// Transform feedback: reflect the capture interface. The strides land in _xfbStrides so
+		// the draw-time counter accounting (mvkXfbDrawBytes / encodeXfbBuildParams) reuses the same
+		// accessor as the VS capture path.
+		_gsHasXfb = funcRslts.gsHasXfb;
+		if (_gsHasXfb) {
+			_gsXfbDynamic = funcRslts.gsXfbDynamic;   // scratch capture + post-draw scan/compact
+			for (uint32_t b = 0; b < kMVKMaxTransformFeedbackBuffers; b++) {
+				_xfbStrides[b] = funcRslts.gsXfbStrides[b];
+				_gsXfbBufferStream[b] = funcRslts.gsXfbBufferStream[b];               // multi-stream
+				_gsXfbStreamRecordsPerInputPrim[b] = funcRslts.gsXfbStreamRecordsPerInputPrim[b];
+			}
+			_gsXfbVertsPerOutPrim = funcRslts.gsXfbVertsPerOutPrim;
+			_gsXfbRecordsPerInputPrim = funcRslts.gsXfbRecordsPerInputPrim;
+			if (_gsXfbVertsPerOutPrim == 0 || _gsXfbRecordsPerInputPrim == 0) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Geometry-shader transform feedback reported no capture geometry (K=%u rpp=%u).",
+												   _gsXfbVertsPerOutPrim, _gsXfbRecordsPerInputPrim));
+				return false;
+			}
+		}
+	} else if (funcRslts.gsHasXfb && (funcRslts.gsXfbVertsPerOutPrim == 0 || funcRslts.gsXfbRecordsPerInputPrim == 0)) {
+		return false;
 	}
 	// The lowered mesh MSL carries no max_total_threads attribute; the PSO must pin it to B.
 	plDesc.maxTotalThreadsPerMeshThreadgroup = ctx.gsMeshThreadsPerThreadgroup;
@@ -5131,6 +5334,9 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 				// block. getImplicitBufferIndex() descends as the slot rises, so buffer 0 takes the
 				// highest slot. Only an xfb pipeline marks these needed, so every other pipeline
 				// keeps its binding space (verifyImplicitBuffers rejects if a slot has no room).
+				for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
+					ids[getXfbCaptureImplicitBuffer(xfbBuff)] = getImplicitBufferIndex(stage, 12 - xfbBuff);
+				}
 				ids[MVKImplicitBuffer::XfbParams] = getImplicitBufferIndex(stage, 8);
 				ids[MVKImplicitBuffer::Atomic64LockTable] = getImplicitBufferIndex(stage, 13);
 				ids[MVKImplicitBuffer::RobustZero]        = getImplicitBufferIndex(stage, 15);
@@ -6486,6 +6692,9 @@ namespace SPIRV_CROSS_NAMESPACE {
 				// cache. mvkValidateCerealArchiveSize() also requires every member to be archived —
 				// an unarchived one has to be absorbed into a struct's "padding" count, which then
 				// silently drifts from the real padding.
+				opt.capture_xfb_outputs,
+				opt.xfb_buffer_index_base,
+				opt.xfb_params_buffer_index,
 				// Cull-to-clip lowering: module-derived (the cull->clip pass reports them), but archived
 				// so the cache key is exact and the archive-size validator stays satisfied.
 				opt.cull_clip_saturate_first,
@@ -6583,6 +6792,10 @@ namespace mvk {
 				opt.shouldFixupClipSpace,
 				opt.gsMeshInputBufferIndex,
 				opt.gsMeshPrimCountBufferIndex,
+				opt.gsXfbParamsBufferIndex,
+				opt.gsXfbBufferIndexBase,
+				opt.gsXfbCountsBufferIndex,
+				opt.gsRasterizationStream,
 				opt.gsProvokingVertexMode);
 	}
 
@@ -6693,8 +6906,15 @@ namespace mvk {
 				scr.gsInputBuiltins,
 				scr.gsInputClipDistances,
 				scr.gsInputCullDistances,
+				scr.gsHasXfb,
+				scr.gsXfbDynamic,
 				scr.gsInputIsAdjacency,
 				scr.gsInvocations,
+				scr.gsXfbStrides,
+				scr.gsXfbVertsPerOutPrim,
+				scr.gsXfbRecordsPerInputPrim,
+				scr.gsXfbBufferStream,
+				scr.gsXfbStreamRecordsPerInputPrim,
 				scr.taskPayloadSize,
 				scr.meshSlabSpecConstantID);
 	}
@@ -7176,13 +7396,13 @@ static int64_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 // is the overwhelmingly likely shape, since nearly every new option is a bool.
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(10);		// sizeof 176, archive 166, pad 10
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(9);		// sizeof 184, archive 175, pad 9
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(35);		// sizeof 232, archive 197, pad 35 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(34);		// sizeof 256, archive 222, pad 34 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
@@ -7190,8 +7410,8 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(179);		// sizeof 472, archive 293, pad 179 (contains collections)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(59);		// sizeof 168, archive 109, pad 59 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(178);		// sizeof 496, archive 318, pad 178 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(57);		// sizeof 224, archive 167, pad 57 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection

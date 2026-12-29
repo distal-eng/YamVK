@@ -554,6 +554,24 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawGSGatherRestartToL
 	});
 }
 
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbBuildParamsMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbBuildParamsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbBuildParamsMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbStoreCountersMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbStoreCountersComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbStoreCountersMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbGSDynScanMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbGSDynScanComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbGSDynScanMTLComputePipelineState(_commandPool);
+	});
+}
+
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState() {
 	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartBlockCountAndLocalWinComputePipelineState, [&]() {
 		return getDevice()->getCommandResourceFactory()->newCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState(_commandPool);
@@ -614,10 +632,58 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbGSDynAddBlockOffset
 	});
 }
 
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbGSDynCompactMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbGSDynCompactComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbGSDynCompactMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbExpandIndicesMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbExpandIndicesComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbExpandIndicesMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectByteCountConvertMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlDrawIndirectByteCountConvertComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdDrawIndirectByteCountConvertMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbByteCountBuildParamsMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbByteCountBuildParamsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbByteCountBuildParamsMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbIndirectBuildParamsMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbIndirectBuildParamsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbIndirectBuildParamsMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbGSIndirectBuildParamsMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbGSIndirectBuildParamsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbGSIndirectBuildParamsMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbRestartEmitIndicesMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbRestartEmitIndicesComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbRestartEmitIndicesMTLComputePipelineState(_commandPool);
+	});
+}
+
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(bool indexed) {
 	size_t idx = indexed ? 1u : 0u;
 	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlDrawIndirectGSConvertBuffersComputePipelineState, idx, [&]() {
 		return getDevice()->getCommandResourceFactory()->newCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(indexed, _commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectGSGatherZeroDivisorMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlDrawIndirectGSGatherZeroDivisorComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdDrawIndirectGSGatherZeroDivisorMTLComputePipelineState(_commandPool);
 	});
 }
 

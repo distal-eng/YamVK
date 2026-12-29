@@ -69,6 +69,10 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionOptions::matches(const SPIRVToMSLConv
 	if (shouldFlipVertexY != other.shouldFlipVertexY) { return false; }
 	if (shouldFixupClipSpace != other.shouldFixupClipSpace) { return false; }
 	if (gsMeshInputBufferIndex != other.gsMeshInputBufferIndex) { return false; }
+	if (gsXfbParamsBufferIndex != other.gsXfbParamsBufferIndex) { return false; }
+	if (gsXfbBufferIndexBase != other.gsXfbBufferIndexBase) { return false; }
+	if (gsXfbCountsBufferIndex != other.gsXfbCountsBufferIndex) { return false; }
+	if (gsRasterizationStream != other.gsRasterizationStream) { return false; }
 	if (gsMeshPrimCountBufferIndex != other.gsMeshPrimCountBufferIndex) { return false; }
 	if (gsProvokingVertexMode != other.gsProvokingVertexMode) { return false; }
 	return true;
@@ -685,6 +689,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			gsCfg.fixedSpecConstants = shaderConfig.fixedSpecConstants;
 			gsCfg.demoteFp64ToFp32 = shaderConfig.options.mslOptions.demote_fp64_to_fp32;
 			gsCfg.provokingVertexMode = shaderConfig.options.gsProvokingVertexMode;
+			gsCfg.rasterizationStream = shaderConfig.options.gsRasterizationStream;   // multi-stream
 			if ( !mvk::transformGeometryToMesh(ensureMutableSpirv(), gsCfg) ) {
 				conversionResult.resultLog += "\nGeometry-shader lowering failed: " + gsCfg.errorMsg + "\n";
 				return false;
@@ -702,6 +707,16 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			conversionResult.resultInfo.gsInputBuiltins = gsCfg.inputBuiltins;
 			conversionResult.resultInfo.gsInputClipDistances = gsCfg.inputClipDistances;
 			conversionResult.resultInfo.gsInputCullDistances = gsCfg.inputCullDistances;
+			// Transform feedback: the lowered module captures to transform-feedback buffers.
+			conversionResult.resultInfo.gsHasXfb = gsCfg.hasXfb;
+			conversionResult.resultInfo.gsXfbDynamic = gsCfg.hasXfb && gsCfg.dynamicEmit;   // multi-stream
+			for (uint32_t b = 0; b < 4; ++b) { conversionResult.resultInfo.gsXfbStrides[b] = gsCfg.xfbStrides[b]; }
+			conversionResult.resultInfo.gsXfbVertsPerOutPrim = gsCfg.xfbVertsPerOutPrim;
+			conversionResult.resultInfo.gsXfbRecordsPerInputPrim = gsCfg.xfbRecordsPerInputPrim;
+			for (uint32_t b = 0; b < 4; ++b) {   // per-buffer stream + per-stream records
+				conversionResult.resultInfo.gsXfbBufferStream[b] = gsCfg.xfbBufferStream[b];
+				conversionResult.resultInfo.gsXfbStreamRecordsPerInputPrim[b] = gsCfg.xfbStreamRecordsPerInputPrim[b];
+			}
 		}
 		// Cull-to-clip lowering tier A: for plain (non-geometry) graphics stages, lower BuiltIn
 		// CullDistance onto the hardware clip path — Metal has no cull distance, and the stock
@@ -899,7 +914,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			// Cull-to-clip lowering: hand the cull->clip pass's cull-born element range to the MSL
 			// saturation hook on raster stages and to collect_merged_clip_xfb_capture() on XFB
 			// capture stages (non-XFB capture_output_to_buffer refuses cull saturation).
-			if (!mslOpts.capture_output_to_buffer) {
+			if (!mslOpts.capture_output_to_buffer || mslOpts.capture_xfb_outputs) {
 				mslOpts.cull_clip_saturate_first = cullSatFirst;
 				mslOpts.cull_clip_saturate_end = cullSatEnd;
 			} else {
@@ -982,6 +997,14 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			};
 			addSyntheticBuffer(0, shaderConfig.options.gsMeshInputBufferIndex);
 			addSyntheticBuffer(1, shaderConfig.options.gsMeshPrimCountBufferIndex);
+			// Transform feedback: the xfb capture interface (bindings 2..6) — mapped
+			// unconditionally (a binding the module does not declare is simply never matched).
+			addSyntheticBuffer(2, shaderConfig.options.gsXfbParamsBufferIndex);
+			for (uint32_t b = 0; b < 4; ++b) {
+				addSyntheticBuffer(3 + b, shaderConfig.options.gsXfbBufferIndexBase + b);
+			}
+			// Transform feedback: the dynamic-emit per-thread count SSBO (binding 7).
+			addSyntheticBuffer(7, shaderConfig.options.gsXfbCountsBufferIndex);
 			// and the whole synthetic set is exempt from robustBufferAccess2's clamps. Every
 			// binding above is bound DIRECTLY by MoltenVK (setMeshBuffer / setMeshBytes at the
 			// reserved indices), so none of them is a Vulkan descriptor and nothing ever writes
