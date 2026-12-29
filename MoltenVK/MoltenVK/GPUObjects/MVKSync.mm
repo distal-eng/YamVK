@@ -512,8 +512,29 @@ void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_
 	}
 }
 
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+void MVKSemaphoreMTLEvent::encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {
+	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+		if (mtl4Queue) {
+			uint64_t tok = value ? value : (false ? _mtlEventValue++ : reserveWaitToken());
+			[mtl4Queue waitForEvent: _mtlEvent value: tok];
+		}
+	}
+}
+
+void MVKSemaphoreMTLEvent::encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {
+	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+		if (mtl4Queue) {
+			uint64_t tok = value ? value : (false ? _mtlEventValue.load() : reserveSignalToken());
+			[mtl4Queue signalEvent: _mtlEvent value: tok];
+			mvkJournalRecordSignal((__bridge const void*)_mtlEvent, tok, 'G', (__bridge const void*)mtl4Queue);
+		}
+	}
+}
+#endif
+
 uint64_t MVKSemaphoreMTLEvent::deferSignal() {
-	return _mtlEventValue;
+	return false ? _mtlEventValue.load() : reserveSignalToken();
 }
 
 void MVKSemaphoreMTLEvent::encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t deferToken) {
@@ -631,6 +652,23 @@ void MVKTimelineSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff,
 	[mtlCmdBuff encodeSignalEvent: _mtlEvent value: value];
 	if (mtlCmdBuff) { mvkJournalRecordSignal((__bridge const void*)_mtlEvent, value, 'G', (__bridge const void*)mtlCmdBuff); }
 }
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+void MVKTimelineSemaphoreMTLEvent::encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {
+	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+		if (mtl4Queue) { [mtl4Queue waitForEvent: _mtlEvent value: value]; }
+	}
+}
+
+void MVKTimelineSemaphoreMTLEvent::encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {
+	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+		if (mtl4Queue) {
+			[mtl4Queue signalEvent: _mtlEvent value: value];
+			mvkJournalRecordSignal((__bridge const void*)_mtlEvent, value, 'G', (__bridge const void*)mtl4Queue);
+		}
+	}
+}
+#endif
 
 void MVKTimelineSemaphoreMTLEvent::signal(const VkSemaphoreSignalInfo* pSignalInfo) {
 	if (!_device->shouldSkipHostSignalFlush()) { _device->flushResidencySet(); }

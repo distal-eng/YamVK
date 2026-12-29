@@ -405,6 +405,25 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * Emulate sparse buffer binding by making every sparse-flagged buffer fully resident.
+ * Metal has no sparse-buffer API, so this is an emulation of the common engine usage,
+ * not a faithful implementation: the buffer's full-size backing is allocated at
+ * vkCreateBuffer() time (so vkGetBufferDeviceAddress() is valid immediately — some engines
+ * reads it before binding anything), and vkQueueBindSparse() becomes a signalling no-op
+ * that ignores the requested binds — page data must reach the buffer through GPU work
+ * (copies/dispatches), which is how the measured engines write it. Host-mapped chunk
+ * memory is NOT redirected into the backing store; an engine that writes pages through
+ * vkMapMemory() of the bound chunks will not see those writes land.
+ * The sparseBinding/sparseResidencyBuffer FEATURES stay unadvertised either way — this
+ * knob exists for apps that ignore the feature bits and create sparse buffers anyway
+ * (pair it with MVK_CONFIG_TOLERATE_UNSUPPORTED_FEATURES). Costs full residency per
+ * sparse buffer. Disabled by default. See internal architecture.
+ */
+#ifndef MVK_CONFIG_EMULATE_SPARSE_BINDING
+#   define MVK_CONFIG_EMULATE_SPARSE_BINDING 0
+#endif
+
+/**
  * present swapchain drawables via [MTLCommandBuffer presentDrawable:] so
  * the drawable can latch only after its present command buffer (the encoded semaphore
  * waits) completes. The upstream scheduled-handler pattern ([MTLDrawable present] at

@@ -1876,6 +1876,7 @@ public:
 												   bool subpassHasInputOverlap, uint32_t depth,
 												   MVKCommand* coalescedEndCmd = nullptr,
 												   uint32_t inGroupNextSubpassRemaining = 0u);
+    void encodeSparseResourceStateBarrier(id<MTLCommandEncoder> mtlEnc, uint32_t kindIdx);
     void endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc = nil, MVKBarrierStage stage = kMVKBarrierStageCopy);
 
     /** Reset a range of queries. */

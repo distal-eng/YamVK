@@ -636,6 +636,14 @@ public:
 
 	bool hasPendingRenderPassQueries() const { return _currentPool != nullptr || !_mtlRenderPassQueries.empty(); }
 
+	/** Flush any accumulated render-pass visibility results onto the active MTLCommandBuffer before it splits. */
+	void flushBeforeCommandBufferSplit(MVKCommandEncoder* cmdEncoder) {
+		if (!_mtlRenderPassQueries.empty()) {
+			_shouldAccumulate = true;
+			endMetalRenderPass(cmdEncoder);
+		}
+	}
+
 private:
 	/** Advances to the next index in the Metal visibility buffer. */
 	void nextMetalQuery(MVKCommandEncoder* cmdEncoder);

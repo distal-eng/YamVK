@@ -171,6 +171,9 @@ public:
 	inline void noteSparseBufferBinding() { _hasBufferBindings.store(true, std::memory_order_release); }
 	inline void noteSparseImageBinding() { _hasImageBindings.store(true, std::memory_order_release); }
 
+	/** Returns whether this memory wraps an app-provided host pointer (no MTLHeap backing). */
+	bool isHostMemImported() const { return _isHostMemImported; }
+
 	/** Returns the Metal storage mode used by this memory allocation. */
 	MTLStorageMode getMTLStorageMode() { return _mtlStorageMode.load(std::memory_order_acquire); }
 
@@ -209,6 +212,7 @@ protected:
 	friend class MVKImage;
     friend class MVKImageMemoryBinding;
     friend class MVKImagePlane;
+    friend class MVKQueueBindSparseSubmission;
 
 	void propagateDebugName() override;
 	VkDeviceSize adjustMemorySize(VkDeviceSize size, VkDeviceSize offset);

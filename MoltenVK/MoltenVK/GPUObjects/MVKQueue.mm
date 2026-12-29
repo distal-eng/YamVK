@@ -53,15 +53,40 @@ id<MTLCommandQueue> MVKQueueFamily::getMTLCommandQueue(uint32_t queueIndex) {
 	return mtlQ;
 }
 
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+id<MTL4CommandQueue> MVKQueueFamily::getMTL4CommandQueue(uint32_t queueIndex) {
+	lock_guard<mutex> lock(_qLock);
+	id<MTL4CommandQueue> mtl4Q = _mtl4Queues[queueIndex];
+	if ( !mtl4Q ) {
+		if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+			@autoreleasepool {
+				id<MTLDevice> mtlDev = _physicalDevice->getMTLDevice();
+				if ([mtlDev respondsToSelector: @selector(newMTL4CommandQueue)]) {
+					mtl4Q = [mtlDev newMTL4CommandQueue];		// retained
+					_mtl4Queues[queueIndex] = mtl4Q;
+				}
+			}
+		}
+	}
+	return mtl4Q;
+}
+#endif
+
 MVKQueueFamily::MVKQueueFamily(MVKPhysicalDevice* physicalDevice, uint32_t queueFamilyIndex, const VkQueueFamilyProperties* pProperties) {
 	_physicalDevice = physicalDevice;
 	_queueFamilyIndex = queueFamilyIndex;
 	_properties = *pProperties;
 	_mtlQueues.assign(_properties.queueCount, nil);
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	_mtl4Queues.assign(_properties.queueCount, nil);
+#endif
 }
 
 MVKQueueFamily::~MVKQueueFamily() {
 	mvkReleaseContainerContents(_mtlQueues);
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	mvkReleaseContainerContents(_mtl4Queues);
+#endif
 }
 
 
@@ -163,6 +188,81 @@ template VkResult MVKQueue::submit(uint32_t submitCount, const VkSubmitInfo* pSu
 VkResult MVKQueue::submit(const VkPresentInfoKHR* pPresentInfo) {
 	return submit(new MVKQueuePresentSurfaceSubmission(this, pPresentInfo));
 }
+
+// Each batch becomes a zero-command-buffer submission carrying the same waits and signals;
+// a VkTimelineSemaphoreSubmitInfo on the batch's pNext chain is forwarded (it is equally
+// valid on VkSubmitInfo, and carries the wait/signal values). The binds themselves cannot
+// be performed — Metal has no sparse-buffer API — so any batch that actually requests
+// binds still fails with VK_ERROR_FEATURE_NOT_PRESENT, but only after the sync objects
+// have been queued for signalling: a failed bind must not strand its waiters.
+VkResult MVKQueue::bindSparse(uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence) {
+	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (_device->getPhysicalDevice()->getMetalFeatures()->placementSparse) {
+		if (bindInfoCount == 0) {
+			return fence ? submit(0, (const VkSubmitInfo*)nullptr, fence, kMVKCommandUseQueueSubmit) : VK_SUCCESS;
+		}
+		VkResult rslt = VK_SUCCESS;
+		uint32_t i = 0;
+		while (i < bindInfoCount) {
+			uint32_t spanEnd = i + 1;
+			if (!false) {
+				while (spanEnd < bindInfoCount &&
+					   pBindInfo[spanEnd - 1].signalSemaphoreCount == 0 &&
+					   pBindInfo[spanEnd].waitSemaphoreCount == 0) {
+					spanEnd++;
+				}
+			}
+			VkFence batchFence = (spanEnd == bindInfoCount) ? fence : VK_NULL_HANDLE;
+			VkResult subRslt = submit(new MVKQueueBindSparseSubmission(this, &pBindInfo[i], spanEnd - i, batchFence));
+			if (rslt == VK_SUCCESS) { rslt = subRslt; }
+			i = spanEnd;
+		}
+		return rslt;
+	}
+#endif
+
+	VkResult sigRslt = VK_SUCCESS;
+	bool hasBinds = false;
+
+	if (bindInfoCount == 0) {
+		if (fence) { sigRslt = submit(0, (const VkSubmitInfo*)nullptr, fence, kMVKCommandUseQueueSubmit); }
+	} else {
+		for (uint32_t i = 0; i < bindInfoCount; i++) {
+			const VkBindSparseInfo& bsi = pBindInfo[i];
+			hasBinds = hasBinds || bsi.bufferBindCount || bsi.imageOpaqueBindCount || bsi.imageBindCount;
+
+			MVKSmallVector<VkPipelineStageFlags, 16> waitStages;
+			waitStages.assign(bsi.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+
+			VkSubmitInfo si = {};
+			si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+			for (const auto* next = (const VkBaseInStructure*)bsi.pNext; next; next = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) { si.pNext = next; break; }
+			}
+			si.waitSemaphoreCount = bsi.waitSemaphoreCount;
+			si.pWaitSemaphores = bsi.pWaitSemaphores;
+			si.pWaitDstStageMask = waitStages.data();
+			si.signalSemaphoreCount = bsi.signalSemaphoreCount;
+			si.pSignalSemaphores = bsi.pSignalSemaphores;
+
+			VkResult subRslt = submit(1, &si, (i == bindInfoCount - 1) ? fence : VK_NULL_HANDLE, kMVKCommandUseQueueSubmit);
+			if (sigRslt == VK_SUCCESS) { sigRslt = subRslt; }
+		}
+	}
+
+	// Under MVK_CONFIG_EMULATE_SPARSE_BINDING sparse buffers are fully resident from
+	// creation, so the binds have nothing left to do and the call succeeds as the
+	// signalling no-op above. Without it, requested binds were refused: report so.
+	if (hasBinds && !getMVKConfig().emulateSparseBinding) {
+		return reportError(VK_ERROR_FEATURE_NOT_PRESENT,
+						   "vkQueueBindSparse(): Sparse binding is not supported. The fence and"
+						   " signal semaphores have been signaled, but no memory was bound.");
+	}
+	return sigRslt;
+}
+
+static const void* const kMVKQueueExecSpecificKey = &kMVKQueueExecSpecificKey;
 static thread_local uint32_t tMVKInCompletionCallbackDepth = 0;
 
 struct MVKCompletionCallbackScope {
@@ -176,38 +276,91 @@ bool MVKQueue::isInCompletionCallback() {
 	return tMVKInCompletionCallbackDepth > 0;
 }
 
-VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
+void MVKQueue::waitExecQueueIdle() {
 	if (_execQueue) {
+		if (dispatch_get_specific(kMVKQueueExecSpecificKey) == this ||
+			tMVKInCompletionCallbackDepth > 0) {
+			return;
+		}
 		std::unique_lock lock(_execQueueMutex);
 		while (_execQueueJobCount)
 			_execQueueConditionVariable.wait(lock);
 	}
+}
+
+VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
+	if (isInCompletionCallback()) {
+		return _device ? _device->getConfigurationResult() : VK_SUCCESS;
+	}
+	waitExecQueueIdle();
+	if (_device && _device->getConfigurationResult() != VK_SUCCESS) {
+		return _device->getConfigurationResult();
+	}
 	@autoreleasepool {
 		auto* mtlCmdBuff = getMTLCommandBuffer(cmdUse);
-		[mtlCmdBuff commit];
-		[mtlCmdBuff waitUntilCompleted];
+		if (mtlCmdBuff) {
+			[mtlCmdBuff commit];
+			[mtlCmdBuff waitUntilCompleted];
+		}
+	}
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (_device && hasInFlightSparseSubmissions()) {
+		_device->waitForQueueSparseHostFinish(this);
+	}
+#endif
+	// Every prior Metal command buffer on this queue has completed; restore updateDirtyBits
+	// while preserving monotonic update[] slots and promoted wait[][] rows across waitIdle.
+	if (_device && !false) {
+		_barrierFenceSlots.crossSubmitRotateMask |= ~_barrierFenceSlots.updateDirtyBits;
+		_barrierFenceSlots.updateDirtyBits = ~0u;
 	}
 	return _device->getConfigurationResult();
 }
 
-id<MTLCommandBuffer> MVKQueue::getMTLCommandBuffer(MVKCommandUse cmdUse, bool retainRefs) {
+id<MTLCommandBuffer> MVKQueue::getMTLCommandBuffer(MVKCommandUse cmdUse, bool retainRefs, bool attachDefaultErrorHandler) {
 	id<MTLCommandBuffer> mtlCmdBuff = nil;
 	uint64_t startTime = getPerformanceTimestamp();
 
 	MTLCommandBufferDescriptor* mtlCmdBuffDesc = [MTLCommandBufferDescriptor new];	// temp retain
-	mtlCmdBuffDesc.retainedReferences = retainRefs;
-	if (getMVKConfig().debugMode) {
+	mtlCmdBuffDesc.retainedReferences = retainRefs || false;
+	// mvkEncoderJournalArmed(): the long-command-buffer journal writes Metal's per-encoder fault
+	// state into the obs FILE (the X.f lines below), because the MVKLogInfo report this knob was
+	// added for goes to stderr, which GUI launches discard — the earlier
+	// path-tracing captures had a killed command buffer and no way to say which encoder of it
+	// faulted. MEASURED: on a 330-encoder command buffer of alternating
+	// kinds the option costs +0.09 ms of CPU encode and nothing on the GPU; on a run of identical
+	// compute encoders it costs ~1.2 us of GPU each, because Metal stops coalescing them.
+	if (getMVKConfig().debugMode || getMVKConfig().cbErrorAttribution || mvkEncoderJournalArmed()) {
 		mtlCmdBuffDesc.errorOptions |= MTLCommandBufferErrorOptionEncoderExecutionStatus;
+		// One-time proof the knob's env plumbing reached this process — its
+		// absence in a run's log means the option was never applied, so missing
+		// encoder infos on a fault would say nothing about the OS's behavior.
+		static std::atomic<bool> attribLogged{false};
+		if (!attribLogged.exchange(true, std::memory_order_relaxed)) {
+			MVKLogInfo("CB error attribution active (encoder execution status requested on all MTLCommandBuffers).");
+		}
 	}
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	noteMTL3WorkSubmitted();
+#endif
 	mtlCmdBuff = [_mtlQueue commandBufferWithDescriptor: mtlCmdBuffDesc];
 	[mtlCmdBuffDesc release];														// temp release
 
+	// Commit any batched residency set changes now, so that everything referenced
+	// indirectly (argument buffers, device addresses, acceleration structures) by
+	// the time this command buffer is committed is resident.
+	_device->flushResidencySet();
+
 	addPerformanceInterval(getPerformanceStats().queue.retrieveMTLCommandBuffer, startTime);
 	NSString* mtlCmdBuffLabel = getMTLCommandBufferLabel(cmdUse);
-	setMetalObjectLabel(mtlCmdBuff, mtlCmdBuffLabel);
-	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { handleMTLCommandBufferError(mtlCB); }];
-
-	if ( !mtlCmdBuff ) { reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "%s could not be acquired.", mtlCmdBuffLabel.UTF8String); }
+	if (mtlCmdBuff) {
+		setMetalObjectLabel(mtlCmdBuff, mtlCmdBuffLabel);
+		if (attachDefaultErrorHandler) {
+			attachCommandBufferErrorHandler(mtlCmdBuff, {});
+		}
+	} else {
+		reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "%s could not be acquired.", mtlCmdBuffLabel.UTF8String ?: "");
+	}
 	return mtlCmdBuff;
 }
 
@@ -451,6 +604,69 @@ void MVKQueue::handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff, cons
 	}
 }
 
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+void MVKQueue::handleMTL4CommitError(id<MTL4CommitFeedback> feedback)
+	API_AVAILABLE(macos(26.0), ios(26.0), tvos(26.0), visionos(26.0)) {
+	if (!feedback || !feedback.error) { return; }
+	MVKCompletionCallbackScope completionScope;
+	@autoreleasepool {
+		NSError* err = feedback.error;
+		const NSInteger errCode = err.code;
+		const char* errName = mvkStringFromMTL4CommandQueueError(errCode);
+		const char* errDom = err.domain.UTF8String ?: "";
+		const char* errDesc = err.localizedDescription.UTF8String ?: "(unknown)";
+		char underlyingBuf[512];
+		mvkFormatNSErrorChain(err, underlyingBuf, sizeof(underlyingBuf));
+		char gpuTiming[64];
+		mvkFormatMTLTiming("gpu", feedback.GPUStartTime, feedback.GPUEndTime, gpuTiming, sizeof(gpuTiming));
+		const MVKPhysicalDevice* physDev = _device ? _device->getPhysicalDevice() : nullptr;
+		const double allocMB = physDev ? ((double)physDev->getCurrentAllocatedSize() / (1024.0 * 1024.0)) : 0.0;
+		const double recMB = physDev ? ((double)physDev->getRecommendedMaxWorkingSetSize() / (1024.0 * 1024.0)) : 0.0;
+		const uint32_t qfIdx = _queueFamily ? _queueFamily->getIndex() : 0u;
+		char underlyingField[544];
+		if (underlyingBuf[0]) {
+			snprintf(underlyingField, sizeof(underlyingField), " underlying=[%s]", underlyingBuf);
+		} else {
+			underlyingField[0] = '\0';
+		}
+
+		VkResult vkErr = VK_ERROR_UNKNOWN;
+		bool markDeviceLoss = !getMVKConfig().resumeLostDevice;
+		bool markPhysicalDeviceLoss = false;
+		switch (errCode) {
+			case MTL4CommandQueueErrorAccessRevoked:
+			case MTL4CommandQueueErrorNotPermitted:
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			case MTL4CommandQueueErrorDeviceRemoved:
+#pragma clang diagnostic pop
+				vkErr = VK_ERROR_DEVICE_LOST;
+				markDeviceLoss = true;
+				markPhysicalDeviceLoss = true;
+				break;
+			case MTL4CommandQueueErrorTimeout:
+				vkErr = VK_TIMEOUT;
+				break;
+			case MTL4CommandQueueErrorOutOfMemory:
+			case MTL4CommandQueueErrorInternal:
+			default:
+				vkErr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+				break;
+		}
+		if (markDeviceLoss) {
+			getDevice()->stopAutoGPUCapture(MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_DEVICE);
+			getDevice()->markLost(markPhysicalDeviceLoss);
+		}
+		getDevice()->notifySparseFinishWaiters();
+		reportResult(vkErr, (markDeviceLoss ? MVK_CONFIG_LOG_LEVEL_ERROR : MVK_CONFIG_LOG_LEVEL_WARNING),
+					 "%s VkDevice after MTL4 sparse queue commit failed (code %li): %s [%s domain=%s%s queue=qf%u:q%u %s mem_alloc_mb=%.1f mem_rec_mb=%.1f]",
+					 (markDeviceLoss ? "Lost" : "Resumed"), (long)errCode, errDesc,
+					 errName, errDom, underlyingField, qfIdx, _index,
+					 gpuTiming, allocMB, recMB);
+	}
+}
+#endif
+
 #pragma mark Construction
 
 MVKQueue::MVKQueue(MVKDevice* device, MVKQueueFamily* queueFamily, uint32_t index, float priority, VkQueueGlobalPriority globalPriority) : MVKDeviceTrackingMixin(device) {
@@ -493,6 +709,7 @@ void MVKQueue::initExecQueue() {
 
 		// Create the dispatch queue
 		_execQueue = dispatch_queue_create((getName() + "-Dispatch").c_str(), dqAttr);		// retained
+		if (_execQueue) { dispatch_queue_set_specific(_execQueue, kMVKQueueExecSpecificKey, this, nullptr); }
 	}
 }
 
@@ -500,6 +717,18 @@ void MVKQueue::initExecQueue() {
 void MVKQueue::initMTLCommandQueue() {
 	_mtlQueue = _queueFamily->getMTLCommandQueue(_index);	// not retained (cached in queue family)
 	_device->addResidencySet(_mtlQueue);
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (_device->getPhysicalDevice()->getMetalFeatures()->placementSparse) {
+		id<MTLDevice> mtlDev = _device->getPhysicalDevice()->getMTLDevice();
+		_sparseAliasEvent = [mtlDev newSharedEvent];
+		_sparsePreDrainEvent = [mtlDev newSharedEvent];
+		_sparseSyncEvent = [mtlDev newSharedEvent];
+		_mtl4SparseQueue = _queueFamily->getMTL4CommandQueue(_index);
+		if (_mtl4SparseQueue) {
+			_device->addResidencySet(_mtl4SparseQueue);
+		}
+	}
+#endif
 
 	_submissionCaptureScope = new MVKGPUCaptureScope(this);
 	if (_queueFamily->getIndex() == getMVKConfig().defaultGPUCaptureScopeQueueFamilyIndex &&
@@ -513,7 +742,25 @@ void MVKQueue::initMTLCommandQueue() {
 MVKQueue::~MVKQueue() {
 	destroyExecQueue();
 	_submissionCaptureScope->destroy();
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (_mtl4SparseQueue) {
+		_device->removeResidencySet(_mtl4SparseQueue);
+		_mtl4SparseQueue = nil;
+	}
+	[_sparseAliasEvent release];
+	_sparseAliasEvent = nil;
+	[_sparsePreDrainEvent release];
+	_sparsePreDrainEvent = nil;
+	[_sparseSyncEvent release];
+	_sparseSyncEvent = nil;
+#endif
 	_device->removeResidencySet(_mtlQueue);
+
+	for (auto& stageFences : _barrierFences) {
+		for (id<MTLFence> fence : stageFences) {
+			[fence release];
+		}
+	}
 
 	[_mtlCmdBuffLabelBeginCommandBuffer release];
 	[_mtlCmdBuffLabelQueueSubmit release];
@@ -549,6 +796,7 @@ id<MTLFence> MVKQueue::getFence(MVKBarrierStage stage, int index) {
 
 // Destroys the execution dispatch queue.
 void MVKQueue::destroyExecQueue() {
+	waitExecQueueIdle();
 	if (_execQueue) {
 		dispatch_release(_execQueue);
 		_execQueue = nullptr;
@@ -614,6 +862,16 @@ void MVKSemaphoreSubmitInfo::encodeWait(id<MTLCommandBuffer> mtlCmdBuff) {
 void MVKSemaphoreSubmitInfo::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff) {
 	if (_semaphore) { _semaphore->encodeSignal(mtlCmdBuff, value); }
 }
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+void MVKSemaphoreSubmitInfo::encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue) {
+	if (_semaphore) { _semaphore->encodeMTL4Wait(mtl4Queue, value); }
+}
+
+void MVKSemaphoreSubmitInfo::encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue) {
+	if (_semaphore) { _semaphore->encodeMTL4Signal(mtl4Queue, value); }
+}
+#endif
 
 void MVKSemaphoreSubmitInfo::journalWait(MVKEncoderJournal* journal, uint32_t afterEncoder) {
 	if ( !journal || !_semaphore ) { return; }
@@ -748,13 +1006,18 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
 id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::getActiveMTLCommandBuffer() {
 	if ( !_activeMTLCommandBuffer ) {
 		bool needsRetain = false;
-		if (!_device->hasResidencySet() && (getEnabledDescriptorIndexingFeatures().descriptorBindingPartiallyBound || getMVKConfig().liveCheckAllResources)) {
+		// residencySetCoversDirectBinds(), not hasResidencySet(): with argument buffers OFF the set
+		// may exist for ray tracing while every descriptor is still bound with a Metal bind
+		// call, and those binds keep needing the retain below.
+		if (!_device->residencySetCoversDirectBinds() && (getEnabledDescriptorIndexingFeatures().descriptorBindingPartiallyBound || getMVKConfig().liveCheckAllResources)) {
 			// Partially bound descriptors will get bound by us even if they're not used at runtime by the shader.
 			// The application is free to destroy them even if they're not used at runtime even if we bound them.
 			// Metal will be very unhappy if we destroy something we bound, even if it isn't used at runtime.
 			needsRetain = true;
 		}
-		setActiveMTLCommandBuffer(_queue->getMTLCommandBuffer(_commandUse, needsRetain));
+		setActiveMTLCommandBuffer(_queue->getMTLCommandBuffer(_commandUse, needsRetain, false));
+		if (_activeMTLCommandBuffer && _queue) {
+		}
 	}
 	return _activeMTLCommandBuffer;
 }
@@ -923,6 +1186,90 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 	return rslt;
 }
 
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+void MVKQueue::commitMTL3CommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool hasWaitSemaphores, uint64_t committedMetalFXSeq) {
+	if (!mtlCmdBuff) { return; }
+	if (committedMetalFXSeq == 0u && (!_sparsePreDrainEvent || !_device || !_device->hasAnySparseResource())) {
+		noteMTL3WorkSubmitted();
+		[mtlCmdBuff commit];
+		return;
+	}
+	std::lock_guard<std::mutex> drainLock(_mtl3DrainMutex);
+	noteMTL3WorkSubmitted();
+	const bool isWaitFree = !hasWaitSemaphores && !hasPendingTimelineWait() && getPendingSparseTimelineWaitCount() == 0;
+	if (_sparsePreDrainEvent && _device && _device->hasAnySparseResource() && isWaitFree) {
+		uint64_t seq = allocateSparsePreDrainSeq();
+		[mtlCmdBuff encodeSignalEvent: _sparsePreDrainEvent value: seq];
+		advanceLastWaitFreePreDrainSeq(seq);
+	}
+	[mtlCmdBuff commit];
+	(void)committedMetalFXSeq;
+}
+
+id<MTLCommandBuffer> MVKQueue::createPreDrainMTLCommandBuffer() {
+	MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
+	desc.retainedReferences = false;
+	id<MTLCommandBuffer> mtlCmdBuff = [_mtlQueue commandBufferWithDescriptor: desc];
+	[desc release];
+	if (mtlCmdBuff) {
+		setMetalObjectLabel(mtlCmdBuff, @"MoltenVK Sparse PreDrain");
+		MVKDevice* mvkDev = _device;
+		std::shared_ptr<MVKDevice::MVKGPUIntervalRecorder> gpuRecorder = mvkDev->getGPUIntervalRecorder();
+		const uint32_t qfIdx = getQueueFamilyIndex();
+		const uint32_t qIdx = getIndex();
+		retain();
+		mvkDev->beginAsyncCompletion();
+		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
+			mvkRecordMTLCommandBufferGPUInterval(gpuRecorder, qfIdx, qIdx, mtlCB);
+			if (mtlCB.status == MTLCommandBufferStatusError) { handleMTLCommandBufferError(mtlCB); }
+			release();
+			mvkDev->endAsyncCompletion();
+		}];
+	}
+	return mtlCmdBuff;
+}
+
+struct MVKSparsePreFlushCtx {
+	MVKSmallVector<MVKSemaphoreSubmitInfo>* waitSemaphores;
+	MVKSmallVector<MVKImage*, 4>* flushImages;
+};
+
+void MVKQueueBindSparseSubmission::encodeOpaqueSparsePreFlush(void* raw, id<MTLCommandBuffer> preFlushCB) {
+	auto* ctx = static_cast<MVKSparsePreFlushCtx*>(raw);
+	for (auto& ws : *ctx->waitSemaphores) {
+		ws.encodeWait(nil);
+		ws.encodeWait(preFlushCB);
+	}
+	for (MVKImage* img : *ctx->flushImages) { img->encodeOpaqueSparseFlush(preFlushCB); }
+}
+#endif
+
+id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::splitActiveMTLCommandBufferForSparseAlias() {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	id<MTLSharedEvent> aliasEvent = _queue ? _queue->getSparseAliasEvent() : nil;
+	if (_activeMTLCommandBuffer && aliasEvent) {
+		if (false && getDevice()->barriersUseFences() && !_activeCBIsPrefilled) {
+			_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer);
+		}
+		uint64_t aliasSeq = _queue->allocateSparseAliasSeq();
+		[_activeMTLCommandBuffer encodeSignalEvent: aliasEvent value: aliasSeq];
+		if (!_activeCBIsPrefilled && getDevice()->barriersUseFences()) {
+			_encodingContext.onSubmissionCommitted();
+		}
+		commitActiveMTLCommandBuffer(false);
+		if (false) {
+			_encodingContext.resetPrefillCanonical();
+		}
+		id<MTLCommandBuffer> nextCB = getActiveMTLCommandBuffer();
+		if (nextCB) {
+			[nextCB encodeWaitForEvent: aliasEvent value: aliasSeq];
+		}
+		return nextCB;
+	}
+#endif
+	return _activeMTLCommandBuffer;
+}
+
 // Be sure to retain() any API objects referenced in this function, and release() them in the
 // destructor (or superclass destructor). It is possible for rare race conditions to result
 // in the app destroying API objects before this function completes execution. For example,
@@ -1008,6 +1355,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 	_commandUse(cmdUse) {
 	
 	if (_fence) { _fence->retain(); }
+	_encodingContext.mvkQueue = queue;
 
     // pSubmit can be null if just tracking the fence alone
     if (pSubmit) {
@@ -1015,6 +1363,9 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 		_signalSemaphores.reserve(ssCnt);
 		for (uint32_t i = 0; i < ssCnt; i++) {
 			_signalSemaphores.emplace_back(pSubmit->pSignalSemaphores[i], 0);
+			if (_signalSemaphores.back().isBinarySemaphore()) {
+				_signalSemaphores.back().value = _signalSemaphores.back().getSemaphore()->reserveSignalToken();
+			}
 		}
 
 		VkTimelineSemaphoreSubmitInfo* pTimelineSubmit = nullptr;
@@ -1028,17 +1379,36 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
             }
         }
         if (pTimelineSubmit) {
-            uint32_t wsvCnt = pTimelineSubmit->waitSemaphoreValueCount;
-            for (uint32_t i = 0; i < wsvCnt; i++) {
-                _waitSemaphores[i].value = pTimelineSubmit->pWaitSemaphoreValues[i];
+            if (pTimelineSubmit->pWaitSemaphoreValues) {
+                uint32_t wsvCnt = std::min<uint32_t>(pTimelineSubmit->waitSemaphoreValueCount, (uint32_t)_waitSemaphores.size());
+                for (uint32_t i = 0; i < wsvCnt; i++) {
+                    if (_waitSemaphores[i].isTimelineSemaphore()) {
+                        _waitSemaphores[i].value = pTimelineSubmit->pWaitSemaphoreValues[i];
+                    }
+                }
             }
-
-			uint32_t ssvCnt = pTimelineSubmit->signalSemaphoreValueCount;
-			for (uint32_t i = 0; i < ssvCnt; i++) {
-				_signalSemaphores[i].value = pTimelineSubmit->pSignalSemaphoreValues[i];
-			}
+            if (_signalSemaphores.empty() &&
+                false &&
+                pTimelineSubmit->signalSemaphoreValueCount > 0 &&
+                pTimelineSubmit->pSignalSemaphoreValues &&
+                pTimelineSubmit->pSignalSemaphoreValues[0] == 0 &&
+                _fence) {
+                _fence->release();
+                _fence = nullptr;
+            } else if (pTimelineSubmit->pSignalSemaphoreValues) {
+                uint32_t ssvCnt = std::min<uint32_t>(pTimelineSubmit->signalSemaphoreValueCount, (uint32_t)_signalSemaphores.size());
+                for (uint32_t i = 0; i < ssvCnt; i++) {
+                    if (_signalSemaphores[i].isTimelineSemaphore()) {
+                        _signalSemaphores[i].value = pTimelineSubmit->pSignalSemaphoreValues[i];
+                    }
+                }
+            }
         }
     }
+	if (_queue && _queue->_execQueue && !_signalSemaphores.empty()) {
+		for (const auto& ss : _signalSemaphores) { ss.retainUnreadyBinarySignal(); }
+		_asyncExecHeldUnreadySignals = true;
+	}
 }
 
 void MVKQueueCommandBufferSubmission::armRetainTicket() {
@@ -1111,16 +1481,872 @@ MVKQueueFullCommandBufferSubmission<N>::MVKQueueFullCommandBufferSubmission(MVKQ
 
 
 #pragma mark -
+#pragma mark MVKQueueBindSparseSubmission
+
+MVKQueueBindSparseSubmission::MVKQueueBindSparseSubmission(MVKQueue* queue,
+														   const VkBindSparseInfo* pBindInfos,
+														   uint32_t bindInfoCount,
+														   VkFence fence) :
+	MVKQueueSubmission(queue,
+					   (pBindInfos && bindInfoCount > 0) ? pBindInfos[0].waitSemaphoreCount : 0,
+					   (pBindInfos && bindInfoCount > 0) ? pBindInfos[0].pWaitSemaphores : nullptr,
+					   nullptr),
+	_fence((MVKFence*)fence) {
+
+	if (_fence) { _fence->retain(); }
+	if (!pBindInfos || bindInfoCount == 0) { return; }
+
+	// In a coalesced semaphore-compatible span, only pBindInfos[0] may carry wait semaphores
+	// and only pBindInfos[bindInfoCount - 1] may carry signal semaphores.
+	if (!_waitSemaphores.empty()) {
+		for (const auto* next = (const VkBaseInStructure*)pBindInfos[0].pNext; next; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+				const auto* pTimeline = (const VkTimelineSemaphoreSubmitInfo*)next;
+				if (pTimeline->pWaitSemaphoreValues) {
+					uint32_t wCnt = std::min<uint32_t>(pTimeline->waitSemaphoreValueCount, (uint32_t)_waitSemaphores.size());
+					for (uint32_t i = 0; i < wCnt; i++) {
+						if (_waitSemaphores[i].isTimelineSemaphore()) { _waitSemaphores[i].value = pTimeline->pWaitSemaphoreValues[i]; }
+					}
+				}
+				break;
+			}
+		}
+	}
+
+	const VkBindSparseInfo& lastInfo = pBindInfos[bindInfoCount - 1];
+	uint32_t ssCnt = lastInfo.signalSemaphoreCount;
+	_signalSemaphores.reserve(ssCnt);
+	for (uint32_t i = 0; i < ssCnt; i++) {
+		_signalSemaphores.emplace_back(lastInfo.pSignalSemaphores[i], 0);
+		if (_signalSemaphores.back().isBinarySemaphore()) {
+			_signalSemaphores.back().value = _signalSemaphores.back().getSemaphore()->reserveSignalToken();
+		}
+	}
+	if (!_signalSemaphores.empty()) {
+		for (const auto* next = (const VkBaseInStructure*)lastInfo.pNext; next; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+				const auto* pTimeline = (const VkTimelineSemaphoreSubmitInfo*)next;
+				if (pTimeline->pSignalSemaphoreValues) {
+					uint32_t sCnt = std::min<uint32_t>(pTimeline->signalSemaphoreValueCount, (uint32_t)_signalSemaphores.size());
+					for (uint32_t i = 0; i < sCnt; i++) {
+						if (_signalSemaphores[i].isTimelineSemaphore()) { _signalSemaphores[i].value = pTimeline->pSignalSemaphoreValues[i]; }
+					}
+				}
+				break;
+			}
+		}
+	}
+	if (_queue && _queue->_execQueue && !_signalSemaphores.empty()) {
+		for (const auto& ss : _signalSemaphores) { ss.retainUnreadyBinarySignal(); }
+		_asyncExecHeldUnreadySignals = true;
+	}
+
+	for (uint32_t bIdx = 0; bIdx < bindInfoCount; bIdx++) {
+		const VkBindSparseInfo& bsi = pBindInfos[bIdx];
+
+		for (uint32_t i = 0; i < bsi.bufferBindCount; i++) {
+			const auto& src = bsi.pBufferBinds[i];
+			MVKBuffer* mvkBuff = (MVKBuffer*)src.buffer;
+			if (_bufferBinds.empty() || _bufferBinds.back().mvkBuff != mvkBuff) {
+				auto& dst = _bufferBinds.emplace_back();
+				dst.mvkBuff = mvkBuff;
+				if (dst.mvkBuff) { dst.mvkBuff->retain(); }
+			}
+			auto& dst = _bufferBinds.back();
+			dst.binds.reserve(dst.binds.size() + src.bindCount);
+			for (uint32_t j = 0; j < src.bindCount; j++) {
+				const auto& sb = src.pBinds[j];
+				MVKSparseMemoryBindCopy b;
+				b.resourceOffset = sb.resourceOffset;
+				b.size = sb.size;
+				b.mvkMem = (MVKDeviceMemory*)sb.memory;
+				if (b.mvkMem) { b.mvkMem->retain(); }
+				b.memoryOffset = sb.memoryOffset;
+				b.flags = sb.flags;
+				dst.binds.push_back(b);
+			}
+		}
+
+		for (uint32_t i = 0; i < bsi.imageOpaqueBindCount; i++) {
+			const auto& src = bsi.pImageOpaqueBinds[i];
+			MVKImage* mvkImg = (MVKImage*)src.image;
+			if (_imageOpaqueBinds.empty() || _imageOpaqueBinds.back().mvkImg != mvkImg) {
+				auto& dst = _imageOpaqueBinds.emplace_back();
+				dst.mvkImg = mvkImg;
+				if (dst.mvkImg) { dst.mvkImg->retain(); }
+			}
+			auto& dst = _imageOpaqueBinds.back();
+			dst.binds.reserve(dst.binds.size() + src.bindCount);
+			for (uint32_t j = 0; j < src.bindCount; j++) {
+				const auto& sb = src.pBinds[j];
+				MVKSparseMemoryBindCopy b;
+				b.resourceOffset = sb.resourceOffset;
+				b.size = sb.size;
+				b.mvkMem = (MVKDeviceMemory*)sb.memory;
+				if (b.mvkMem) { b.mvkMem->retain(); }
+				b.memoryOffset = sb.memoryOffset;
+				b.flags = sb.flags;
+				dst.binds.push_back(b);
+			}
+		}
+
+		for (uint32_t i = 0; i < bsi.imageBindCount; i++) {
+			const auto& src = bsi.pImageBinds[i];
+			MVKImage* mvkImg = (MVKImage*)src.image;
+			if (_imageBinds.empty() || _imageBinds.back().mvkImg != mvkImg) {
+				auto& dst = _imageBinds.emplace_back();
+				dst.mvkImg = mvkImg;
+				if (dst.mvkImg) { dst.mvkImg->retain(); }
+			}
+			auto& dst = _imageBinds.back();
+			dst.binds.reserve(dst.binds.size() + src.bindCount);
+			for (uint32_t j = 0; j < src.bindCount; j++) {
+				const auto& sb = src.pBinds[j];
+				MVKSparseImageMemoryBindCopy b;
+				b.subresource = sb.subresource;
+				b.offset = sb.offset;
+				b.extent = sb.extent;
+				b.mvkMem = (MVKDeviceMemory*)sb.memory;
+				if (b.mvkMem) { b.mvkMem->retain(); }
+				b.memoryOffset = sb.memoryOffset;
+				b.flags = sb.flags;
+				dst.binds.push_back(b);
+			}
+		}
+	}
+}
+
+void MVKQueueBindSparseSubmission::armRetainTicket() {
+	if (_retainTicket == 0 && _queue && _device &&
+		_device->hasResidencySet() && false &&
+		!false) {
+		_retainTicket = _queue->acquireRetainTicket();
+	}
+}
+
+void MVKQueueBindSparseSubmission::releaseAsyncExecUnreadySignals() {
+	if (!_asyncExecHeldUnreadySignals) { return; }
+	_asyncExecHeldUnreadySignals = false;
+	for (const auto& ss : _signalSemaphores) { ss.releaseUnreadyBinarySignal(); }
+}
+
+MVKQueueBindSparseSubmission::~MVKQueueBindSparseSubmission() {
+	if (_retainTicket && _queue) {
+		_queue->releaseRetainTicket(_retainTicket);
+		_retainTicket = 0;
+	}
+	for (auto& bb : _bufferBinds) {
+		for (auto& b : bb.binds) { if (b.mvkMem) { b.mvkMem->release(); } }
+		if (bb.mvkBuff) { bb.mvkBuff->release(); }
+	}
+	for (auto& ib : _imageOpaqueBinds) {
+		for (auto& b : ib.binds) { if (b.mvkMem) { b.mvkMem->release(); } }
+		if (ib.mvkImg) { ib.mvkImg->release(); }
+	}
+	for (auto& ib : _imageBinds) {
+		for (auto& b : ib.binds) { if (b.mvkMem) { b.mvkMem->release(); } }
+		if (ib.mvkImg) { ib.mvkImg->release(); }
+	}
+	if (_timelineHeldUnreadySignals) {
+		_timelineHeldUnreadySignals = false;
+		for (const auto& ss : _signalSemaphores) { ss.releaseUnreadyBinarySignal(); }
+	}
+	releaseAsyncExecUnreadySignals();
+	if (_fence) { _fence->release(); }
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	[_cmdBuffer4 release];
+	_cmdBuffer4 = nil;
+	[_cmdAllocator4 release];
+	_cmdAllocator4 = nil;
+#endif
+}
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+static constexpr size_t kMVKSparseMaxBatchOps = 64;
+
+struct API_AVAILABLE(macos(26.4), ios(26.4), tvos(26.4), visionos(26.4)) MVKSparseBufferBatch {
+	id<MTL4CommandQueue> q4;
+	id<MTLBuffer> mtlBuff;
+	bool allowBatch;
+	id<MTLHeap> curHeap = nil;
+	MVKSmallVector<MTL4UpdateSparseBufferMappingOperation, 64> ops;
+
+	MVKSparseBufferBatch(id<MTL4CommandQueue> q, id<MTLBuffer> b, bool batch)
+		: q4(q), mtlBuff(b), allowBatch(batch) {}
+
+	~MVKSparseBufferBatch() { flush(); }
+
+	void flush() {
+		if (ops.empty()) { return; }
+		[q4 updateBufferMappings: mtlBuff heap: curHeap operations: ops.data() count: ops.size()];
+		ops.clear();
+	}
+
+	bool overlaps(NSUInteger firstTile, NSUInteger tileCount) const {
+		NSUInteger endTile = firstTile + tileCount;
+		for (const auto& op : ops) {
+			NSUInteger opStart = op.bufferRange.location;
+			NSUInteger opEnd = opStart + op.bufferRange.length;
+			if (firstTile < opEnd && opStart < endTile) { return true; }
+		}
+		return false;
+	}
+
+	void push(id<MTLHeap> heap, const MTL4UpdateSparseBufferMappingOperation& op) {
+		const size_t limit = allowBatch ? kMVKSparseMaxBatchOps : 1;
+		if (!ops.empty() && (heap != curHeap || ops.size() >= limit || overlaps(op.bufferRange.location, op.bufferRange.length))) {
+			flush();
+		}
+		curHeap = heap;
+		ops.push_back(op);
+	}
+};
+
+struct API_AVAILABLE(macos(26.4), ios(26.4), tvos(26.4), visionos(26.4)) MVKSparseTextureBatch {
+	id<MTL4CommandQueue> q4;
+	id<MTLTexture> mtlTex;
+	bool allowBatch;
+	id<MTLHeap> curHeap = nil;
+	MVKSmallVector<MTL4UpdateSparseTextureMappingOperation, 64> ops;
+
+	MVKSparseTextureBatch(id<MTL4CommandQueue> q, id<MTLTexture> t, bool batch)
+		: q4(q), mtlTex(t), allowBatch(batch) {}
+
+	~MVKSparseTextureBatch() { flush(); }
+
+	void flush() {
+		if (ops.empty()) { return; }
+		[q4 updateTextureMappings: mtlTex heap: curHeap operations: ops.data() count: ops.size()];
+		ops.clear();
+	}
+
+	static bool intervalsOverlap(NSUInteger a0, NSUInteger aLen, NSUInteger b0, NSUInteger bLen) {
+		return (a0 < b0 + bLen) && (b0 < a0 + aLen);
+	}
+
+	bool overlaps(const MTL4UpdateSparseTextureMappingOperation& cand) const {
+		for (const auto& op : ops) {
+			if (op.textureLevel == cand.textureLevel && op.textureSlice == cand.textureSlice &&
+				intervalsOverlap(op.textureRegion.origin.x, op.textureRegion.size.width,
+								 cand.textureRegion.origin.x, cand.textureRegion.size.width) &&
+				intervalsOverlap(op.textureRegion.origin.y, op.textureRegion.size.height,
+								 cand.textureRegion.origin.y, cand.textureRegion.size.height) &&
+				intervalsOverlap(op.textureRegion.origin.z, op.textureRegion.size.depth,
+								 cand.textureRegion.origin.z, cand.textureRegion.size.depth)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void push(id<MTLHeap> heap, const MTL4UpdateSparseTextureMappingOperation& op) {
+		const size_t limit = allowBatch ? kMVKSparseMaxBatchOps : 1;
+		if (!ops.empty() && (heap != curHeap || ops.size() >= limit || overlaps(op))) {
+			flush();
+		}
+		curHeap = heap;
+		ops.push_back(op);
+	}
+};
+
+API_AVAILABLE(macos(26.4), ios(26.4), tvos(26.4), visionos(26.4))
+static void mvkUpdateSparseBufferMappings(MVKSparseBufferBatch& batch,
+										  const MVKSparseMemoryBindCopy& b,
+										  uint64_t* outFirstTile = nullptr,
+										  uint64_t* outTileCount = nullptr) {
+	if (!batch.mtlBuff || !batch.mtlBuff.length || b.size == 0) { return; }
+	const uint64_t bufBytes = batch.mtlBuff.length;
+	if (b.resourceOffset >= bufBytes) { return; }
+	const NSUInteger totalBufTiles = (NSUInteger)(bufBytes / kMVKSparseBufferBlockSize);
+	uint64_t clampedSize = std::min<uint64_t>(b.size, bufBytes - b.resourceOffset);
+	NSUInteger firstTile = (NSUInteger)(b.resourceOffset / kMVKSparseBufferBlockSize);
+	NSUInteger tileCount = (NSUInteger)std::max<uint64_t>(1ULL, mvkCeilingDivide(clampedSize, kMVKSparseBufferBlockSize));
+	if (firstTile >= totalBufTiles) { return; }
+	tileCount = std::min<NSUInteger>(tileCount, totalBufTiles - firstTile);
+	if (tileCount == 0) { return; }
+
+	id<MTLHeap> heap = b.mvkMem ? b.mvkMem->getMTLHeap() : nil;
+	if (b.mvkMem && !heap) { return; }
+	MTL4UpdateSparseBufferMappingOperation op = {
+		heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
+		NSMakeRange(firstTile, tileCount),
+		heap ? (NSUInteger)(b.memoryOffset / kMVKSparseBufferBlockSize) : 0
+	};
+	batch.push(heap, op);
+	if (outFirstTile) { *outFirstTile = firstTile; }
+	if (outTileCount) { *outTileCount = tileCount; }
+}
+#endif
+
+VkResult MVKQueueBindSparseSubmission::execute() {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+		auto failAndFinish = [&](VkResult err) -> VkResult {
+			setConfigurationResult(err);
+			finish();
+			return err;
+		};
+		if (_device->getConfigurationResult() != VK_SUCCESS) {
+			return failAndFinish(_device->getConfigurationResult());
+		}
+		id<MTL4CommandQueue> q4 = _queue->_mtl4SparseQueue;
+		if (!q4) {
+			return failAndFinish(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkQueueBindSparse(): Metal 4 sparse queue unavailable."));
+		}
+		id<MTLSharedEvent> syncEvent = _queue->getSparseSyncEvent();
+		if (!syncEvent) {
+			return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkQueueBindSparse(): Failed to allocate Metal shared sparse sync event."));
+		}
+		MTLSharedEventListener* sparseListener = _device->getSparseSharedEventListener();
+		if (!sparseListener) {
+			return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkQueueBindSparse(): Failed to allocate Metal shared sparse sync event listener."));
+		}
+
+		// 1. Validate & realize virtual resources and backing placement MTLHeaps BEFORE touching UAT mappings.
+		MVKSmallVector<MVKImage*, 4> flushImages;
+		for (auto& bb : _bufferBinds) {
+			if (bb.mvkBuff && !bb.mvkBuff->getMTLBuffer()) {
+				return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkQueueBindSparse(): Failed to realize sparse MTLBuffer."));
+			}
+			for (auto& b : bb.binds) {
+				if (b.mvkMem) {
+					if (b.mvkMem->isHostMemImported() || !b.mvkMem->ensureMTLHeap() || !b.mvkMem->getMTLHeap()) {
+						return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+														 "vkQueueBindSparse(): Buffer sparse bind failed (host-imported memory or MTLHeap OOM)."));
+					}
+					if (b.mvkMem->isMemoryHostAccessible() && !b.mvkMem->ensureMTLBuffer()) {
+						return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+														 "vkQueueBindSparse(): Host-accessible sparse memory buffer OOM."));
+					}
+					b.mvkMem->noteSparseBufferBinding();
+				}
+			}
+		}
+		for (auto& ib : _imageOpaqueBinds) {
+			if (ib.mvkImg) {
+				if (!ib.mvkImg->getMTLTexture(0)) {
+					return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkQueueBindSparse(): Failed to realize sparse MTLTexture."));
+				}
+				if (ib.mvkImg->useOpaqueBufferSparse()) {
+					if (!ib.mvkImg->getOpaqueSparseBackingBuffer()) {
+						return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkQueueBindSparse(): Opaque sparse backing MTLBuffer OOM."));
+					}
+					if (ib.mvkImg->hasOpaqueSparseDirtyTexture() && ib.mvkImg->isOpaqueSparseFullyBound() &&
+						!mvkContains(flushImages, ib.mvkImg)) {
+						flushImages.push_back(ib.mvkImg);
+					}
+				}
+			}
+			for (auto& b : ib.binds) {
+				if (b.mvkMem) {
+					if (b.mvkMem->isHostMemImported() || !b.mvkMem->ensureMTLHeap() || !b.mvkMem->getMTLHeap()) {
+						return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+														 "vkQueueBindSparse(): Opaque image sparse bind failed (host-imported memory or MTLHeap OOM)."));
+					}
+					b.mvkMem->noteSparseImageBinding();
+				}
+			}
+		}
+		for (auto& ib : _imageBinds) {
+			if (ib.mvkImg && !ib.mvkImg->getMTLTexture(0)) {
+				return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkQueueBindSparse(): Failed to realize sparse MTLTexture."));
+			}
+			for (auto& b : ib.binds) {
+				if (b.mvkMem) {
+					if (b.mvkMem->isHostMemImported() || !b.mvkMem->ensureMTLHeap() || !b.mvkMem->getMTLHeap()) {
+						return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+														 "vkQueueBindSparse(): Image residency sparse bind failed (host-imported memory or MTLHeap OOM)."));
+					}
+					b.mvkMem->noteSparseImageBinding();
+				}
+			}
+		}
+		bool needsOpaquePreFlush = !flushImages.empty();
+		bool hasPendingTimelineWait = hasAnyUnsatisfiedWait();
+
+		// Pre-allocate required MTL4 barrier allocator & command buffer BEFORE mutating UAT mappings on OOM.
+		const bool needsRSBarrier = (!_bufferBinds.empty() || !_imageOpaqueBinds.empty() || !_imageBinds.empty()) &&
+									!false;
+		if (needsRSBarrier) {
+			id<MTLDevice> mtlDev = _device->getPhysicalDevice()->getMTLDevice();
+			_cmdAllocator4 = [mtlDev newCommandAllocator];
+			_cmdBuffer4 = [mtlDev newCommandBuffer];
+			if (!_cmdAllocator4 || !_cmdBuffer4) {
+				return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+												 "vkQueueBindSparse(): Failed to allocate Metal 4 command allocator/buffer."));
+			}
+		}
+
+		// 2. Unified pre-drain across ALL device MTL3 queues + opaque sparse flush via Direction A (_sparsePreDrainEvent).
+		//    MVKQueue::getMTLCommandBuffer() and host-signal wakeups in MVKSync.mm are the flushResidencySet() call sites (residency policy invariant).
+		bool anyPreCBTimelineWait = false;
+		{
+			MVKSparsePreFlushCtx preFlushCtx = { &_waitSemaphores, &flushImages };
+			VkResult drainErr = VK_SUCCESS;
+			if (!_device->drainDeviceMTL3WorkBeforeSparseBind(_queue, q4, needsOpaquePreFlush, hasPendingTimelineWait,
+															 &MVKQueueBindSparseSubmission::encodeOpaqueSparsePreFlush, &preFlushCtx,
+															 anyPreCBTimelineWait, drainErr)) {
+				return failAndFinish(drainErr);
+			}
+		}
+
+		// 3. Wait incoming semaphores on q4 when not already awaited by preCB above.
+		if (!needsOpaquePreFlush) {
+			for (auto& ws : _waitSemaphores) {
+				ws.encodeWait(nil);
+				ws.encodeMTL4Wait(q4);
+			}
+		}
+
+		const bool allowBatch = !false;
+
+		// 4. Buffer sparse binds.
+		for (auto& bb : _bufferBinds) {
+			id<MTLBuffer> mtlBuff = bb.mvkBuff ? bb.mvkBuff->getMTLBuffer() : nil;
+			MVKSparseBufferBatch bufBatch{q4, mtlBuff, allowBatch};
+			for (auto& b : bb.binds) {
+				uint64_t firstTile = 0, tileCount = 0;
+				mvkUpdateSparseBufferMappings(bufBatch, b, &firstTile, &tileCount);
+				if (bb.mvkBuff && tileCount > 0) {
+					bb.mvkBuff->updateSparseTileHostMappings(firstTile, tileCount, b.mvkMem, b.memoryOffset);
+					if (bb.mvkBuff->isSparseAliased()) {
+						_device->updateSparseBufferAliasMappings(bb.mvkBuff, firstTile, tileCount, b.mvkMem, b.memoryOffset);
+					}
+				}
+			}
+		}
+
+		// 5. Image opaque sparse binds.
+		MVKSmallVector<MVKImage*, 4> reloadImages;
+		for (auto& ib : _imageOpaqueBinds) {
+			if (!ib.mvkImg) { continue; }
+			if (ib.mvkImg->useOpaqueBufferSparse()) {
+				id<MTLBuffer> mtlBuff = ib.mvkImg->getOpaqueSparseBackingBuffer();
+				MVKSparseBufferBatch bufBatch{q4, mtlBuff, allowBatch};
+				for (auto& b : ib.binds) {
+					if (mvkIsAnyFlagEnabled(b.flags, VK_SPARSE_MEMORY_BIND_METADATA_BIT) || b.size == 0) { continue; }
+					uint64_t firstTile = 0, tileCount = 0;
+					mvkUpdateSparseBufferMappings(bufBatch, b, &firstTile, &tileCount);
+					if (tileCount > 0) {
+						ib.mvkImg->updateOpaqueSparseBoundPages(firstTile, tileCount, b.mvkMem != nullptr);
+						if (ib.mvkImg->isSparseAliased()) {
+							_device->updateSparseImageOpaqueAliasMappings(ib.mvkImg, firstTile, tileCount, b.mvkMem, b.memoryOffset);
+						}
+					}
+				}
+				if (ib.mvkImg->isOpaqueSparseFullyBound() && !mvkContains(reloadImages, ib.mvkImg)) {
+					reloadImages.push_back(ib.mvkImg);
+				}
+				continue;
+			}
+
+			id<MTLTexture> mtlTex = ib.mvkImg->getMTLTexture(0);
+			const MVKSparseTextureLayout& layout = ib.mvkImg->getSparseLayout(0);
+			if (!mtlTex || layout.totalTiles == 0) { continue; }
+
+			MVKSparseTextureBatch texBatch{q4, mtlTex, allowBatch};
+			for (auto& b : ib.binds) {
+				if (mvkIsAnyFlagEnabled(b.flags, VK_SPARSE_MEMORY_BIND_METADATA_BIT) || b.size == 0) { continue; }
+				uint64_t startTile = b.resourceOffset / kMVKSparseBufferBlockSize;
+				if (startTile >= layout.totalTiles) { continue; }
+				uint64_t maxRemBytes = (layout.totalTiles - startTile) * kMVKSparseBufferBlockSize;
+				uint64_t clampedSize = std::min<uint64_t>(b.size, maxRemBytes);
+				uint64_t numTiles = mvkCeilingDivide(clampedSize, kMVKSparseBufferBlockSize);
+				numTiles = std::min<uint64_t>(numTiles, layout.totalTiles - startTile);
+
+				id<MTLHeap> heap = b.mvkMem ? b.mvkMem->getMTLHeap() : nil;
+				if (b.mvkMem && !heap) { continue; }
+
+				uint64_t done = 0;
+				while (done < numTiles) {
+					uint64_t curTile = startTile + done;
+					uint32_t level = 0;
+					uint32_t slice = 0;
+					MTLRegion region = MTLRegionMake3D(0, 0, 0, 1, 1, 1);
+					uint32_t run = 1;
+
+					if (curTile < layout.totalNonTailTiles && layout.nonTailTilesPerSlice > 0) {
+						slice = (uint32_t)(curTile / layout.nonTailTilesPerSlice);
+						uint32_t rem = (uint32_t)(curTile % layout.nonTailTilesPerSlice);
+						bool foundMip = false;
+						for (uint32_t mip = 0; mip < layout.mips.size(); ++mip) {
+							const auto& ml = layout.mips[mip];
+							uint32_t mipTiles = ml.tilesX * ml.tilesY * ml.tilesZ;
+							if (rem >= ml.sliceTileOffset && rem < ml.sliceTileOffset + mipTiles) {
+								uint32_t local = rem - ml.sliceTileOffset;
+								uint32_t tx = local % ml.tilesX;
+								uint32_t ty = (local / ml.tilesX) % ml.tilesY;
+								uint32_t tz = local / (ml.tilesX * ml.tilesY);
+								run = (uint32_t)std::min<uint64_t>(numTiles - done, (uint64_t)(ml.tilesX - tx));
+								level = mip;
+								region = MTLRegionMake3D(tx, ty, tz, run, 1, 1);
+								foundMip = true;
+								break;
+							}
+						}
+						if (!foundMip) { break; }
+					} else if (layout.hasMipTail && layout.tailTilesPerSlice > 0) {
+						uint64_t tailRel = curTile - layout.totalNonTailTiles;
+						slice = (uint32_t)(tailRel / layout.tailTilesPerSlice);
+						uint32_t tailTile = (uint32_t)(tailRel % layout.tailTilesPerSlice);
+						run = (uint32_t)std::min<uint64_t>(numTiles - done, (uint64_t)(layout.tailTilesPerSlice - tailTile));
+						level = layout.firstMipInTail;
+						region = MTLRegionMake3D(tailTile, 0, 0, run, 1, 1);
+					} else {
+						break;
+					}
+
+					MTL4UpdateSparseTextureMappingOperation op = {
+						heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
+						region,
+						level,
+						slice,
+						heap ? (NSUInteger)(b.memoryOffset / kMVKSparseBufferBlockSize + done) : 0
+					};
+					texBatch.push(heap, op);
+					if (ib.mvkImg->isSparseAliased()) {
+						const uint32_t mipTilesX = (curTile < layout.totalNonTailTiles && level < layout.mips.size())
+							? layout.mips[level].tilesX
+							: layout.tailTilesPerSlice;
+						const uint32_t mipTilesY = (curTile < layout.totalNonTailTiles && level < layout.mips.size())
+							? layout.mips[level].tilesY
+							: 1u;
+						_device->updateSparseImageBlockAliasMappings(
+							ib.mvkImg, level, slice,
+							(uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z,
+							(uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth,
+							mipTilesX, mipTilesY, b.mvkMem,
+							b.memoryOffset + done * kMVKSparseBufferBlockSize);
+					}
+					done += run;
+				}
+			}
+		}
+
+		// 6. Image sparse residency region binds.
+		for (auto& ib : _imageBinds) {
+			if (!ib.mvkImg) { continue; }
+			id<MTLTexture> mtlTex = ib.mvkImg->getMTLTexture(0);
+			const MVKSparseTextureLayout& layout = ib.mvkImg->getSparseLayout(0);
+			if (!mtlTex || layout.granularity.width == 0) { continue; }
+			const bool is3D = (ib.mvkImg->getMTLTextureType() == MTLTextureType3D);
+
+			MVKSparseTextureBatch texBatch{q4, mtlTex, allowBatch};
+			for (auto& b : ib.binds) {
+				if (b.extent.width == 0 || b.extent.height == 0 || b.extent.depth == 0) { continue; }
+				uint32_t mip = b.subresource.mipLevel;
+				uint32_t slice = is3D ? 0 : b.subresource.arrayLayer;
+				if (mip >= ib.mvkImg->getMipLevelCount() || slice >= ib.mvkImg->getLayerCount()) { continue; }
+
+				uint32_t tx = (uint32_t)b.offset.x / layout.granularity.width;
+				uint32_t ty = (uint32_t)b.offset.y / layout.granularity.height;
+				uint32_t tz = (uint32_t)b.offset.z / layout.granularity.depth;
+				uint32_t tw = std::max(1u, mvkCeilingDivide(b.extent.width, layout.granularity.width));
+				uint32_t th = std::max(1u, mvkCeilingDivide(b.extent.height, layout.granularity.height));
+				uint32_t td = std::max(1u, mvkCeilingDivide(b.extent.depth, layout.granularity.depth));
+				MTLRegion region = MTLRegionMake3D(tx, ty, tz, tw, th, td);
+
+				id<MTLHeap> heap = b.mvkMem ? b.mvkMem->getMTLHeap() : nil;
+				if (b.mvkMem && !heap) { continue; }
+				MTL4UpdateSparseTextureMappingOperation op = {
+					heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
+					region,
+					mip,
+					slice,
+					heap ? (NSUInteger)(b.memoryOffset / kMVKSparseBufferBlockSize) : 0
+				};
+				texBatch.push(heap, op);
+				if (ib.mvkImg->isSparseAliased()) {
+					const uint32_t mipTilesX = (mip < layout.mips.size()) ? layout.mips[mip].tilesX : (tx + tw);
+					const uint32_t mipTilesY = (mip < layout.mips.size()) ? layout.mips[mip].tilesY : (ty + th);
+					_device->updateSparseImageBlockAliasMappings(ib.mvkImg,
+																 mip, slice, tx, ty, tz, tw, th, td,
+																 mipTilesX, mipTilesY, b.mvkMem, b.memoryOffset);
+				}
+			}
+		}
+
+		const bool timelineBlocked = hasPendingTimelineWait || anyPreCBTimelineWait;
+		const bool preAllocPostCB = !reloadImages.empty() && (timelineBlocked || _queue->getPendingSparseTimelineWaitCount() > 0);
+		// Pre-allocate postCB before committing _cmdBuffer4 in step 7 ONLY when waitHostSafe is false,
+		// so OOM never runs failAndFinish() while _cmdBuffer4 is still in-flight on q4. Otherwise wait
+		// for q4Seq to retire on host before allocating postCB so flushResidencySet() skips pre-alloc stalls.
+		id<MTLCommandBuffer> postCB = nil;
+		if (preAllocPostCB) {
+			postCB = _queue->getMTLCommandBuffer(kMVKCommandUseQueueSubmit);
+			if (!postCB) {
+				return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+												 "vkQueueBindSparse(): Failed to allocate Metal post-reload command buffer."));
+			}
+		}
+
+		// 7. Required MTL4CommandQueue stage barrier after UAT PTE updates before downstream access/signals.
+		if (needsRSBarrier) {
+			[_cmdBuffer4 beginCommandBufferWithAllocator: _cmdAllocator4];
+			id<MTL4ComputeCommandEncoder> enc4 = [_cmdBuffer4 computeCommandEncoder];
+			if (!enc4) {
+				[_cmdBuffer4 endCommandBuffer];
+				// postCB was acquired with attachDefaultErrorHandler=true, so it already holds
+				// beginAsyncCompletion() and a queue retain; commit it so its completed handler balances both.
+				if (postCB) { [postCB commit]; postCB = nil; }
+				return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+												 "vkQueueBindSparse(): Failed to create MTL4 compute encoder for resource-state barrier."));
+			}
+			[enc4 barrierAfterQueueStages: MTLStageResourceState
+							 beforeStages: MTLStageAll
+						visibilityOptions: MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+			[enc4 barrierAfterStages: MTLStageResourceState
+				   beforeQueueStages: MTLStageAll
+				   visibilityOptions: MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+			[enc4 endEncoding];
+			[_cmdBuffer4 endCommandBuffer];
+			MTL4CommitOptions* commitOpts = [MTL4CommitOptions new];
+			if (commitOpts) {
+				MVKDevice* mvkDev = _device;
+				auto liveDev = mvkDev->getLiveDeviceToken();
+				std::shared_ptr<MVKDevice::MVKGPUIntervalRecorder> gpuRecorder = mvkDev->getGPUIntervalRecorder();
+				MVKQueue* queue = _queue;
+				const uint32_t qfIdx = queue ? queue->getQueueFamilyIndex() : 0u;
+				const uint32_t qIdx = queue ? queue->getIndex() : 0u;
+				if (queue) { queue->retain(); }
+				mvkDev->beginAsyncCompletion();
+				[commitOpts addFeedbackHandler: ^(id<MTL4CommitFeedback> feedback) {
+					if (gpuRecorder && feedback) {
+						if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+							const double gpuStart = feedback.GPUStartTime;
+							const double gpuEnd = feedback.GPUEndTime;
+							if (std::isfinite(gpuStart) && std::isfinite(gpuEnd) &&
+								gpuStart > 0.0 && gpuEnd > gpuStart && gpuEnd < 1.8e10) {
+								const uint64_t startNs = (uint64_t)(gpuStart * 1e9);
+								const uint64_t endNs = (uint64_t)(gpuEnd * 1e9);
+								if (startNs > 0u && endNs > startNs) {
+									gpuRecorder->record(qfIdx, qIdx, startNs, endNs);
+								}
+							}
+						}
+					}
+					if (feedback && feedback.error && queue) {
+						if (liveDev && liveDev->load(std::memory_order_acquire)) {
+							queue->handleMTL4CommitError(feedback);
+						}
+					}
+					if (queue) { queue->release(); }
+					mvkDev->endAsyncCompletion();
+				}];
+				[q4 commit: &_cmdBuffer4 count: 1 options: commitOpts];
+				[commitOpts release];
+			} else {
+				[q4 commit: &_cmdBuffer4 count: 1];
+			}
+			_device->noteSparseResourceStateUpdated();
+		}
+
+		// 8. Reload any opaque-sparse images on postCB if needed, then signal semaphores + device sync event + VkFence.
+		auto extractAsyncReleaseSems = [&](MVKSmallVector<MVKSemaphore*, 4>& outSems) {
+			if (!_asyncExecHeldUnreadySignals) { return; }
+			_asyncExecHeldUnreadySignals = false;
+			outSems.reserve(_signalSemaphores.size());
+			for (auto& ss : _signalSemaphores) {
+				if (ss.isBinarySemaphore()) {
+					MVKSemaphore* sem = ss.getSemaphore();
+					sem->retain();
+					outSems.push_back(sem);
+				}
+			}
+		};
+		VkResult rslt = getConfigurationResult();
+		if (!reloadImages.empty()) {
+			uint64_t q4Seq = 0;
+			bool waitHostSafe = false;
+			{
+				std::lock_guard<std::mutex> seqLock(_queue->getSparseSeqCommitLock());
+				q4Seq = _queue->allocateSparseSyncSeq();
+				waitHostSafe = !timelineBlocked && (_queue->getPendingSparseTimelineWaitCount() == 0);
+				[q4 signalEvent: syncEvent value: q4Seq];
+			}
+			if (waitHostSafe) {
+				if (!_device->waitForQueueSparseSeqOnHost(_queue, q4Seq) && rslt == VK_SUCCESS) {
+					rslt = _device->getConfigurationResult();
+				}
+			}
+			if (!postCB) {
+				postCB = _queue->getMTLCommandBuffer(kMVKCommandUseQueueSubmit);
+				if (!postCB) {
+					return failAndFinish(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+													 "vkQueueBindSparse(): Failed to allocate Metal post-reload command buffer."));
+				}
+			}
+			[postCB encodeWaitForEvent: syncEvent value: q4Seq];
+			for (MVKImage* img : reloadImages) { img->encodeOpaqueSparseReload(postCB); }
+			for (auto& ss : _signalSemaphores) { ss.encodeSignal(postCB); }
+			uint64_t doneSeq = 0;
+			MVKSmallVector<MVKSemaphore*, 4> asyncReleaseSems;
+			{
+				std::lock_guard<std::mutex> seqLock(_queue->getSparseSeqCommitLock());
+				const bool effTimelineBlocked = timelineBlocked || (_queue->getPendingSparseTimelineWaitCount() > 0);
+				if (effTimelineBlocked && !_timelineHeldUnreadySignals) {
+					for (const auto& ss : _signalSemaphores) { ss.retainUnreadyBinarySignal(); }
+					_timelineHeldUnreadySignals = true;
+				}
+				extractAsyncReleaseSems(asyncReleaseSems);
+				doneSeq = _queue->allocateSparseSyncSeq();
+				_doneSeq = doneSeq;
+				_timelineBlocked = effTimelineBlocked;
+				_registeredAsyncFinish = true;
+				_queue->incrementInFlightSparseSubmissions();
+				if (effTimelineBlocked) {
+					_queue->incrementPendingSparseTimelineWaits();
+					_queue->recordTimelineWaitSparseSeq(doneSeq);
+				} else {
+					_queue->publishNonTimelineBlockedSparseSeq(doneSeq);
+				}
+				_device->markHasSparseBind();
+				_queue->publishPendingSparseSeq(doneSeq);
+				std::shared_ptr<MVKDevice::MVKGPUIntervalRecorder> postGpuRecorder = _device->getGPUIntervalRecorder();
+				const uint32_t postQfIdx = _queue ? _queue->getQueueFamilyIndex() : 0u;
+				const uint32_t postQIdx = _queue ? _queue->getIndex() : 0u;
+				auto postTLCounter = effTimelineBlocked ? _queue->getPendingTimelineWaitCounter() : nullptr;
+				if (postTLCounter) {
+					postTLCounter->fetch_add(1, std::memory_order_acq_rel);
+				}
+				if (postTLCounter || postGpuRecorder) {
+					[postCB addCompletedHandler: ^(id<MTLCommandBuffer> completedCB) {
+						mvkRecordMTLCommandBufferGPUInterval(postGpuRecorder, postQfIdx, postQIdx, completedCB);
+						if (postTLCounter) {
+							postTLCounter->fetch_sub(1, std::memory_order_acq_rel);
+						}
+					}];
+				}
+				MVKDevice* mvkDev = _device;
+				MVKQueue* queue = _queue;
+				mvkDev->beginAsyncCompletion();
+				[syncEvent notifyListener: sparseListener
+								  atValue: doneSeq
+									block: ^(id<MTLSharedEvent>, uint64_t) {
+					this->finish();
+					mvkDev->endAsyncCompletion();
+				}];
+				[postCB encodeSignalEvent: syncEvent value: doneSeq];
+				queue->commitMTL3CommandBuffer(postCB, effTimelineBlocked);
+			}
+			for (MVKSemaphore* sem : asyncReleaseSems) {
+				sem->releaseUnreadySignal();
+				sem->release();
+			}
+			return rslt;
+		}
+
+		for (auto& ss : _signalSemaphores) { ss.encodeMTL4Signal(q4); }
+
+		uint64_t doneSeq = 0;
+		MVKSmallVector<MVKSemaphore*, 4> asyncReleaseSems;
+		{
+			std::lock_guard<std::mutex> seqLock(_queue->getSparseSeqCommitLock());
+			const bool effTimelineBlocked = timelineBlocked || (_queue->getPendingSparseTimelineWaitCount() > 0);
+			if (effTimelineBlocked && !_timelineHeldUnreadySignals) {
+				for (const auto& ss : _signalSemaphores) { ss.retainUnreadyBinarySignal(); }
+				_timelineHeldUnreadySignals = true;
+			}
+			extractAsyncReleaseSems(asyncReleaseSems);
+			doneSeq = _queue->allocateSparseSyncSeq();
+			_doneSeq = doneSeq;
+			_timelineBlocked = effTimelineBlocked;
+			_registeredAsyncFinish = true;
+			_queue->incrementInFlightSparseSubmissions();
+			if (effTimelineBlocked) {
+				_queue->incrementPendingSparseTimelineWaits();
+				_queue->recordTimelineWaitSparseSeq(doneSeq);
+			} else {
+				_queue->publishNonTimelineBlockedSparseSeq(doneSeq);
+			}
+			_device->markHasSparseBind();
+			_queue->publishPendingSparseSeq(doneSeq);
+			MVKDevice* mvkDev = _device;
+			mvkDev->beginAsyncCompletion();
+			[syncEvent notifyListener: sparseListener
+							  atValue: doneSeq
+								block: ^(id<MTLSharedEvent>, uint64_t) {
+				this->finish();
+				mvkDev->endAsyncCompletion();
+			}];
+			[q4 signalEvent: syncEvent value: doneSeq];
+		}
+		for (MVKSemaphore* sem : asyncReleaseSems) {
+			sem->releaseUnreadySignal();
+			sem->release();
+		}
+		return rslt;
+	}
+#endif
+	finish();
+	return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+void MVKQueueBindSparseSubmission::finish() {
+	MVKSmallVector<MVKSemaphoreSubmitInfo> localSignals = std::move(_signalSemaphores);
+	bool relTL = _timelineHeldUnreadySignals;
+	_timelineHeldUnreadySignals = false;
+	bool relAsync = _asyncExecHeldUnreadySignals;
+	_asyncExecHeldUnreadySignals = false;
+	MVKFence* f = _fence;
+	_fence = nullptr;
+	MVKQueue* q = _queue;
+	q->retain();
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	uint64_t doneSeq = _doneSeq;
+	bool tlBlocked = _timelineBlocked;
+	bool regAsync = _registeredAsyncFinish;
+	auto liveDev = _device ? _device->getLiveDeviceToken() : nullptr;
+#endif
+	this->destroy();
+
+	for (auto& ss : localSignals) { ss.encodeSignal(nil); }
+	if (relTL) {
+		for (const auto& ss : localSignals) { ss.releaseUnreadyBinarySignal(); }
+	}
+	if (relAsync) {
+		for (const auto& ss : localSignals) { ss.releaseUnreadyBinarySignal(); }
+	}
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (tlBlocked) { q->decrementPendingSparseTimelineWaits(); }
+	if (doneSeq > 0) { q->notifySparseSeqFinished(doneSeq); }
+#endif
+	if (f) {
+		f->signal();
+		f->release();
+	}
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (regAsync) { q->decrementInFlightSparseSubmissions(); }
+	if (MVKDevice* dev = liveDev ? liveDev->load(std::memory_order_acquire) : nullptr) {
+		if (doneSeq > 0 || regAsync) { dev->notifySparseFinishWaiters(); }
+	}
+#endif
+	q->release();
+}
+
+
+#pragma mark -
 #pragma mark MVKQueuePresentSurfaceSubmission
 
 // If the semaphores are encodable, wait on them by encoding them on the MTLCommandBuffer before presenting.
 // If the semaphores are not encodable, wait on them inline after presenting.
 // The semaphores know what to do.
 VkResult MVKQueuePresentSurfaceSubmission::execute() {
+	const bool hasUnreadyWait = hasAnyUnsatisfiedWait();
+	std::shared_ptr<std::atomic<uint64_t>> tlWaitCounter = nullptr;
+	if (hasUnreadyWait && _queue) {
+		tlWaitCounter = _queue->getPendingTimelineWaitCounter();
+		if (tlWaitCounter) {
+			tlWaitCounter->fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
+
 	// MTLCommandBuffer retain references to avoid rare case where objects are destroyed too early.
 	// Although testing could not determine which objects were being lost, queue present MTLCommandBuffers
 	// are used only once per frame, and retain so few objects, that blanket retention is still performant.
 	id<MTLCommandBuffer> mtlCmdBuff = _queue->getMTLCommandBuffer(kMVKCommandUseQueuePresent, true);
+	if (mtlCmdBuff && _queue) {
+	}
 
 	for (auto& ws : _waitSemaphores) {
 		ws.encodeWait(mtlCmdBuff);	// Encoded semaphore waits
@@ -1147,9 +2373,34 @@ VkResult MVKQueuePresentSurfaceSubmission::execute() {
 	// Retrieve the result first, because finish() will destroy this instance.
 	VkResult rslt = getConfigurationResult();
 	if (mtlCmdBuff) {
-		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { this->finish(); }];
-		[mtlCmdBuff commit];
+		const bool subTimelineBlocked = hasUnreadyWait || (_queue && _queue->hasPendingTimelineWait());
+		MVKSmallVector<MVKSemaphore*, 4> asyncReleaseSems;
+		if (!subTimelineBlocked) {
+			for (auto& p : _presentInfo) {
+				if (p.unreadySignalSemaphore) {
+					asyncReleaseSems.push_back(p.unreadySignalSemaphore);
+					p.unreadySignalSemaphore = nullptr;
+				}
+			}
+		}
+		MVKDevice* mvkDev = _device;
+		std::shared_ptr<MVKDevice::MVKGPUIntervalRecorder> gpuRecorder = mvkDev->getGPUIntervalRecorder();
+		const uint32_t qfIdx = _queue ? _queue->getQueueFamilyIndex() : 0u;
+		const uint32_t qIdx = _queue ? _queue->getIndex() : 0u;
+		mvkDev->beginAsyncCompletion();
+		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
+			mvkRecordMTLCommandBufferGPUInterval(gpuRecorder, qfIdx, qIdx, mtlCB);
+			if (tlWaitCounter) { tlWaitCounter->fetch_sub(1, std::memory_order_acq_rel); }
+			this->finish();
+			mvkDev->endAsyncCompletion();
+		}];
+		_queue->commitMTL3CommandBuffer(mtlCmdBuff, hasUnreadyWait);
+		for (MVKSemaphore* sem : asyncReleaseSems) {
+			sem->releaseUnreadySignal();
+			sem->release();
+		}
 	} else {
+		if (tlWaitCounter) { tlWaitCounter->fetch_sub(1, std::memory_order_acq_rel); }
 		finish();
 	}
 	return rslt;

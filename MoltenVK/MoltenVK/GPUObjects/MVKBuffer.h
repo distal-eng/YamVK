@@ -21,9 +21,22 @@
 
 #include "MVKResource.h"
 #include "MVKCommandBuffer.h"
+#include <atomic>
 #include <unordered_map>
+#include <vector>
 
 class MVKCommandEncoder;
+
+class MVKDeviceMemory;
+
+struct MVKSparseBufferTileHost {
+	id<MTLBuffer> hostBuffer = nil;
+	VkDeviceSize byteOffset = 0;
+	MVKDeviceMemory* mvkMem = nullptr;
+	VkDeviceSize memOffset = 0;
+	uint64_t bindGen = 0;
+	bool isBound = false;
+};
 
 /**
  * The sparse block size reported for buffers created with sparse binding/residency flags.
@@ -100,6 +113,22 @@ public:
 		return usesDeviceAddress();
 	}
 
+	/** Returns whether this buffer uses native Metal 4 placement-sparse backing. */
+	bool usePlacementSparse() const { return _isSparse && getMetalFeatures().placementSparse; }
+
+	/** Updates host-accessible backing buffer records for placement-sparse tile mappings (e.g., AS inline header writes). */
+	void updateSparseTileHostMappings(uint64_t firstTile, uint64_t tileCount, MVKDeviceMemory* mvkMem, VkDeviceSize memOffset);
+
+	/**
+	 * Resolves a host-accessible pointer within a bound placement-sparse buffer tile.
+	 * Returns false if the tile covering offset is unbound; otherwise sets *outPtr (nullable if device-only)
+	 * and retained backing *outHostBuf (caller must release) + *outHostOffset, returning true.
+	 */
+	bool resolveSparseHostPointer(VkDeviceSize offset, void** outPtr, id<MTLBuffer>* outHostBuf, VkDeviceSize* outHostOffset);
+
+	/** Returns the monotonic sparse binding generation counter for this buffer. */
+	uint32_t getSparseBindGeneration() const { return _sparseBindGeneration.load(std::memory_order_acquire); }
+
 
 #pragma mark Metal
 
@@ -150,6 +179,10 @@ protected:
 	id<MTLBuffer> _mtlBuffer = nil;
 	std::atomic<uint64_t> _gpuAddress{0};
 	std::atomic<bool> _isAddressTracked{false};
+	std::atomic<bool> _isMetalFXSentinel{false};
+	MVKDeviceMemory* _ownedBackingMemory = nullptr;
+	std::vector<MVKSparseBufferTileHost> _sparseTileHosts;
+	std::atomic<uint32_t> _sparseBindGeneration { 0 };
 	bool _isSparse = false;
 	bool _isSparseAliased = false;
 	bool _exportsMetalObject = false;

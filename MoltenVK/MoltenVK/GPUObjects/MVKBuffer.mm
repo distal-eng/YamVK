@@ -281,6 +281,60 @@ void MVKBuffer::detachMemory() {
 	}
 }
 
+void MVKBuffer::updateSparseTileHostMappings(uint64_t firstTile, uint64_t tileCount, MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) {
+	if (tileCount == 0) { return; }
+	id<MTLBuffer> hb = (mvkMem && mvkMem->isMemoryHostAccessible()) ? mvkMem->getMTLBuffer() : nil;
+	lock_guard<mutex> lock(_lock);
+	uint64_t totalTiles = mvkCeilingDivide<uint64_t>(std::max<VkDeviceSize>(_byteCount, 1), kMVKSparseBufferBlockSize);
+	size_t need = static_cast<size_t>(std::max<uint64_t>(totalTiles, firstTile + tileCount));
+	if (_sparseTileHosts.size() < need) {
+		_sparseTileHosts.resize(need);
+	}
+	for (uint64_t t = 0; t < tileCount; ++t) {
+		MVKSparseBufferTileHost& entry = _sparseTileHosts[static_cast<size_t>(firstTile + t)];
+		if (entry.hostBuffer) {
+			[entry.hostBuffer release];
+			entry.hostBuffer = nil;
+		}
+		if (mvkMem) {
+			entry.isBound = true;
+			entry.hostBuffer = hb ? [hb retain] : nil;
+			entry.byteOffset = memOffset + (t * kMVKSparseBufferBlockSize);
+			entry.mvkMem = mvkMem;
+			entry.memOffset = entry.byteOffset;
+			entry.bindGen++;
+		} else {
+			entry.isBound = false;
+			entry.byteOffset = 0;
+			entry.mvkMem = nullptr;
+			entry.memOffset = 0;
+			entry.bindGen++;
+		}
+	}
+	_sparseBindGeneration.fetch_add(1, std::memory_order_release);
+}
+
+bool MVKBuffer::resolveSparseHostPointer(VkDeviceSize offset, void** outPtr, id<MTLBuffer>* outHostBuf, VkDeviceSize* outHostOffset) {
+	if (outPtr) { *outPtr = nullptr; }
+	if (outHostBuf) { *outHostBuf = nil; }
+	if (outHostOffset) { *outHostOffset = 0; }
+	lock_guard<mutex> lock(_lock);
+	uint64_t tileIdx = offset / kMVKSparseBufferBlockSize;
+	VkDeviceSize inTileOff = offset % kMVKSparseBufferBlockSize;
+	if (tileIdx >= _sparseTileHosts.size()) { return false; }
+	const MVKSparseBufferTileHost& entry = _sparseTileHosts[static_cast<size_t>(tileIdx)];
+	if ( !entry.isBound ) { return false; }
+	VkDeviceSize hostOff = entry.byteOffset + inTileOff;
+	if (outHostOffset) { *outHostOffset = hostOff; }
+	if (entry.hostBuffer) {
+		if (entry.hostBuffer.contents && outPtr) {
+			*outPtr = (void*)((uint8_t*)entry.hostBuffer.contents + hostOff);
+		}
+		if (outHostBuf) { *outHostBuf = [entry.hostBuffer retain]; }
+	}
+	return true;
+}
+
 
 #pragma mark -
 #pragma mark MVKBufferView

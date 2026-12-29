@@ -392,6 +392,10 @@ class MVKSemaphoreMTLEvent : public MVKSemaphore {
 public:
 	void encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) override;
 	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) override;
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	void encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue, uint64_t value) override;
+	void encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue, uint64_t value) override;
+#endif
 	uint64_t deferSignal() override;
 	void encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t deferToken) override;
 	bool isUsingCommandEncoding() override { return true; }
@@ -482,6 +486,10 @@ class MVKTimelineSemaphoreMTLEvent : public MVKTimelineSemaphore {
 public:
 	void encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) override;
 	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) override;
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	void encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue, uint64_t value) override;
+	void encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue, uint64_t value) override;
+#endif
 	bool isUsingCommandEncoding() override { return true; }
 	id<MTLSharedEvent> getMTLSharedEvent() override { return _mtlEvent; };
 	MVKSemaphoreJournalInfo getJournalInfo(uint64_t value) override;

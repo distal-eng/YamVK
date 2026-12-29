@@ -3334,6 +3334,7 @@ VkResult MVKCmdDrawIndirect::setContent(MVKCommandBuffer* cmdBuff,
 										uint32_t drawCount,
 										uint32_t stride) {
 	MVKBuffer* mvkBuffer = (MVKBuffer*)buffer;
+	_hasSparseAliasedBuffer = (mvkBuffer && mvkBuffer->isSparseAliased());
 	_mtlIndirectBuffer = mvkBuffer->getMTLBuffer();
 	_mtlIndirectBufferOffset = mvkBuffer->getMTLBufferOffset() + offset;
 	_mtlIndirectBufferStride = stride;
@@ -4033,6 +4034,7 @@ VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,
 							   0);
 	// Narrow the generic bound the delegate installed to the app VkBuffer's actual range.
 	_appIndirectBufferEnd = mvkBuff->getMTLBufferOffset() + mvkBuff->getByteCount();
+	_hasSparseAliasedBuffer = (mvkBuff && mvkBuff->isSparseAliased());
 	if (rslt == VK_SUCCESS && drawCount > 0u) {
 		if (auto* dynRP = cmdBuff->getActiveDynamicRenderingCmd()) { dynRP->noteIndirectOrMeshDraw(); }
 	}
@@ -4045,6 +4047,7 @@ VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,
 											   uint32_t drawCount,
 											   uint32_t stride,
 											   uint32_t directCmdFirstInstance) {
+	_hasSparseAliasedBuffer = false;
 	_mtlIndirectBuffer = indirectMTLBuff;
 	_mtlIndirectBufferOffset = indirectMTLBuffOffset;
 	_mtlIndirectBufferStride = stride;
@@ -5043,6 +5046,7 @@ VkResult MVKCmdDrawIndirectByteCount::setContent(MVKCommandBuffer* cmdBuff,
 												 uint32_t counterOffset,
 												 uint32_t vertexStride) {
 	MVKBuffer* mvkBuffer = (MVKBuffer*)counterBuffer;
+	_hasSparseAliasedBuffer = (mvkBuffer && mvkBuffer->isSparseAliased());
 	_counterMTLBuffer = mvkBuffer->getMTLBuffer();
 	_counterMTLBufferOffset = mvkBuffer->getMTLBufferOffset() + counterBufferOffset;
 	_counterOffset = counterOffset;
@@ -5220,6 +5224,8 @@ VkResult MVKCmdDrawIndirectCount::setContent(MVKCommandBuffer* cmdBuff,
 											 uint32_t stride) {
 	MVKBuffer* mvkBuffer = (MVKBuffer*)buffer;
 	MVKBuffer* mvkCountBuffer = (MVKBuffer*)countBuffer;
+	_hasSparseAliasedBuffer = (mvkBuffer && mvkBuffer->isSparseAliased()) ||
+							  (mvkCountBuffer && mvkCountBuffer->isSparseAliased());
 	_appIndirectBuffer = mvkBuffer->getMTLBuffer();
 	_appIndirectBufferOffset = mvkBuffer->getMTLBufferOffset() + offset;
 	_appIndirectBufferEnd = mvkBuffer->getMTLBufferOffset() + mvkBuffer->getByteCount();
@@ -6945,6 +6951,8 @@ VkResult MVKCmdDrawIndexedIndirectCount::setContent(MVKCommandBuffer* cmdBuff,
 													uint32_t stride) {
 	MVKBuffer* mvkBuffer = (MVKBuffer*)buffer;
 	MVKBuffer* mvkCountBuffer = (MVKBuffer*)countBuffer;
+	_hasSparseAliasedBuffer = (mvkBuffer && mvkBuffer->isSparseAliased()) ||
+							  (mvkCountBuffer && mvkCountBuffer->isSparseAliased());
 	_appIndirectBuffer = mvkBuffer->getMTLBuffer();
 	_appIndirectBufferOffset = mvkBuffer->getMTLBufferOffset() + offset;
 	_appIndirectBufferEnd = mvkBuffer->getMTLBufferOffset() + mvkBuffer->getByteCount();
@@ -7164,6 +7172,7 @@ VkResult MVKCmdDrawMeshTasksIndirect::setContent(MVKCommandBuffer* cmdBuff,
 												 uint32_t drawCount,
 												 uint32_t stride) {
 	MVKBuffer* mvkBuffer = (MVKBuffer*)buffer;
+	_hasSparseAliasedBuffer = (mvkBuffer && mvkBuffer->isSparseAliased());
 	_mtlIndirectBuffer = mvkBuffer ? mvkBuffer->getMTLBuffer() : nil;
 	_mtlIndirectBufferOffset = mvkBuffer ? (mvkBuffer->getMTLBufferOffset() + offset) : 0;
 	_mtlIndirectBufferStride = stride;
@@ -7338,6 +7347,7 @@ VkResult MVKCmdDrawMeshTasksIndirectCount::setContent(MVKCommandBuffer* cmdBuff,
 													  uint32_t stride) {
 	MVKBuffer* mvkCountBuffer = (MVKBuffer*)countBuffer;
 	MVKCmdDrawMeshTasksIndirect::setContent(cmdBuff, buffer, offset, maxDrawCount, stride);
+	_hasSparseAliasedBuffer = _hasSparseAliasedBuffer || (mvkCountBuffer && mvkCountBuffer->isSparseAliased());
 	_mtlCountBuffer = mvkCountBuffer ? mvkCountBuffer->getMTLBuffer() : nil;
 	_mtlCountBufferOffset = mvkCountBuffer ? (mvkCountBuffer->getMTLBufferOffset() + countBufferOffset) : 0;
 	_maxDrawCount = maxDrawCount;

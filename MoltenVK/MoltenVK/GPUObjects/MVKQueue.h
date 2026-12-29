@@ -24,6 +24,7 @@
 #include "MVKImage.h"
 #include "MVKSync.h"
 #include "MVKSmallVector.h"
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <memory>
@@ -32,6 +33,7 @@
 
 class MVKQueue;
 class MVKQueueSubmission;
+class MVKQueueBindSparseSubmission;
 class MVKPhysicalDevice;
 class MVKGPUCaptureScope;
 
@@ -58,6 +60,11 @@ public:
 	/** Returns the MTLCommandQueue at the specified index. */
 	id<MTLCommandQueue> getMTLCommandQueue(uint32_t queueIndex);
 
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	/** Returns the cached Metal 4 command queue at the specified index for placement-sparse updates. */
+	id<MTL4CommandQueue> getMTL4CommandQueue(uint32_t queueIndex);
+#endif
+
 	/** Constructs an instance with the specified index. */
 	MVKQueueFamily(MVKPhysicalDevice* physicalDevice, uint32_t queueFamilyIndex, const VkQueueFamilyProperties* pProperties);
 
@@ -68,6 +75,9 @@ protected:
     uint32_t _queueFamilyIndex;
 	VkQueueFamilyProperties _properties;
 	MVKSmallVector<id<MTLCommandQueue>, kMVKQueueCountPerQueueFamily> _mtlQueues;
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	MVKSmallVector<id<MTL4CommandQueue>, kMVKQueueCountPerQueueFamily> _mtl4Queues;
+#endif
 	std::mutex _qLock;
 };
 
@@ -110,6 +120,15 @@ public:
 	/** Submits the specified presentation command to the queue. */
 	VkResult submit(const VkPresentInfoKHR* pPresentInfo);
 
+	/**
+	 * Handles a vkQueueBindSparse() call. Metal has no sparse-buffer API, so the binds
+	 * themselves cannot be performed, but the call still owes its synchronization: the
+	 * fence and signal semaphores are signalled (honouring the waits) via empty queue
+	 * submissions, so callers fail cleanly instead of deadlocking on them.
+	 * See internal architecture.
+	 */
+	VkResult bindSparse(uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence);
+
 	/** Block the current thread until this queue is idle. */
 	VkResult waitIdle(MVKCommandUse cmdUse);
 
@@ -122,13 +141,119 @@ public:
 	id<MTLCommandQueue> getMTLCommandQueue() { return _mtlQueue; }
 
 	/** Returns a Metal command buffer from the Metal queue. */
-	id<MTLCommandBuffer> getMTLCommandBuffer(MVKCommandUse cmdUse, bool retainRefs = false);
+	id<MTLCommandBuffer> getMTLCommandBuffer(MVKCommandUse cmdUse, bool retainRefs = false, bool attachDefaultErrorHandler = true);
 
 	/** Attaches the standalone fault-diagnostic completion handler to mtlCmdBuff. */
 	void attachCommandBufferErrorHandler(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandBufferFaultSummary faultSummary);
 
 	/** Logs diagnostics and applies device-loss policy for a faulted MTLCommandBuffer. */
 	void handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff, const MVKCommandBufferFaultSummary* pSummary = nullptr);
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	/** Logs diagnostics and applies device-loss policy for a faulted MTL4 sparse queue commit. */
+	void handleMTL4CommitError(id<MTL4CommitFeedback> feedback)
+		API_AVAILABLE(macos(26.0), ios(26.0), tvos(26.0), visionos(26.0));
+#endif
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	bool hasMTL3WorkSinceSparseSync() const { return _mtl3HasWorkSinceSparseSync.load(std::memory_order_acquire); }
+	bool exchangeMTL3HasWorkSinceSparseSync(bool val) { return _mtl3HasWorkSinceSparseSync.exchange(val, std::memory_order_acq_rel); }
+	void clearMTL3WorkSinceSparseSync() { _mtl3HasWorkSinceSparseSync.store(false, std::memory_order_release); }
+	void noteMTL3WorkSubmitted() { _mtl3HasWorkSinceSparseSync.store(true, std::memory_order_release); }
+	static constexpr uint32_t kMaxSparseQueues = kMVKQueueFamilyCount * kMVKQueueCountPerQueueFamily;
+	uint32_t getSparseQueueSlot() const {
+		return (_queueFamily ? _queueFamily->getIndex() : 0u) * kMVKQueueCountPerQueueFamily + _index;
+	}
+	uint64_t getConsumedSparseSeq(uint32_t srcSlot) const {
+		return (srcSlot < kMaxSparseQueues) ? _consumedSparseSeqs[srcSlot].load(std::memory_order_acquire) : 0;
+	}
+	void advanceConsumedSparseSeq(uint32_t srcSlot, uint64_t seq) {
+		if (srcSlot >= kMaxSparseQueues) { return; }
+		uint64_t cur = _consumedSparseSeqs[srcSlot].load(std::memory_order_acquire);
+		while (seq > cur && !_consumedSparseSeqs[srcSlot].compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+	}
+	bool hasPendingTimelineWait() const {
+		return _pendingTimelineWaitCount && _pendingTimelineWaitCount->load(std::memory_order_acquire) > 0;
+	}
+	std::shared_ptr<std::atomic<uint64_t>> getPendingTimelineWaitCounter() const { return _pendingTimelineWaitCount; }
+	id<MTLCommandBuffer> createPreDrainMTLCommandBuffer();
+	id<MTLSharedEvent> getSparseAliasEvent() const { return _sparseAliasEvent; }
+	uint64_t allocateSparseAliasSeq() { return _sparseAliasSeq.fetch_add(1, std::memory_order_acq_rel) + 1; }
+	id<MTLSharedEvent> getSparsePreDrainEvent() const { return _sparsePreDrainEvent; }
+	std::mutex& getMTL3DrainMutex() MVK_RETURN_CAPABILITY(_mtl3DrainMutex) { return _mtl3DrainMutex; }
+	void commitMTL3CommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool hasWaitSemaphores, uint64_t committedMetalFXSeq = 0) MVK_EXCLUDES(_mtl3DrainMutex);
+	uint64_t allocateSparsePreDrainSeq() { return _sparsePreDrainSeq.fetch_add(1, std::memory_order_acq_rel) + 1; }
+	uint64_t getLastWaitFreePreDrainSeq() const { return _lastWaitFreePreDrainSeq.load(std::memory_order_acquire); }
+	void advanceLastWaitFreePreDrainSeq(uint64_t seq) {
+		uint64_t cur = _lastWaitFreePreDrainSeq.load(std::memory_order_acquire);
+		while (seq > cur && !_lastWaitFreePreDrainSeq.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+	}
+	id<MTLSharedEvent> getSparseSyncEvent() const { return _sparseSyncEvent; }
+	uint64_t allocateSparseSyncSeq() { return _sparseSyncSeq.fetch_add(1, std::memory_order_acq_rel) + 1; }
+	std::mutex& getSparseSeqCommitLock() MVK_RETURN_CAPABILITY(_sparseSeqCommitLock) { return _sparseSeqCommitLock; }
+	void publishPendingSparseSeq(uint64_t seq) {
+		uint64_t cur = _pendingSparseSeq.load(std::memory_order_acquire);
+		while (seq > cur && !_pendingSparseSeq.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+	}
+	uint64_t getPendingSparseSeq() const { return _pendingSparseSeq.load(std::memory_order_acquire); }
+	void publishNonTimelineBlockedSparseSeq(uint64_t seq) {
+		uint64_t cur = _lastNonTimelineBlockedSparseSeq.load(std::memory_order_acquire);
+		while (seq > cur && !_lastNonTimelineBlockedSparseSeq.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+	}
+	uint64_t getLastNonTimelineBlockedSparseSeq() const { return _lastNonTimelineBlockedSparseSeq.load(std::memory_order_acquire); }
+	void notifySparseSeqFinished(uint64_t doneSeq) {
+		uint64_t cur = _lastFinishedSparseSeq.load(std::memory_order_acquire);
+		while (doneSeq > cur && !_lastFinishedSparseSeq.compare_exchange_weak(cur, doneSeq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+	}
+	uint64_t getLastFinishedSparseSeq() const { return _lastFinishedSparseSeq.load(std::memory_order_acquire); }
+	void recordTimelineWaitSparseSeq(uint64_t seq) {
+		uint64_t cur = _lastTimelineWaitSparseSeq.load(std::memory_order_acquire);
+		while (seq > cur && !_lastTimelineWaitSparseSeq.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+	}
+	void incrementPendingSparseTimelineWaits() { _pendingSparseTimelineWaitCount.fetch_add(1, std::memory_order_acq_rel); }
+	void decrementPendingSparseTimelineWaits() { _pendingSparseTimelineWaitCount.fetch_sub(1, std::memory_order_acq_rel); }
+	uint64_t getPendingSparseTimelineWaitCount() const { return _pendingSparseTimelineWaitCount.load(std::memory_order_acquire); }
+	bool isSparseTimelineBlocked(uint64_t targetSeq) const {
+		return _pendingSparseTimelineWaitCount.load(std::memory_order_acquire) > 0 &&
+			   targetSeq > _lastNonTimelineBlockedSparseSeq.load(std::memory_order_acquire) &&
+			   targetSeq <= _lastTimelineWaitSparseSeq.load(std::memory_order_acquire);
+	}
+	void incrementInFlightSparseSubmissions() { _inFlightSparseSubmits.fetch_add(1, std::memory_order_acq_rel); }
+	void decrementInFlightSparseSubmissions() { _inFlightSparseSubmits.fetch_sub(1, std::memory_order_acq_rel); }
+	bool hasInFlightSparseSubmissions() const { return _inFlightSparseSubmits.load(std::memory_order_acquire) > 0; }
+#else
+	bool hasMTL3WorkSinceSparseSync() const { return false; }
+	bool exchangeMTL3HasWorkSinceSparseSync(bool val) { (void)val; return false; }
+	void clearMTL3WorkSinceSparseSync() {}
+	void noteMTL3WorkSubmitted() {}
+	void commitMTL3CommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool hasWaitSemaphores, uint64_t committedMetalFXSeq = 0) {
+		if (!mtlCmdBuff) { return; }
+		[mtlCmdBuff commit];
+		(void)committedMetalFXSeq; (void)hasWaitSemaphores;
+	}
+	bool hasPendingTimelineWait() const { return false; }
+	std::shared_ptr<std::atomic<uint64_t>> getPendingTimelineWaitCounter() const { return nullptr; }
+	void incrementInFlightSparseSubmissions() {}
+	void decrementInFlightSparseSubmissions() {}
+	bool hasInFlightSparseSubmissions() const { return false; }
+#endif
+
+	/** Claims the per-encoder-kind consumer barrier for a target sparse resource-state epoch. */
+	bool consumeSparseResourceStateBarrier(uint32_t encoderKind, uint64_t targetEpoch) {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+		if (encoderKind >= 4 || targetEpoch == 0) { return false; }
+		uint64_t prev = _consumedSparseRSEpoch[encoderKind].load(std::memory_order_relaxed);
+		while (prev < targetEpoch) {
+			if (_consumedSparseRSEpoch[encoderKind].compare_exchange_weak(prev, targetEpoch, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+				return true;
+			}
+		}
+#else
+		(void)encoderKind;
+		(void)targetEpoch;
+#endif
+		return false;
+	}
 
 #pragma mark Barriers
 
@@ -137,6 +262,11 @@ public:
 
 	/** Returns the queue's persistent barrier fence slot state across submissions. */
 	BarrierFenceSlots& getBarrierFenceSlots() { return _barrierFenceSlots; }
+
+#pragma mark Construction
+	
+	/** Drains pending async execution queue dispatch jobs on this queue. */
+	void waitExecQueueIdle();
 
 	uint64_t acquireRetainTicket();
 	void retainTicketRef(uint64_t ticket);
@@ -166,6 +296,7 @@ public:
 protected:
 	friend class MVKQueueSubmission;
 	friend class MVKQueueCommandBufferSubmission;
+	friend class MVKQueueBindSparseSubmission;
 	friend class MVKQueuePresentSurfaceSubmission;
 
 	void propagateDebugName() override;
@@ -188,6 +319,28 @@ protected:
 	std::atomic<uint64_t> _headRetainTicket{0};
 	std::atomic<uint64_t> _completedRetainTicket{0};
 	id<MTLCommandQueue> _mtlQueue = nil;
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	id<MTL4CommandQueue> _mtl4SparseQueue = nil;
+	id<MTLSharedEvent> _sparseAliasEvent = nil;
+	id<MTLSharedEvent> _sparsePreDrainEvent = nil;
+	id<MTLSharedEvent> _sparseSyncEvent = nil;
+	std::atomic<uint64_t> _sparseAliasSeq{0};
+	std::atomic<uint64_t> _sparsePreDrainSeq{0};
+	std::atomic<uint64_t> _sparseSyncSeq{0};
+	std::mutex _sparseSeqCommitLock;
+	std::mutex _mtl3DrainMutex MVK_ACQUIRED_AFTER(_sparseSeqCommitLock);
+	std::atomic<uint64_t> _lastWaitFreePreDrainSeq{0};
+	std::atomic<uint64_t> _pendingSparseSeq{0};
+	std::atomic<uint64_t> _lastNonTimelineBlockedSparseSeq{0};
+	std::atomic<uint64_t> _lastFinishedSparseSeq{0};
+	std::atomic<uint64_t> _lastTimelineWaitSparseSeq{0};
+	std::atomic<uint64_t> _pendingSparseTimelineWaitCount{0};
+	std::atomic<uint64_t> _consumedSparseSeqs[kMaxSparseQueues] = {};
+	std::atomic<uint64_t> _inFlightSparseSubmits{0};
+	std::atomic<uint64_t> _consumedSparseRSEpoch[4] = {};
+	std::atomic<bool> _mtl3HasWorkSinceSparseSync{false};
+	std::shared_ptr<std::atomic<uint64_t>> _pendingTimelineWaitCount = std::make_shared<std::atomic<uint64_t>>(0);
+#endif
 	NSString* _mtlCmdBuffLabelBeginCommandBuffer = nil;
 	NSString* _mtlCmdBuffLabelQueueSubmit = nil;
 	NSString* _mtlCmdBuffLabelQueuePresent = nil;
@@ -349,11 +502,12 @@ public:
 
 protected:
 	friend MVKCommandBuffer;
-
+	friend MVKCommandEncoder;
 	id<MTLCommandBuffer> getActiveMTLCommandBuffer();
 	void setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled = false);
 	void clearActiveCBIsPrefilled() { _activeCBIsPrefilled = false; }
 	VkResult commitActiveMTLCommandBuffer(bool signalCompletion = false);
+	id<MTLCommandBuffer> splitActiveMTLCommandBufferForSparseAlias();
 	void releaseAsyncExecUnreadySignals();
 	void releaseTimelineUnreadySignals();
 	void finish() override;
@@ -395,6 +549,80 @@ protected:
 	void submitCommandBuffers() override;
 
 	MVKSmallVector<MVKCommandBufferSubmitInfo, N> _cmdBuffers;
+};
+
+
+#pragma mark -
+#pragma mark MVKQueueBindSparseSubmission
+
+struct MVKSparseMemoryBindCopy {
+	VkDeviceSize resourceOffset = 0;
+	VkDeviceSize size = 0;
+	MVKDeviceMemory* mvkMem = nullptr;
+	VkDeviceSize memoryOffset = 0;
+	VkSparseMemoryBindFlags flags = 0;
+};
+
+struct MVKSparseBufferBindCopy {
+	MVKBuffer* mvkBuff = nullptr;
+	MVKSmallVector<MVKSparseMemoryBindCopy, 4> binds;
+};
+
+struct MVKSparseImageOpaqueBindCopy {
+	MVKImage* mvkImg = nullptr;
+	MVKSmallVector<MVKSparseMemoryBindCopy, 4> binds;
+};
+
+struct MVKSparseImageMemoryBindCopy {
+	VkImageSubresource subresource = {};
+	VkOffset3D offset = {};
+	VkExtent3D extent = {};
+	MVKDeviceMemory* mvkMem = nullptr;
+	VkDeviceSize memoryOffset = 0;
+	VkSparseMemoryBindFlags flags = 0;
+};
+
+struct MVKSparseImageBindCopy {
+	MVKImage* mvkImg = nullptr;
+	MVKSmallVector<MVKSparseImageMemoryBindCopy, 4> binds;
+};
+
+/** Executes a single VkBindSparseInfo batch on a queue's Metal 4 placement-sparse queue. */
+class MVKQueueBindSparseSubmission : public MVKQueueSubmission {
+
+public:
+	VkResult execute() override;
+
+	MVKQueueBindSparseSubmission(MVKQueue* queue,
+								 const VkBindSparseInfo* pBindInfos,
+								 uint32_t bindInfoCount,
+								 VkFence fence);
+
+	~MVKQueueBindSparseSubmission() override;
+
+protected:
+	void armRetainTicket() override;
+	void finish() override;
+	void releaseAsyncExecUnreadySignals();
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	static void encodeOpaqueSparsePreFlush(void* raw, id<MTLCommandBuffer> preFlushCB);
+#endif
+
+	MVKSmallVector<MVKSemaphoreSubmitInfo> _signalSemaphores;
+	MVKSmallVector<MVKSparseBufferBindCopy, 2> _bufferBinds;
+	MVKSmallVector<MVKSparseImageOpaqueBindCopy, 2> _imageOpaqueBinds;
+	MVKSmallVector<MVKSparseImageBindCopy, 2> _imageBinds;
+	MVKFence* _fence = nullptr;
+	uint64_t _retainTicket = 0;
+	uint64_t _doneSeq = 0;
+	bool _timelineBlocked = false;
+	bool _registeredAsyncFinish = false;
+	bool _asyncExecHeldUnreadySignals = false;
+	bool _timelineHeldUnreadySignals = false;
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	id<MTL4CommandAllocator> _cmdAllocator4 = nil;
+	id<MTL4CommandBuffer> _cmdBuffer4 = nil;
+#endif
 };
 
 

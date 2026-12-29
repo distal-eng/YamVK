@@ -35,6 +35,38 @@ class MVKImageView;
 class MVKSwapchain;
 class MVKQueue;
 class MVKCommandEncoder;
+class MVKQueueBindSparseSubmission;
+
+/** Per-mip tile grid metadata for a Metal 4 placement-sparse image plane. */
+struct MVKSparseMipLevelLayout {
+	uint32_t tilesX = 0;
+	uint32_t tilesY = 0;
+	uint32_t tilesZ = 0;
+	uint32_t sliceTileOffset = 0;
+};
+
+/** Canonical tile layout mapping Vulkan sparse image offsets <-> Metal 4 placement-sparse regions. */
+struct MVKSparseTextureLayout {
+	VkExtent3D granularity = { 0, 0, 0 };
+	uint32_t firstMipInTail = 0;
+	uint32_t nonTailTilesPerSlice = 0;
+	uint32_t totalNonTailTiles = 0;
+	uint32_t tailTilesPerSlice = 0;
+	uint64_t totalTiles = 0;
+	bool hasMipTail = false;
+	MVKSmallVector<MVKSparseMipLevelLayout, 16> mips;
+};
+
+/** Packed buffer subresource slice for opaque-sparse images backed by a placement-sparse MTLBuffer. */
+struct MVKOpaqueSparseSlice {
+	uint64_t bufOffset = 0;
+	uint32_t level = 0;
+	uint32_t slice = 0;
+	MTLSize size = {};
+	NSUInteger bytesPerRow = 0;
+	NSUInteger bytesPerImg = 0;
+	MTLBlitOption blitOptions = MTLBlitOptionNone;
+};
 
 
 #pragma mark -
@@ -95,9 +127,12 @@ protected:
 	friend class MVKImageMemoryBinding;
 	friend MVKImage;
 	friend class MVKImageViewPlane;
+	friend class MVKQueueBindSparseSubmission;
 
     MTLTextureDescriptor* newMTLTextureDescriptor();
     void initSubresources(const VkImageCreateInfo* pCreateInfo);
+    void initSparseLayout();
+    const MVKSparseTextureLayout& getSparseLayout() const { return _sparseLayout; }
     MVKImageSubresource* getSubresource(uint32_t mipLevel, uint32_t arrayLayer);
     void updateMTLTextureContent(MVKImageSubresource& subresource, VkDeviceSize offset, VkDeviceSize size);
     void getMTLTextureContent(MVKImageSubresource& subresource, VkDeviceSize offset, VkDeviceSize size);
@@ -159,6 +194,7 @@ protected:
      */
     MVKSmallVector<id<MTLTexture>, 2> _retiredMTLTextureViews;
     MVKSmallVector<MVKImageSubresource, 1> _subresources;
+    MVKSparseTextureLayout _sparseLayout;
     HeapAllocation _heapAllocation;
     std::atomic<uint64_t> _mtlResourceID{0};
     std::atomic<uint64_t> _mtlTexelBufferGPUAddress{0};
@@ -262,6 +298,9 @@ public:
 	/** Returns whether this image was created with sparse binding/residency flags. */
 	bool isSparse() const { return _isSparse; }
 
+	/** Returns whether this image was created with VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT. */
+	bool isSparseResidency() const { return _isSparseResidency; }
+
 	/** Returns whether this image is a live placement-sparse aliased resource. */
 	bool isSparseAliased() const { return _registeredSparseAliased; }
 
@@ -271,11 +310,17 @@ public:
 			   (_registeredSparseAliased && false && _device && _device->hasActiveSparsePhysicalAliases());
 	}
 
+	/** Returns whether this image uses native Metal 4 placement-sparse backing. */
+	bool usePlacementSparse() const { return _isSparse && getMetalFeatures().placementSparse; }
+
 	/** Returns whether this image uses a direct Metal 4 placement-sparse MTLTexture. */
 	bool useDirectPlacementSparseTexture() const { return _isDirectPlacementSparse; }
 
 	/** Returns whether this image uses an opaque placement-sparse MTLBuffer backing synced to its MTLTexture. */
 	bool useOpaqueBufferSparse() const { return _isOpaqueBufferSparse; }
+
+	/** Returns canonical Metal 4 placement-sparse tile layout for the specified plane. */
+	const MVKSparseTextureLayout& getSparseLayout(uint8_t planeIndex = 0) const { return _planes[planeIndex]->getSparseLayout(); }
 
 	/**
 	 * Returns whether this image is a swapchain image, whose underlying Metal texture can
@@ -346,6 +391,14 @@ public:
 	VkResult getMemoryRequirements(const VkImageMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements);
 
 	VkResult getMemoryRequirements(VkMemoryRequirements2* pMemoryRequirements, uint8_t planeIndex);
+
+	/** Populates the sparse image memory requirements for this image. */
+	void getSparseMemoryRequirements(uint32_t* pSparseMemoryRequirementCount,
+									 VkSparseImageMemoryRequirements* pSparseMemoryRequirements);
+
+	/** Populates the sparse image memory requirements (2) for this image. */
+	void getSparseMemoryRequirements(uint32_t* pSparseMemoryRequirementCount,
+									 VkSparseImageMemoryRequirements2* pSparseMemoryRequirements);
 
 	/** Binds this resource to the specified offset within the specified memory allocation. */
 	virtual VkResult bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset, uint8_t planeIndex);
@@ -529,6 +582,7 @@ protected:
     friend MVKImagePlane;
     friend class MVKImageViewPlane;
 	friend MVKImageView;
+	friend class MVKQueueBindSparseSubmission;
 
 	void propagateDebugName() override;
 	void validateConfig(const VkImageCreateInfo* pCreateInfo, bool isAttachment);
@@ -537,7 +591,15 @@ protected:
 	bool validateLinear(const VkImageCreateInfo* pCreateInfo, bool isAttachment);
 	void initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes);
     void releaseIOSurface();
+	void initOpaqueSparseBacking();
+	void releaseOpaqueSparseBacking();
 	void unregisterSparseAliasedResource();
+	id<MTLBuffer> getOpaqueSparseBackingBuffer() const { return _sparseOpaqueBackingBuffer; }
+	void updateOpaqueSparseBoundPages(uint64_t startPage, uint64_t pageCount, bool mapped);
+	bool isOpaqueSparseFullyBound() const;
+	bool hasOpaqueSparseDirtyTexture() const { return _opaqueSparseDirtyInTex; }
+	void encodeOpaqueSparseFlush(id<MTLCommandBuffer> cb);
+	void encodeOpaqueSparseReload(id<MTLCommandBuffer> cb);
 	bool getIsValidViewFormat(VkFormat viewFormat);
 	VkImageUsageFlags getCombinedUsage() { return _usage | _stencilUsage; }
 	MTLTextureUsage getMTLTextureUsage(MTLPixelFormat mtlPixFmt, uint8_t planeIndex = 0);
@@ -585,13 +647,18 @@ protected:
 	bool _is2DViewOn3DImageCompatible = false;
 	bool _isBlockTexelViewCompatible = false;
 	bool _isSparse = false;
+	bool _isSparseResidency = false;
 	bool _isSparseAliased = false;
 	bool _isDirectPlacementSparse = false;
 	bool _isOpaqueBufferSparse = false;
+	bool _opaqueSparseDirtyInTex = false;
 	bool _registeredSparseAliased = false;
 	std::atomic<bool> _hasMetalFXViewRegistrations{false};
 	std::atomic<uint32_t> _activeSparseAliasOverlapTiles{0};
 	std::unordered_map<uint64_t, MVKSparsePhysTileKey> _sparseBoundPhysTiles MVK_GUARDED_BY(_device->getSparseAliasLock());
+	id<MTLBuffer> _sparseOpaqueBackingBuffer = nil;
+	MVKSmallVector<MVKOpaqueSparseSlice, 8> _sparseOpaqueSlices;
+	MVKSmallVector<uint8_t, 16> _sparseOpaqueBoundPages;
 };
 
 

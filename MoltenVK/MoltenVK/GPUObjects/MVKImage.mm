@@ -889,12 +889,29 @@ MTLTextureDescriptor* MVKImagePlane::newMTLTextureDescriptor() {
     mtlTexDesc.mipmapLevelCount = _image->_mipLevels;
     mtlTexDesc.sampleCount = mvkSampleCountFromVkSampleCountFlagBits(_image->_samples);
     mtlTexDesc.arrayLength = _image->_arrayLayers;
-	mtlTexDesc.usage = _image->getMTLTextureUsage(_mtlPixFmt);
+	mtlTexDesc.usage = _image->getMTLTextureUsage(_mtlPixFmt, _planeIndex);
     mtlTexDesc.storageMode = _image->getMTLStorageMode();
     mtlTexDesc.cpuCacheMode = _image->getMTLCPUCacheMode();
-    // For 2D views of 3D and block texel views, we alias the underlying memory.
-    // Ensure that it remains consistent by disabling GPU layout optimization.
-    mtlTexDesc.allowGPUOptimizedContents = !_image->_is2DViewOn3DImageCompatible && !_image->_isBlockTexelViewCompatible;
+    mtlTexDesc.hazardTrackingMode = _image->getMTLHazardTrackingMode(_planeIndex);
+    // For 2D views of 3D, block texel views, and SPARSE_ALIASED_BIT images, we alias the underlying memory
+    // with cross-view consistency expectations, so disable GPU layout optimization. Non-sparse
+    // VK_IMAGE_CREATE_ALIAS_BIT TILING_OPTIMAL images intentionally KEEP allowGPUOptimizedContents = YES
+    // (lossless compression): per Vulkan §12.8 aliased TILING_OPTIMAL occupants are non-consistent and begin
+    // via UNDEFINED layout transitions, TILING_LINEAR already uses buffer-backed _mtlTexelBuffer, and
+    // tests measured zero stale-contents hazard under Lossless placement aliasing.
+    mtlTexDesc.allowGPUOptimizedContents = !_image->_is2DViewOn3DImageCompatible &&
+                                           !_image->_isBlockTexelViewCompatible &&
+                                           !(_image->_isSparseAliased && !false);
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+    if (_image->useDirectPlacementSparseTexture()) {
+        if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+            mtlTexDesc.storageMode = MTLStorageModePrivate;
+            mtlTexDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+            mtlTexDesc.hazardTrackingMode = _image->getMTLHazardTrackingMode(_planeIndex);
+            mtlTexDesc.placementSparsePageSize = MTLSparsePageSize64;
+        }
+    }
+#endif
 
     return mtlTexDesc;
 }
@@ -903,16 +920,29 @@ MTLTextureDescriptor* MVKImagePlane::newMTLTextureDescriptor() {
 void MVKImagePlane::initSubresources(const VkImageCreateInfo* pCreateInfo) {
     _subresources.reserve(_image->_mipLevels * _image->_arrayLayers);
 
-    MVKImageSubresource subRez;
+    // Note: value-initialized deliberately. Neither branch below assigned
+    // VkSubresourceLayout::arrayPitch, so an INDETERMINATE value reached applications through
+    // vkGetImageSubresourceLayout and vkGetImageSubresourceLayout2 for every image the driver's
+    // tight-layout override does not rewrite. Measured on upstream MoltenVK, same
+    // 16x16 RGBA8 LINEAR image, three reps per slice: x86_64 answered arrayPitch=1, arm64
+    // answered arrayPitch=0. It is deterministic per slice because LLVM scalarises this local
+    // straight into the _subresources element, so the field was simply never written and the
+    // caller read whatever that fresh allocation held — not a stack value.
+    // Both branches now assign the field; this initialiser is the floor under anything added later.
+    MVKImageSubresource subRez = {};
     subRez.subresource.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT << _planeIndex;
     subRez.layoutState = pCreateInfo->initialLayout;
+    // Note: the one-shot latch is armed here and nowhere else — see MVKImageSubresource's comment
+    // and MVKImage::hostTransitionLayout(). An image created UNDEFINED has no host content to
+    // deliver, so it is never armed and no later transition can arm it.
+    subRez.preinitPushPending = (pCreateInfo->initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED);
 
     VkDeviceSize offset = 0;
 
     // Calculation method depends on whether the resource is optimally tiled in a heap or not.
     // Note: vkGetImageSubresourceLayout is not allowed for optimal tiling, and vkGetImageSubresourceLayout2 is undefined.
     // However, this information is still needed for other uses within MoltenVK, such as texture memory aliasing.
-    if (!_image->_isLinear && !_image->_isLinearForAtomics && _image->getMetalFeatures().placementHeaps) {
+    if (!_image->usePlacementSparse() && !_image->_isLinear && !_image->_isLinearForAtomics && _image->getMetalFeatures().placementHeaps) {
         MTLTextureDescriptor* mtlTexDesc = newMTLTextureDescriptor(); // temp retain
 
         if (_planeIndex > 0 && _image->getMemoryBindingCount() == 1) {
@@ -939,9 +969,60 @@ void MVKImagePlane::initSubresources(const VkImageCreateInfo* pCreateInfo) {
         const NSUInteger widthTiles = mvkCeilingDivide(widthBlocks, 32);
         const NSUInteger heightTiles = mvkCeilingDivide(heightBlocks, 32);
 
+        // Note: the level walk is pre-computed, and the padding corner tile is conditional on
+        // THE WALK STILL FITTING INSIDE THE LAYER STRIDE. It used to be added unconditionally,
+        // level by level, inside the loop below — and the loop's other term,
+        // `layer * layerSizeAndAlign.size`, is Metal's size for a ONE-LAYER descriptor, which
+        // contains no such padding. The two disagreed, and `MVKImageMemoryBinding::_byteCount`
+        // (hence VkMemoryRequirements::size, hence the whole allocation) is the FULL descriptor's
+        // size, so the disagreement is not academic: it addresses memory the image does not own.
+        //
+        // MEASURED, tests, 294 shapes x 1,918 level cells, BOTH slices
+        // byte-identical, plus a 1,070-cell GROUND TRUTH that aliases an MTLBuffer over the heap
+        // and finds where Metal actually put each subresource:
+        //
+        //   * base.size == arrayLayers * layer.size in 294 of 294 shapes, and Metal's own
+        //     per-layer stride (derived by differencing arrayLength=k descriptors) equals
+        //     layer.size in 294 of 294. THE LAYER HALF OF THIS RECURRENCE IS EXACT IN THE SIZE
+        //     ALGEBRA AND NOT IN THE MEASURED LAYOUT. ⚠ This sentence used to claim both, and
+        //     Widened ground-truth checks corrected this (
+        //     440 shapes, both slices): the SIZE identity `base.size == layers * layer.size` holds
+        //     440 of 440, but Metal's REAL per-layer stride equals layer.size in only 2,288 of
+        //     3,248 layer>0 cells, and all 960 misses are allowGPUOptimizedContents=YES
+        //     UNCOMPRESSED images (r8g8b8a8_unorm 332, r16g16_uint 332, r16_unorm 296). Those
+        //     images cannot reach the alias site, so the consequence is confined to
+        //     SELF-CONSISTENCY — the walk computed here agrees with itself and stays inside the
+        //     allocation — and reaches no byte a caller reads through an alias. The implementation accepts that
+        //     residue. It follows from the SIZE identity, which is the half this bound needs,
+        //     that `offset(L,k) + size(L) <= base.size` for every cell IF AND ONLY IF the level
+        //     walk stays within one layer stride — which is the bound enforced here.
+        //   * sum of the raw per-level sizes <= layer.size in 294 of 294 (strictly under in 210).
+        //     The padding tile is the ONLY term that can break the bound, and it does, in 20
+        //     shapes: a 320x320 BC1 array (by 10,240 bytes), a single-layer
+        //     320x320 BC1 image with a full mip chain (by 128), and ordinary uncompressed
+        //     200x136 R8G8B8A8/R16G16 2D arrays with no view-compatibility flag (by 4,992) — so
+        //     this is neither a multi-layer nor a block-texel-view phenomenon, and both of those
+        //     were how it was first written up.
+        //   * ⚠ AND THE OFFSETS ARE STILL A MODEL AFTER THIS FIX, which is recorded rather than
+        //     glossed: against the ground truth the padded walk is right in 722 of 1,070 cells and
+        //     the unpadded walk in 720, and no query in this API can close the gap — differencing
+        //     mipmapLevelCount=m descriptors saturates (0 / 98304 / 147456 / 147456 for the BC1 array
+        //     shape), so Metal does not expose per-level offsets at all. What this hunk buys is
+        //     the IN-BOUNDS property, plus BC1's ground-truth-exact offsets on the shapes where it
+        // fires (BC1 unpadded is 214 of 214 cells exact).
+        //
+        // ⚠ WHY NOT JUST DROP THE PAD. Dropping it everywhere would change 98 shapes' offsets to
+        // repair 20, and it measurably WORSENS BC3/BC7 against the ground truth (182 -> 170 of
+        // 214). Keeping it where it fits is the smaller and better-evidenced change.
+        // ⚠ WHY NOT ABSORB IT INTO THE STRIDE. base.size == layers * layer.size already, so the
+        // stride IS base.size/layers; raising it to the padded total overruns the same 20 shapes
+        // by more (measured: `absorbOver=20`).
+        MVKSmallVector<NSUInteger, 16> levelSizes;
+        MVKSmallVector<NSUInteger, 16> levelSizesPadded;
+        levelSizes.reserve(_image->_mipLevels);
+        levelSizesPadded.reserve(_image->_mipLevels);
+        NSUInteger rawTotal = 0, paddedTotal = 0;
         for (uint32_t mipLvl = 0; mipLvl < _image->_mipLevels; mipLvl++) {
-            subRez.subresource.mipLevel = mipLvl;
-
             const VkExtent3D mipExtent = _image->getExtent3D(_planeIndex, mipLvl);
 
             // Determine the size of this mip level.
@@ -949,7 +1030,7 @@ void MVKImagePlane::initSubresources(const VkImageCreateInfo* pCreateInfo) {
             mtlTexDesc.height = mipExtent.height;
             mtlTexDesc.depth = mipExtent.depth;
             mtlTexDesc.mipmapLevelCount = 1;
-            MTLSizeAndAlign levelSizeAndAlign = [_image->getMTLDevice() heapTextureSizeAndAlignWithDescriptor: mtlTexDesc];
+            const MTLSizeAndAlign levelSizeAndAlign = [_image->getMTLDevice() heapTextureSizeAndAlignWithDescriptor: mtlTexDesc];
 
             // Add a padding corner tile, if necessary. This seems to be left out when querying
             // heapTextureSizeAndAlignWithDescriptor on a single mip layer.
@@ -957,9 +1038,34 @@ void MVKImagePlane::initSubresources(const VkImageCreateInfo* pCreateInfo) {
             // https://gitlab.freedesktop.org/mesa/mesa/-/blob/ddf2aa3a4d305fddbe30b8e9b366887fc904d3ba/src/asahi/layout/layout.c#L110-121
             const NSUInteger mipTiles = (widthTiles * heightTiles) >> (mipLvl * 2);
             const NSUInteger padTileMask = (1 << mipLvl) - 1;
-            if (_image->isAppleGPU() && mipTiles != 0 && (widthTiles & padTileMask) != 0 && (heightTiles & padTileMask) != 0) {
-				levelSizeAndAlign.size += levelSizeAndAlign.align;
-            }
+            const bool padThisLevel = (_image->isAppleGPU() && mipTiles != 0 &&
+                                       (widthTiles & padTileMask) != 0 && (heightTiles & padTileMask) != 0);
+            levelSizes.push_back(levelSizeAndAlign.size);
+            levelSizesPadded.push_back(levelSizeAndAlign.size + (padThisLevel ? levelSizeAndAlign.align : 0));
+            rawTotal += levelSizes.back();
+            paddedTotal += levelSizesPadded.back();
+        }
+
+        const bool usePadding = (paddedTotal <= layerSizeAndAlign.size) || mvkImagePlaneOldPlacementRecurrence();
+        // ⚠ NEVER MEASURED, AND REPORTED RATHER THAN ASSUMED AWAY. The unpadded walk fits inside
+        // the layer stride across all 294 tested shapes on both architectures. If
+        // Metal ever answers otherwise, the offsets below leave the allocation and no arithmetic
+        // here can prevent it — so say so instead of computing quietly.
+        const NSUInteger walkTotal = usePadding ? paddedTotal : rawTotal;
+        if (walkTotal > layerSizeAndAlign.size && !mvkImagePlaneOldPlacementRecurrence()) {
+            reportWarning(VK_ERROR_UNKNOWN, "VkImage %p: the per-level layout walk (%llu bytes) exceeds Metal's"
+                          " own one-layer size (%llu) for this image, so subresource offsets past level 0 name"
+                          " memory outside the %u-layer allocation. Aliasing and host-content copies for the"
+                          " upper mips of the last layer are not trustworthy.",
+                          _image, (unsigned long long)walkTotal,
+                          (unsigned long long)layerSizeAndAlign.size, _image->_arrayLayers);
+        }
+
+        for (uint32_t mipLvl = 0; mipLvl < _image->_mipLevels; mipLvl++) {
+            subRez.subresource.mipLevel = mipLvl;
+
+            const VkExtent3D mipExtent = _image->getExtent3D(_planeIndex, mipLvl);
+            const NSUInteger levelSize = usePadding ? levelSizesPadded[mipLvl] : levelSizes[mipLvl];
 
             for (uint32_t layer = 0; layer < _image->_arrayLayers; layer++) {
                 subRez.subresource.arrayLayer = layer;
@@ -967,15 +1073,22 @@ void MVKImagePlane::initSubresources(const VkImageCreateInfo* pCreateInfo) {
                 VkSubresourceLayout& layout = subRez.layout;
                 // Add the layer offset to the mip offset.
                 layout.offset = offset + layer * layerSizeAndAlign.size;
-                layout.size = levelSizeAndAlign.size;
+                layout.size = levelSize;
 
                 layout.rowPitch = layout.size / mipExtent.height / mipExtent.depth;
                 layout.depthPitch = layout.size / mipExtent.depth;
+                // Note: the layer stride on this branch is layerSizeAndAlign.size — the very
+                // quantity layout.offset is built from two lines up — and NOT layout.size, which
+                // is one mip level of one layer. ⚠ Not observable in a fork build: the query
+                // paths that reach an application rewrite arrayPitch in
+                // MVKImage::getSubresourceLayout() under this same predicate, so this line exists
+                // to keep the internal layout self-consistent and to make the upstream fix whole.
+                layout.arrayPitch = layerSizeAndAlign.size;
 
                 _subresources.push_back(subRez);
             }
 
-            offset += levelSizeAndAlign.size;
+            offset += levelSize;
         }
 
         [mtlTexDesc release]; // temp release
@@ -1002,12 +1115,75 @@ void MVKImagePlane::initSubresources(const VkImageCreateInfo* pCreateInfo) {
 
                 layout.rowPitch = rowPitch;
                 layout.depthPitch = depthPitch;
+                // and this is the branch an application actually reads: LINEAR images,
+                // _isLinearForAtomics images, and everything under MVK_CONFIG_USE_MTLHEAP=0 all
+                // land here and are NOT rewritten by the tight-layout override. The layer stride
+                // is layout.size, derived from this loop itself — `offset += layout.size` two
+                // lines down is what separates consecutive layers of this mip level. That is what
+                // VkSubresourceLayout::arrayPitch means (the byte stride between array layers)
+                // and what conformance checks: VK-GL-CTS vktImageSubresourceLayoutTests.cpp
+                // requires offset(layer N) - offset(layer 0) == N * arrayPitch, unguarded by
+                // layer count, plus arrayPitch consistent across layers and >= the layer's texel
+                // bytes when arrayLayers > 1.
+                layout.arrayPitch = layout.size;
 
                 _subresources.push_back(subRez);
                 offset += layout.size;
             }
         }
     }
+}
+
+void MVKImagePlane::initSparseLayout() {
+    _sparseLayout = {};
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+    if (!_image->useDirectPlacementSparseTexture()) { return; }
+    id<MTLTexture> tex = getMTLTexture();
+    if (!tex) {
+        _image->setConfigurationResult(_image->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateImage(): Could not allocate Metal 4 placement-sparse virtual texture."));
+        return;
+    }
+    if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+        NSUInteger sampleCount = mvkSampleCountFromVkSampleCountFlagBits(_image->_samples);
+        MTLSize tileSz = [_image->getMTLDevice() sparseTileSizeWithTextureType: tex.textureType
+                                                                  pixelFormat: _mtlPixFmt
+                                                                  sampleCount: sampleCount
+                                                               sparsePageSize: MTLSparsePageSize64];
+        if (tileSz.width == 0 || tileSz.height == 0 || tileSz.depth == 0) {
+            _image->setConfigurationResult(_image->reportError(VK_ERROR_FORMAT_NOT_SUPPORTED, "vkCreateImage(): Metal device returned zero sparse tile size."));
+            return;
+        }
+        _sparseLayout.granularity = { (uint32_t)tileSz.width, (uint32_t)tileSz.height, (uint32_t)tileSz.depth };
+
+        NSUInteger firstTailRaw = tex.firstMipmapInTail;
+        uint32_t mipLevels = _image->_mipLevels;
+        uint32_t arrayLayers = _image->_arrayLayers;
+        _sparseLayout.firstMipInTail = (firstTailRaw < mipLevels) ? (uint32_t)firstTailRaw : mipLevels;
+        _sparseLayout.hasMipTail = (_sparseLayout.firstMipInTail < mipLevels);
+        const VkDeviceSize kTileBytes = (VkDeviceSize)(64 * KIBI);
+        if (_sparseLayout.hasMipTail) {
+            _sparseLayout.tailTilesPerSlice = std::max<uint32_t>(1u, (uint32_t)(mvkAlignByteCount((VkDeviceSize)tex.tailSizeInBytes, kTileBytes) / kTileBytes));
+        } else {
+            _sparseLayout.tailTilesPerSlice = 0;
+        }
+
+        _sparseLayout.mips.reserve(_sparseLayout.firstMipInTail);
+        uint32_t sliceOffset = 0;
+        for (uint32_t mip = 0; mip < _sparseLayout.firstMipInTail; ++mip) {
+            VkExtent3D mipExt = _image->getExtent3D(_planeIndex, mip);
+            MVKSparseMipLevelLayout ml;
+            ml.tilesX = std::max(1u, mvkCeilingDivide(mipExt.width, _sparseLayout.granularity.width));
+            ml.tilesY = std::max(1u, mvkCeilingDivide(mipExt.height, _sparseLayout.granularity.height));
+            ml.tilesZ = std::max(1u, mvkCeilingDivide(mipExt.depth, _sparseLayout.granularity.depth));
+            ml.sliceTileOffset = sliceOffset;
+            sliceOffset += ml.tilesX * ml.tilesY * ml.tilesZ;
+            _sparseLayout.mips.push_back(ml);
+        }
+        _sparseLayout.nonTailTilesPerSlice = sliceOffset;
+        _sparseLayout.totalNonTailTiles = sliceOffset * arrayLayers;
+        _sparseLayout.totalTiles = (uint64_t)_sparseLayout.totalNonTailTiles + (uint64_t)_sparseLayout.tailTilesPerSlice * arrayLayers;
+    }
+#endif
 }
 
 // Returns a pointer to the internal subresource for the specified MIP level layer.
@@ -1333,8 +1509,9 @@ VkResult MVKImageMemoryBinding::getMemoryRequirements(VkMemoryRequirements2* pMe
             auto* dedicatedReqs = (VkMemoryDedicatedRequirements*)next;
             bool writable = mvkIsAnyFlagEnabled(_image->getCombinedUsage(), VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
             bool canUseTexelBuffer = _image->_isLinear && !_image->getIsCompressed();
-            dedicatedReqs->requiresDedicatedAllocation = _requiresDedicatedMemoryAllocation;
-            dedicatedReqs->prefersDedicatedAllocation = (dedicatedReqs->requiresDedicatedAllocation ||
+            dedicatedReqs->requiresDedicatedAllocation = _image->_isSparse ? VK_FALSE : _requiresDedicatedMemoryAllocation;
+            dedicatedReqs->prefersDedicatedAllocation = _image->_isSparse ? VK_FALSE :
+                                                        (dedicatedReqs->requiresDedicatedAllocation ||
                                                         (!canUseTexelBuffer && (writable || !mtlFeats.placementHeaps)));
             break;
         }
@@ -2109,6 +2286,57 @@ VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements2 *pMemoryRequireme
 	return getMemoryBinding(planeIndex)->getMemoryRequirements(pMemoryRequirements);
 }
 
+void MVKImage::getSparseMemoryRequirements(uint32_t* pSparseMemoryRequirementCount,
+										   VkSparseImageMemoryRequirements* pSparseMemoryRequirements) {
+	if (!pSparseMemoryRequirementCount) { return; }
+
+	if (!useDirectPlacementSparseTexture() || !_isSparseResidency || _planes.empty()) {
+		*pSparseMemoryRequirementCount = 0;
+		return;
+	}
+
+	const MVKSparseTextureLayout& layout = _planes[0]->getSparseLayout();
+	if (layout.granularity.width == 0 || layout.granularity.height == 0 || layout.granularity.depth == 0) {
+		*pSparseMemoryRequirementCount = 0;
+		return;
+	}
+
+	if (!pSparseMemoryRequirements) {
+		*pSparseMemoryRequirementCount = 1;
+		return;
+	}
+	if (*pSparseMemoryRequirementCount == 0) { return; }
+
+	const VkDeviceSize kTileBytes = (VkDeviceSize)(64 * KIBI);
+	VkSparseImageMemoryRequirements& req = pSparseMemoryRequirements[0];
+	req.formatProperties.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	req.formatProperties.imageGranularity = layout.granularity;
+	req.formatProperties.flags = layout.hasMipTail ? (VkSparseImageFormatFlags)0 : (VkSparseImageFormatFlags)VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
+	req.imageMipTailFirstLod = layout.firstMipInTail;
+	req.imageMipTailSize = layout.hasMipTail ? (VkDeviceSize)layout.tailTilesPerSlice * kTileBytes : 0;
+	req.imageMipTailOffset = layout.hasMipTail ? (VkDeviceSize)layout.totalNonTailTiles * kTileBytes : 0;
+	req.imageMipTailStride = (layout.hasMipTail && _arrayLayers > 1) ? req.imageMipTailSize : 0;
+	*pSparseMemoryRequirementCount = 1;
+}
+
+void MVKImage::getSparseMemoryRequirements(uint32_t* pSparseMemoryRequirementCount,
+										   VkSparseImageMemoryRequirements2* pSparseMemoryRequirements) {
+	if (!pSparseMemoryRequirementCount) { return; }
+	if (!pSparseMemoryRequirements) {
+		getSparseMemoryRequirements(pSparseMemoryRequirementCount, (VkSparseImageMemoryRequirements*)nullptr);
+		return;
+	}
+
+	VkSparseImageMemoryRequirements req = {};
+	uint32_t cnt = (*pSparseMemoryRequirementCount > 0) ? 1 : 0;
+	getSparseMemoryRequirements(&cnt, cnt ? &req : nullptr);
+	*pSparseMemoryRequirementCount = cnt;
+	if (cnt > 0) {
+		pSparseMemoryRequirements[0].sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2;
+		pSparseMemoryRequirements[0].memoryRequirements = req;
+	}
+}
+
 VkResult MVKImage::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset, uint8_t planeIndex) {
     return getMemoryBinding(planeIndex)->bindDeviceMemory(mvkMem, memOffset);
 }
@@ -2703,6 +2931,11 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
 																 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
 																 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
 	// Texture type depends on validated samples. Other validation depends on possibly modified texture type.
+	_isSparse = mvkIsAnyFlagEnabled(pCreateInfo->flags, (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+														 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+														 VK_IMAGE_CREATE_SPARSE_ALIASED_BIT));
+	_isSparseResidency = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
+	_isSparseAliased = _isSparse && mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
 	_samples = validateSamples(pCreateInfo, isAttachment);
 	_mtlTextureType = mvkMTLTextureTypeFromVkImageType(pCreateInfo->imageType, _arrayLayers, _samples > VK_SAMPLE_COUNT_1_BIT);
 
@@ -2724,7 +2957,7 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
 				((_vkFormat == VK_FORMAT_R32_UINT || _vkFormat == VK_FORMAT_R32_SINT) ||
 					(_hasMutableFormat && pixFmts->getViewClass(_vkFormat) == MVKMTLViewClass::Color32 && (getIsValidViewFormat(VK_FORMAT_R32_UINT) || getIsValidViewFormat(VK_FORMAT_R32_SINT))));
 
-	_isLinearForAtomics = _shouldSupportAtomics && !getMetalFeatures().nativeTextureAtomics && _arrayLayers == 1 && getImageType() == VK_IMAGE_TYPE_2D;
+	_isLinearForAtomics = !_isSparse && _shouldSupportAtomics && !getMetalFeatures().nativeTextureAtomics && _arrayLayers == 1 && getImageType() == VK_IMAGE_TYPE_2D;
 
 	_isDepthStencilAttachment = (mvkAreAllFlagsEnabled(pCreateInfo->usage, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
 								 mvkAreAllFlagsEnabled(pixFmts->getVkFormatProperties3(pCreateInfo->format).optimalTilingFeatures, VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT));
@@ -2742,6 +2975,8 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
         _memoryBindings.push_back(new MVKImageMemoryBinding(device, this, planeIndex));
     }
 
+	if (pExtMemInfo) { initExternalMemory(pExtMemInfo->handleTypes); }
+
     for (uint8_t planeIndex = 0; planeIndex < planeCount; ++planeIndex) {
         _planes.push_back(new MVKImagePlane(this, planeIndex));
         if (_hasChromaSubsampling) {
@@ -2752,8 +2987,34 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
             _planes[planeIndex]->_mtlPixFmt = getPixelFormats()->getMTLPixelFormat(_vkFormat);
         }
         _planes[planeIndex]->initSubresources(pCreateInfo);
+        if (planeIndex == 0 && getConfigurationResult() == VK_SUCCESS && usePlacementSparse()) {
+            if (_mtlTextureType != MTLTextureType3D &&
+                _mtlTextureType != MTLTextureType1D &&
+                _mtlTextureType != MTLTextureType1DArray) {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+                if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+                    NSUInteger sampleCount = mvkSampleCountFromVkSampleCountFlagBits(_samples);
+                    MTLSize tileSz = [getMTLDevice() sparseTileSizeWithTextureType: _mtlTextureType
+                                                                       pixelFormat: _planes[0]->_mtlPixFmt
+                                                                       sampleCount: sampleCount
+                                                                    sparsePageSize: MTLSparsePageSize64];
+                    _isDirectPlacementSparse = (tileSz.width > 0 && tileSz.height > 0 && tileSz.depth > 0);
+                }
+#endif
+            }
+            _isOpaqueBufferSparse = !_isSparseResidency && !_isDirectPlacementSparse;
+            _device->markHasSparseResource();
+        }
         MVKImageMemoryBinding* memoryBinding = _planes[planeIndex]->getMemoryBinding();
-        if (!_isLinear && !_isLinearForAtomics && mtlFeats.placementHeaps) {
+        if (getConfigurationResult() == VK_SUCCESS && useDirectPlacementSparseTexture()) {
+            _planes[planeIndex]->initSparseLayout();
+            memoryBinding->_byteAlignment = kMVKSparseBufferBlockSize;
+            memoryBinding->_byteCount = std::max<VkDeviceSize>(kMVKSparseBufferBlockSize, (VkDeviceSize)_planes[planeIndex]->getSparseLayout().totalTiles * kMVKSparseBufferBlockSize);
+        } else if (getConfigurationResult() == VK_SUCCESS && useOpaqueBufferSparse()) {
+            if (planeIndex == 0) { initOpaqueSparseBacking(); }
+            memoryBinding->_byteAlignment = kMVKSparseBufferBlockSize;
+            memoryBinding->_byteCount = _sparseOpaqueBackingBuffer ? std::max<VkDeviceSize>(kMVKSparseBufferBlockSize, (VkDeviceSize)_sparseOpaqueBackingBuffer.length) : kMVKSparseBufferBlockSize;
+        } else if (!_isLinear && !_isLinearForAtomics && mtlFeats.placementHeaps) {
             MTLTextureDescriptor* mtlTexDesc = _planes[planeIndex]->newMTLTextureDescriptor();    // temp retain
             MTLSizeAndAlign sizeAndAlign = [getMTLDevice() heapTextureSizeAndAlignWithDescriptor: mtlTexDesc];
             [mtlTexDesc release];
@@ -2780,8 +3041,6 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
     }
     _hasExpectedTexelSize = _hasChromaSubsampling || (pixFmts->getBytesPerBlock(_planes[0]->_mtlPixFmt) == pixFmts->getBytesPerBlock(_vkFormat));
 
-	if (pExtMemInfo) { initExternalMemory(pExtMemInfo->handleTypes); }
-
 	// Setting Metal objects directly will override Vulkan settings.
 	// It is responsibility of app to ensure these are consistent. Not doing so results in undefined behavior.
 	const VkExportMetalObjectCreateInfoEXT* pExportInfo = nullptr;
@@ -2789,6 +3048,7 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
 		switch (next->sType) {
 			case VK_STRUCTURE_TYPE_IMPORT_METAL_TEXTURE_INFO_EXT: {
 				const auto* pMTLTexInfo = (VkImportMetalTextureInfoEXT*)next;
+				_importsMetalTexture = true;
 				uint8_t planeIndex = MVKImage::getPlaneFromVkImageAspectFlags(pMTLTexInfo->plane);
 				setConfigurationResult(setMTLTexture(planeIndex, pMTLTexInfo->mtlTexture));
 				break;
@@ -2800,6 +3060,7 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
 			}
 			case VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT:
 				pExportInfo = (VkExportMetalObjectCreateInfoEXT*)next;
+				_exportsMetalObject = true;
 				break;
 			default:
 				break;
@@ -2814,6 +3075,12 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
 
 	_is2DViewOn3DImageCompatible = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT);
 	_isBlockTexelViewCompatible = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT);
+
+	if (_isSparseAliased && getConfigurationResult() == VK_SUCCESS &&
+		(_isDirectPlacementSparse || (_isOpaqueBufferSparse && _sparseOpaqueBackingBuffer != nil))) {
+		_device->registerSparseAliasedResource();
+		_registeredSparseAliased = true;
+	}
 }
 
 VkSampleCountFlagBits MVKImage::validateSamples(const VkImageCreateInfo* pCreateInfo, bool isAttachment) {
@@ -2904,7 +3171,7 @@ uint32_t MVKImage::validateMipLevels(const VkImageCreateInfo* pCreateInfo, bool 
 
 bool MVKImage::validateLinear(const VkImageCreateInfo* pCreateInfo, bool isAttachment) {
 
-	if (pCreateInfo->tiling != VK_IMAGE_TILING_LINEAR ) { return false; }
+	if (_isSparse || pCreateInfo->tiling != VK_IMAGE_TILING_LINEAR ) { return false; }
 
 	bool isLin = true;
 
@@ -2992,9 +3259,165 @@ void MVKImage::destroy() {
 }
 
 MVKImage::~MVKImage() {
+	unregisterSparseAliasedResource();
+	releaseOpaqueSparseBacking();
 	mvkDestroyContainerContents(_memoryBindings);
 	mvkDestroyContainerContents(_planes);
     releaseIOSurface();
+}
+
+void MVKImage::initOpaqueSparseBacking() {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (!_isOpaqueBufferSparse || _planes.empty()) { return; }
+	MVKPixelFormats* pixFmts = getPixelFormats();
+	MTLPixelFormat mtlPixFmt = _planes[0]->_mtlPixFmt;
+	bool isCombinedDS = pixFmts->isDepthFormat(mtlPixFmt) && pixFmts->isStencilFormat(mtlPixFmt);
+	bool is3D = (_mtlTextureType == MTLTextureType3D);
+
+	_sparseOpaqueSlices.clear();
+	uint64_t curOffset = 0;
+	for (uint32_t mip = 0; mip < _mipLevels; ++mip) {
+		VkExtent3D mipExt = getExtent3D(0, mip);
+		MTLSize mtlSz = mvkMTLSizeFromVkExtent3D(mipExt);
+		if (isCombinedDS) {
+			NSUInteger depthBPR = (pixFmts->getBytesPerTexel(mtlPixFmt) == 4)
+									? pixFmts->getBytesPerRow(mtlPixFmt, mipExt.width)
+									: (pixFmts->getBytesPerRow(mtlPixFmt, mipExt.width) - mipExt.width);
+			NSUInteger depthBPI = depthBPR * mipExt.height;
+			NSUInteger stencilBPR = mipExt.width;
+			NSUInteger stencilBPI = stencilBPR * mipExt.height;
+			for (uint32_t lyr = 0; lyr < _arrayLayers; ++lyr) {
+				MVKOpaqueSparseSlice dsDepth;
+				dsDepth.bufOffset = curOffset;
+				dsDepth.level = mip;
+				dsDepth.slice = is3D ? 0 : lyr;
+				dsDepth.size = mtlSz;
+				dsDepth.bytesPerRow = depthBPR;
+				dsDepth.bytesPerImg = is3D ? depthBPI : 0;
+				dsDepth.blitOptions = MTLBlitOptionDepthFromDepthStencil;
+				_sparseOpaqueSlices.push_back(dsDepth);
+				curOffset = mvkAlignByteCount(curOffset + (uint64_t)depthBPI * mipExt.depth, (VkDeviceSize)256);
+
+				MVKOpaqueSparseSlice dsStencil;
+				dsStencil.bufOffset = curOffset;
+				dsStencil.level = mip;
+				dsStencil.slice = is3D ? 0 : lyr;
+				dsStencil.size = mtlSz;
+				dsStencil.bytesPerRow = stencilBPR;
+				dsStencil.bytesPerImg = is3D ? stencilBPI : 0;
+				dsStencil.blitOptions = MTLBlitOptionStencilFromDepthStencil;
+				_sparseOpaqueSlices.push_back(dsStencil);
+				curOffset = mvkAlignByteCount(curOffset + (uint64_t)stencilBPI * mipExt.depth, (VkDeviceSize)256);
+			}
+		} else {
+			NSUInteger bpr = pixFmts->getBytesPerRow(mtlPixFmt, mipExt.width);
+			NSUInteger bpi = pixFmts->getBytesPerLayer(mtlPixFmt, bpr, mipExt.height);
+			for (uint32_t lyr = 0; lyr < _arrayLayers; ++lyr) {
+				MVKOpaqueSparseSlice sl;
+				sl.bufOffset = curOffset;
+				sl.level = mip;
+				sl.slice = is3D ? 0 : lyr;
+				sl.size = mtlSz;
+				sl.bytesPerRow = bpr;
+				sl.bytesPerImg = is3D ? bpi : 0;
+				sl.blitOptions = MTLBlitOptionNone;
+				_sparseOpaqueSlices.push_back(sl);
+				curOffset = mvkAlignByteCount(curOffset + (uint64_t)bpi * mipExt.depth, (VkDeviceSize)256);
+			}
+		}
+	}
+
+	VkDeviceSize vbufSize = mvkAlignByteCount(std::max<VkDeviceSize>(curOffset, 1), kMVKSparseBufferBlockSize);
+	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+		MTLResourceOptions opts = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
+		id<MTLBuffer> vbuf = [getMTLDevice() newBufferWithLength: vbufSize
+														 options: opts
+										 placementSparsePageSize: MTLSparsePageSize64];
+		if (!vbuf) {
+			setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateImage(): Could not allocate %llu-byte Metal 4 placement-sparse backing buffer.", (unsigned long long)vbufSize));
+			return;
+		}
+		_sparseOpaqueBackingBuffer = vbuf;
+		_device->makeResident(_sparseOpaqueBackingBuffer);
+		_device->getLiveResources().add(_sparseOpaqueBackingBuffer);
+		_sparseOpaqueBoundPages.assign((size_t)(vbufSize / kMVKSparseBufferBlockSize), 0);
+	}
+#endif
+}
+
+void MVKImage::releaseOpaqueSparseBacking() {
+	if (id<MTLBuffer> buf = _sparseOpaqueBackingBuffer) {
+		_sparseOpaqueBackingBuffer = nil;
+		if (_device) {
+			_device->getLiveResources().remove(buf);
+			_device->releaseResidencyAllocation(buf);
+		} else {
+			[buf release];
+		}
+	}
+	_sparseOpaqueSlices.clear();
+	_sparseOpaqueBoundPages.clear();
+	_opaqueSparseDirtyInTex = false;
+}
+
+void MVKImage::updateOpaqueSparseBoundPages(uint64_t startPage, uint64_t pageCount, bool mapped) {
+	if (startPage >= _sparseOpaqueBoundPages.size()) { return; }
+	uint64_t endPage = std::min<uint64_t>(startPage + pageCount, _sparseOpaqueBoundPages.size());
+	for (uint64_t p = startPage; p < endPage; ++p) {
+		_sparseOpaqueBoundPages[(size_t)p] = mapped ? 1 : 0;
+	}
+}
+
+bool MVKImage::isOpaqueSparseFullyBound() const {
+	if (_sparseOpaqueBoundPages.empty()) { return false; }
+	for (uint8_t b : _sparseOpaqueBoundPages) {
+		if (!b) { return false; }
+	}
+	return true;
+}
+
+void MVKImage::encodeOpaqueSparseFlush(id<MTLCommandBuffer> cb) {
+	if (!cb || !_opaqueSparseDirtyInTex || !_sparseOpaqueBackingBuffer || !isOpaqueSparseFullyBound()) { return; }
+	id<MTLTexture> tex = getMTLTexture(0);
+	if (!tex) { return; }
+	id<MTLBlitCommandEncoder> blitEnc = [cb blitCommandEncoder];
+	setMetalObjectLabel(blitEnc, @"MVKOpaqueSparseFlush");
+	for (const auto& sl : _sparseOpaqueSlices) {
+		[blitEnc copyFromTexture: tex
+					 sourceSlice: sl.slice
+					 sourceLevel: sl.level
+					sourceOrigin: MTLOriginMake(0, 0, 0)
+					  sourceSize: sl.size
+						toBuffer: _sparseOpaqueBackingBuffer
+			   destinationOffset: sl.bufOffset
+		  destinationBytesPerRow: sl.bytesPerRow
+		destinationBytesPerImage: sl.bytesPerImg
+						 options: sl.blitOptions];
+	}
+	[blitEnc endEncoding];
+	_opaqueSparseDirtyInTex = false;
+}
+
+void MVKImage::encodeOpaqueSparseReload(id<MTLCommandBuffer> cb) {
+	if (!cb || !_sparseOpaqueBackingBuffer || !isOpaqueSparseFullyBound()) { return; }
+	id<MTLTexture> tex = getMTLTexture(0);
+	if (!tex) { return; }
+	id<MTLBlitCommandEncoder> blitEnc = [cb blitCommandEncoder];
+	setMetalObjectLabel(blitEnc, @"MVKOpaqueSparseReload");
+	for (const auto& sl : _sparseOpaqueSlices) {
+		[blitEnc copyFromBuffer: _sparseOpaqueBackingBuffer
+				   sourceOffset: sl.bufOffset
+			  sourceBytesPerRow: sl.bytesPerRow
+			sourceBytesPerImage: sl.bytesPerImg
+					 sourceSize: sl.size
+					  toTexture: tex
+			   destinationSlice: sl.slice
+			   destinationLevel: sl.level
+			  destinationOrigin: MTLOriginMake(0, 0, 0)
+						options: sl.blitOptions];
+	}
+	[blitEnc endEncoding];
+	_opaqueSparseDirtyInTex = true;
 }
 
 

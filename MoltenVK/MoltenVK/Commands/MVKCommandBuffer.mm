@@ -185,69 +185,74 @@ VkResult MVKCommandBuffer::begin(const VkCommandBufferBeginInfo* pBeginInfo) {
 	// If this is a secondary command buffer, and contains inheritance info, set the inheritance info and determine
 	// whether it contains render pass continuation info. Otherwise, clear the inheritance info, and ignore it.
 	// Also check for and set any dynamic rendering inheritance info. The color format array must be copied locally.
-	const VkCommandBufferInheritanceInfo* pInheritInfo = (_isSecondary ? pBeginInfo->pInheritanceInfo : nullptr);
-	const VkCommandBufferInheritanceRenderingInfo* pInheritRendInfo = nullptr;
-	const VkRenderingAttachmentLocationInfo* pInheritAttLocInfo = nullptr;
-	const VkRenderingInputAttachmentIndexInfo* pInheritInpAttIdxInfo = nullptr;
-	_hasSecondaryInheritanceInfo = mvkSetOrClear(&_secondaryInheritanceInfo, pInheritInfo);
-	if (_hasSecondaryInheritanceInfo) {
-		for (const auto* next = (VkBaseInStructure*)_secondaryInheritanceInfo.pNext; next; next = next->pNext) {
-			switch (next->sType) {
-				case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO:
-					pInheritRendInfo = (VkCommandBufferInheritanceRenderingInfo*)next;
-					break;
-				case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO:
-					pInheritAttLocInfo = (VkRenderingAttachmentLocationInfo*)next;
-					break;
-				case VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO:
-					pInheritInpAttIdxInfo = (VkRenderingInputAttachmentIndexInfo*)next;
-					break;
-				default:
-					break;
+	if (_isSecondary && pBeginInfo->pInheritanceInfo) {
+		const VkCommandBufferInheritanceInfo* pInheritInfo = pBeginInfo->pInheritanceInfo;
+		const VkCommandBufferInheritanceRenderingInfo* pInheritRendInfo = nullptr;
+		const VkRenderingAttachmentLocationInfo* pInheritAttLocInfo = nullptr;
+		const VkRenderingInputAttachmentIndexInfo* pInheritInpAttIdxInfo = nullptr;
+		_hasSecondaryInheritanceInfo = mvkSetOrClear(&_secondaryInheritanceInfo, pInheritInfo);
+		if (_hasSecondaryInheritanceInfo) {
+			for (const auto* next = (VkBaseInStructure*)_secondaryInheritanceInfo.pNext; next; next = next->pNext) {
+				switch (next->sType) {
+					case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO:
+						pInheritRendInfo = (VkCommandBufferInheritanceRenderingInfo*)next;
+						break;
+					case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO:
+						pInheritAttLocInfo = (VkRenderingAttachmentLocationInfo*)next;
+						break;
+					case VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO:
+						pInheritInpAttIdxInfo = (VkRenderingInputAttachmentIndexInfo*)next;
+						break;
+					default:
+						break;
+				}
 			}
 		}
-	}
 
-	_doesContinueRenderPass = mvkAreAllFlagsEnabled(usage, VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) && _hasSecondaryInheritanceInfo;
+		_doesContinueRenderPass = mvkAreAllFlagsEnabled(usage, VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) && _hasSecondaryInheritanceInfo;
 
-	_hasSecondaryInheritanceRenderingInfo = mvkSetOrClear(&_secondaryInheritanceRenderingInfo, pInheritRendInfo);
-	if (_hasSecondaryInheritanceRenderingInfo) {
-		_secondaryInheritanceColorAttachmentFormats.assign(_secondaryInheritanceRenderingInfo.pColorAttachmentFormats,
-														   _secondaryInheritanceRenderingInfo.pColorAttachmentFormats + _secondaryInheritanceRenderingInfo.colorAttachmentCount);
-		_secondaryInheritanceRenderingInfo.pColorAttachmentFormats = _secondaryInheritanceColorAttachmentFormats.data();
-	}
-
-	if (pInheritAttLocInfo) {
-		_secondaryInheritanceColorAttachmentLocations.assign(pInheritAttLocInfo->pColorAttachmentLocations,
-															 pInheritAttLocInfo->pColorAttachmentLocations + pInheritAttLocInfo->colorAttachmentCount);
-		_hasSecondaryInheritanceColorAttachmentLocations = true;
-	}
-
-	if (pInheritInpAttIdxInfo) {
-		if (pInheritInpAttIdxInfo->pColorAttachmentInputIndices) {
-			_secondaryInheritanceColorAttachmentInputIndices.assign(pInheritInpAttIdxInfo->pColorAttachmentInputIndices,
-																	pInheritInpAttIdxInfo->pColorAttachmentInputIndices + pInheritInpAttIdxInfo->colorAttachmentCount);
-			_hasSecondaryInheritanceColorAttachmentInputIndices = true;
+		_hasSecondaryInheritanceRenderingInfo = mvkSetOrClear(&_secondaryInheritanceRenderingInfo, pInheritRendInfo);
+		if (_hasSecondaryInheritanceRenderingInfo) {
+			_secondaryInheritanceColorAttachmentFormats.assign(_secondaryInheritanceRenderingInfo.pColorAttachmentFormats,
+															   _secondaryInheritanceRenderingInfo.pColorAttachmentFormats + _secondaryInheritanceRenderingInfo.colorAttachmentCount);
+			_secondaryInheritanceRenderingInfo.pColorAttachmentFormats = _secondaryInheritanceColorAttachmentFormats.data();
 		}
 
-		if (pInheritInpAttIdxInfo->pDepthInputAttachmentIndex) {
-			_secondaryInheritanceDepthAttachmentInputIndex = *pInheritInpAttIdxInfo->pDepthInputAttachmentIndex;
-			_hasSecondaryInheritanceDepthAttachmentInputIndex = true;
+		if (pInheritAttLocInfo) {
+			_secondaryInheritanceColorAttachmentLocations.assign(pInheritAttLocInfo->pColorAttachmentLocations,
+																 pInheritAttLocInfo->pColorAttachmentLocations + pInheritAttLocInfo->colorAttachmentCount);
+			_hasSecondaryInheritanceColorAttachmentLocations = true;
 		}
 
-		if (pInheritInpAttIdxInfo->pStencilInputAttachmentIndex) {
-			_secondaryInheritanceStencilAttachmentInputIndex = *pInheritInpAttIdxInfo->pStencilInputAttachmentIndex;
-			_hasSecondaryInheritanceStencilAttachmentInputIndex = true;
+		if (pInheritInpAttIdxInfo) {
+			if (pInheritInpAttIdxInfo->pColorAttachmentInputIndices) {
+				_secondaryInheritanceColorAttachmentInputIndices.assign(pInheritInpAttIdxInfo->pColorAttachmentInputIndices,
+																		pInheritInpAttIdxInfo->pColorAttachmentInputIndices + pInheritInpAttIdxInfo->colorAttachmentCount);
+				_hasSecondaryInheritanceColorAttachmentInputIndices = true;
+			}
+
+			if (pInheritInpAttIdxInfo->pDepthInputAttachmentIndex) {
+				_secondaryInheritanceDepthAttachmentInputIndex = *pInheritInpAttIdxInfo->pDepthInputAttachmentIndex;
+				_hasSecondaryInheritanceDepthAttachmentInputIndex = true;
+			}
+
+			if (pInheritInpAttIdxInfo->pStencilInputAttachmentIndex) {
+				_secondaryInheritanceStencilAttachmentInputIndex = *pInheritInpAttIdxInfo->pStencilInputAttachmentIndex;
+				_hasSecondaryInheritanceStencilAttachmentInputIndex = true;
+			}
 		}
 	}
 
     if(_device->shouldPrefillMTLCommandBuffers() && !(_isSecondary || _supportsConcurrentExecution)) {
 		@autoreleasepool {
-			_prefilledMTLCmdBuffer = [_commandPool->getMTLCommandBuffer(kMVKCommandUseBeginCommandBuffer, 0) retain];    // retained
+			_prefillFaultSummary = {};
+			_prefilledMTLCmdBuffer = [_commandPool->getMTLCommandBuffer(kMVKCommandUseBeginCommandBuffer, 0, false) retain];    // retained
 			auto prefillStyle = getMVKConfig().prefillMetalCommandBuffers;
 			if (prefillStyle == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_IMMEDIATE_ENCODING ||
 				prefillStyle == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_IMMEDIATE_ENCODING_NO_AUTORELEASE ) {
 				_immediateCmdEncodingContext = new MVKCommandEncodingContext;
+				_immediateCmdEncodingContext->mvkQueue = _commandPool->getQueue();
+				_immediateCmdEncodingContext->resetPrefillCanonical();
 				_immediateCmdEncoder = new MVKCommandEncoder(this, prefillStyle);
 				_immediateCmdEncoder->beginEncoding(_prefilledMTLCmdBuffer, _immediateCmdEncodingContext);
 			}
@@ -954,12 +959,23 @@ bool MVKCommandEncoder::hasSparseAliasedAttachment(bool conservative) {
 }
 
 void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
+	// VK_EXT_descriptor_buffer: descriptor buffer bindings are not inherited by secondary CBs
+	// and are disturbed on return to the primary CB.
+	const bool primaryHadDB = false; (void)primaryHadDB;
 	secondaryCmdBuffer->beginSecondaryEncoding(this);
+	MVKCommand* prevCmd = _currentEncodeCmd;
+	bool prevSec = _isEncodingSecondary;
+	_isEncodingSecondary = true;
 	MVKCommand* cmd = secondaryCmdBuffer->_head;
 	while (cmd) {
+		if (shouldSkipOOMPass()) { break; }
+		_currentEncodeCmd = cmd;
 		cmd->encode(this);
 		cmd = cmd->_next;
 	}
+	_isEncodingSecondary = prevSec;
+	_currentEncodeCmd = prevCmd;
+	markSubpassModeNeedsSync();
 }
 
 static inline VkAttachmentStoreOp mvkMergeCoalescedStoreOp(VkAttachmentStoreOp prevStoreOp, VkAttachmentStoreOp nextStoreOp) {
@@ -2185,6 +2201,27 @@ void MVKCommandEncoder::reportBarrierStats() {
 	fprintf(stderr, "%s\n", line);
 }
 
+
+void MVKCommandEncoder::encodeSparseResourceStateBarrier(id<MTLCommandEncoder> activeEnc, uint32_t kindIdx) {
+#if MVK_XCODE_26 && !MVK_OS_SIMULATOR
+	if (activeEnc && _device->getPhysicalDevice()->getMetalFeatures()->placementSparse &&
+		!false) {
+		uint64_t rsEpoch = _device->getSparseResourceStateEpoch();
+		if (rsEpoch > 0 && _pEncodingContext && _pEncodingContext->mvkQueue &&
+			_pEncodingContext->mvkQueue->consumeSparseResourceStateBarrier(kindIdx, rsEpoch)) {
+			if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+				if ([activeEnc respondsToSelector: @selector(barrierAfterQueueStages:beforeStages:)]) {
+					[activeEnc barrierAfterQueueStages: MTLStageResourceState beforeStages: MTLStageAll];
+				}
+			}
+		}
+	}
+#else
+	(void)activeEnc;
+	(void)kindIdx;
+#endif
+}
+
 void MVKCommandEncoder::endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc, MVKBarrierStage stage) {
 	if (mtlRPDesc) {
 		for (NSUInteger i = 0; i < 4; ++i) {
@@ -2598,6 +2635,26 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEnd
 		}
 		if (mvkOccupancyObsArmed()) {
 			mvkLogOccupancyObs("OMWAIT elided=%d\n", _subpassMayHaveObjectMeshWork ? 0 : 1);
+		}
+	}
+	if (_device->hasSparseAliasedResources()) {
+		bool rpTouchesSparseAlias =
+			((_boundDescSetSparseAliasMask[0] | _boundXfbAndIBSparseAliasMask) != 0u) ||
+			(_boundVBSparseAliasMask != 0u) ||
+			false ||
+			_device->hasActiveSparseAliasedBDABuffers() ||
+			(_pEncodingContext && _pEncodingContext->submissionHasPendingWait && _device->hasSparseAliasedBDAResources());
+		if (!rpTouchesSparseAlias) {
+			for (MVKImageView* attView : _attachments) {
+				if (attView && attView->getImage() && attView->getImage()->isSparseAliased()) {
+					rpTouchesSparseAlias = true;
+					break;
+				}
+			}
+		}
+		if (rpTouchesSparseAlias) {
+			noteSparseAliasResourceTouched();
+			if (_pEncodingContext) { _pEncodingContext->activeCBHasUnsplitSparseAliasWrite = true; }
 		}
 	}
 	const size_t prevConsumedTS = _consumedLookAheadTimestamps.size();
@@ -5915,6 +5972,7 @@ void MVKCommandEncoder::attachStageTimestampsToRenderPassDescriptor(MTLRenderPas
 	const MVKFusedSubpassGroup& tsGrp = subpass->getFusedSubpassGroup();
 	const bool useUnifiedTS = subpass->usesUnifiedGroupLayout(isInUnfusedSubpassEncoder()) && tsGrp.usesFramebufferFetch;
 	MVKRenderPass* tsRP = _pEncodingContext->getRenderPass();
+	if (useUnifiedTS && tsRP && tsRP->hasInternalSparseAliasRiskForGroup(this, tsGrp)) { return; }
 	const bool tsInputOverlap = useUnifiedTS ? tsGrp.hasDepthOrStencilInputAttachment : subpass->hasAnyInputAttachmentOverlap();
 	if (!_isRenderingEntireAttachment && tsInputOverlap) { return; }
 	const VkSampleCountFlagBits rpSamples = getSampleCount();

@@ -1123,13 +1123,27 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
 }
 
 void MVKSwapchain::destroy() {
+	// Vend-hold: wake every waiter and refuse further waits, before the images go. A
+	// render thread parked on this swapchain's CV must not outlive it — the
+	// ensuring safe vend-hold toggling without crashing.
+	if (mvkVendHoldEnabled()) { retireVendHold(); }
+
+	// Drain any queued asynchronous vkQueuePresentKHR work on MVKQueue::_execQueue before
+	// tearing down swapchain images and swapchain state.
+	_device->waitAllQueueExecQueuesIdle();
+
 	// If this swapchain was not replaced by a new swapchain, remove this swapchain
 	// from the surface, and force any outstanding presentations to complete.
 	if (_surface->_activeSwapchain == this) {
 		_surface->_activeSwapchain = nullptr;
 		forceUnpresentedImageCompletion();
 	}
-	for (auto& img : _presentableImages) { _device->destroyPresentableSwapchainImage(img, NULL); }
+	MVKSmallVector<MVKPresentableSwapchainImage*, kMVKMaxSwapchainImageCount> imagesToDestroy;
+	{
+		std::lock_guard<std::mutex> lock(_presentableImagesLock);
+		imagesToDestroy.swap(_presentableImages);
+	}
+	for (auto& img : imagesToDestroy) { _device->destroyPresentableSwapchainImage(img, NULL); }
 	MVKVulkanAPIDeviceObject::destroy();
 }
 

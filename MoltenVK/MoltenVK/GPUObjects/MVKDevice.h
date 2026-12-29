@@ -289,6 +289,30 @@ public:
     VkResult getImageFormatProperties(const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
                                       VkImageFormatProperties2* pImageFormatProperties);
 
+	/** Returns whether the specified image parameters are eligible for Metal 4 placement sparse, optionally outputting its tile granularity. */
+	bool supportsPlacementSparseImage(VkFormat format,
+									  VkImageType type,
+									  VkImageTiling tiling,
+									  VkSampleCountFlagBits samples,
+									  VkImageUsageFlags usage,
+									  VkImageCreateFlags flags,
+									  bool residencyRequired,
+									  VkExtent3D* pOutGranularity);
+
+	/** Populates the sparse image format properties supported on this device. */
+	void getSparseImageFormatProperties(VkFormat format,
+										VkImageType type,
+										VkSampleCountFlagBits samples,
+										VkImageUsageFlags usage,
+										VkImageTiling tiling,
+										uint32_t* pPropertyCount,
+										VkSparseImageFormatProperties* pProperties);
+
+	/** Populates the sparse image format properties supported on this device. */
+	void getSparseImageFormatProperties(const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo,
+										uint32_t* pPropertyCount,
+										VkSparseImageFormatProperties2* pProperties);
+
 	/** Populates the external buffer properties supported on this device. */
 	void getExternalBufferProperties(const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo,
 									 VkExternalBufferProperties* pExternalBufferProperties);
@@ -929,7 +953,7 @@ public:
 	VkResult waitIdle();
 	
 	/** Mark this device (and optionally the physical device) as lost. Releases all waits for this device. */
-	VkResult markLost(bool alsoMarkPhysicalDevice = false);
+	VkResult markLost(bool alsoMarkPhysicalDevice = false) MVK_EXCLUDES(_sem4Lock, _sparseFinishMutex);
 
 	/** Returns whether or not the given descriptor set layout is supported. */
 	void getDescriptorSetLayoutSupport(const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
@@ -1148,14 +1172,25 @@ public:
 			}
 		}
 	}
+	void waitAllQueueExecQueuesIdle();
 	void waitAsyncCompletionsIdle() MVK_EXCLUDES(_asyncCompletionMutex);
 	void recordCommandBufferCompletionPerf(uint64_t startTime, id<MTLCommandBuffer> mtlCB);
 
 	/** Adds the specified host semaphore to be woken upon device loss. */
-	void addSemaphore(MVKSemaphoreImpl* sem4);
+	void addSemaphore(MVKSemaphoreImpl* sem4) MVK_EXCLUDES(_sem4Lock);
 
 	/** Removes the specified host semaphore. */
 	void removeSemaphore(MVKSemaphoreImpl* sem4) MVK_EXCLUDES(_sem4Lock);
+
+	/**
+	 * Returns how many host semaphores are currently registered for device-loss wakeup.
+	 *
+	 * Read-only, and the ONLY observable that separates a balanced fence-sitter teardown from a
+	 * leaked stack-blocker pointer: removeSemaphore() is mvkRemoveFirstOccurance(), a silent
+	 * no-op on an absent entry, so an unbalanced teardown changes this COUNT and nothing else.
+	 * Fence-wait diagnostics; emitted as the SITTERS record by mvkWaitForFences() under
+	 */
+	size_t getAwaitingSemaphoreCount() MVK_EXCLUDES(_sem4Lock);
 
 	/** Adds the specified timeline semaphore to be woken at the specified value upon device loss. */
 	void addTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value) MVK_EXCLUDES(_sem4Lock);
@@ -1392,6 +1427,21 @@ public:
 		if (_residencySet) [queue removeResidencySet:_residencySet];
 #endif
 	}
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	void addResidencySet(id<MTL4CommandQueue> queue) {
+		if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+			if (_residencySet && queue) [queue addResidencySet:_residencySet];
+		}
+	}
+
+	void removeResidencySet(id<MTL4CommandQueue> queue) {
+		if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+			if (_residencySet && queue) [queue removeResidencySet:_residencySet];
+		}
+	}
+#endif
+	void releaseConfirmedMetalFXSentinel() { _confirmedMetalFXSentinels.fetch_sub(1u, std::memory_order_acq_rel); }
 	bool hasConfirmedMetalFXSentinel() const { return _confirmedMetalFXSentinels.load(std::memory_order_acquire) != 0u; }
 
 	bool hasResidencySet() const {
@@ -1404,6 +1454,20 @@ public:
 
 	constexpr bool isResidencyForceSlowFlush() const { return false; }
 	constexpr bool shouldSkipHostSignalFlush() const { return false; }
+
+	/**
+	 * True when the residency set exists AND Metal argument buffers are in use — the one
+	 * combination in which a descriptor's resource reaches the GPU through no Metal bind call,
+	 * so a bound-but-unused (partially bound) resource needs neither a Metal retain on the
+	 * command buffer nor live tracking. Since the set can also exist with argument buffers
+	 * OFF (created for ray tracing, MVKDevice::initQueues); there it makes the raw-address
+	 * consumers resident but says nothing about `setBuffer:` / `setTexture:` binds, which keep
+	 * their retain and live-tracking rules. The two consumers that used to spell this
+	 * `!hasResidencySet()` (MVKQueue.mm needsRetain, initConfiguration's live tracking) read this.
+	 */
+	bool residencySetCoversDirectBinds() {
+		return hasResidencySet() && _physicalDevice->_isUsingMetalArgumentBuffers;
+	}
 
 	/**
 	 * True when the encoder orders work with the per-stage MTLFence matrix (barrierWait /
@@ -1576,6 +1640,9 @@ public:
 	/** Releases all unused draw ICBs held in the device-level shared pool (L2). */
 	void releaseFreeDrawICBs() MVK_EXCLUDES(_drawICBPoolLock);
 
+	/** Returns the lazy shared-event listener used to bridge MTL4CommandQueue sparse bind completions to Vulkan fences/semaphores. */
+	MTLSharedEventListener* getSparseSharedEventListener() MVK_EXCLUDES(_sparseLock);
+
 	/** Registers a live Metal 4 placement-sparse aliased resource on this device. */
 	void registerSparseAliasedResource() {
 		_sparseAliasedResourceCount.fetch_add(1, std::memory_order_release);
@@ -1596,8 +1663,36 @@ public:
 	/** Returns whether any placement-sparse aliased resource is currently live on this device. */
 	bool hasSparseAliasedResources() const { return getSparseAliasedResourceCount() > 0; }
 
+	/** Records an update to Metal 4 sparse resource-state mappings so downstream consumer encoders issue an explicit barrier. */
+	void noteSparseResourceStateUpdated() { _sparseResourceStateEpoch.fetch_add(1, std::memory_order_release); }
+
 	/** Returns the monotonically increasing sparse resource-state mapping epoch for this device. */
 	uint64_t getSparseResourceStateEpoch() const { return _sparseResourceStateEpoch.load(std::memory_order_acquire); }
+
+	/** Record largest SHADER_BINDING_TABLE VkBuffer size seen by this device (for dynamic Indirect2 IFB sizing). */
+	void recordSBTBufferSize(VkDeviceSize size) {
+		uint64_t cur = _maxSBTBufferBytes.load(std::memory_order_relaxed);
+		uint64_t target = (uint64_t)size;
+		while (target > cur && !_maxSBTBufferBytes.compare_exchange_weak(cur, target, std::memory_order_release, std::memory_order_relaxed)) {}
+	}
+
+	/** Per-queue MTL3 <-> MTL4 sparse synchronization interface across all queues/families. */
+	void markHasSparseResource() {
+		if (!_hasAnySparseResource.load(std::memory_order_relaxed)) {
+			_hasAnySparseResource.store(true, std::memory_order_release);
+		}
+	}
+	bool hasAnySparseResource() const { return _hasAnySparseResource.load(std::memory_order_acquire); }
+	void markHasSparseBind() {
+		markHasSparseResource();
+		if (!_hasAnySparseBind.load(std::memory_order_relaxed)) {
+			_hasAnySparseBind.store(true, std::memory_order_release);
+		}
+	}
+	void notifySparseFinishWaiters() MVK_EXCLUDES(_sparseFinishMutex);
+	bool waitForQueueSparseSeqOnHost(MVKQueue* queue, uint64_t targetSeq) MVK_EXCLUDES(_sparseFinishMutex);
+	bool waitForQueueSparseHostFinish(MVKQueue* queue) MVK_EXCLUDES(_sparseFinishMutex);
+	std::shared_ptr<std::atomic<MVKDevice*>> getLiveDeviceToken() const { return _liveDeviceToken; }
 
 	struct MVKGPUCBInterval {
 		uint64_t gpuStartNs = 0;
@@ -1696,6 +1791,17 @@ public:
 	void flushGPUQueueIntervals(bool blocking = false) {
 		if (_gpuIntervalRecorder) { _gpuIntervalRecorder->flush(blocking); }
 	}
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	typedef void (*MVKSparsePreFlushFn)(void* ctx, id<MTLCommandBuffer> preFlushCB);
+	bool drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
+											 id<MTL4CommandQueue> q4,
+											 bool needsOpaquePreFlush,
+											 bool hasPendingTimelineWait,
+											 MVKSparsePreFlushFn preFlushFn,
+											 void* preFlushCtx,
+											 bool& outAnyPreCBTimelineWait,
+											 VkResult& outErr) API_AVAILABLE(macos(26.4), ios(26.4), tvos(26.4), visionos(26.4)) MVK_EXCLUDES(_sparseSubmitMutex);
+#endif
 
 	/** MoltenVK : exact 64 KiB physical sparse-alias tracker types & queries. */
 	struct MVKSparsePhysTileKey {
@@ -1844,8 +1950,8 @@ protected:
 	MVKSmallVector<MVKBuffer*> _gpuAddressableBuffers;
 	MVKSmallVector<MVKPrivateDataSlot*> _privateDataSlots;
 	MVKSmallVector<bool> _privateDataSlotsAvailability;
-	MVKSmallVector<MVKSemaphoreImpl*> _awaitingSemaphores;
-	MVKSmallVector<std::pair<MVKTimelineSemaphore*, uint64_t>> _awaitingTimelineSem4s;
+	MVKSmallVector<MVKSemaphoreImpl*> _awaitingSemaphores MVK_GUARDED_BY(_sem4Lock);
+	MVKSmallVector<std::pair<MVKTimelineSemaphore*, uint64_t>> _awaitingTimelineSem4s MVK_GUARDED_BY(_sem4Lock);
 	MVKSmallVector<MVKVisibilityBuffer> _visibilityBuffers;
 	MVKLiveResourceSet _liveResources;
 	std::mutex _rezLock;
@@ -1856,9 +1962,25 @@ protected:
 	std::string _effectiveCaptureOutputPath;	/**< MoltenVK: auto-GPU-capture output path, getenv-first (mvkAutoGPUCaptureConfig, MVKDevice.mm). */
 	id<MTLSamplerState> _defaultMTLSamplerState = nil;
 	id<MTLBuffer> _dummyBlitMTLBuffer = nil;
+	id<MTLBuffer> _nullVertexMTLBuffer = nil;
+	id<MTLFunction> _rtSchedulerMTLFunction = nil;
+	id<MTLFunction> _rtSchedulerMTLFunctionSW = nil;	// software-traversal layout
+	id<MTLFunction> _rtSchedulerMTLFunctionTelemetry = nil;	// Tier-3 1-thread heavy-RayGen telemetry variant
 	id<MTLComputePipelineState> _traceRaysConvertMTLComputePipelineState = nil;
 	id<MTLComputePipelineState> _accStructConvertMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructConditionAABBsMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructTransposeTransformMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructCopyVerticesMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructCopyHeaderMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructFloorCompactedSizeMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructSerializeMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructDeserializeMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructSerializedSizeMTLComputePipelineState = nil;
 	os_unfair_lock _convertPSOLock = OS_UNFAIR_LOCK_INIT;
+	id<MTLComputePipelineState> _rtPatchHitSBTHandlesMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _rtPatchHitSBTHandlesIndirect2MTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _rtCompactHitSBTIFBMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _rtCompactHitSBTIFBIndirect2MTLComputePipelineState = nil;
 	id<MTLBuffer> _atomic64LockTableBuffer = nil;	/**< MoltenVK: 64-bit-atomics emulation lock table (MVK_CONFIG_EMULATE_INT64_ATOMICS). Created only under MVK_XCODE_16 — its raw-GPU-address delivery requires the residency set. */
 	id<MTLBuffer> _robustZeroMTLBuffer = nil;		/**< MoltenVK : 128B read-only zero buffer for branchless device SSBO robustBufferAccess loads. */
 	std::atomic<bool> _atomic64EmulationWarned = false;
@@ -1890,9 +2012,18 @@ protected:
 	dispatch_queue_t _sparseEventQueue MVK_GUARDED_BY(_sparseLock) = nullptr;
 	MTLSharedEventListener* _sparseEventListener MVK_GUARDED_BY(_sparseLock) = nil;
 	std::mutex _sparseSubmitMutex;
+	std::atomic<bool> _hasAnySparseBind{false};
 	std::mutex _sparseFinishMutex;
+	std::condition_variable _sparseFinishCV;
+	std::shared_ptr<std::atomic<MVKDevice*>> _liveDeviceToken;
+	std::atomic<uint64_t> _maxSBTBufferBytes{0};
 	uint32_t _visibilityBufferCount = 0;
 	int _capturePipeFileDesc = -1;
+	/** MoltenVK: the auto-GPU-capture scope every site in this class gates on, resolved once
+	 *  in the constructor (getenv first, getMVKConfig() second — see mvkAutoGPUCaptureConfig()
+	 *  in MVKDevice.mm). There are FOUR reads of it and they must agree: fixing only the
+	 *  constructor's pipe block would create the pipe and leave the trigger inert. */
+	MVKConfigAutoGPUCaptureScope _effectiveAutoGPUCaptureScope = MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_NONE;
 	bool _isPerformanceTracking = false;
 	bool _isCurrentlyAutoGPUCapturing = false;
 	bool _usesSamplerRecords = false;
@@ -1900,6 +2031,7 @@ protected:
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
 	std::atomic<uint32_t> _sparseAliasedResourceCount{0};
+	std::atomic<bool> _hasAnySparseResource{false};
 	std::atomic<uint64_t> _sparseResourceStateEpoch{0};
 	std::atomic<bool> _warnedLargeTBDRRenderPass{false};
 	std::mutex _drawICBPoolLock;
@@ -1936,6 +2068,7 @@ protected:
 	std::atomic<uint64_t> _bdaUseResourceBuffers{0};
 	std::atomic<uint64_t> _asConditionPooledCount{0};
 	std::atomic<uint64_t> _asConditionUnpooledCount{0};
+	std::atomic<uint64_t> _asCopyVerticesModeCount[4]{};
 
 	std::shared_ptr<MVKGPUIntervalRecorder> _gpuIntervalRecorder;
 	bool _gpuIntervalObsArmed = false;

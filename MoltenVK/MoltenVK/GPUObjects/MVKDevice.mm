@@ -1566,31 +1566,23 @@ void MVKPhysicalDevice::getMultisampleProperties(VkSampleCountFlagBits samples,
 	}
 }
 
-VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
-													 VkImageType type,
-													 VkImageTiling tiling,
-													 VkImageUsageFlags usage,
-													 VkImageCreateFlags flags,
-													 VkImageFormatProperties* pImageFormatProperties) {
-
-	if ( !_pixelFormats.isSupported(format) ) { return VK_ERROR_FORMAT_NOT_SUPPORTED; }
-
-	if ( !pImageFormatProperties ) { return VK_SUCCESS; }
-
-	mvkClear(pImageFormatProperties);
-
-	// Usage flags not recognized by MoltenVK should result in VK_ERROR_FORMAT_NOT_SUPPORTED.
+static bool mvkImageUsageSupportedForTiling(MVKPixelFormats& pixelFormats,
+										   VkFormat format,
+										   VkImageTiling tiling,
+										   VkImageUsageFlags usage) {
 	constexpr VkImageUsageFlags supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
 		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
 		VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
 	if (usage & ~supportedUsageFlags) {
-		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+		return false;
 	}
 
-	// If a feature is not supported, then the corresponding usage should result in VK_ERROR_FORMAT_NOT_SUPPORTED.
-	auto& formatProps = _pixelFormats.getVkFormatProperties3(format);
+	auto& formatProps = pixelFormats.getVkFormatProperties3(format);
 	VkFlags64 formatFeatures = tiling == VK_IMAGE_TILING_LINEAR ? formatProps.linearTilingFeatures : formatProps.optimalTilingFeatures;
+	if (formatFeatures == 0) {
+		return false;
+	}
 	static const std::pair<VkFlags, VkFlags64> usageFeatureCombos[] = {
 		{VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT},
 		{VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT},
@@ -1604,8 +1596,28 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 	for (auto combo : usageFeatureCombos) {
 		if (mvkIsAnyFlagEnabled(usage, combo.first) &&
 			!mvkIsAnyFlagEnabled(formatFeatures, combo.second)) {
-			return VK_ERROR_FORMAT_NOT_SUPPORTED;
+			return false;
 		}
+	}
+	return true;
+}
+
+VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
+													 VkImageType type,
+													 VkImageTiling tiling,
+													 VkImageUsageFlags usage,
+													 VkImageCreateFlags flags,
+													 VkImageFormatProperties* pImageFormatProperties) {
+
+	if ( !_pixelFormats.isSupported(format) ) { return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+
+	if ( !pImageFormatProperties ) { return VK_SUCCESS; }
+
+	mvkClear(pImageFormatProperties);
+
+	// Usage flags not recognized by MoltenVK or unsupported for format+tiling should result in VK_ERROR_FORMAT_NOT_SUPPORTED.
+	if (!mvkImageUsageSupportedForTiling(_pixelFormats, format, tiling, usage)) {
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
 
 	// These features require placement heaps to alias textures.
@@ -1623,6 +1635,11 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 
 	// Metal does not support split-instance images.
 	if (mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT)) {
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+
+	if (mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT) &&
+		!mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
 
@@ -1763,6 +1780,16 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 			return VK_ERROR_FORMAT_NOT_SUPPORTED;	// Illegal VkImageType
 	}
 
+	if (mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
+		sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+	}
+	if (mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
+		if (!supportsPlacementSparseImage(format, type, tiling, VK_SAMPLE_COUNT_1_BIT, usage, flags,
+										  mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT), nullptr)) {
+			return VK_ERROR_FORMAT_NOT_SUPPORTED;
+		}
+	}
+
 	pImageFormatProperties->maxExtent = maxExt;
 	pImageFormatProperties->maxMipLevels = maxLevels;
 	pImageFormatProperties->maxArrayLayers = maxLayers;
@@ -1833,6 +1860,114 @@ static bool mvkPhysDevForceIdenticalLayout() {
 static bool mvkHostCopyLayoutIsIdentical(VkImageTiling tiling, VkImageUsageFlags usage,
 										 VkImageCreateFlags flags, bool placementHeaps) {
 	return !(placementHeaps && mvkIsAnyFlagEnabled(usage, VK_IMAGE_USAGE_HOST_TRANSFER_BIT) && tiling != VK_IMAGE_TILING_LINEAR && !mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) && !mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) && !mvkImagePlaneNoHostShadowGuard());
+}
+
+bool MVKPhysicalDevice::supportsPlacementSparseImage(VkFormat format,
+													 VkImageType type,
+													 VkImageTiling tiling,
+													 VkSampleCountFlagBits samples,
+													 VkImageUsageFlags usage,
+													 VkImageCreateFlags flags,
+													 bool residencyRequired,
+													 VkExtent3D* pOutGranularity) {
+	if (pOutGranularity) { *pOutGranularity = { 0, 0, 0 }; }
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (!_metalFeatures.placementSparse) { return false; }
+	if (!_pixelFormats.isSupported(format)) { return false; }
+	if (tiling != VK_IMAGE_TILING_OPTIMAL) { return false; }
+	if (_pixelFormats.getVkFormatProperties3(format).optimalTilingFeatures == 0) { return false; }
+	if (type != VK_IMAGE_TYPE_1D && type != VK_IMAGE_TYPE_2D && type != VK_IMAGE_TYPE_3D) { return false; }
+	if (_pixelFormats.getChromaSubsamplingPlaneCount(format) > 0) { return false; }
+	if (!mvkImageUsageSupportedForTiling(_pixelFormats, format, tiling, usage)) { return false; }
+	if (mvkIsAnyFlagEnabled(usage, VK_IMAGE_USAGE_HOST_TRANSFER_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) { return false; }
+	if (mvkIsAnyFlagEnabled(flags, (VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT |
+									VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+									VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
+									VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+									VK_IMAGE_CREATE_DISJOINT_BIT))) {
+		return false;
+	}
+
+	MTLPixelFormat mtlPixFmt = _pixelFormats.getMTLPixelFormat(format);
+	if (mtlPixFmt == MTLPixelFormatInvalid) { return false; }
+
+	if (residencyRequired) {
+		if (type != VK_IMAGE_TYPE_2D) { return false; }
+		if (samples != VK_SAMPLE_COUNT_1_BIT) { return false; }
+		MVKFormatType mvkFmt = _pixelFormats.getFormatType(format);
+		if (mvkFmt == kMVKFormatDepthStencil || mvkFmt == kMVKFormatCompressed) { return false; }
+		uint32_t bytesPerBlock = _pixelFormats.getBytesPerBlock(format);
+		if (bytesPerBlock == 0 || bytesPerBlock > 16 || !mvkIsPowerOfTwo(bytesPerBlock)) { return false; }
+	}
+
+	if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+		if (type == VK_IMAGE_TYPE_2D) {
+			MTLTextureType tileTexType = (samples == VK_SAMPLE_COUNT_1_BIT) ? MTLTextureType2D : MTLTextureType2DMultisample;
+			MTLSize tileSz = [_mtlDevice sparseTileSizeWithTextureType: tileTexType
+														   pixelFormat: mtlPixFmt
+														   sampleCount: (NSUInteger)mvkSampleCountFromVkSampleCountFlagBits(samples)
+														sparsePageSize: MTLSparsePageSize64];
+			if (tileSz.width == 0 || tileSz.height == 0 || tileSz.depth == 0) {
+				if (residencyRequired || samples != VK_SAMPLE_COUNT_1_BIT) { return false; }
+			} else if (pOutGranularity) {
+				*pOutGranularity = { (uint32_t)tileSz.width, (uint32_t)tileSz.height, (uint32_t)tileSz.depth };
+			}
+		} else if (residencyRequired) {
+			return false;
+		}
+		return true;
+	}
+#endif
+	return false;
+}
+
+void MVKPhysicalDevice::getSparseImageFormatProperties(VkFormat format,
+													   VkImageType type,
+													   VkSampleCountFlagBits samples,
+													   VkImageUsageFlags usage,
+													   VkImageTiling tiling,
+													   uint32_t* pPropertyCount,
+													   VkSparseImageFormatProperties* pProperties) {
+	if (!pPropertyCount) { return; }
+
+	VkExtent3D granularity = {};
+	if (!supportsPlacementSparseImage(format, type, tiling, samples, usage, 0, true, &granularity)) {
+		*pPropertyCount = 0;
+		return;
+	}
+
+	if (!pProperties) {
+		*pPropertyCount = 1;
+		return;
+	}
+
+	if (*pPropertyCount == 0) { return; }
+
+	pProperties[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	pProperties[0].imageGranularity = granularity;
+	pProperties[0].flags = 0;
+	*pPropertyCount = 1;
+}
+
+void MVKPhysicalDevice::getSparseImageFormatProperties(const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo,
+													   uint32_t* pPropertyCount,
+													   VkSparseImageFormatProperties2* pProperties) {
+	if (!pFormatInfo || !pPropertyCount) { return; }
+	if (!pProperties) {
+		getSparseImageFormatProperties(pFormatInfo->format, pFormatInfo->type, pFormatInfo->samples,
+									   pFormatInfo->usage, pFormatInfo->tiling, pPropertyCount, nullptr);
+		return;
+	}
+
+	VkSparseImageFormatProperties props = {};
+	uint32_t cnt = (*pPropertyCount > 0) ? 1 : 0;
+	getSparseImageFormatProperties(pFormatInfo->format, pFormatInfo->type, pFormatInfo->samples,
+								   pFormatInfo->usage, pFormatInfo->tiling, &cnt, cnt ? &props : nullptr);
+	*pPropertyCount = cnt;
+	if (cnt > 0) {
+		pProperties[0].sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_FORMAT_PROPERTIES_2;
+		pProperties[0].properties = props;
+	}
 }
 
 VkResult MVKPhysicalDevice::getImageFormatProperties(const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
@@ -2412,23 +2547,25 @@ MVKArrayRef<MVKQueueFamily*> MVKPhysicalDevice::getQueueFamilies() {
 		qfProps.timestampValidBits = 64;
 		qfProps.minImageTransferGranularity = { 1, 1, 1};
 
+		const VkQueueFlags sparseFlags = _metalFeatures.placementSparse ? VK_QUEUE_SPARSE_BINDING_BIT : 0;
+
 		// General-purpose queue family
-		qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT);
+		qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT) | sparseFlags;
 		_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 
 		// Single queue semaphore requires using a single queue for everything
 		// So don't allow anyone to have more than one
 		if (_vkSemaphoreStyle != MVKSemaphoreStyleSingleQueue) {
 			// Dedicated graphics queue family...or another general-purpose queue family.
-			if (specialize) { qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT); }
+			if (specialize) { qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT) | sparseFlags; }
 			_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 
 			// Dedicated compute queue family...or another general-purpose queue family.
-			if (specialize) { qfProps.queueFlags = (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT); }
+			if (specialize) { qfProps.queueFlags = (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT) | sparseFlags; }
 			_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 
 			// Dedicated transfer queue family...or another general-purpose queue family.
-			if (specialize) { qfProps.queueFlags = VK_QUEUE_TRANSFER_BIT; }
+			if (specialize) { qfProps.queueFlags = VK_QUEUE_TRANSFER_BIT | sparseFlags; }
 			_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 		}
 
@@ -3611,7 +3748,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 26;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 27;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
@@ -4266,23 +4403,40 @@ VkResult MVKDevice::waitIdle() {
 	return (rslt == VK_SUCCESS) ? getConfigurationResult() : rslt;
 }
 
+
 VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
-	lock_guard<mutex> lock(_sem4Lock);
+	MVKSmallVector<std::pair<MVKTimelineSemaphore*, uint64_t>> awaitingTL;
+	{
+		lock_guard<mutex> lock(_sem4Lock);
 
-	setConfigurationResult(VK_ERROR_DEVICE_LOST);
-	if (alsoMarkPhysicalDevice) { _physicalDevice->setConfigurationResult(VK_ERROR_DEVICE_LOST); }
+		setConfigurationResult(VK_ERROR_DEVICE_LOST);
+		if (alsoMarkPhysicalDevice) { _physicalDevice->setConfigurationResult(VK_ERROR_DEVICE_LOST); }
 
-	for (auto* sem4 : _awaitingSemaphores) {
-		sem4->release();
+		for (auto* sem4 : _awaitingSemaphores) {
+			if (false) {
+				sem4->release();
+			} else {
+				sem4->releaseAll();
+			}
+		}
+		_awaitingSemaphores.clear();
+		awaitingTL.swap(_awaitingTimelineSem4s);
+		for (auto& sem4AndValue : awaitingTL) {
+			if (sem4AndValue.first) { sem4AndValue.first->retain(); }
+		}
 	}
-	for (auto& sem4AndValue : _awaitingTimelineSem4s) {
-		VkSemaphoreSignalInfo signalInfo;
-		signalInfo.value = sem4AndValue.second;
-		sem4AndValue.first->signal(&signalInfo);
+	for (auto& sem4AndValue : awaitingTL) {
+		if (sem4AndValue.first) {
+			VkSemaphoreSignalInfo signalInfo = {};
+			signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+			signalInfo.semaphore = (VkSemaphore)sem4AndValue.first;
+			signalInfo.value = sem4AndValue.second;
+			sem4AndValue.first->signal(&signalInfo);
+			sem4AndValue.first->release();
+		}
 	}
-	_awaitingSemaphores.clear();
-	_awaitingTimelineSem4s.clear();
 
+	notifySparseFinishWaiters();
 	return getConfigurationResult();
 }
 
@@ -5043,12 +5197,21 @@ MVKImage* MVKDevice::removeImage(MVKImage* mvkImg) {
 
 void MVKDevice::addSemaphore(MVKSemaphoreImpl* sem4) {
 	lock_guard<mutex> lock(_sem4Lock);
+	if (getConfigurationResult() != VK_SUCCESS) {
+		sem4->releaseAll();
+		return;
+	}
 	_awaitingSemaphores.push_back(sem4);
 }
 
 void MVKDevice::removeSemaphore(MVKSemaphoreImpl* sem4) {
 	lock_guard<mutex> lock(_sem4Lock);
 	mvkRemoveFirstOccurance(_awaitingSemaphores, sem4);
+}
+
+size_t MVKDevice::getAwaitingSemaphoreCount() {
+	lock_guard<mutex> lock(_sem4Lock);
+	return _awaitingSemaphores.size();
 }
 
 void MVKDevice::addTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value) {
@@ -5443,6 +5606,70 @@ bool MVKDevice::shouldPrefillMTLCommandBuffers() {
 			  _enabledInlineUniformBlockFeatures.descriptorBindingInlineUniformBlockUpdateAfterBind));
 }
 
+#pragma mark -
+#pragma mark Auto-GPU-capture delivery
+
+// the environment override for the auto-GPU-capture scope and output path. Each
+// device resolves getenv FIRST and its own getMVKConfig() second (see the constructor).
+//
+// Why this bypass exists. Two ON_DEMAND capture attempts ended with no
+// /tmp/MoltenVKCapturePipe-* owned by the game, so the trigger had nothing to signal — while the
+// environment demonstrably reached that same process (the Metal HUD showed "GPU Frame Capture
+// Enabled", so MTL_CAPTURE_ENABLED arrived, and the getenv-based MVK_PRESENT_OBS_FILE wrote
+// continuously) and the feature was demonstrably in the deployed dylib. Cold-launch stderr showed
+// 5 "Created VkDevice" lines, 3 pipes created and ZERO pipe errors: ON_DEMAND was live for three
+// devices in other processes and the branch simply was not entered for the target process. The
+// root cause is still unknown — this routes the diagnostic around the uncertain read rather than
+// blocking the capture leg on finding it, and makes the resolution self-reporting on stderr.
+//
+// ⚠ This is NOT the driver's old "getMVKConfig is empty in external loaders" story. MVKEnvironment.cpp
+// documents that as a MISDIAGNOSIS of the string-holder aliasing bug, fixed
+// and verified so config strings do not alias — and the deployed dylib
+// post-dates that fix, so aliasing cannot explain either failed attempt. It is still worth taking
+// the OUTPUT PATH from the environment: it is an MVK_CONFIG_MEMBER_STRING, the exact class that
+// bug corrupted, and a capture leg sets three string variables at once, so a stillborn capture
+// would otherwise have two candidate causes instead of one.
+// The environment half only. The configuration half stays per-device (MVKDevice::getMVKConfig(),
+// which is the instance's config, not necessarily the global one), so this override ADDS a
+// channel rather than replacing one.
+struct MVKAutoGPUCaptureEnvOverride {
+	bool hasScope;
+	MVKConfigAutoGPUCaptureScope scope;
+	bool hasOutput;
+	std::string outputPath;
+};
+
+static const MVKAutoGPUCaptureEnvOverride& mvkAutoGPUCaptureEnvOverride() {
+	static const MVKAutoGPUCaptureEnvOverride capEnv = []() {
+		MVKAutoGPUCaptureEnvOverride e = { false, MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_NONE, false, std::string() };
+
+		const char* evScope = getenv("MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE");
+		if (evScope && *evScope) {
+			char* end = nullptr;
+			long v = strtol(evScope, &end, 0);
+			if (end != evScope && !*end &&
+				v >= MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_NONE && v <= MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_ON_DEMAND) {
+				e.hasScope = true;
+				e.scope = (MVKConfigAutoGPUCaptureScope)v;
+			} else {
+				// Never half-apply: an unparsable value keeps the configured scope, and says so.
+				MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_ERROR,
+											 "MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE=\"%s\" is not a scope in [%d..%d]; keeping the configured scope.",
+											 evScope, MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_NONE,
+											 MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_ON_DEMAND);
+			}
+		}
+
+		const char* evOutput = getenv("MVK_CONFIG_AUTO_GPU_CAPTURE_OUTPUT_FILE");
+		if (evOutput && *evOutput) {
+			e.hasOutput = true;
+			e.outputPath = evOutput;
+		}
+		return e;
+	}();
+	return capEnv;
+}
+
 void MVKDevice::startAutoGPUCapture(MVKConfigAutoGPUCaptureScope autoGPUCaptureScope, id mtlCaptureObject) {
 
 	if (_isCurrentlyAutoGPUCapturing || (getMVKConfig().autoGPUCaptureScope != autoGPUCaptureScope)) { return; }
@@ -5742,9 +5969,6 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 			   getName(), _enabledExtensions.getEnabledCount(), _enabledExtensions.enabledNamesString("\n\t", true).c_str());
 }
 
-// Perf stats that last the duration of the app process.
-static MVKPerformanceStatistics _processPerformanceStats = {};
-
 // the delivery record of MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH -- ONE info line per device,
 // written at the first MTLDispatchTypeConcurrent app compute encoder actually OPENED, so it says the path was
 // taken and not merely armed. The once-guard keeps it to one line however many encoders a device opens.
@@ -5763,10 +5987,17 @@ bool MVKDevice::computeShouldUseUntrackedMetalResources() {
 
 // Perf stats that last the duration of the app process.
 static std::mutex _processPerformanceStatsLock;
+static MVKPerformanceStatistics _processPerformanceStats MVK_GUARDED_BY(_processPerformanceStatsLock) = {};
 
 void MVKDevice::initPerformanceTracking() {
 	_isPerformanceTracking = getMVKConfig().performanceTracking;
-	_performanceStats = _processPerformanceStats;
+	MVKPerformanceStatistics procSnap = {};
+	{
+		lock_guard<mutex> procLock(_processPerformanceStatsLock);
+		procSnap = _processPerformanceStats;
+	}
+	lock_guard<mutex> perfLock(_perfLock);
+	_performanceStats = procSnap;
 }
 
 void MVKDevice::initConfiguration() {
@@ -6005,7 +6236,21 @@ void MVKDevice::enableExtensions(const VkDeviceCreateInfo* pCreateInfo) {
 // Create the command queues
 void MVKDevice::initQueues(const VkDeviceCreateInfo* pCreateInfo) {
 #if MVK_XCODE_16
-	if (_physicalDevice->_isUsingMetalArgumentBuffers && _physicalDevice->_metalFeatures.residencySets) {
+	// The residency set exists for Metal argument buffers (resources reached through an argument
+	// buffer are bound by no Metal bind call) AND for ray tracing on this driver, argument buffers or
+	// not (internal architecture): a ray query dereferences the Metal acceleration
+	// structures by resource ID and the convert kernel dereferences every BLAS range header by raw
+	// device address, and no `setBuffer:` covers either. With argument buffers OFF the set was
+	// never created, `makeResident()` was a no-op on nil, and a 64-instance CTS TLAS traversed
+	// whatever happened to be resident — MEASURED: the same cases fail with argument buffers ON
+	// acceleration-structure feature (`_metalFeatures.accelerationStructures` above), so a device
+	// that enabled VK_KHR_acceleration_structure can always create one. Scoped to the LOGICAL
+	// device's enabled extension so an Off-mode device that never ray-traces pays nothing new.
+	bool needsSetForRayTracing = false;
+	bool needsSetForPlacementSparse = _physicalDevice->_metalFeatures.placementSparse;
+	bool needsSetForAtomic64 = (bool)_enabledShaderAtomicInt64Features.shaderBufferInt64Atomics;
+	if ((_physicalDevice->_isUsingMetalArgumentBuffers || needsSetForRayTracing || needsSetForPlacementSparse || needsSetForAtomic64) &&
+		_physicalDevice->_metalFeatures.residencySets && !false) {
 		MTLResidencySetDescriptor *setDescriptor;
 		setDescriptor = [MTLResidencySetDescriptor new];
 		setDescriptor.label = @"Primary residency set";
@@ -6063,6 +6308,9 @@ void MVKDevice::initQueues(const VkDeviceCreateInfo* pCreateInfo) {
 			queues.push_back(new MVKQueue(this, qFam, qIdx, pQFInfo->pQueuePriorities[qIdx], globalPriority));
 		}
 	}
+	if (usesSingleQueueSemaphores()) {
+		MVKAssert(getTotalQueueCount() <= 1, "Single-queue semaphore mode supports at most 1 VkQueue across the device (got %u).", getTotalQueueCount());
+	}
 }
 
 void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
@@ -6088,6 +6336,10 @@ void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
 }
 
 MVKDevice::~MVKDevice() {
+	waitAllQueueExecQueuesIdle();
+	waitAsyncCompletionsIdle();
+
+
 	if (_isPerformanceTracking) {
 		auto perfLogStyle = getMVKConfig().activityPerformanceLoggingStyle;
 		if (perfLogStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_DEVICE_LIFETIME) {
@@ -6096,29 +6348,133 @@ MVKDevice::~MVKDevice() {
 		} else if (perfLogStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_DEVICE_LIFETIME_ACCUMULATE) {
 			MVKLogInfo("Process activity performance summary:");
 			logPerformanceSummary();
-			_processPerformanceStats = _performanceStats;
+			MVKPerformanceStatistics perfSnap = {};
+			getPerformanceStatistics(&perfSnap);
+			lock_guard<mutex> procLock(_processPerformanceStatsLock);
+			_processPerformanceStats = perfSnap;
 		}
 	}
+
+	if (_liveDeviceToken) {
+		_liveDeviceToken->store(nullptr, std::memory_order_release);
+	}
+	{
+		std::lock_guard<std::mutex> lock(_sparseFinishMutex);
+	}
+	_sparseFinishCV.notify_all();
+	if (_sparseEventListener && _sparseEventQueue) {
+		dispatch_sync(_sparseEventQueue, ^{});
+	}
+
 
 	for (auto& queues : _queuesByQueueFamilyIndex) {
 		mvkDestroyContainerContents(queues);
 	}
 
+	flushGPUQueueIntervals(true);
+	if (const char* obsPath = getenv("MVK_PRESENT_OBS_FILE")) {
+		if (*obsPath) {
+			const uint64_t asyncState = _asyncCompletionState.load(std::memory_order_acquire);
+			mvkAppendPresentObsFmt(obsPath,
+			                       "BDARES calls=%llu bufs=%llu\nASCOND pooled=%llu unpooled=%llu\nASCOPY m0=%llu m1=%llu m2=%llu m3=%llu\nASYNCDRAIN calls=%llu latched=%u residual=%llu\n",
+			                       (unsigned long long)_bdaUseResourceCalls.load(std::memory_order_relaxed),
+			                       (unsigned long long)_bdaUseResourceBuffers.load(std::memory_order_relaxed),
+			                       (unsigned long long)_asConditionPooledCount.load(std::memory_order_relaxed),
+			                       (unsigned long long)_asConditionUnpooledCount.load(std::memory_order_relaxed),
+			                       (unsigned long long)_asCopyVerticesModeCount[0].load(std::memory_order_relaxed),
+			                       (unsigned long long)_asCopyVerticesModeCount[1].load(std::memory_order_relaxed),
+			                       (unsigned long long)_asCopyVerticesModeCount[2].load(std::memory_order_relaxed),
+			                       (unsigned long long)_asCopyVerticesModeCount[3].load(std::memory_order_relaxed),
+			                       (unsigned long long)_asyncDrainCalls.load(std::memory_order_relaxed),
+			                       (asyncState & kAsyncDrainWaitingBit) ? 1u : 0u,
+			                       (unsigned long long)(asyncState & kAsyncDrainCountMask));
+		}
+	}
+
 	if (_commandResourceFactory) { _commandResourceFactory->destroy(); }
 
-	for (auto &fences: _barrierFences) for (auto fence: fences) [fence release];
+
+	[_encoderSerialFence release];
+
+
+
+	// the null acceleration-structure range. Every descriptor set that holds
+	// its address is a child object and is gone by now (VUID-vkDestroyDevice-device-05137).
+
+	// the emergency regions. ⚠ AFTER the command pools, which are destroyed by
+	// the application before vkDestroyDevice (VUID-vkDestroyDevice-device-05137 requires every
+	// child object to be gone), so no MVKMTLBufferAllocator can still be holding an
+	// MVKMTLBufferAllocation over one of these buffers when this runs. A device-lifetime
+	// allocation is a device-lifetime LEAK if this line is ever lost, which is why the
+	// per-device accounting asserts live == 0 and liveBytes == 0 after vkDestroyDevice
+	// rather than only asserting the create side.
+	mvkDestroyDeviceEmergencyRegions(this, _emergencyMTLBuffers, _emergencyRegionLength);
+	releaseFreeDrawICBs();
+
+	if (_sparseEventListener) {
+		[_sparseEventListener release];
+		_sparseEventListener = nil;
+	}
+	if (_sparseEventQueue) {
+		dispatch_release(_sparseEventQueue);
+		_sparseEventQueue = nullptr;
+	}
 
 #if MVK_XCODE_16
 	[_residencySet release];
 #endif
 	[_defaultMTLSamplerState release];
 	[_dummyBlitMTLBuffer release];
+	[_nullVertexMTLBuffer release];	//
+	[_rtSchedulerMTLFunction release];
+	[_rtSchedulerMTLFunctionSW release];
+	[_rtSchedulerMTLFunctionTelemetry release];
+	[_traceRaysConvertMTLComputePipelineState release];
+	[_accStructConvertMTLComputePipelineState release];
+	[_accStructConditionAABBsMTLComputePipelineState release];
+	[_accStructTransposeTransformMTLComputePipelineState release];
+	[_accStructCopyVerticesMTLComputePipelineState release];
+	[_accStructCopyHeaderMTLComputePipelineState release];
+	[_accStructFloorCompactedSizeMTLComputePipelineState release];
+	[_accStructSerializeMTLComputePipelineState release];
+	[_accStructDeserializeMTLComputePipelineState release];
+	[_accStructSerializedSizeMTLComputePipelineState release];
+	[_rtPatchHitSBTHandlesMTLComputePipelineState release];
+	[_rtPatchHitSBTHandlesIndirect2MTLComputePipelineState release];
+	[_rtCompactHitSBTIFBMTLComputePipelineState release];
+	[_rtCompactHitSBTIFBIndirect2MTLComputePipelineState release];
 
 	stopAutoGPUCapture(MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_DEVICE);
 
 	if (!_capturePipeFileName.empty()) { unlink(_capturePipeFileName.c_str()); }
 
 	mvkDestroyContainerContents(_privateDataSlots);
+
+
+	// LR record: the live-resource ledger's closing balance, emitted LAST so every other release in
+	// this destructor has already run.
+	//
+	// ⚠ THIS BOOKKEEPING HAS EFFECTIVELY NEVER EXECUTED ON APPLE-SILICON macOS >= 15. `enabled` is
+	// false unless argument buffers are off (no residency set) AND liveCheckAllResources is on, so
+	// a runtime assertion over it is satisfied by an EMPTY SET in every ordinary run — coverage
+	// that measures nothing. `adds` is in the record precisely so a gate can tell "clean" from
+	// "never switched on": a disabled ledger reports 0/0/0.
+	//
+	// entries vs refsum: remove() erases only at count 1, so a stray add and a skipped remove both
+	// leave ONE entry. Only the refcount sum separates them. Report both, always.
+	// Local, because mvkPresentObsPath() is file-static in MVKImage.mm. Same variable, same
+	// read-once-at-first-use semantics; the channel is off unless MVK_PRESENT_OBS_FILE is set.
+	static const char* const obsPathForLR = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_FILE");
+		return (s && *s) ? s : nullptr;
+	}();
+	if (const char* obsPath = obsPathForLR) {
+		size_t texEntries = 0; uint64_t texRefSum = 0, texAdds = 0;
+		_liveResources.stats(texEntries, texRefSum, texAdds);
+		mvkAppendPresentObsFmt(obsPath, "LR enabled=%d tex_live=%zu tex_refsum=%llu tex_adds=%llu\n",
+		                       (int)_liveResources.enabled, texEntries,
+		                       (unsigned long long)texRefSum, (unsigned long long)texAdds);
+	}
 
 	MVKLogInfo("Destroyed VkDevice on GPU %s with %d Vulkan extensions enabled.",
 			   getName(), _enabledExtensions.getEnabledCount());
@@ -6195,6 +6551,231 @@ uint64_t mvkGetLocationID(id<MTLDevice> mtlDevice) {
 	return hash;
 }
 
+MTLSharedEventListener* MVKDevice::getSparseSharedEventListener() {
+	std::lock_guard<std::mutex> lock(_sparseLock);
+	if (!_sparseEventListener) {
+		if (!_sparseEventQueue) {
+			_sparseEventQueue = dispatch_queue_create("MoltenVK.SparseSyncEvent", DISPATCH_QUEUE_SERIAL);
+		}
+		_sparseEventListener = _sparseEventQueue ? [[MTLSharedEventListener alloc] initWithDispatchQueue: _sparseEventQueue] : nil;
+	}
+	return _sparseEventListener;
+}
+
+void MVKDevice::notifySparseFinishWaiters() {
+	{
+		std::lock_guard<std::mutex> lock(_sparseFinishMutex);
+	}
+	_sparseFinishCV.notify_all();
+}
+
+
+
+bool MVKDevice::waitForQueueSparseSeqOnHost(MVKQueue* queue, uint64_t targetSeq) {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (!queue || targetSeq == 0 || getConfigurationResult() != VK_SUCCESS) {
+		return getConfigurationResult() == VK_SUCCESS;
+	}
+	id<MTLSharedEvent> syncEvent = queue->getSparseSyncEvent();
+	if (!syncEvent) { return getConfigurationResult() == VK_SUCCESS; }
+	while (getConfigurationResult() == VK_SUCCESS &&
+		   queue->getLastFinishedSparseSeq() < targetSeq &&
+		   syncEvent.signaledValue < targetSeq) {
+		std::unique_lock<std::mutex> lock(_sparseFinishMutex);
+		if (getConfigurationResult() != VK_SUCCESS ||
+			queue->getLastFinishedSparseSeq() >= targetSeq ||
+			syncEvent.signaledValue >= targetSeq) {
+			break;
+		}
+		_sparseFinishCV.wait_for(lock, std::chrono::microseconds(100));
+	}
+#else
+	(void)queue;
+	(void)targetSeq;
+#endif
+	return getConfigurationResult() == VK_SUCCESS;
+}
+
+bool MVKDevice::waitForQueueSparseHostFinish(MVKQueue* queue) {
+	if (!queue || getConfigurationResult() != VK_SUCCESS) {
+		return getConfigurationResult() == VK_SUCCESS;
+	}
+	while (getConfigurationResult() == VK_SUCCESS &&
+		   queue->hasInFlightSparseSubmissions()) {
+		std::unique_lock<std::mutex> lock(_sparseFinishMutex);
+		if (getConfigurationResult() != VK_SUCCESS ||
+			!queue->hasInFlightSparseSubmissions()) {
+			break;
+		}
+		_sparseFinishCV.wait_for(lock, std::chrono::microseconds(100));
+	}
+	return getConfigurationResult() == VK_SUCCESS;
+}
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+bool MVKDevice::drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
+													id<MTL4CommandQueue> q4,
+													bool needsOpaquePreFlush,
+													bool hasPendingTimelineWait,
+													MVKSparsePreFlushFn preFlushFn,
+													void* preFlushCtx,
+													bool& outAnyPreCBTimelineWait,
+													VkResult& outErr) {
+	outErr = VK_SUCCESS;
+	outAnyPreCBTimelineWait = false;
+	if (!q4) { return true; }
+
+	struct MVKSparsePreDrainWait {
+		id<MTLEvent> event = nil;
+		uint64_t seq = 0;
+	};
+	MVKSmallVector<MVKSparsePreDrainWait, 8> preWaits;
+	MVKSmallVector<id<MTLCommandBuffer>, 8> preCBs;
+	MVKSmallVector<MVKQueue*, 8> preCBQueues;
+	bool preDrainAllocFailed = false;
+	bool preDrainEventMissing = false;
+	{
+		std::lock_guard<std::mutex> submitLock(_sparseSubmitMutex);
+		for (auto& queues : _queuesByQueueFamilyIndex) {
+			for (MVKQueue* q : queues) {
+				if (!q) { continue; }
+				bool isSparseQ = (q == sparseQueue);
+				id<MTLSharedEvent> qPreEv = q->getSparsePreDrainEvent();
+				uint64_t wfSeq = 0;
+				uint64_t wfMfxSeq = 0;
+				uint64_t preMfxWaitSeq = 0;
+				bool qBlocked = false;
+				bool qHadWork = false;
+				{
+					std::lock_guard<std::mutex> drainLock(q->getMTL3DrainMutex());
+					qBlocked = q->hasPendingTimelineWait() || (q->getPendingSparseTimelineWaitCount() > 0);
+					wfSeq = q->getLastWaitFreePreDrainSeq();
+					wfMfxSeq = 0u;
+					preMfxWaitSeq = qBlocked ? wfMfxSeq : 0u;
+					if (!qBlocked) {
+						qHadWork = q->exchangeMTL3HasWorkSinceSparseSync(false);
+					}
+				}
+				if (qBlocked) {
+					if (wfSeq > 0) {
+						if (!qPreEv) {
+							preDrainEventMissing = true;
+							preDrainAllocFailed = true;
+							break;
+						}
+						preWaits.push_back({ qPreEv, wfSeq });
+					}
+					if (!isSparseQ || !needsOpaquePreFlush) {
+						if (isSparseQ && hasResidencySet()) {
+							// Preserve MVKQueue::getMTLCommandBuffer() and host-signal wakeups in MVKSync.mm as the flushResidencySet() call sites (residency policy invariant).
+							id<MTLCommandBuffer> flushCB = q->getMTLCommandBuffer(kMVKCommandUseQueueSubmit);
+							if (!flushCB) {
+								preDrainAllocFailed = true;
+								break;
+							}
+							[flushCB commit];
+						}
+						continue;
+					}
+				} else if (!qHadWork && !(isSparseQ && (needsOpaquePreFlush || hasResidencySet()))) {
+					continue;
+				}
+				if (!qPreEv) {
+					preDrainEventMissing = true;
+					preDrainAllocFailed = true;
+					break;
+				}
+				// Preserve MVKQueue::getMTLCommandBuffer() and host-signal wakeups in MVKSync.mm as the flushResidencySet() call sites (residency policy invariant).
+				id<MTLCommandBuffer> preCB = isSparseQ
+											 ? q->getMTLCommandBuffer(kMVKCommandUseQueueSubmit)
+											 : q->createPreDrainMTLCommandBuffer();
+				if (!preCB) {
+					preDrainAllocFailed = true;
+					break;
+				}
+				if (preMfxWaitSeq > 0) {
+				}
+				if (isSparseQ && needsOpaquePreFlush && preFlushFn) {
+					preFlushFn(preFlushCtx, preCB);
+				}
+				{
+					std::lock_guard<std::mutex> drainLock(q->getMTL3DrainMutex());
+					const bool qBlockedNow = q->hasPendingTimelineWait() || (q->getPendingSparseTimelineWaitCount() > 0);
+					wfSeq = q->getLastWaitFreePreDrainSeq();
+					if ((!isSparseQ || !needsOpaquePreFlush) && qBlockedNow) {
+						if (qHadWork) { q->noteMTL3WorkSubmitted(); }
+						if (wfSeq > 0) { preWaits.push_back({ qPreEv, wfSeq }); }
+						const uint64_t wfMfxNow = 0u;
+						(void)wfMfxNow;
+						[preCB commit];
+						continue;
+					}
+					if (isSparseQ) {
+						q->exchangeMTL3HasWorkSinceSparseSync(false);
+					}
+					const bool preCBWaitBlocked = isSparseQ && needsOpaquePreFlush && (qBlockedNow || hasPendingTimelineWait);
+					if (preCBWaitBlocked) {
+						outAnyPreCBTimelineWait = true;
+						if (auto tlCounter = q->getPendingTimelineWaitCounter()) {
+							tlCounter->fetch_add(1, std::memory_order_acq_rel);
+							[preCB addCompletedHandler: ^(id<MTLCommandBuffer>) {
+								tlCounter->fetch_sub(1, std::memory_order_acq_rel);
+							}];
+						}
+					}
+					const uint64_t postMfxWaitSeq = (!qBlockedNow && !preCBWaitBlocked)
+														? 0u
+														: 0u;
+					if (postMfxWaitSeq > preMfxWaitSeq) {
+					}
+					// Signal each queue's independent pre-drain event with zero cross-queue chaining
+					// so an unsatisfied wait on queue i cannot deadlock a signaler on queue j.
+					uint64_t qSeq = q->allocateSparsePreDrainSeq();
+					[preCB encodeSignalEvent: qPreEv value: qSeq];
+					if (!qBlockedNow && !preCBWaitBlocked) {
+						q->advanceLastWaitFreePreDrainSeq(qSeq);
+					}
+					[preCB commit];
+					preCBs.push_back([preCB retain]);
+					preCBQueues.push_back(q);
+					preWaits.push_back({ qPreEv, qSeq });
+				}
+			}
+			if (preDrainAllocFailed) { break; }
+		}
+	}
+
+	if (preDrainAllocFailed) {
+		for (const auto& w : preWaits) {
+			[q4 waitForEvent: w.event value: w.seq];
+		}
+		for (id<MTLCommandBuffer> cb : preCBs) {
+			[cb release];
+		}
+		outErr = reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+							 preDrainEventMissing
+							 ? "vkQueueBindSparse(): Failed to allocate Metal sparse pre-drain event."
+							 : "vkQueueBindSparse(): Failed to allocate Metal pre-drain command buffer.");
+		return false;
+	}
+	if (!hasPendingTimelineWait && !outAnyPreCBTimelineWait && getConfigurationResult() == VK_SUCCESS) {
+		for (size_t i = 0; i < preCBs.size(); ++i) {
+			MVKQueue* cbQ = preCBQueues[i];
+			if (cbQ && !cbQ->hasPendingTimelineWait() && cbQ->getPendingSparseTimelineWaitCount() == 0) {
+				[preCBs[i] waitUntilCompleted];
+			}
+		}
+	}
+	for (id<MTLCommandBuffer> cb : preCBs) {
+		[cb release];
+	}
+	for (const auto& w : preWaits) {
+		[q4 waitForEvent: w.event value: w.seq];
+	}
+	return true;
+}
+#endif
+
 id<MTLIndirectCommandBuffer> MVKDevice::acquirePooledDrawICB(bool isMesh, uint32_t bucket, bool& outContended) {
 	if (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) == 0) {
 		outContended = false;
@@ -6247,6 +6828,14 @@ void MVKDevice::releaseFreeDrawICBs() {
 		}
 	}
 	_retainedDrawICBBytes = 0;
+}
+
+void MVKDevice::waitAllQueueExecQueuesIdle() {
+	for (auto& queues : _queuesByQueueFamilyIndex) {
+		for (MVKQueue* q : queues) {
+			if (q) { q->waitExecQueueIdle(); }
+		}
+	}
 }
 
 void MVKDevice::waitAsyncCompletionsIdle() {

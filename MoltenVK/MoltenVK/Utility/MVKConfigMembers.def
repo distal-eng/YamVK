@@ -89,6 +89,7 @@ MVK_CONFIG_MEMBER(shaderLogEstimatedGLSL,                 VkBool32,             
 MVK_CONFIG_MEMBER(liveCheckAllResources,                  VkBool32,                                 LIVE_CHECK_ALL_RESOURCES)
 MVK_CONFIG_MEMBER(disableBinaryArchives,                  VkBool32,                                 DISABLE_BINARY_ARCHIVES)
 MVK_CONFIG_MEMBER(forceMaxIndirectDrawCount,              VkBool32,                                 FORCE_MAX_INDIRECT_DRAW_COUNT)
+MVK_CONFIG_MEMBER(emulateSparseBinding,                   VkBool32,                                 EMULATE_SPARSE_BINDING)
 MVK_CONFIG_MEMBER(cbErrorAttribution,                     VkBool32,                                 CB_ERROR_ATTRIBUTION)
 MVK_CONFIG_MEMBER(presentStrict,                          VkBool32,                                 PRESENT_STRICT)
 MVK_CONFIG_MEMBER(immediateDrawableSlack,                 VkBool32,                                 IMMEDIATE_DRAWABLE_SLACK)
@@ -117,5 +118,5 @@ MVK_CONFIG_MEMBER(forcePositionInvariant,                 VkBool32,             
  * Once  MVKConfiguration and the list above are in agreement, it may be necessary to modify
  * this value if the internal padding has changed as a result of new MVKConfiguration members.
  */
-#define kMVKConfigurationInternalPaddingByteCount  8	/* sizeof(MVKConfiguration) == 248 - .def sum 240 = 8. */
+#define kMVKConfigurationInternalPaddingByteCount  4	/* sizeof(MVKConfiguration) == 248 - .def sum 244 = 4. */
 
