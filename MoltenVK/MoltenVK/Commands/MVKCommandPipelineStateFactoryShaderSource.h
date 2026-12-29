@@ -216,6 +216,14 @@ typedef enum : uint8_t {
 	MTLIndexTypeUInt32 = 1,
 } MTLIndexType;
 
+typedef enum : uint8_t {
+	kMVKAdjacencyNone = 0,
+	kMVKAdjacencyLineList = 1,
+	kMVKAdjacencyLineStrip = 2,
+	kMVKAdjacencyTriangleList = 3,
+	kMVKAdjacencyTriangleStrip = 4,
+} MVKAdjacencyMode;
+
 typedef struct MVKVtxAdj {
 	MTLIndexType idxType;
 	bool isMultiView;
@@ -223,14 +231,21 @@ typedef struct MVKVtxAdj {
 	bool isPrimRestart;
 	bool isUint8Index;
 	bool isProvokingVertexLast;
+	uint8_t adjacencyMode;
 } MVKVtxAdj;
 
 // Populates triangle vertex indexes for a triangle fan.
+//
+// maxOutIdxs bounds the write: triIdxs points into a FIXED-SIZE per-encode temp buffer
+// (kMVKMaxDrawIndirectVertexCount entries, shared by every draw in the command), and the output
+// length is a function of app-supplied index counts, so it is not otherwise bounded by anything.
 template<typename T>
 static inline void populateTriIndxsFromTriFan(device T* triIdxs,
                                               constant T* triFanIdxs,
                                               uint32_t triFanIdxCnt,
-                                              constant MVKVtxAdj& vtxAdj) {
+                                              constant MVKVtxAdj& vtxAdj,
+                                              uint32_t maxOutIdxs,
+                                              thread uint32_t& outIdxCnt) {
 	T primRestartSentinel = vtxAdj.isUint8Index ? (T)0xFF : (T)0xFFFFFFFF;
 	uint32_t triIdxIdx = 0;
 	uint32_t triFanBaseIdx = 0;
@@ -254,6 +269,7 @@ static inline void populateTriIndxsFromTriFan(device T* triIdxs,
 		if (triFanBaseIdx != triFanBaseIdxCurr) {    // Restart the triangle fan
 			triFanIdxIdx = triFanBaseIdx + 2;
 		} else {
+			if (triIdxIdx + 3 > maxOutIdxs) { break; }
 			// Provoking vertex is 1 in triangle fan but 0 in triangle list
 			triIdxs[triIdxIdx++] = vtxAdj.isProvokingVertexLast ? triIdx0 : triIdx1;
 			triIdxs[triIdxIdx++] = vtxAdj.isProvokingVertexLast ? triIdx1 : triIdx2;
@@ -261,6 +277,156 @@ static inline void populateTriIndxsFromTriFan(device T* triIdxs,
 			triFanIdxIdx++;
 		}
 	}
+	outIdxCnt = triIdxIdx;
+}
+
+// Populates primitive indices for adjacency topologies (drops the adjacency-only vertices and
+// re-indexes what is left into the topology Metal actually draws).
+//
+// ⚠ THE OUTPUT SHAPE MUST MATCH THE MTLPrimitiveType THE DRAW USES, and that type is NOT chosen
+// here — mvkMTLPrimitiveTypeFromVkPrimitiveTopology() collapses each adjacency topology onto its
+// plain twin (LINE_LIST_WITH_ADJACENCY -> Line, LINE_STRIP_WITH_ADJACENCY -> LineStrip,
+// TRIANGLE_LIST_WITH_ADJACENCY -> Triangle, TRIANGLE_STRIP_WITH_ADJACENCY -> TriangleStrip) and
+// MVKCmdDraw.mm draws with getMtlGraphics().getPrimitiveType(). So the two LIST modes emit a list
+// (2 / 3 indices per primitive) and the two STRIP modes must emit a STRIP, not a de-stripped list:
+// a list stream drawn as a strip rasterizes spurious primitives from the overlapping windows
+// (an earlier revision shipped the de-stripped form and the 7 residual *_strip_with_adjacency dEQP rows were
+// exactly that). Separate strips are re-joined with a primitive-restart sentinel, which Metal
+// honours because MVKCommandEncoderState sets setPrimitiveRestartEnabled:index: from the SAME
+// mvkPrimRestartIndexFromVkIndexType() value this computes (uint8 keeps its 0xFF sentinel inside
+// its uint16 container). When restart is disabled there is only ever one strip, so no separator
+// is needed and none is emitted.
+//
+// Provoking vertex needs no fixup in any mode. Vulkan's provoking vertex for the adjacency
+// topologies is first=4i+1/6i, last=4i+2/6i+4, and the emitted order already puts those in
+// Metal's first and last slots; the strips reduce to plain strips, whose provoking-vertex
+// handling Metal already matches. (an earlier revision rotated the triangles under isProvokingVertexLast, which
+// moved the FIRST-mode vertex into the last slot — inverted.)
+//
+// maxOutIdxs bounds the write — see populateTriIndxsFromTriFan. A restart-disabled
+// LINE_STRIP_WITH_ADJACENCY draw alone emits ~65,534 indices, so this is not a theoretical margin.
+template<typename T>
+static inline void populateIdxsFromAdjacency(device T* dstIdxs,
+                                             constant T* srcIdxs,
+                                             uint32_t srcIdxCnt,
+                                             constant MVKVtxAdj& vtxAdj,
+                                             uint32_t maxOutIdxs,
+                                             thread uint32_t& outIdxCnt) {
+	T primRestartSentinel = vtxAdj.isUint8Index ? (T)0xFF : (T)0xFFFFFFFF;
+	uint32_t dstIdx = 0;
+	bool anyStripEmitted = false;
+
+	switch ((MVKAdjacencyMode)vtxAdj.adjacencyMode) {
+		case kMVKAdjacencyLineList: {
+			uint32_t primCount = srcIdxCnt / 4;
+			for (uint32_t k = 0; k < primCount; k++) {
+				uint32_t base = k * 4;
+				T i0 = srcIdxs[base + 0];
+				T i1 = srcIdxs[base + 1];
+				T i2 = srcIdxs[base + 2];
+				T i3 = srcIdxs[base + 3];
+				if (vtxAdj.isPrimRestart &&
+				    (i0 == primRestartSentinel || i1 == primRestartSentinel ||
+				     i2 == primRestartSentinel || i3 == primRestartSentinel)) {
+					continue;
+				}
+				if (dstIdx + 2 > maxOutIdxs) { break; }
+				dstIdxs[dstIdx++] = i1;
+				dstIdxs[dstIdx++] = i2;
+			}
+			break;
+		}
+		case kMVKAdjacencyLineStrip: {
+			uint32_t stripStart = 0;
+			while (stripStart < srcIdxCnt) {
+				while (stripStart < srcIdxCnt && vtxAdj.isPrimRestart && srcIdxs[stripStart] == primRestartSentinel) {
+					stripStart++;
+				}
+				if (stripStart >= srcIdxCnt) break;
+
+				uint32_t stripEnd = stripStart;
+				while (stripEnd < srcIdxCnt && (!vtxAdj.isPrimRestart || srcIdxs[stripEnd] != primRestartSentinel)) {
+					stripEnd++;
+				}
+
+				// N adjacency vertices carry N-3 segments, segment i being (i+1, i+2): dropping the
+				// leading and trailing adjacency vertex leaves exactly a plain line strip.
+				uint32_t stripVertCount = stripEnd - stripStart;
+				if (stripVertCount >= 4) {
+					// A strip must be emitted whole or not at all — a truncated one rasterizes
+					// garbage — so stop at the last strip that fits rather than clipping mid-strip.
+					uint32_t need = (stripVertCount - 2) + (anyStripEmitted ? 1 : 0);
+					if (dstIdx + need > maxOutIdxs) { break; }
+					if (anyStripEmitted) { dstIdxs[dstIdx++] = primRestartSentinel; }
+					for (uint32_t s = 1; s <= stripVertCount - 2; s++) {
+						dstIdxs[dstIdx++] = srcIdxs[stripStart + s];
+					}
+					anyStripEmitted = true;
+				}
+				stripStart = stripEnd + 1;
+			}
+			break;
+		}
+		case kMVKAdjacencyTriangleList: {
+			uint32_t primCount = srcIdxCnt / 6;
+			for (uint32_t k = 0; k < primCount; k++) {
+				uint32_t base = k * 6;
+				T i0 = srcIdxs[base + 0];
+				T i1 = srcIdxs[base + 1];
+				T i2 = srcIdxs[base + 2];
+				T i3 = srcIdxs[base + 3];
+				T i4 = srcIdxs[base + 4];
+				T i5 = srcIdxs[base + 5];
+				if (vtxAdj.isPrimRestart &&
+				    (i0 == primRestartSentinel || i1 == primRestartSentinel ||
+				     i2 == primRestartSentinel || i3 == primRestartSentinel ||
+				     i4 == primRestartSentinel || i5 == primRestartSentinel)) {
+					continue;
+				}
+				if (dstIdx + 3 > maxOutIdxs) { break; }
+				dstIdxs[dstIdx++] = i0;
+				dstIdxs[dstIdx++] = i2;
+				dstIdxs[dstIdx++] = i4;
+			}
+			break;
+		}
+		case kMVKAdjacencyTriangleStrip: {
+			uint32_t stripStart = 0;
+			while (stripStart < srcIdxCnt) {
+				while (stripStart < srcIdxCnt && vtxAdj.isPrimRestart && srcIdxs[stripStart] == primRestartSentinel) {
+					stripStart++;
+				}
+				if (stripStart >= srcIdxCnt) break;
+
+				uint32_t stripEnd = stripStart;
+				while (stripEnd < srcIdxCnt && (!vtxAdj.isPrimRestart || srcIdxs[stripEnd] != primRestartSentinel)) {
+					stripEnd++;
+				}
+
+				// 2n+4 adjacency vertices carry n triangles, triangle i being (2i, 2i+2, 2i+4) for
+				// even i and (2i+2, 2i, 2i+4) for odd i — i.e. every SECOND vertex, in order, is a
+				// plain triangle strip, and Metal's own odd-triangle winding flip reproduces the
+				// odd-i ordering exactly. So emit s[0], s[2] … s[2n+2] and let Metal strip it.
+				uint32_t stripVertCount = stripEnd - stripStart;
+				if (stripVertCount >= 6) {
+					uint32_t triCount = (stripVertCount - 4) / 2;
+					// Whole-strip-or-nothing, as in the line-strip case above.
+					uint32_t need = (triCount + 2) + (anyStripEmitted ? 1 : 0);
+					if (dstIdx + need > maxOutIdxs) { break; }
+					if (anyStripEmitted) { dstIdxs[dstIdx++] = primRestartSentinel; }
+					for (uint32_t t = 0; t < triCount + 2; t++) {
+						dstIdxs[dstIdx++] = srcIdxs[stripStart + 2 * t];
+					}
+					anyStripEmitted = true;
+				}
+				stripStart = stripEnd + 1;
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	outIdxCnt = dstIdx;
 }
 
 kernel void cmdDrawIndirectPopulateIndexes(const device char* srcBuff [[buffer(0)]],
@@ -268,19 +434,26 @@ kernel void cmdDrawIndirectPopulateIndexes(const device char* srcBuff [[buffer(0
                                            constant uint32_t& srcStride [[buffer(2)]],
                                            constant uint32_t& drawCount [[buffer(3)]],
                                            device uint32_t* idxBuff [[buffer(4)]],
+                                           constant uint32_t& maxOutIdxs [[buffer(5)]],
                                            uint idx [[thread_position_in_grid]]) {
 	if (idx >= drawCount) { return; }
-	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
+	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(srcStride));
 	device auto& dst = destBuff[idx];
-	dst.indexCount = src.vertexCount;
-	dst.indexStart = src.vertexStart;
 	dst.baseVertex = 0;
 	dst.instanceCount = src.instanceCount;
 	dst.baseInstance = src.baseInstance;
 
+	// Same fixed-size shared temp as cmdDrawIndexedIndirectConvertBuffers: writing the synthetic
+	// indices at the app's firstVertex overruns idxBuff whenever firstVertex + vertexCount exceeds
+	// its capacity. Take a per-draw slice and rebase; the index VALUES still have to be the real
+	// vertex numbers (baseVertex is 0), so they keep counting from src.vertexStart.
+	uint32_t outCap = maxOutIdxs / drawCount;
+	uint32_t outBase = idx * outCap;
+	dst.indexCount = min(src.vertexCount, outCap);
+	dst.indexStart = outBase;
+
 	for (uint32_t idxIdx = 0; idxIdx < dst.indexCount; idxIdx++) {
-		uint32_t idxBuffIdx = dst.indexStart + idxIdx;
-		idxBuff[idxBuffIdx] = idxBuffIdx;
+		idxBuff[outBase + idxIdx] = src.vertexStart + idxIdx;
 	}
 }
 
@@ -304,31 +477,71 @@ kernel void cmdDrawIndexedIndirectConvertBuffers(const device char* srcBuff [[bu
                                                  constant MVKVtxAdj& vtxAdj [[buffer(5)]],
                                                  device void* triIdxs [[buffer(6)]],
                                                  constant void* triFanIdxs [[buffer(7)]],
+                                                 constant uint32_t& maxOutIdxs [[buffer(8)]],
                                                  uint idx [[thread_position_in_grid]]) {
 	if (idx >= drawCount) { return; }
-	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
+	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(srcStride));
 	destBuff[idx] = src;
 
 	device auto& dst = destBuff[idx];
 	if (vtxAdj.isMultiView) {
 		dst.instanceCount *= viewCount;
 	}
+
+	// ⚠ triIdxs is a FIXED-SIZE temp (maxOutIdxs entries) shared by every draw in this command, and
+	// dst.indexStart arrives as the app's firstIndex — an offset into the APP's index buffer, which
+	// has nothing to do with this temp's extent. Writing the remapped output AT dst.indexStart (as
+	// this did) runs off the end as soon as firstIndex + output count exceeds the temp; a single
+	// restart-disabled LINE_STRIP_WITH_ADJACENCY draw already emits ~65,534 entries against a
+	// 131,072-entry temp. Give each draw its own slice and REBASE dst.indexStart onto it — correct
+	// for any firstIndex and any drawCount, since the draw reads the temp, not the app buffer.
+	uint32_t outCap = maxOutIdxs / drawCount;
+	uint32_t outBase = idx * outCap;
+
 	if (vtxAdj.isTriFan) {
-		dst.indexCount = (src.indexCount - 2) * 3;
+		uint32_t outIdxCount = 0;
 		switch (vtxAdj.idxType) {
 			case MTLIndexTypeUInt16:
-				populateTriIndxsFromTriFan(&((device uint16_t*)triIdxs)[dst.indexStart],
-				                           &((constant uint16_t*)triFanIdxs)[src.indexStart],
+				populateTriIndxsFromTriFan(&((device uint16_t*)triIdxs)[outBase],
+				                           ((constant uint16_t*)triFanIdxs) + ulong(src.indexStart),
 				                           src.indexCount,
-				                           vtxAdj);
+				                           vtxAdj,
+				                           outCap,
+				                           outIdxCount);
 				break;
 			case MTLIndexTypeUInt32:
-				populateTriIndxsFromTriFan(&((device uint32_t*)triIdxs)[dst.indexStart],
-				                           &((constant uint32_t*)triFanIdxs)[src.indexStart],
+				populateTriIndxsFromTriFan(&((device uint32_t*)triIdxs)[outBase],
+				                           ((constant uint32_t*)triFanIdxs) + ulong(src.indexStart),
 				                           src.indexCount,
-				                           vtxAdj);
+				                           vtxAdj,
+				                           outCap,
+				                           outIdxCount);
 				break;
 		}
+		dst.indexCount = outIdxCount;
+		dst.indexStart = outBase;
+	} else if (vtxAdj.adjacencyMode != 0) {
+		uint32_t outIdxCount = 0;
+		switch (vtxAdj.idxType) {
+			case MTLIndexTypeUInt16:
+				populateIdxsFromAdjacency(&((device uint16_t*)triIdxs)[outBase],
+				                          ((constant uint16_t*)triFanIdxs) + ulong(src.indexStart),
+				                          src.indexCount,
+				                          vtxAdj,
+				                          outCap,
+				                          outIdxCount);
+				break;
+			case MTLIndexTypeUInt32:
+				populateIdxsFromAdjacency(&((device uint32_t*)triIdxs)[outBase],
+				                          ((constant uint32_t*)triFanIdxs) + ulong(src.indexStart),
+				                          src.indexCount,
+				                          vtxAdj,
+				                          outCap,
+				                          outIdxCount);
+				break;
+		}
+		dst.indexCount = outIdxCount;
+		dst.indexStart = outBase;
 	}
 }
 

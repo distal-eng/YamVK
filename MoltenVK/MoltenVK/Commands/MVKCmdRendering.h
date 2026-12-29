@@ -144,6 +144,44 @@ protected:
 
 
 #pragma mark -
+#pragma mark MVKCmdBeginRenderingBase
+
+/** Recording-time summary flags populated on MVKCmdBeginRenderingBase by MVKCommandBuffer::addCommand(). */
+enum MVKDynamicPassRecordFlags : uint8_t {
+	kMVKDynamicPassRecNone                     = 0,
+	kMVKDynamicPassRecHasDisqualifyingCmd      = 1u << 0,
+	kMVKDynamicPassRecHasLineRaster            = 1u << 1,
+	kMVKDynamicPassRecHasClearAttachments      = 1u << 2,
+	kMVKDynamicPassRecHasObjectMeshPipe        = 1u << 3,
+	kMVKDynamicPassRecGapHasNextBeginRendering = 1u << 4,
+	kMVKDynamicPassRecHasDraw                  = 1u << 5,
+	kMVKDynamicPassRecHasIndirectGeo           = 1u << 6,
+};
+
+/**
+ * Abstract base class of MVKCmdBeginRendering.
+ * Holds the non-templated dynamic rendering info and recording-time pass metadata.
+ */
+class MVKCmdBeginRenderingBase : public MVKCommand {
+
+public:
+	inline void noteDrawVertices(uint32_t vertexCount, uint32_t instanceCount) {
+		if (__builtin_expect(vertexCount == 0u || instanceCount == 0u, 0)) { return; }
+		_passRecordFlags |= kMVKDynamicPassRecHasDraw;
+		const uint64_t total = (uint64_t)_passVertexEstimate + (uint64_t)vertexCount * (uint64_t)instanceCount;
+		_passVertexEstimate = (total > UINT32_MAX) ? UINT32_MAX : (uint32_t)total;
+	}
+	inline void noteIndirectOrMeshDraw() {
+		_passRecordFlags |= (kMVKDynamicPassRecHasDraw | kMVKDynamicPassRecHasIndirectGeo);
+	}
+
+protected:
+	uint32_t _passVertexEstimate = 0;
+	uint8_t _passRecordFlags = kMVKDynamicPassRecNone;
+};
+
+
+#pragma mark -
 #pragma mark MVKCmdBeginRendering
 
 /**

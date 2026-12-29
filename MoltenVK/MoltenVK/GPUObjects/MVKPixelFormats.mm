@@ -1586,7 +1586,7 @@ typedef enum : VkFormatFeatureFlags2 {
 	kMVKVkFormatFeatureFlagsBufVertex   = (VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT),
 } MVKVkFormatFeatureFlags;
 
-// Sets the VkFormatProperties (optimal/linear/buffer) for the Vulkan format.
+
 void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLDeviceCapabilities& gpuCaps) {
 
 #	define enableFormatFeatures(CAP, TYPE, MTL_FMT_CAPS, VK_FEATS)        \
@@ -1614,12 +1614,11 @@ void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLD
 
 	// Optimal tiling features
 	enableFormatFeatures(Read, Tex, mtlPixFmtCaps, vkProps.optimalTilingFeatures);
-#if MVK_XCODE_26 && !MVK_TVOS && !MVK_VISIONOS
-	if (gpuCaps.supportsSamplerReduction && chromaSubsamplingComponentBits == 0 &&
+	const bool supportsSamplerReduction = _physicalDevice ? _physicalDevice->advertisesSamplerReduction() : gpuCaps.supportsSamplerReduction;
+	if (supportsSamplerReduction && chromaSubsamplingComponentBits == 0 &&
 		mvkIsAnyFlagEnabled(vkProps.optimalTilingFeatures, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
 		vkProps.optimalTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
 	}
-#endif
 	enableFormatFeatures(Filter, Tex, mtlPixFmtCaps, vkProps.optimalTilingFeatures);
 	enableFormatFeatures(Write, Tex, mtlPixFmtCaps, vkProps.optimalTilingFeatures);
 	enableFormatFeatures(Atomic, Tex, mtlPixFmtCaps, vkProps.optimalTilingFeatures);
@@ -1629,6 +1628,20 @@ void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLD
 
 	if (isDepthFormat(vkDesc.mtlPixelFormat) && mvkIsAnyFlagEnabled(vkProps.optimalTilingFeatures, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
 		vkProps.optimalTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+	}
+
+	// a PACKED depth/stencil Metal format cannot be host-copied. MVKImage:copyContent is a CPU
+	// replaceRegion:/getBytes: of whole texels, and Metal has no CPU path to one aspect of a packed
+	// D/S texture, so a DEPTH-aspect copy of tightly packed floats lands in the wrong bytes. It was
+	// invisible while such an image could not be bound (memoryTypeBits was 0; see
+	// MVKImage::getMemoryRequirements). MEASURED once it could: dEQP-VK.image.host_image_copy
+	// simple.d32_sfloat_s8_uint (4 cases, "Depth copy failed") and depth_stencil.d32_sfloat_s8_uint
+	// FAILED, while every depth-only and stencil-only case passed. The spec exempts depth/stencil
+	// formats from "SAMPLED_IMAGE implies HOST_IMAGE_TRANSFER" (the CTS query test checks only
+	// non-D/S formats), so the capability is withdrawn rather than advertised broken.
+	if (isDepthFormat(vkDesc.mtlPixelFormat) && isStencilFormat(vkDesc.mtlPixelFormat) &&
+		!false) {
+		mvkDisableFlags(vkProps.optimalTilingFeatures, VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
 	}
 
 	// Vulkan forbids blits between chroma-subsampled formats.
@@ -1666,6 +1679,9 @@ void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLD
 	if ( !(vkDesc.formatType == kMVKFormatDepthStencil || vkDesc.formatType == kMVKFormatCompressed ||
 		   chromaSubsamplingComponentBits > 0 || vkDesc.needsSwizzle()) ) {
 		enableFormatFeatures(Read, Buf, mtlPixFmtCaps, vkProps.bufferFeatures);
+		if (mvkIsAnyFlagEnabled(mtlPixFmtCaps, kMVKMTLFmtCapsTexelBufRead)) {
+			mvkEnableFlags(vkProps.bufferFeatures, kMVKVkFormatFeatureFlagsBufRead);
+		}
 		enableFormatFeatures(Write, Buf, mtlPixFmtCaps, vkProps.bufferFeatures);
 		enableFormatFeatures(Atomic, Buf, mtlPixFmtCaps, vkProps.bufferFeatures);
 		enableFormatFeatures(Vertex, Buf, getMTLVertexFormatDesc(vkDesc.mtlVertexFormat).mtlFmtCaps, vkProps.bufferFeatures);

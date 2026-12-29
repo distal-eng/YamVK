@@ -442,6 +442,9 @@ public:
 	/** Returns whether argument buffers are in use. */
 	bool isUsingMetalArgumentBuffers() const { return _isUsingMetalArgumentBuffers; }
 
+	/** Returns whether VK_EXT_sampler_filter_minmax / samplerFilterMinmax is advertised. */
+	bool advertisesSamplerReduction() const { return _gpuCapabilities.supportsSamplerReduction || _emulatesSamplerReduction; }
+
 	/** Returns whether Metal mesh/object shaders (VK_EXT_mesh_shader & GS->Mesh) are supported on this physical device. */
 	bool supportsMeshShaders() const { return _supportsMeshShaders; }
 
@@ -521,6 +524,7 @@ protected:
 	id<MTLDevice> _mtlDevice;
 	const MVKMTLDeviceCapabilities _gpuCapabilities;
 	const MVKExtensionList _supportedExtensions;
+	bool _emulatesSamplerReduction = false;
 	MVKPixelFormats _pixelFormats;
 	VkPhysicalDeviceFeatures _features;
 	MVKPhysicalDeviceVulkan12NoExtFeatures _vulkan12NoExtFeatures;
@@ -746,6 +750,16 @@ public:
 	MVKInstance* getInstance() override { return _physicalDevice->_mvkInstance; }
 
 	const MVKPhysicalDevice* getPhysicalDevice() const { return _physicalDevice; }
+
+	/**
+	 * MoltenVK : the DEVICE's default for the converter's buffer clamps and the vertex
+	 * guard — what a pipeline gets when no VkPipelineRobustnessCreateInfo says otherwise:
+	 * `robustBufferAccess` gated on MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS (permanent default-off
+	 * opt-in), or the robustness force diagnostic knob. It lives here so that the
+	 * device-creation record and the pipelines read ONE value, and so that
+	 * MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS controls the v1 bit in one place.
+	 */
+	bool robustBufferAccessByDefault() const { return _robustBufferAccessByDefault; }
 
 	/** Returns the name of this device. */
 	const char* getName() { return _physicalDevice->_properties.deviceName; }
@@ -1295,6 +1309,7 @@ protected:
 #include "MVKDeviceFeatureStructs.def"
 
 	id<MTLFence> _barrierFences[kMVKBarrierStageCount][kMVKBarrierFenceCount];
+	bool _robustBufferAccessByDefault = false;	// see robustBufferAccessByDefault
 
 	MVKPerformanceStatistics _performanceStats;
     MVKCommandResourceFactory* _commandResourceFactory = nullptr;

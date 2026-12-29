@@ -48,6 +48,7 @@ typedef enum : uint16_t {
 	kMVKMTLFmtCapsMSAA     = (1<<7),
 	kMVKMTLFmtCapsResolve  = (1<<8),
 	kMVKMTLFmtCapsVertex   = (1<<9),
+	kMVKMTLFmtCapsTexelBufRead = (1<<10),
 
 	kMVKMTLFmtCapsRF       = (kMVKMTLFmtCapsRead | kMVKMTLFmtCapsFilter),
 	kMVKMTLFmtCapsRC       = (kMVKMTLFmtCapsRead | kMVKMTLFmtCapsColorAtt),

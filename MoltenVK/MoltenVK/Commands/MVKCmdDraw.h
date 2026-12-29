@@ -160,7 +160,16 @@ protected:
 	id<MTLBuffer> _mtlIndirectBuffer;
 	VkDeviceSize _mtlIndirectBufferOffset;
 	uint32_t _mtlIndirectBufferStride;
+	id<MTLBuffer> _appIndirectBuffer;
+	VkDeviceSize _appIndirectBufferOffset;
+	// Absolute MTLBuffer offset one past the end of the APP's VkBuffer range. A VkBuffer is routinely
+	// a suballocation of a much larger heap MTLBuffer, so [buff length] is not the app's range and is
+	// far too permissive a bound for the encode-time firstInstance read. 0 == not known.
+	VkDeviceSize _appIndirectBufferEnd = 0;
+	uint32_t _appIndirectStride;
 	uint32_t _drawCount;
+	uint32_t _directCmdFirstInstance = 0;
+	bool _hasSparseAliasedBuffer = false;
 };
 
 
@@ -193,6 +202,12 @@ protected:
 	id<MTLBuffer> _mtlIndirectBuffer;
 	VkDeviceSize _mtlIndirectBufferOffset;
 	uint32_t _mtlIndirectBufferStride;
+	id<MTLBuffer> _appIndirectBuffer;
+	VkDeviceSize _appIndirectBufferOffset;
+	// See MVKCmdDrawIndirect::_appIndirectBufferEnd. 0 == not known.
+	VkDeviceSize _appIndirectBufferEnd = 0;
+	uint32_t _appIndirectStride;
 	uint32_t _drawCount;
 	uint32_t _directCmdFirstInstance;
+	bool _hasSparseAliasedBuffer = false;
 };

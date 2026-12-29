@@ -111,6 +111,21 @@ void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
 }
 
 
+// Returns the MVKVtxAdj adjacency mode for a topology, and zero for everything else. This is
+// the ONE place a topology is classified as adjacency — the draw-encode re-route gate and the
+// cmdDrawIndexedIndirectConvertBuffers index rewrite both read it, so a new topology can never
+// reach one without the other (the gate/loop drift mvkICBCountInRange documents for the ICB paths).
+static inline uint8_t mvkGetAdjacencyMode(VkPrimitiveTopology topology) {
+	switch (topology) {
+		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:     return 1;
+		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:    return 2;
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return 3;
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:return 4;
+		default:                                                  return 0;
+	}
+}
+
+
 #pragma mark -
 #pragma mark MVKCmdDraw
 
@@ -129,6 +144,7 @@ VkResult MVKCmdDraw::setContent(MVKCommandBuffer* cmdBuff,
         return cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDraw(): The current device does not support drawing with a non-zero base instance.");
     }
 
+	if (auto* dynRP = cmdBuff->getActiveDynamicRenderingCmd()) { dynRP->noteDrawVertices(vertexCount, instanceCount); }
 	return VK_SUCCESS;
 }
 
@@ -985,8 +1001,9 @@ typedef struct MVKVertexAdjustments {
 	bool isPrimRestart = true;
 	bool isUint8Index = false;
 	bool isProvokingVertexLast = false;
+	uint8_t adjacencyMode = 0;
 
-	bool needsAdjustment() { return isMultiView || isTriangleFan; }
+	bool needsAdjustment() { return isMultiView || isTriangleFan || adjacencyMode != 0; }
 } MVKVertexAdjustments;
 
 VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,
@@ -1012,6 +1029,13 @@ VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,
 	_mtlIndirectBuffer = indirectMTLBuff;
 	_mtlIndirectBufferOffset = indirectMTLBuffOffset;
 	_mtlIndirectBufferStride = stride;
+	_appIndirectBuffer = _mtlIndirectBuffer;
+	_appIndirectBufferOffset = _mtlIndirectBufferOffset;
+	// This overload also serves MoltenVK's own synthesized indirect buffers, which carry no VkBuffer;
+	// the command's own drawCount x stride footprint is the tightest range that is always valid. The
+	// VkBuffer overload narrows this to the real buffer range afterwards.
+	_appIndirectBufferEnd = _mtlIndirectBufferOffset + (VkDeviceSize)stride * drawCount;
+	_appIndirectStride = _mtlIndirectBufferStride;
 	_drawCount = drawCount;
 	_directCmdFirstInstance = directCmdFirstInstance;
 

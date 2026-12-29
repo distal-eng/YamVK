@@ -611,6 +611,96 @@ static const VkPipelineRobustnessCreateInfo* getRobustnessCreateInfo(const T* pC
 	return pRobustnessInfo;
 }
 
+// whether this pipeline's shaders get robustBufferAccess2's bounds
+// checks, and (mvkPipelineNeedsVertexInputRobustness) whether its vertex fetch gets the
+// guard.
+//
+// The device decides the default: `robustBufferAccess` (the Vulkan 1.0 feature has no
+// knob. removed two further sources, the ENABLED `robustBufferAccess2` and `nullDescriptor`,
+// the second of which used to force the clamps on whatever else was asked (a null BUFFER descriptor
+// was represented as `sizeBytes == 0`, and only the clamps turned that into the zero loads and
+// discarded stores Vulkan required of it).
+//
+// a chained VkPipelineRobustnessCreateInfo then narrows or widens that default for ONE
+// pipeline. This device advertises `pipelineRobustness` (the corresponding implementation), so an app that
+// enabled it may chain the structure on the pipeline create info or on any of its stages
+// (vk.xml: it extends the three pipeline create infos AND VkPipelineShaderStageCreateInfo).  Per
+// member, a stage-level value that is not DEVICE_DEFAULT wins over the pipeline-level one, and
+// DEVICE_DEFAULT at both levels means the device decides.  The converter has ONE switch for
+// storage and uniform buffers and ONE for vertex inputs, so a pipeline whose stages or members
+// disagree gets the union: DISABLED turns a switch off only when nothing else asks for it, and
+// ROBUST_BUFFER_ACCESS / ROBUST_BUFFER_ACCESS_2 turn it on even when the device enabled nothing.
+// Quoted out of validusage.json rather than remembered:
+// `VUID-VkPipelineRobustnessCreateInfo-robustBufferAccess2-06931` gates the `_2` value on the
+// feature being SUPPORTED, not enabled, so that widening is a legal request that no enabled feature
+// announces — ignoring it left such a pipeline unbounded
+// on every build before this one).  Over-robust is conformant, so the union errs that way; ignoring
+// a DISABLED request was conformant too, and cost +4.7..6.0 percent on a vertex-bound
+// synthetic for nothing.  `images` is not read: Metal bounds every texture access itself, so no
+// pipeline is less robust for images than it asked.
+static bool mvkRobustBehaviorOn(VkPipelineRobustnessBufferBehavior stageLevel,
+								VkPipelineRobustnessBufferBehavior pipelineLevel,
+								bool deviceDefault) {
+	auto b = (stageLevel != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT) ? stageLevel : pipelineLevel;
+	switch (b) {
+		case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED:               return false;
+		case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS:   return true;
+		case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2: return true;
+		default:                                                            return deviceDefault;
+	}
+}
+
+enum class MVKRobustnessMember { Buffers, VertexInputs };
+
+// The union over `stageCount` stages of one member's resolved request.  With no structure chained
+// anywhere, or under the fault-injection knob, this is exactly the device's default.
+static bool mvkPipelineRobustnessResolves(MVKPipeline* pipeline, MVKRobustnessMember member,
+										  const VkPipelineRobustnessCreateInfo* pPipelineInfo,
+										  const VkPipelineShaderStageCreateInfo* pStages, uint32_t stageCount) {
+	// ONE definition, on the device (MVKDevice:robustBufferAccessByDefault), which incorporates
+	// MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS for the v1 robustBufferAccess default.  Explicit
+	// per-pipeline VkPipelineRobustnessCreateInfo overrides (ROBUST_BUFFER_ACCESS[_2] or DISABLED)
+	// are always honored regardless of the global opt-in unless the test knob ignores them.
+	bool deviceDefault = pipeline->getDevice()->robustBufferAccessByDefault();
+	if (false) { return deviceDefault; }	// the fault-injection knob
+	static const VkPipelineRobustnessCreateInfo kAllDefault = { VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO };
+	const VkPipelineRobustnessCreateInfo& pipe = pPipelineInfo ? *pPipelineInfo : kAllDefault;
+	auto on = [&](const VkPipelineRobustnessCreateInfo& stage) {
+		if (member == MVKRobustnessMember::VertexInputs) {
+			return mvkRobustBehaviorOn(stage.vertexInputs, pipe.vertexInputs, deviceDefault);
+		}
+		return mvkRobustBehaviorOn(stage.storageBuffers, pipe.storageBuffers, deviceDefault) ||
+			   mvkRobustBehaviorOn(stage.uniformBuffers, pipe.uniformBuffers, deviceDefault);
+	};
+	if (stageCount == 0) { return on(kAllDefault); }
+	bool needs = false;
+	for (uint32_t i = 0; i < stageCount; i++) {
+		const VkPipelineRobustnessCreateInfo* pStageInfo = getRobustnessCreateInfo(&pStages[i]);
+		needs |= on(pStageInfo ? *pStageInfo : kAllDefault);
+	}
+	return needs;
+}
+
+static bool mvkPipelineNeedsRobustBufferAccess(MVKPipeline* pipeline,
+											   const VkPipelineRobustnessCreateInfo* pPipelineInfo,
+											   const VkPipelineShaderStageCreateInfo* pStages, uint32_t stageCount) {
+	if (false) { return false; }			// the regression fault-injection knob
+	return mvkPipelineRobustnessResolves(pipeline, MVKRobustnessMember::Buffers, pPipelineInfo, pStages, stageCount);
+}
+
+// The vertex guard's half of the same decision.  Only the vertex stage fetches vertex inputs, so
+// only its stage-level structure can speak for the `vertexInputs` member.
+static bool mvkPipelineNeedsVertexInputRobustness(MVKGraphicsPipeline* pipeline, const VkGraphicsPipelineCreateInfo* pCreateInfo) {
+	if (!pCreateInfo || pipeline->isMeshShaderPipeline() || false) { return false; }
+	const VkPipelineShaderStageCreateInfo* pVtxStage = nullptr;
+	for (uint32_t i = 0; pCreateInfo && i < pCreateInfo->stageCount; i++) {
+		if (pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) { pVtxStage = &pCreateInfo->pStages[i]; break; }
+	}
+	return mvkPipelineRobustnessResolves(pipeline, MVKRobustnessMember::VertexInputs,
+										 pCreateInfo ? getRobustnessCreateInfo(pCreateInfo) : nullptr,
+										 pVtxStage, pVtxStage ? 1 : 0);
+}
+
 template <typename T>
 static void warnIfUnsupportedRobustnessEnabled(MVKPipeline* pipeline, const T* pCreateInfo) {
 	if (!pCreateInfo || pipeline->isAppleGPU()) return;

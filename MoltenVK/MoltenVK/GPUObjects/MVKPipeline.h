@@ -265,6 +265,9 @@ public:
 	/** Returns whether this pipeline has tessellation shaders. */
 	bool isTessellationPipeline() { return _isTessellationPipeline; }
 
+	/** Returns whether this is an app VK_EXT_mesh_shader pipeline (Mesh shader). */
+	bool isMeshShaderPipeline() const { return _isMeshShaderPipeline; }
+
 	/** Returns whether this pipeline drives the Metal mesh stage (emulated GS OR app mesh shader). */
 	bool isAnyMeshRasterPipeline() const { return _isGeometryPipeline || _isMeshShaderPipeline; }
 
@@ -409,6 +412,7 @@ protected:
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _colorAttachmentLocations;
 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> _multiviewMTLPipelineStates;
 	MVKStaticBitSet<kMVKMaxBufferCount> _vkVertexBuffers;
+	uint32_t _vkVertexBufferStrides[kMVKMaxBufferCount] = {};
 	MVKStaticBitSet<kMVKMaxBufferCount> _mtlVertexBuffers;
 	MVKPipelineStageResourceInfo _stageResources[kMVKShaderStageFragment + 1] = {};
 

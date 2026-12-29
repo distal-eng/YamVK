@@ -41,6 +41,7 @@ class MVKQueryPool;
 class MVKPipeline;
 class MVKGraphicsPipeline;
 class MVKComputePipeline;
+class MVKCmdBeginRenderingBase;
 
 typedef uint64_t MVKMTLCommandBufferID;
 
@@ -371,6 +372,7 @@ public:
 
 	/** Called when a timestamp command is added. */
 	void recordTimestampCommand();
+	inline MVKCmdBeginRenderingBase* getActiveDynamicRenderingCmd() const { return _activeDynamicRenderingCmd; }
 	bool mayBindObjectMeshPipeline() const { return _hasObjectMeshPipelineBind; }
 
 
@@ -420,6 +422,7 @@ protected:
 	MVKCommand* _head = nullptr;
 	MVKCommand* _tail = nullptr;
 	MVKCommand* _activeSubpassCmd = nullptr;
+	MVKCmdBeginRenderingBase* _activeDynamicRenderingCmd = nullptr;
 	MVKSmallVector<VkFormat, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentFormats;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentLocations;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentInputIndices;
