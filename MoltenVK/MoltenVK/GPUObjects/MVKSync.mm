@@ -459,6 +459,7 @@ MVKSemaphoreSingleQueue::MVKSemaphoreSingleQueue(MVKDevice* device,
                                                  const VkSemaphoreCreateInfo* pCreateInfo,
                                                  const VkExportMetalObjectCreateInfoEXT* pExportInfo,
                                                  const VkImportMetalSharedEventInfoEXT* pImportInfo) : MVKSemaphore(device, pCreateInfo) {
+	MVKAssert(device && device->getTotalQueueCount() <= 1, "MVKSemaphoreSingleQueue requires <= 1 total device queue (got %u).", device ? device->getTotalQueueCount() : 0u);
 	if ((pImportInfo && pImportInfo->mtlSharedEvent) || (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT)) {
 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkCreateEvent(): MTLSharedEvent is not available with VkSemaphores that use implicit synchronization."));
 	}

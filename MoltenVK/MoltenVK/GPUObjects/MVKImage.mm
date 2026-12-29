@@ -338,6 +338,32 @@ static bool mvkImagePlaneOldPlacementRecurrence() {
 #pragma mark -
 #pragma mark MVKImagePlane
 
+struct MVKDeferredPlaneWarning {
+    MVKBaseObject* obj = nullptr;
+    char text[512] = { 0 };
+    ~MVKDeferredPlaneWarning() {
+        if (obj && text[0]) { obj->reportWarning(VK_ERROR_UNKNOWN, "%s", text); }
+    }
+};
+
+struct MVKScopedImageTempTextures {
+    id<MTLDevice> mtlDev = nil;
+    id<MTLTexture> preRetainedDonorTex = nil;
+    id<MTLTexture> displacedRetired[3] = { nil, nil, nil };
+    size_t displacedCnt = 0;
+    ~MVKScopedImageTempTextures() {
+        if (preRetainedDonorTex || displacedCnt > 0) {
+            @synchronized (mtlDev) {
+                [preRetainedDonorTex release];
+                for (size_t i = 0; i < displacedCnt; ++i) { [displacedRetired[i] release]; }
+            }
+        }
+    }
+};
+
+#pragma mark -
+#pragma mark MVKImagePlane
+
 MVKVulkanAPIObject* MVKImagePlane::getVulkanAPIObject() { return _image; }
 
 id<MTLTexture> MVKImagePlane::getMTLTexture() {
@@ -426,6 +452,46 @@ id<MTLTexture> MVKImagePlane::getMTLTexture(MTLPixelFormat mtlPixFmt) {
         }
     }
     return mtlTex;
+}
+
+void MVKImagePlane::releaseDetachedMTLTextures(MVKDevice* dev, MVKDetachedPlaneTextures& out) {
+    if (!out.baseTex && !out.retiredMemorylessTex && out.views.empty()) { return; }
+    // this function assumed previously. Every `dev`/`live` test below then passes and the
+    // dereference happens for real.
+    const bool guardNulls = !mvkImagePlaneNoNullDeviceGuard();
+    MVKLiveResourceSet* live = (dev || !guardNulls) ? &dev->getLiveResources() : nullptr;
+    id<MTLDevice> mtlDev = guardNulls
+        ? (dev ? dev->getPhysicalDevice()->getMTLDevice() : nil)
+        : _image->getMTLDevice();
+
+    if (id<MTLTexture> tex = out.baseTex) {
+        out.baseTex = nil;
+        if (tex.storageMode != MTLStorageModeMemoryless) {
+            if (live) { live->remove(tex); }
+            if (dev || !guardNulls) {
+                dev->releaseResidencyAllocation(tex);
+            } else {
+                @synchronized (mtlDev) { [tex release]; }
+            }
+        } else {
+            @synchronized (mtlDev) { [tex release]; }
+        }
+    }
+    if (id<MTLTexture> rTex = out.retiredMemorylessTex) {
+        out.retiredMemorylessTex = nil;
+        @synchronized (mtlDev) { [rTex release]; }
+    }
+    if (!out.views.empty()) {
+        for (id<MTLTexture> vTex : out.views) {
+            if (vTex.storageMode != MTLStorageModeMemoryless && (live || !guardNulls)) {
+                live->remove(vTex);
+            }
+        }
+        @synchronized (mtlDev) {
+            for (id<MTLTexture> vTex : out.views) { [vTex release]; }
+        }
+        out.views.clear();
+    }
 }
 
 void MVKImagePlane::releaseMTLTexture() {
@@ -1555,6 +1621,39 @@ id<MTLTexture> MVKImage::getMTLTexture(uint8_t planeIndex, MTLPixelFormat mtlPix
     return _planes[planeIndex]->getMTLTexture(mtlPixFmt);
 }
 
+struct MVKScopedDetachedPlane {
+	MVKDevice* dev = nullptr;
+	MVKImagePlane* plane = nullptr;
+	MVKImagePlane::MVKDetachedPlaneTextures detached = {};
+	~MVKScopedDetachedPlane() {
+		if (plane) { plane->releaseDetachedMTLTextures(dev, detached); }
+	}
+};
+
+struct MVKScopedDetachedPlanes {
+	MVKDevice* dev = nullptr;
+	MVKSmallVector<MVKImagePlane*, 3> planes = {};
+	MVKSmallVector<MVKImagePlane::MVKDetachedPlaneTextures, 3> detached = {};
+	~MVKScopedDetachedPlanes() {
+		for (size_t i = 0; i < planes.size(); ++i) {
+			if (planes[i]) { planes[i]->releaseDetachedMTLTextures(dev, detached[i]); }
+		}
+	}
+};
+
+// Post-unlock descriptor-buffer IOSurface purge guard: declared BEFORE lock_guard(_lock)
+// so purgeDescriptorBufferIOSurfaceImage() runs strictly outside MVKImage::_lock.
+struct MVKScopedDBIOSurfacePurge {
+	MVKDevice* device = nullptr;
+	MVKImage* image = nullptr;
+	bool active = false;
+	~MVKScopedDBIOSurfacePurge() {
+		if (active && device && image) {
+			(void)device; (void)image;
+		}
+	}
+};
+
 VkResult MVKImage::setMTLTexture(uint8_t planeIndex, id<MTLTexture> mtlTexture) {
 	lock_guard<mutex> lock(_lock);
 
@@ -1671,7 +1770,47 @@ MTLStorageMode MVKImage::getMTLStorageMode() {
 
     if (_ioSurface && stgMode == MTLStorageModePrivate) { stgMode = MTLStorageModeShared; }
 
+	// ⚠  — THE REFUSAL OF MEMORYLESS LIVES HERE NOW, not in getMemoryRequirements. That
+	// function advertises memoryTypeBits UNIFORMLY over the (tiling, sparse, protected, transient)
+	// class because the spec and CTS fix it there; VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT is a
+	// permission to defer the backing store, never an obligation to have none, so an image that
+	// CANNOT live in tile memory is simply given a real one. Two shapes cannot:
+	//
+	//   * VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT — reading a memoryless attachment back needs shader
+	//     framebuffer fetch, which MoltenVK does not implement, so it goes through
+	//     setFragmentTexture:, which the inherited comment records as crashing Metal. A Private
+	//     texture is an ordinary texture and takes the ordinary path.
+	//   * the view-compat flags — their views are heap ALIASES (newMTLTextureFromBaseMTLTexture()),
+	//     and the heap they alias is built by ensureMTLHeap(true), which promotes the allocation to
+	//     Private. Answering Private here is what keeps the DESCRIPTOR's storage mode equal to the
+	//     heap's, which Metal requires for placement; getMTLTexture() re-reads this after the
+	//     promotion for exactly that reason.
+	//
+	// This is the same override shape as the _ioSurface line above it, one rule further down.
+	if (stgMode == MTLStorageModeMemoryless &&
+		(mvkIsAnyFlagEnabled(getCombinedUsage(), VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ||
+		 _is2DViewOn3DImageCompatible || _isBlockTexelViewCompatible ||
+		 needsPixelFormatReinterpretation(getMTLPixelFormat(0)) ||
+		 (mvkIsAnyFlagEnabled(getCombinedUsage(), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+		  !mvkIsAnyFlagEnabled(getPixelFormats()->getCapabilities(getMTLPixelFormat(0)), kMVKMTLFmtCapsResolve)) ||
+		 (_samples > VK_SAMPLE_COUNT_1_BIT &&
+		  mvkIsAnyFlagEnabled(getCombinedUsage(), VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+		  (_arrayLayers > 1 || (_device && _device->barriersUseFences() && _device->shouldUseUntrackedMetalResources()))) ||
+		 _hasMaterializedMemorylessBacking.load(std::memory_order_acquire))) {
+		stgMode = MTLStorageModePrivate;
+	}
+
     return stgMode;
+}
+
+bool MVKImage::needsPixelFormatReinterpretation(MTLPixelFormat mtlPixFmt) {
+	if (!_hasMutableFormat) { return false; }
+	if (_viewFormats.empty()) { return true; }
+	MVKPixelFormats* pixFmts = getPixelFormats();
+	for (VkFormat viewFmt : _viewFormats) {
+		if (!pixFmts->compatibleAsLinearOrSRGB(mtlPixFmt, viewFmt)) { return true; }
+	}
+	return false;
 }
 
 bool MVKImage::needsHostSyncOrPull(const MVKPipelineBarrier& barrier) {
@@ -2037,6 +2176,24 @@ void MVKImage::initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes) {
 	}
 }
 
+void MVKImage::unregisterSparseAliasedResource() {
+	if (_registeredSparseAliased) {
+		_registeredSparseAliased = false;
+		if (_device) {
+			_device->clearSparseImageAliases(this);
+			_device->unregisterSparseAliasedResource();
+		}
+	}
+}
+
+void MVKImage::destroy() {
+	for (MVKImageMemoryBinding* binding : _memoryBindings) {
+		if (binding) { MVKDeviceMemory::detachDedicatedDonor(&binding->_deviceMemory, this); }
+	}
+	unregisterSparseAliasedResource();
+	MVKVulkanAPIDeviceObject::destroy();
+}
+
 MVKImage::~MVKImage() {
 	mvkDestroyContainerContents(_memoryBindings);
 	mvkDestroyContainerContents(_planes);
@@ -2060,6 +2217,8 @@ MVKSwapchainImage::MVKSwapchainImage(MVKDevice* device,
 									 uint32_t swapchainIndex) : MVKImage(device, pCreateInfo) {
 	_swapchain = swapchain;
 	_swapchainIndex = swapchainIndex;
+	_isSwapchainImage = true;
+	if (!swapchain || !swapchain->isHeadless()) { markMayHaveIOSurface(); }
 }
 
 void MVKSwapchainImage::detachSwapchain() {
@@ -2865,6 +3024,7 @@ MVKPresentableSwapchainImage::MVKPresentableSwapchainImage(MVKDevice* device,
 																							  mipmapped: NO];
 			mtlTexDesc.usage = MTLTextureUsageRenderTarget;
 			mtlTexDesc.storageMode = MTLStorageModePrivate;
+			mtlTexDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
 
 			_mtlTextureHeadless = [[getMTLDevice() newTextureWithDescriptor: mtlTexDesc] retain];	// retained
 		}
@@ -2996,6 +3156,45 @@ id<MTLTexture> MVKImageViewPlane::getMTLTexture() {
         return _mtlTexture;
     } else {
         return _imageView->_image->getMTLTexture(_planeIndex);
+    }
+}
+
+// Release-at-detection for non-swapchain images. Their base changes only via
+// the deprecated mid-life rebase API, which is CALLER-SYNCHRONISED (mvk_deprecated_api.h,
+// contract): by contract, no submitted work referencing the image is in flight at the
+// rebase, so by the time this plane detects the new base the outgoing pairs are unreferenced
+// and can be freed — no completed-command-buffer fence needed, which simplified
+// from a fence design to this function. Swapchain images are excluded because their rotation
+// happens WITH frames in flight; parking + the recycle scan (bounded by the closed drawable
+// pool) remain their mechanism.
+//
+// Called under _imageView->_lock, after the new pair is published, keeping exactly `keepView`.
+// The per-pair release mirrors ~MVKImageViewPlane — including the UNCONDITIONAL [base release]:
+// that crash gate's mechanism (the fault site moved here from the predicate's
+// mvkGetMTLTextureIOSurfaceID deref when the equivalence clause stopped messaging the recorded
+// base).
+//
+// ⚠ ACCEPTED RESIDUAL, written down rather than engineered away: the unlocked fast path
+// compares a possibly-stale _mtlTextureBase load against the incoming base by POINTER. Once
+// pairs actually free, an ABA needs (a) a reader preempted between two adjacent instructions,
+// (b) for the span of at least two full rebase cycles — each containing the caller's own
+// queue-idle wait — and (c) the allocator handing the freed base's address to the new base.
+// Today's alternative was an unbounded 16.7 MB-per-rebase leak; the plan records the
+// 1-deep-graveyard option if this residual ever needs closing.
+void MVKImageViewPlane::sweepRotatedViews(id<MTLTexture> keepView) {
+    if (_imageView->_image->getIsSwapchainImage()) { return; }
+    if (mvkImageViewNoRotatedSweep()) { return; }
+    auto& live = getDevice()->getLiveResources();
+    for (size_t i = _rotatedViews.size(); i-- > 0; ) {
+        auto pv = _rotatedViews[i];          // copy — erase() below moves entries
+        if (pv.view == keepView) { continue; }
+        if (pv.base && pv.base.storageMode == MTLStorageModeMemoryless) { continue; }
+        _rotatedViews.erase(_rotatedViews.begin() + i);
+        if (pv.view && pv.view.storageMode != MTLStorageModeMemoryless) { live.remove(pv.view); }
+        @synchronized (getMTLDevice()) {
+            [pv.view release];
+            [pv.base release];
+        }
     }
 }
 

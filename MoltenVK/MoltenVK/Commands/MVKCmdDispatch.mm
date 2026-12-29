@@ -64,6 +64,7 @@ void MVKCmdDispatch::encode(MVKCommandEncoder* cmdEncoder) {
 
 VkResult MVKCmdDispatchIndirect::setContent(MVKCommandBuffer* cmdBuff, VkBuffer buffer, VkDeviceSize offset) {
 	MVKBuffer* mvkBuffer = (MVKBuffer*)buffer;
+	_hasSparseAliasedBuffer = (mvkBuffer && mvkBuffer->isSparseAliased());
 	_mtlIndirectBuffer = mvkBuffer->getMTLBuffer();
 	_mtlIndirectBufferOffset = mvkBuffer->getMTLBufferOffset() + offset;
 

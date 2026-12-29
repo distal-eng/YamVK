@@ -98,6 +98,8 @@ static inline bool mvkIsLinePrimitiveTopology(VkPrimitiveTopology t) {
 
 static constexpr uint32_t kMVKMaxCoalesceGapCommands = 64u;
 
+static uint32_t mvkForceFullStateReissueEvery();
+
 
 #pragma mark -
 #pragma mark MVKCurrentSubpassInfo
@@ -586,6 +588,16 @@ static inline uint32_t mvkSparseAliasBindPointIndex(VkPipelineBindPoint bindPoin
 	}
 }
 
+bool MVKCommandEncoder::hasSparseAliasedAttachment(bool conservative) {
+	for (MVKImageView* attView : _attachments) {
+		MVKImage* img = attView ? attView->getImage() : nullptr;
+		if (img && (conservative ? img->isSparseAliased() : img->isActivelySparseAliased())) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
 	secondaryCmdBuffer->beginSecondaryEncoding(this);
 	MVKCommand* cmd = secondaryCmdBuffer->_head;
@@ -725,6 +737,9 @@ void MVKCommandEncoder::retainIfImmediatelyEncoding(T& mtlEnc) {
 // End Metal encoder and release retained encoders when immediately encoding.
 template<typename T>
 void MVKCommandEncoder::endMetalEncoding(T& mtlEnc) {
+	// Clear per-encoder DB IOSurface dedup unconditionally whenever dbState
+	// exists (never gated on _dbBoundBindPointMask, which can drop to 0 on mid-pass DB->classic
+	// switches), preventing Metal encoder pointer reuse (enc2 == enc1) from skipping useResource:.
 	[mtlEnc endEncoding];
 	if (_cmdBuffer->_immediateCmdEncoder) { [mtlEnc release]; }
 	mtlEnc = nil;
@@ -858,6 +873,30 @@ void MVKCommandEncoder::setBarrier(uint64_t sourceStageMask, uint64_t destStageM
 static bool mvkBarConsObsScope() {
 	static const bool on = mvkTestKnobOn(getenv("MVK_BARCONS_OBS_SCOPE"));
 	return on;
+}
+
+void MVKCommandEncoder::endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc, MVKBarrierStage stage) {
+	if (mtlRPDesc) {
+		for (NSUInteger i = 0; i < 4; ++i) {
+			auto* sb = mtlRPDesc.sampleBufferAttachments[i];
+			sb.sampleBuffer = nil;
+			sb.startOfVertexSampleIndex = MTLCounterDontSample;
+			sb.endOfVertexSampleIndex = MTLCounterDontSample;
+		}
+	}
+	if (!mtlRendEnc || false) { return; }
+	if (_cmdBuffer->_hasStageCounterTimestampCommand && false) {
+		if (id<MTLFence> f = getStageCountersMTLFence()) {
+			[mtlRendEnc updateFence: f afterStages: MTLRenderStageFragment];
+			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
+		} else {
+			_stageCountersSignaler = kMVKStageCountersSignalerNone;
+		}
+	}
+	if (id<MTLFence> serialFence = _device->getEncoderSerialFence()) {
+		[mtlRendEnc updateFence:serialFence afterStages:MTLRenderStageFragment];
+	}
+	barrierUpdate(stage, mtlRendEnc, MTLRenderStageFragment);
 }
 
 
@@ -1099,6 +1138,33 @@ void MVKCommandEncoder::updateAttachmentInputIndices(const MVKArrayRef<uint32_t>
 			mvkSP->updateAttachmentInputIndices(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex);
 		}
 	}
+}
+
+// Full-state-reissue chaos knob (corruption-family triage, closes the earlier
+// state-restore audit from the runtime side): MVK_FORCE_FULL_STATE_REISSUE=<n> forces,
+// at every n-th draw/dispatch finalize (n=1: every finalize), a full re-issue of encoder
+// state instead of trusting the state mirror's dirty tracking:
+//  - rasterization finalizes force a Metal render-pass restart through the same
+//    kMVKCommandUseRestartSubpass path the driver already uses mid-pass (store +
+//    load-restore + fresh encoder + mirror reset), after which prepareDraw() re-binds
+//    pipeline, resources, and render state from scratch. A mid-encoder mirror reset
+//    WITHOUT the restart would be wrong, not chaotic: bindStateData and friends
+//    value-compare against the mirror, and a memset mirror claims Metal-default values
+//    the live encoder does not hold, so any state whose desired value equals the default
+//    would be skipped while the encoder holds something else — the knob would inject the
+//    very wrong-state class it exists to hunt.
+//  - compute finalizes (tess vertex/tess-ctl stages, plain dispatches) reset the compute
+//    mirror + shared state in place, which IS safe on a live encoder: the nil pipeline
+//    and cleared _exists bits force unconditional re-issue of everything the dispatch
+//    uses, and MVKMetalSharedCommandEncoderState::reset() only clears the useResource
+//    dedup — pending entries survive and drain onto the encoder as usual.
+// Artifacts surviving n=1 exonerate the state-mirror/restore machinery at runtime.
+static uint32_t mvkForceFullStateReissueEvery() {
+	static const uint32_t every = [] {
+		const char* s = getenv("MVK_FORCE_FULL_STATE_REISSUE");
+		return s ? (uint32_t)strtoul(s, nullptr, 0) : 0u;
+	}();
+	return every;
 }
 
 void MVKCommandEncoder::finalizeDrawState(MVKGraphicsStage stage) {

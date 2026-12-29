@@ -263,7 +263,10 @@ public:
 	void wasBound(MVKCommandEncoder* cmdEncoder);
 
 	/** Returns whether this pipeline has tessellation shaders. */
-	bool isTessellationPipeline() { return _isTessellationPipeline; }
+	bool isTessellationPipeline() const { return _isTessellationPipeline; }
+
+	/** Returns whether this pipeline emulates a geometry shader (VS-as-compute feeder + Metal mesh stage). */
+	bool isGeometryPipeline() const { return _isGeometryPipeline; }
 
 	/** Returns whether this is an app VK_EXT_mesh_shader pipeline (Mesh shader). */
 	bool isMeshShaderPipeline() const { return _isMeshShaderPipeline; }
@@ -273,6 +276,13 @@ public:
 
 	/** Returns the fixed post-pre-rasterization output topology class, or MTLPrimitiveTopologyClassUnspecified if IA-driven. */
 	MTLPrimitiveTopologyClass getOutputPrimitiveTopologyClass() const { return _outputPrimitiveTopologyClass; }
+
+	/**
+	 * Returns whether this pipeline captures vertex outputs to transform-feedback buffers
+	 * (VK_EXT_transform_feedback). Such a pipeline never rasterizes (enforced at
+	 * creation), and is encoded purely as the VS-as-compute capture pass.
+	 */
+	bool isXfbPipeline() const { return _isXfbPipeline; }
 
 	/** Returns true if any rasterized stage may write BuiltInLayer (fail-closed default: true). */
 	bool writesLayer() const { return _writesLayer; }
@@ -316,7 +326,7 @@ public:
 	bool needsTessCtlPatchOutputBuffer() const { return _stageResources[kMVKShaderStageTessCtl].implicitBuffers.needed.has(MVKImplicitBuffer::PatchOutput); }
 
 	/** Returns the Vulkan primitive topology. */
-	VkPrimitiveTopology getVkPrimitiveTopology() { return _vkPrimitiveTopology; }
+	VkPrimitiveTopology getVkPrimitiveTopology() const { return _vkPrimitiveTopology; }
 
 	/** Returns the Metal vertex buffer index to use for the specified vertex attribute binding number.  */
 	uint32_t getMetalBufferIndexForVertexAttributeBinding(uint32_t binding) { return _device->getMetalBufferIndexForVertexAttributeBinding(binding); }

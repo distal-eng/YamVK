@@ -157,50 +157,86 @@ kernel void cmdClearColorImage2DIntArray(texture2d_array<int, access::write> dst
 	}
 }
 
+typedef struct {
+	uint offsetX;
+	uint offsetY;
+	uint width;
+	uint height;
+	uint startLayer;
+	uint layerCount;
+} MVKResolveColorImageParams;
+
 kernel void cmdResolveColorImage2DFloat(texture2d<float, access::write> dst [[ texture(0) ]],
                                         texture2d_ms<float, access::read> src [[ texture(1) ]],
+                                        constant MVKResolveColorImageParams& params [[ buffer(0) ]],
                                         uint2 pos [[thread_position_in_grid]]) {
-	dst.write(src.read(pos, 0), pos);
+	if (pos.x >= params.width || pos.y >= params.height) { return; }
+	uint2 coord = pos + uint2(params.offsetX, params.offsetY);
+	if (coord.x >= min(src.get_width(), dst.get_width()) || coord.y >= min(src.get_height(), dst.get_height())) { return; }
+	dst.write(src.read(coord, 0), coord);
 }
 
 #if __HAVE_TEXTURE_2D_MS_ARRAY__
 kernel void cmdResolveColorImage2DFloatArray(texture2d_array<float, access::write> dst [[ texture(0) ]],
                                              texture2d_ms_array<float, access::read> src [[ texture(1) ]],
+                                             constant MVKResolveColorImageParams& params [[ buffer(0) ]],
                                              uint2 pos [[thread_position_in_grid]]) {
-	for (uint i = 0u; i < src.get_array_size(); ++i) {
-		dst.write(src.read(pos, i, 0), pos, i);
+	if (pos.x >= params.width || pos.y >= params.height) { return; }
+	uint2 coord = pos + uint2(params.offsetX, params.offsetY);
+	if (coord.x >= min(src.get_width(), dst.get_width()) || coord.y >= min(src.get_height(), dst.get_height())) { return; }
+	const uint endLayer = min(min(src.get_array_size(), dst.get_array_size()), params.startLayer + params.layerCount);
+	for (uint i = params.startLayer; i < endLayer; ++i) {
+		dst.write(src.read(coord, i, 0), coord, i);
 	}
 }
 #endif
 
 kernel void cmdResolveColorImage2DUInt(texture2d<uint, access::write> dst [[ texture(0) ]],
                                        texture2d_ms<uint, access::read> src [[ texture(1) ]],
+                                       constant MVKResolveColorImageParams& params [[ buffer(0) ]],
                                        uint2 pos [[thread_position_in_grid]]) {
-	dst.write(src.read(pos, 0), pos);
+	if (pos.x >= params.width || pos.y >= params.height) { return; }
+	uint2 coord = pos + uint2(params.offsetX, params.offsetY);
+	if (coord.x >= min(src.get_width(), dst.get_width()) || coord.y >= min(src.get_height(), dst.get_height())) { return; }
+	dst.write(src.read(coord, 0), coord);
 }
 
 #if __HAVE_TEXTURE_2D_MS_ARRAY__
 kernel void cmdResolveColorImage2DUIntArray(texture2d_array<uint, access::write> dst [[ texture(0) ]],
                                             texture2d_ms_array<uint, access::read> src [[ texture(1) ]],
+                                            constant MVKResolveColorImageParams& params [[ buffer(0) ]],
                                             uint2 pos [[thread_position_in_grid]]) {
-	for (uint i = 0u; i < src.get_array_size(); ++i) {
-		dst.write(src.read(pos, i, 0), pos, i);
+	if (pos.x >= params.width || pos.y >= params.height) { return; }
+	uint2 coord = pos + uint2(params.offsetX, params.offsetY);
+	if (coord.x >= min(src.get_width(), dst.get_width()) || coord.y >= min(src.get_height(), dst.get_height())) { return; }
+	const uint endLayer = min(min(src.get_array_size(), dst.get_array_size()), params.startLayer + params.layerCount);
+	for (uint i = params.startLayer; i < endLayer; ++i) {
+		dst.write(src.read(coord, i, 0), coord, i);
 	}
 }
 #endif
 
 kernel void cmdResolveColorImage2DInt(texture2d<int, access::write> dst [[ texture(0) ]],
                                       texture2d_ms<int, access::read> src [[ texture(1) ]],
+                                      constant MVKResolveColorImageParams& params [[ buffer(0) ]],
                                       uint2 pos [[thread_position_in_grid]]) {
-	dst.write(src.read(pos, 0), pos);
+	if (pos.x >= params.width || pos.y >= params.height) { return; }
+	uint2 coord = pos + uint2(params.offsetX, params.offsetY);
+	if (coord.x >= min(src.get_width(), dst.get_width()) || coord.y >= min(src.get_height(), dst.get_height())) { return; }
+	dst.write(src.read(coord, 0), coord);
 }
 
 #if __HAVE_TEXTURE_2D_MS_ARRAY__
 kernel void cmdResolveColorImage2DIntArray(texture2d_array<int, access::write> dst [[ texture(0) ]],
                                            texture2d_ms_array<int, access::read> src [[ texture(1) ]],
+                                           constant MVKResolveColorImageParams& params [[ buffer(0) ]],
                                            uint2 pos [[thread_position_in_grid]]) {
-	for (uint i = 0u; i < src.get_array_size(); ++i) {
-		dst.write(src.read(pos, i, 0), pos, i);
+	if (pos.x >= params.width || pos.y >= params.height) { return; }
+	uint2 coord = pos + uint2(params.offsetX, params.offsetY);
+	if (coord.x >= min(src.get_width(), dst.get_width()) || coord.y >= min(src.get_height(), dst.get_height())) { return; }
+	const uint endLayer = min(min(src.get_array_size(), dst.get_array_size()), params.startLayer + params.layerCount);
+	for (uint i = params.startLayer; i < endLayer; ++i) {
+		dst.write(src.read(coord, i, 0), coord, i);
 	}
 }
 #endif

@@ -79,6 +79,11 @@ public:
 	/** Returns the command encoding pool. */
 	inline MVKCommandEncodingPool* getCommandEncodingPool() { return &_commandEncodingPool; }
 
+	/** Returns the queue bound to this pool's family at queueIndex (or nullptr if absent). */
+	MVKQueue* getQueue(uint32_t queueIndex = 0) {
+		return _device->getQueueIfPresent(_queueFamilyIndex, queueIndex);
+	}
+
 	/**
 	 * Returns a retained MTLCommandBuffer created from the indexed queue
 	 * within the queue family for which this command pool was created.

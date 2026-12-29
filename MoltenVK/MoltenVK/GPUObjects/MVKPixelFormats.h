@@ -398,7 +398,9 @@ public:
                                        bool isLinear = false,
                                        bool needsReinterpretation = true,
                                        bool isExtended = false,
-									   bool supportAtomics = false);
+									   bool supportAtomics = false,
+									   bool isMemoryless = false,
+									   bool allowShaderDSResolve = true);
 
 	/** Enumerates all formats that support the given features, calling a specified function for each one. */
 	void enumerateSupportedFormats(const VkFormatProperties3& properties, bool any, std::function<bool(VkFormat)> func);

@@ -44,6 +44,8 @@
 #include <sys/sysctl.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <fcntl.h>
 
 using namespace std;
 
@@ -4102,8 +4104,49 @@ uint32_t MVKVisibilityBuffer::advanceOffset() {
 	return _currentOffset;
 }
 
-#pragma mark -
-#pragma mark MVKDevice
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+void mvkLogOccupancyObs(const char* fmt, ...) {
+	const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
+	if (!path || !*path) { return; }
+	char line[1024];
+	va_list args;
+	va_start(args, fmt);
+	int len = vsnprintf(line, sizeof(line), fmt, args);
+	va_end(args);
+	if (len <= 0) { return; }
+	size_t n = ((size_t)len < sizeof(line)) ? (size_t)len : (sizeof(line) - 1);
+	int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (fd < 0) { return; }
+	ssize_t wrote = ::write(fd, line, n);
+	(void)wrote;
+	::close(fd);
+}
+
+// Test-only device-teardown idle counter verification knob.
 
 // Returns core device commands and enabled extension device commands.
 PFN_vkVoidFunction MVKDevice::getProcAddr(const char* pName) {
@@ -4120,6 +4163,18 @@ PFN_vkVoidFunction MVKDevice::getProcAddr(const char* pName) {
 
 MVKQueue* MVKDevice::getQueue(uint32_t queueFamilyIndex, uint32_t queueIndex) {
 	return _queuesByQueueFamilyIndex[queueFamilyIndex][queueIndex];
+}
+
+MVKQueue* MVKDevice::getQueueIfPresent(uint32_t queueFamilyIndex, uint32_t queueIndex) {
+	if (queueFamilyIndex >= _queuesByQueueFamilyIndex.size()) { return nullptr; }
+	auto& queues = _queuesByQueueFamilyIndex[queueFamilyIndex];
+	return (queueIndex < queues.size()) ? queues[queueIndex] : nullptr;
+}
+
+uint32_t MVKDevice::getTotalQueueCount() const {
+	uint32_t cnt = 0;
+	for (const auto& queues : _queuesByQueueFamilyIndex) { cnt += (uint32_t)queues.size(); }
+	return cnt;
 }
 
 MVKQueue* MVKDevice::getQueue(const VkDeviceQueueInfo2* queueInfo) {
@@ -5577,6 +5632,9 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 // Perf stats that last the duration of the app process.
 static MVKPerformanceStatistics _processPerformanceStats = {};
 
+// Perf stats that last the duration of the app process.
+static std::mutex _processPerformanceStatsLock;
+
 void MVKDevice::initPerformanceTracking() {
 	_isPerformanceTracking = getMVKConfig().performanceTracking;
 	_performanceStats = _processPerformanceStats;
@@ -6315,6 +6373,87 @@ void MVKDevice::bindSparseVirtTileLocked(std::unordered_map<uint64_t, MVKSparseP
 		adjustSparseAliasOverlapLocked(ref, 1);
 	} else if (oldSize >= 2u) {
 		adjustSparseAliasOverlapLocked(ref, 1);
+	}
+}
+
+void MVKDevice::updateSparseBufferAliasMappings(MVKBuffer* mvkBuff, uint64_t firstTile, uint64_t tileCount,
+												MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) {
+	if (!mvkBuff || !mvkBuff->isSparseAliased() || tileCount == 0u) { return; }
+	std::lock_guard<std::mutex> lock(_sparseAliasLock);
+	assertSameDeviceSparseAliasLock(mvkBuff->_device);
+	const bool isMap = (mvkMem != nullptr && mvkMem->getMTLHeap() != nil);
+	const uint64_t memID = isMap ? mvkMem->getSparseMemoryID() : 0ull;
+	const uint64_t physStart = isMap ? (uint64_t)(memOffset / kMVKSparseBufferBlockSize) : 0ull;
+	for (uint64_t t = 0; t < tileCount; ++t) {
+		const uint64_t virtKey = firstTile + t;
+		if (isMap) {
+			bindSparseVirtTileLocked(mvkBuff->_sparseBoundPhysTiles, mvkBuff,
+									 MVKSparseAliasResourceKind::Buffer, virtKey, { memID, physStart + t });
+		} else {
+			unbindSparseVirtTileLocked(mvkBuff->_sparseBoundPhysTiles, mvkBuff,
+									   MVKSparseAliasResourceKind::Buffer, virtKey);
+		}
+	}
+}
+
+void MVKDevice::updateSparseImageOpaqueAliasMappings(MVKImage* mvkImg, uint64_t firstTile, uint64_t tileCount,
+													 MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) {
+	if (!mvkImg || !mvkImg->isSparseAliased() || tileCount == 0u) { return; }
+	std::lock_guard<std::mutex> lock(_sparseAliasLock);
+	assertSameDeviceSparseAliasLock(mvkImg->_device);
+	const bool isMap = (mvkMem != nullptr && mvkMem->getMTLHeap() != nil);
+	const uint64_t memID = isMap ? mvkMem->getSparseMemoryID() : 0ull;
+	const uint64_t physStart = isMap ? (uint64_t)(memOffset / kMVKSparseBufferBlockSize) : 0ull;
+	for (uint64_t t = 0; t < tileCount; ++t) {
+		const uint64_t virtKey = (firstTile + t) & ~(1ull << 63);
+		if (isMap) {
+			bindSparseVirtTileLocked(mvkImg->_sparseBoundPhysTiles, mvkImg,
+									 MVKSparseAliasResourceKind::Image, virtKey, { memID, physStart + t });
+		} else {
+			unbindSparseVirtTileLocked(mvkImg->_sparseBoundPhysTiles, mvkImg,
+									   MVKSparseAliasResourceKind::Image, virtKey);
+		}
+	}
+}
+
+void MVKDevice::updateSparseImageBlockAliasMappings(MVKImage* mvkImg,
+													uint32_t mip, uint32_t layer,
+													uint32_t tx, uint32_t ty, uint32_t tz,
+													uint32_t tw, uint32_t th, uint32_t td,
+													uint32_t tilesX, uint32_t tilesY,
+													MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) {
+	if (!mvkImg || !mvkImg->isSparseAliased() || tw == 0u || th == 0u || td == 0u) { return; }
+	std::lock_guard<std::mutex> lock(_sparseAliasLock);
+	assertSameDeviceSparseAliasLock(mvkImg->_device);
+	const bool isMap = (mvkMem != nullptr && mvkMem->getMTLHeap() != nil);
+	const uint64_t memID = isMap ? mvkMem->getSparseMemoryID() : 0ull;
+	const uint64_t physStart = isMap ? (uint64_t)(memOffset / kMVKSparseBufferBlockSize) : 0ull;
+	// Unified non-buffer image sparse virtual-tile key (bit 63 = 1; bit 63 = 0 reserved strictly for
+	// useOpaqueBufferSparse() buffer-backed images). Drop aspectMask so Metal plane-0 maps one canonical
+	// tile per (mip, layer, tx, ty, tz) across both opaque and residency-block binds/unbinds.
+	const uint64_t prefix = (1ull << 63) |
+							(((uint64_t)(mip & 0xFFu)) << 48) |
+							(((uint64_t)(layer & 0xFFFFu)) << 32);
+	const uint64_t strideX = (tilesX > 0u) ? (uint64_t)tilesX : (uint64_t)(tx + tw);
+	const uint64_t strideXY = strideX * ((tilesY > 0u) ? (uint64_t)tilesY : (uint64_t)(ty + th));
+	uint64_t seq = 0;
+	for (uint32_t dz = 0; dz < td; ++dz) {
+		for (uint32_t dy = 0; dy < th; ++dy) {
+			for (uint32_t dx = 0; dx < tw; ++dx) {
+				const uint32_t linearTile = (uint32_t)(((uint64_t)(tz + dz) * strideXY) +
+													   ((uint64_t)(ty + dy) * strideX) +
+													   (uint64_t)(tx + dx));
+				const uint64_t virtKey = prefix | (uint64_t)linearTile;
+				if (isMap) {
+					bindSparseVirtTileLocked(mvkImg->_sparseBoundPhysTiles, mvkImg,
+											 MVKSparseAliasResourceKind::Image, virtKey, { memID, physStart + seq });
+				} else {
+					unbindSparseVirtTileLocked(mvkImg->_sparseBoundPhysTiles, mvkImg,
+											   MVKSparseAliasResourceKind::Image, virtKey);
+				}
+				++seq;
+			}
+		}
 	}
 }
 

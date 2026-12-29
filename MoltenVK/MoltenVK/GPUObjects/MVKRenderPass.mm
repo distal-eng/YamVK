@@ -420,6 +420,24 @@ bool MVKRenderSubpass::hasAnyInputAttachmentOverlap() {
 	return false;
 }
 
+
+static NSUInteger mvkGetTextureSliceCount(id<MTLTexture> tex) {
+	if (!tex) { return 0u; }
+	return (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray)
+	       ? (tex.arrayLength * 6u)
+	       : tex.arrayLength;
+}
+
+
+struct MVKResolveColorImageParams {
+	uint32_t offsetX;
+	uint32_t offsetY;
+	uint32_t width;
+	uint32_t height;
+	uint32_t startLayer;
+	uint32_t layerCount;
+};
+
 void MVKRenderSubpass::resolveUnresolvableAttachments(MVKCommandEncoder* cmdEncoder, MVKArrayRef<MVKImageView*const> attachments) {
 	MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
 	size_t raCnt = _resolveAttachments.size();
@@ -1104,6 +1122,15 @@ void MVKRenderPass::encodeSubpassDependencyBarriers(MVKCommandEncoder* cmdEncode
 		uint64_t destStageMask = mvkBarrierStagesFromPipelineStageFlags(spDep.dstStageMask);
 		cmdEncoder->setBarrier(sourceStageMask, destStageMask);
 	}
+}
+
+bool MVKRenderPass::hasSelfDependency(uint32_t subpassIndex) const {
+	for (const auto& spDep : _subpassDependencies) {
+		if (spDep.srcSubpass == subpassIndex && spDep.dstSubpass == subpassIndex) {
+			return true;
+		}
+	}
+	return false;
 }
 
 MVKRenderPass::MVKRenderPass(MVKDevice* device,

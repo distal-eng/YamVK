@@ -51,6 +51,14 @@ MVKVulkanAPIObject* MVKCommandEncodingPool::getVulkanAPIObject() { return _comma
 	rez = _commandPool->getDevice()->getCommandResourceFactory()->rezFactoryFunc;	\
 	rezAccess = rez;																\
 	return rez
+id<MTLDevice> MVKCommandEncodingPool::getMTLDevice() const { return _commandPool ? _commandPool->getMTLDevice() : nil; }
+
+void MVKCommandEncodingPool::releaseMetalObject(id<NSObject> obj) const {
+	if (!obj) { return; }
+	@synchronized (getMTLDevice()) {
+		[obj release];
+	}
+}
 
 
 id<MTLRenderPipelineState> MVKCommandEncodingPool::getCmdClearMTLRenderPipelineState(MVKRPSKeyClearAtt& attKey) {

@@ -83,6 +83,12 @@ public:
 		                                   VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT);
 	}
 
+	/** Returns whether this buffer was created with any of the sparse binding/residency flags. */
+	bool isSparse() const { return _isSparse; }
+
+	/** Returns whether this buffer is a live placement-sparse aliased resource. */
+	bool isSparseAliased() const { return _registeredSparseAliased; }
+
 	/** Returns whether any virtual tile of this buffer currently shares a 64 KiB physical tile with >= 1 other virtual tile. */
 	bool isActivelySparseAliased() const {
 		return (_activeSparseAliasOverlapTiles.load(std::memory_order_acquire) > 0u) ||
@@ -129,6 +135,7 @@ protected:
 	std::atomic<uint64_t> _gpuAddress{0};
 	std::atomic<bool> _isAddressTracked{false};
 	bool _isSparse = false;
+	bool _isSparseAliased = false;
 	bool _exportsMetalObject = false;
 	bool _registeredSparseAliased = false;
 	std::atomic<uint32_t> _activeSparseAliasOverlapTiles{0};

@@ -212,7 +212,51 @@ public:
 
 protected:
 	void destroyMetalResources();
+	id<MTLDevice> getMTLDevice() const;
 	void assertLockHeld() const MVK_REQUIRES(_lock) {}
+	void releaseMetalObject(id<NSObject> obj) const;
+
+	template<int N>
+	void releaseMetalObjects(MVKSmallVector<id<NSObject>, N>& objs) const {
+		if (objs.empty()) { return; }
+		@synchronized (getMTLDevice()) {
+			for (id<NSObject> obj : objs) { [obj release]; }
+		}
+		objs.clear();
+	}
+
+	template<typename Map, typename Key, typename CreateFn>
+	typename Map::mapped_type getOrCreateMetalMapEntry(Map MVKCommandEncodingPool::* mapMember,
+													   const Key& key,
+													   CreateFn&& createFn) MVK_EXCLUDES(_lock) {
+		using ObjT = typename Map::mapped_type;
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			assertLockHeld();
+			auto& map = this->*mapMember;
+			auto it = map.find(key);
+			if (it != map.end() && it->second) { return it->second; }
+		}
+		ObjT created = createFn();
+		if (!created) { return nil; }
+		ObjT winner = nil;
+		bool won = false;
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			assertLockHeld();
+			auto& map = this->*mapMember;
+			auto [it, inserted] = map.emplace(key, created);
+			if (inserted || !it->second) {
+				it->second = created;
+				won = true;
+				winner = created;
+			} else {
+				winner = it->second;
+			}
+		}
+		if (!won) { releaseMetalObject(created); }
+		return winner;
+	}
 
 	MVKCommandPool* _commandPool;
 	std::mutex _lock;
@@ -232,6 +276,7 @@ protected:
     id<MTLComputePipelineState> _mtlCopyBufferBytesComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlFillBufferComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlDrawIndirectPopulateIndexesComputePipelineState = nil;
+	id<MTLComputePipelineState> _mtlClampIndirectDrawCountComputePipelineState MVK_GUARDED_BY(_lock) = nil;	// Mesh shader /
 	// 6 slots, first 3 for non array textures, last 3 for array textures
 	static constexpr uint32_t kColorImageCount = 6u;
 	id<MTLComputePipelineState> _mtlClearColorImageComputePipelineState[kColorImageCount] = {nil, nil, nil, nil, nil, nil};
@@ -242,6 +287,25 @@ protected:
 	id<MTLComputePipelineState> _mtlCopyQueryPoolResultsComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlAccumOcclusionQueryResultsComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlConvertUint8IndicesComputePipelineState = nil;
+	id<MTLComputePipelineState> _mtlDrawGSGatherStripToListComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlDrawGSRestartSanitizeIndicesComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlDrawGSRestartScanComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlDrawGSGatherRestartToListComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbBuildParamsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbStoreCountersComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbGSDynScanComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbGSDynCompactComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbExpandIndicesComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlDrawIndirectByteCountConvertComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbByteCountBuildParamsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbIndirectBuildParamsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbRestartEmitIndicesComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlDrawIndirectGSConvertBuffersComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlDrawGSCopyIndexBufferComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlDrawGSCopySanitizeIndexBufferComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlDrawIndexedIndirectGSConvertBuffersRestartComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlEncodeDrawsICBComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlEncodeDrawsIndexedICBComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
 	// free-lists of pooled draw ICBs — one pool per command-type set
 	// (retained; guarded by _lock; capped per bucket — over-cap returns release; remainder
 	// released in destroyDetachedResources).

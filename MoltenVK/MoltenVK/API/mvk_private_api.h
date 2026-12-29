@@ -252,6 +252,7 @@ typedef struct {
 	VkBool32 presentStrict;                                                    /**< MVK_CONFIG_PRESENT_STRICT */
 	VkBool32 immediateDrawableSlack;                                           /**< MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK */
 	VkBool32 presentLate;                                                      /**< MVK_CONFIG_PRESENT_LATE */
+	VkBool32 untrackedVulkanResources;                                         /**< MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES */
 } MVKConfiguration;
 
 // Legacy support for renamed struct elements.

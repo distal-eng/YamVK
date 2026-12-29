@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKFramebuffer.h"
 #include "MVKRenderPass.h"
 
@@ -89,10 +90,18 @@ MVKFramebuffer::MVKFramebuffer(MVKDevice* device,
 		attCnt++;
 	});
 	_attachments.reserve(attCnt);
+	bool hasAtt = false;
 	attIter.iterate([&](const VkRenderingAttachmentInfo* pAttInfo, VkImageAspectFlagBits aspect, MVKImageView* imgView, bool isResolveAttachment)->void {
 		_attachments.push_back(imgView);
 		if (imgView) {
-			_extent = mvkVkExtent2DFromVkExtent3D(imgView->getExtent3D());
+			VkExtent2D attExt = mvkVkExtent2DFromVkExtent3D(imgView->getExtent3D());
+			if ( !hasAtt ) {
+				_extent = attExt;
+				hasAtt = true;
+			} else {
+				_extent.width = std::max(_extent.width, attExt.width);
+				_extent.height = std::max(_extent.height, attExt.height);
+			}
 		}
 	});
 }

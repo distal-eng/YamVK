@@ -72,6 +72,7 @@ class MVKCmdEndQuery : public MVKCmdQuery {
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
     MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
+    bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

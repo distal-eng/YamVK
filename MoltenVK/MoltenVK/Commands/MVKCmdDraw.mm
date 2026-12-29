@@ -678,6 +678,10 @@ VkResult MVKCmdDrawIndirect::setContent(MVKCommandBuffer* cmdBuff,
 	_mtlIndirectBuffer = mvkBuffer->getMTLBuffer();
 	_mtlIndirectBufferOffset = mvkBuffer->getMTLBufferOffset() + offset;
 	_mtlIndirectBufferStride = stride;
+	_appIndirectBuffer = _mtlIndirectBuffer;
+	_appIndirectBufferOffset = _mtlIndirectBufferOffset;
+	_appIndirectBufferEnd = mvkBuffer->getMTLBufferOffset() + mvkBuffer->getByteCount();
+	_appIndirectStride = _mtlIndirectBufferStride;
 	_drawCount = drawCount;
 
     // Validate
@@ -689,6 +693,9 @@ VkResult MVKCmdDrawIndirect::setContent(MVKCommandBuffer* cmdBuff,
 		return cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawIndirect(): The current device does not support indirect tessellated drawing.");
 	}
 
+	if (drawCount > 0u) {
+		if (auto* dynRP = cmdBuff->getActiveDynamicRenderingCmd()) { dynRP->noteIndirectOrMeshDraw(); }
+	}
 	return VK_SUCCESS;
 }
 
@@ -1013,12 +1020,18 @@ VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,
 											   uint32_t drawCount,
 											   uint32_t stride) {
 	auto* mvkBuff = (MVKBuffer*)buffer;
-	return setContent(cmdBuff,
-					  mvkBuff->getMTLBuffer(),
-					  mvkBuff->getMTLBufferOffset() + offset,
-					  drawCount,
-					  stride,
-					  0);
+	VkResult rslt = setContent(cmdBuff,
+							   mvkBuff->getMTLBuffer(),
+							   mvkBuff->getMTLBufferOffset() + offset,
+							   drawCount,
+							   stride,
+							   0);
+	// Narrow the generic bound the delegate installed to the app VkBuffer's actual range.
+	_appIndirectBufferEnd = mvkBuff->getMTLBufferOffset() + mvkBuff->getByteCount();
+	if (rslt == VK_SUCCESS && drawCount > 0u) {
+		if (auto* dynRP = cmdBuff->getActiveDynamicRenderingCmd()) { dynRP->noteIndirectOrMeshDraw(); }
+	}
+	return rslt;
 }
 
 VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,

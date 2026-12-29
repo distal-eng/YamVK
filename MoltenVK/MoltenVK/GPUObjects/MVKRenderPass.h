@@ -227,6 +227,7 @@ public:
 protected:
 	friend class MVKRenderPass;
 	friend class MVKAttachmentDescription;
+	friend class MVKCommandEncoder;
 
 	uint32_t getViewMaskGroupForMetalPass(uint32_t passIdx);
 	MVKMTLFmtCaps getRequiredFormatCapabilitiesForAttachmentAt(uint32_t rpAttIdx);
@@ -389,6 +390,9 @@ public:
 	/** Encodes barriers for subpass dependencies with the specified destination subpass. */
 	void encodeSubpassDependencyBarriers(MVKCommandEncoder* cmdEncoder, uint32_t dstSubpass);
 
+	/** Returns whether subpassIndex has any self-dependency (srcSubpass == dstSubpass). */
+	bool hasSelfDependency(uint32_t subpassIndex) const;
+
 	/** Returns the dynamic rendering flags. */
 	VkRenderingFlags getRenderingFlags() { return _renderingFlags; }
 
@@ -404,6 +408,7 @@ public:
 protected:
 	friend class MVKRenderSubpass;
 	friend class MVKAttachmentDescription;
+	friend class MVKCommandEncoder;
 
 	void propagateDebugName() override {}
 	void linkAttachments();

@@ -23,6 +23,7 @@
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
 #include "MVKBuffer.h"
+
 #include "NSString+MoltenVK.h"
 #include "MTLRenderPipelineDescriptor+MoltenVK.h"
 #include <dlfcn.h>
@@ -169,6 +170,178 @@ id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdClearMTLRenderPipeli
 	[plDesc release];															// temp release
 
 	return rps;
+}
+
+id<MTLFunction> MVKCommandResourceFactory::newResolveDSVertFunction(const MVKRPSKeyResolveDSAtt& rpsKey) {
+	@autoreleasepool {
+		const bool isLayered = (rpsKey.flags & kMVKResolveDSKeyFlagLayered) != 0;
+		NSMutableString* msl = [NSMutableString stringWithCapacity: (2 * KIBI)];
+		[msl appendLineMVK: @"#include <metal_stdlib>"];
+		[msl appendLineMVK: @"using namespace metal;"];
+		[msl appendLineMVK];
+		[msl appendLineMVK: @"typedef struct {"];
+		[msl appendLineMVK: @"    float4 v_position [[position]];"];
+		if (isLayered) {
+			[msl appendLineMVK: @"    uint v_layer [[render_target_array_index]];"];
+		}
+		[msl appendLineMVK: @"} VaryingsResolveDS;"];
+		[msl appendLineMVK];
+		[msl appendLineMVK: @"typedef struct {"];
+		[msl appendLineMVK: @"    uint rectOffsetX;"];
+		[msl appendLineMVK: @"    uint rectOffsetY;"];
+		[msl appendLineMVK: @"    uint rectWidth;"];
+		[msl appendLineMVK: @"    uint rectHeight;"];
+		[msl appendLineMVK: @"    uint attachmentWidth;"];
+		[msl appendLineMVK: @"    uint attachmentHeight;"];
+		[msl appendLineMVK: @"    uint srcDepthBaseLayer;"];
+		[msl appendLineMVK: @"    uint srcStencilBaseLayer;"];
+		[msl appendLineMVK: @"} ResolveDSParams;"];
+		[msl appendLineMVK];
+		NSString* funcName = @"vtxResolveDS";
+		[msl appendFormat: @"vertex VaryingsResolveDS %@(uint vid [[vertex_id]],", funcName];
+		[msl appendLineMVK];
+		if (isLayered) {
+			[msl appendLineMVK: @"                                   uint iid [[instance_id]],"];
+		}
+		[msl appendLineMVK: @"                                   constant ResolveDSParams& params [[buffer(0)]]) {"];
+		[msl appendLineMVK: @"    float2 corners[6] = {"];
+		[msl appendLineMVK: @"        float2(0.0f, 0.0f), float2(1.0f, 0.0f), float2(0.0f, 1.0f),"];
+		[msl appendLineMVK: @"        float2(0.0f, 1.0f), float2(1.0f, 0.0f), float2(1.0f, 1.0f)"];
+		[msl appendLineMVK: @"    };"];
+		[msl appendLineMVK: @"    float2 c = corners[vid];"];
+		[msl appendLineMVK: @"    float px = float(params.rectOffsetX) + c.x * float(params.rectWidth);"];
+		[msl appendLineMVK: @"    float py = float(params.rectOffsetY) + c.y * float(params.rectHeight);"];
+		[msl appendLineMVK: @"    float nx = (px / float(params.attachmentWidth)) * 2.0f - 1.0f;"];
+		[msl appendLineMVK: @"    float ny = 1.0f - (py / float(params.attachmentHeight)) * 2.0f;"];
+		[msl appendLineMVK: @"    VaryingsResolveDS out;"];
+		[msl appendLineMVK: @"    out.v_position = float4(nx, ny, 0.0f, 1.0f);"];
+		if (isLayered) {
+			[msl appendLineMVK: @"    out.v_layer = iid;"];
+		}
+		[msl appendLineMVK: @"    return out;"];
+		[msl appendLineMVK: @"}"];
+		return newMTLFunction(msl, funcName);
+	}
+}
+
+id<MTLFunction> MVKCommandResourceFactory::newResolveDSFragFunction(const MVKRPSKeyResolveDSAtt& rpsKey) {
+	@autoreleasepool {
+		const bool doDepth = (rpsKey.depthMTLPixelFormat != MTLPixelFormatInvalid);
+		const bool doStencil = (rpsKey.stencilMTLPixelFormat != MTLPixelFormatInvalid);
+		const bool isSrcDepthArray = (rpsKey.flags & kMVKResolveDSKeyFlagSrcDepthArray) != 0;
+		const bool isSrcStencilArray = (rpsKey.flags & kMVKResolveDSKeyFlagSrcStencilArray) != 0;
+		const bool isLayered = (rpsKey.flags & kMVKResolveDSKeyFlagLayered) != 0;
+		const uint32_t sampleCount = std::max<uint32_t>(rpsKey.sampleCount, 1u);
+
+		NSMutableString* msl = [NSMutableString stringWithCapacity: (2 * KIBI)];
+		[msl appendLineMVK: @"#include <metal_stdlib>"];
+		[msl appendLineMVK: @"using namespace metal;"];
+		[msl appendLineMVK];
+		[msl appendLineMVK: @"typedef struct {"];
+		[msl appendLineMVK: @"    float4 v_position [[position]];"];
+		if (isLayered) {
+			[msl appendLineMVK: @"    uint v_layer [[render_target_array_index]];"];
+		}
+		[msl appendLineMVK: @"} VaryingsResolveDS;"];
+		[msl appendLineMVK];
+		[msl appendLineMVK: @"typedef struct {"];
+		if (doDepth) {
+			[msl appendLineMVK: @"    float depth [[depth(any)]];"];
+		}
+		if (doStencil) {
+			[msl appendLineMVK: @"    uint stencil [[stencil]];"];
+		}
+		[msl appendLineMVK: @"} ResolveDSOut;"];
+		[msl appendLineMVK];
+		[msl appendLineMVK: @"typedef struct {"];
+		[msl appendLineMVK: @"    uint rectOffsetX;"];
+		[msl appendLineMVK: @"    uint rectOffsetY;"];
+		[msl appendLineMVK: @"    uint rectWidth;"];
+		[msl appendLineMVK: @"    uint rectHeight;"];
+		[msl appendLineMVK: @"    uint attachmentWidth;"];
+		[msl appendLineMVK: @"    uint attachmentHeight;"];
+		[msl appendLineMVK: @"    uint srcDepthBaseLayer;"];
+		[msl appendLineMVK: @"    uint srcStencilBaseLayer;"];
+		[msl appendLineMVK: @"} ResolveDSParams;"];
+		[msl appendLineMVK];
+		NSString* funcName = @"fragResolveDS";
+		[msl appendFormat: @"fragment ResolveDSOut %@(VaryingsResolveDS varyings [[stage_in]],", funcName];
+		[msl appendLineMVK];
+		if (doDepth) {
+			[msl appendFormat: @"                                     %s depthTex [[texture(0)]],",
+			                   isSrcDepthArray ? "depth2d_ms_array<float, access::read>" : "depth2d_ms<float, access::read>"];
+			[msl appendLineMVK];
+		}
+		if (doStencil) {
+			[msl appendFormat: @"                                     %s stencilTex [[texture(1)]],",
+			                   isSrcStencilArray ? "texture2d_ms_array<uint, access::read>" : "texture2d_ms<uint, access::read>"];
+			[msl appendLineMVK];
+		}
+		[msl appendLineMVK: @"                                     constant ResolveDSParams& params [[buffer(0)]]) {"];
+		if (!(doDepth && isSrcDepthArray) && !(doStencil && isSrcStencilArray)) {
+			[msl appendLineMVK: @"    (void)params;"];
+		}
+		[msl appendLineMVK: @"    uint2 pos = uint2(varyings.v_position.xy);"];
+		[msl appendLineMVK: @"    ResolveDSOut out;"];
+		if (doDepth) {
+			NSString* dSlice = isSrcDepthArray
+				? (isLayered ? @", params.srcDepthBaseLayer + varyings.v_layer" : @", params.srcDepthBaseLayer")
+				: @"";
+			switch (rpsKey.depthResolveMode) {
+				case VK_RESOLVE_MODE_MIN_BIT:
+				case VK_RESOLVE_MODE_MAX_BIT: {
+					const char* op = (rpsKey.depthResolveMode == VK_RESOLVE_MODE_MIN_BIT) ? "min" : "max";
+					[msl appendFormat: @"    float d = depthTex.read(pos%@, 0u);", dSlice];
+					[msl appendLineMVK];
+					[msl appendFormat: @"    for (uint s = 1u; s < %uu; ++s) { d = %s(d, depthTex.read(pos%@, s)); }",
+					                   sampleCount, op, dSlice];
+					[msl appendLineMVK];
+					[msl appendLineMVK: @"    out.depth = d;"];
+					break;
+				}
+				case VK_RESOLVE_MODE_AVERAGE_BIT: {
+					[msl appendLineMVK: @"    float d = 0.0f;"];
+					[msl appendFormat: @"    for (uint s = 0u; s < %uu; ++s) { d += depthTex.read(pos%@, s); }",
+					                   sampleCount, dSlice];
+					[msl appendLineMVK];
+					[msl appendFormat: @"    out.depth = d * (1.0f / %.1ff);", (float)sampleCount];
+					[msl appendLineMVK];
+					break;
+				}
+				case VK_RESOLVE_MODE_SAMPLE_ZERO_BIT:
+				default:
+					[msl appendFormat: @"    out.depth = depthTex.read(pos%@, 0u);", dSlice];
+					[msl appendLineMVK];
+					break;
+			}
+		}
+		if (doStencil) {
+			NSString* sSlice = isSrcStencilArray
+				? (isLayered ? @", params.srcStencilBaseLayer + varyings.v_layer" : @", params.srcStencilBaseLayer")
+				: @"";
+			switch (rpsKey.stencilResolveMode) {
+				case VK_RESOLVE_MODE_MIN_BIT:
+				case VK_RESOLVE_MODE_MAX_BIT: {
+					const char* op = (rpsKey.stencilResolveMode == VK_RESOLVE_MODE_MIN_BIT) ? "min" : "max";
+					[msl appendFormat: @"    uint st = stencilTex.read(pos%@, 0u).x;", sSlice];
+					[msl appendLineMVK];
+					[msl appendFormat: @"    for (uint s = 1u; s < %uu; ++s) { st = %s(st, stencilTex.read(pos%@, s).x); }",
+					                   sampleCount, op, sSlice];
+					[msl appendLineMVK];
+					[msl appendLineMVK: @"    out.stencil = st;"];
+					break;
+				}
+				case VK_RESOLVE_MODE_SAMPLE_ZERO_BIT:
+				default:
+					[msl appendFormat: @"    out.stencil = stencilTex.read(pos%@, 0u).x;", sSlice];
+					[msl appendLineMVK];
+					break;
+			}
+		}
+		[msl appendLineMVK: @"    return out;"];
+		[msl appendLineMVK: @"}"];
+		return newMTLFunction(msl, funcName);
+	}
 }
 
 static NSString* getSwizzleComponentExpr(VkComponentSwizzle swizzle, const char* identityComponent, bool isFloat) {
@@ -418,8 +591,9 @@ id<MTLDepthStencilState> MVKCommandResourceFactory::newMTLDepthStencilState(bool
 	dsDesc.depthCompareFunction = MTLCompareFunctionAlways;
 	dsDesc.depthWriteEnabled = useDepth;
 
+	MTLStencilDescriptor* sDesc = nil;										// temp retain
 	if (useStencil) {
-		MTLStencilDescriptor* sDesc = [MTLStencilDescriptor new];			// temp retain
+		sDesc = [MTLStencilDescriptor new];
 		sDesc.stencilCompareFunction = MTLCompareFunctionAlways;
 		sDesc.stencilFailureOperation = MTLStencilOperationReplace;
 		sDesc.depthFailureOperation = MTLStencilOperationReplace;
@@ -427,16 +601,17 @@ id<MTLDepthStencilState> MVKCommandResourceFactory::newMTLDepthStencilState(bool
 
 		dsDesc.frontFaceStencil = sDesc;
 		dsDesc.backFaceStencil = sDesc;
-
-		[sDesc release];													// temp release
 	} else {
 		dsDesc.frontFaceStencil = nil;
 		dsDesc.backFaceStencil = nil;
 	}
 
-	id<MTLDepthStencilState> dss = [getMTLDevice() newDepthStencilStateWithDescriptor: dsDesc];
-
-	[dsDesc release];														// temp release
+	id<MTLDepthStencilState> dss = nil;
+	@synchronized (getMTLDevice()) {
+		dss = [getMTLDevice() newDepthStencilStateWithDescriptor: dsDesc];
+		[sDesc release];													// temp release
+		[dsDesc release];														// temp release
+	}
 
 	return dss;
 }
@@ -451,11 +626,13 @@ id<MTLDepthStencilState> MVKCommandResourceFactory::newMTLDepthStencilState(MVKM
 	dsDesc.frontFaceStencil = fsDesc;
     dsDesc.backFaceStencil = bsDesc;
 
-	id<MTLDepthStencilState> dss = [getMTLDevice() newDepthStencilStateWithDescriptor: dsDesc];
-
-	[fsDesc release];	// temp release
-	[bsDesc release];	// temp release
-	[dsDesc release];	// temp release
+	id<MTLDepthStencilState> dss = nil;
+	@synchronized (getMTLDevice()) {
+		dss = [getMTLDevice() newDepthStencilStateWithDescriptor: dsDesc];
+		[fsDesc release];	// temp release
+		[bsDesc release];	// temp release
+		[dsDesc release];	// temp release
+	}
 
 	return dss;
 }
@@ -682,19 +859,25 @@ id<MTLRenderPipelineState> MVKCommandResourceFactory::newMTLRenderPipelineState(
     return rps;
 }
 
-id<MTLComputePipelineState> MVKCommandResourceFactory::newMTLComputePipelineState(const char* funcName,
-																				  MVKVulkanAPIDeviceObject* owner) {
-	id<MTLFunction> mtlFunc = newFunctionNamed(funcName);							// temp retain
+id<MTLComputePipelineState> MVKCommandResourceFactory::compileAndReleaseMTLComputePipelineState(id<MTLFunction> mtlFunc,
+																												MVKVulkanAPIDeviceObject* owner) {
 	// Providing a function directly may cause issues with Metal shader validation layer object
 	// management for some reason, so create a temporary pipeline descriptor to provide instead.
 	MTLComputePipelineDescriptor* plDesc = [MTLComputePipelineDescriptor new];		// temp retain
 	plDesc.computeFunction = mtlFunc;
-	MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner);
-	id<MTLComputePipelineState> cps = plc->newMTLComputePipelineState(plDesc);		// retained
-	plc->destroy();
-	[plDesc release];																// temp release
-	[mtlFunc release];																// temp release
-    return cps;
+	id<MTLComputePipelineState> cps = nil;
+	if (mtlFunc) {
+		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner);
+		cps = plc->newMTLComputePipelineState(plDesc);					// retained
+		plc->destroy();
+	}
+	releaseMetalObjects(plDesc, mtlFunc);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newMTLComputePipelineState(const char* funcName,
+																				  MVKVulkanAPIDeviceObject* owner) {
+	return compileAndReleaseMTLComputePipelineState(newFunctionNamed(funcName), owner);
 }
 
 
@@ -705,14 +888,54 @@ MVKCommandResourceFactory::MVKCommandResourceFactory(MVKDevice* device) : MVKBas
 	initImageDeviceMemory();
 }
 
-// Initializes the Metal shaders used for command activity.
+// Initializes the Metal shaders used for command activity. When this image carries the
+// build-time internal-shader metallib (dylib builds; see Scripts/gen_internal_metallib.sh),
+// load it instead of paying an MSL front-end compile at every vkCreateDevice — on a cold
+// Metal cache that compile includes the multi-hundred-ms compiler-service spin-up. The
+// embedded library also carries the on-demand convert kernels and the RT scheduler.
+// Builds without the section (static-library targets, upstream) keep the source path.
 void MVKCommandResourceFactory::initMTLLibrary() {
     @autoreleasepool {
         NSError* err = nil;
 		uint64_t startTime = getPerformanceTimestamp();
-        _mtlLibrary = [getMTLDevice() newLibraryWithSource: _MVKStaticCmdShaderSource
-                                                   options: getDevice()->getMTLCompileOptions()
-                                                     error: &err];    // retained
+
+		static const char mvkImageMarker = 0;
+		Dl_info dlInfo = {};
+		unsigned long sectSize = 0;
+		uint8_t* sectData = nullptr;
+		if (dladdr(&mvkImageMarker, &dlInfo) && dlInfo.dli_fbase) {
+			sectData = getsectiondata((const struct mach_header_64*)dlInfo.dli_fbase,
+									  "__TEXT", "__mvk_metallib", &sectSize);
+		}
+		if (sectData && sectSize) {
+			// The section lives in __TEXT and is immortal: hand Metal the bytes without copying.
+			dispatch_data_t shdrData = dispatch_data_create(sectData, sectSize, NULL, ^{});
+			auto mtlDev = getMTLDevice();
+			@synchronized (mtlDev) {
+				_mtlLibrary = [mtlDev newLibraryWithData: shdrData error: &err];	// retained
+				[shdrData release];
+			}
+			if (_mtlLibrary && !err) {
+				_mtlLibraryIsEmbedded = true;
+				addPerformanceInterval(getPerformanceStats().shaderCompilation.mslLoad, startTime);
+				return;
+			}
+			MVKLogError("Could not load embedded command shader library (Error code %li):\n%s. Falling back to runtime compile.",
+						(long)(err ? err.code : 0), err ? err.localizedDescription.UTF8String : "unknown");
+			if (_mtlLibrary) {
+				releaseMetalObjects(_mtlLibrary);
+				_mtlLibrary = nil;
+			}
+			err = nil;
+		}
+
+        MTLCompileOptions* opts = getDevice()->getMTLCompileOptions();
+        auto mtlDev = getMTLDevice();
+        @synchronized (mtlDev) {
+            _mtlLibrary = [mtlDev newLibraryWithSource: _MVKStaticCmdShaderSource
+                                               options: opts
+                                                 error: &err];    // retained
+        }
 		MVKAssert( !err, "Could not compile command shaders (Error code %li):\n%s", (long)err.code, err.localizedDescription.UTF8String);
 		addPerformanceInterval(getPerformanceStats().shaderCompilation.mslCompile, startTime);
     }
@@ -730,8 +953,33 @@ void MVKCommandResourceFactory::initImageDeviceMemory() {
 }
 
 MVKCommandResourceFactory::~MVKCommandResourceFactory() {
-	[_mtlLibrary release];
-	_mtlLibrary = nil;
+	id<MTLFunction> baseNoOp = nil;
+	std::unordered_map<uint32_t, id<MTLFunction>> maskNoOps;
+	{
+		std::lock_guard<std::mutex> lock(_noOpFragmentLock);
+		baseNoOp = _noOpFragmentMTLFunction;
+		_noOpFragmentMTLFunction = nil;
+		maskNoOps.swap(_noOpFragmentSampleMaskCache);
+	}
+	if (baseNoOp) { releaseMetalObjects(baseNoOp); }
+	for (auto& kv : maskNoOps) {
+		if (kv.second) { releaseMetalObjects(kv.second); }
+	}
+	id<MTLFunction> meshSlabStub = nil;
+	id<MTLFunction> meshICBStub = nil;
+	{
+		std::lock_guard<std::mutex> lock(_meshStubLock);
+		meshSlabStub = _meshSlabObjectStubMTLFunction;
+		_meshSlabObjectStubMTLFunction = nil;
+		meshICBStub = _meshICBObjectStubMTLFunction;
+		_meshICBObjectStubMTLFunction = nil;
+	}
+	if (meshSlabStub) { releaseMetalObjects(meshSlabStub); }
+	if (meshICBStub) { releaseMetalObjects(meshICBStub); }
+	if (_mtlLibrary) {
+		releaseMetalObjects(_mtlLibrary);
+		_mtlLibrary = nil;
+	}
 	if (_transferImageMemory) { _transferImageMemory->destroy(); }
 }
 

@@ -23,6 +23,7 @@
 #include "MVKFoundation.h"
 #include "MVKStateTracking.h"
 #include "mvk_datatypes.hpp"
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -177,6 +178,54 @@ namespace std {
     struct hash<MVKRPSKeyClearAtt> {
         std::size_t operator()(const MVKRPSKeyClearAtt& k) const { return k.hash(); }
     };
+}
+
+
+#pragma mark -
+#pragma mark MVKRPSKeyResolveDSAtt
+
+enum MVKResolveDSKeyFlagBits : uint8_t {
+	kMVKResolveDSKeyFlagSrcDepthArray   = 1u << 0,
+	kMVKResolveDSKeyFlagSrcStencilArray = 1u << 1,
+	kMVKResolveDSKeyFlagLayered         = 1u << 2,
+};
+
+typedef struct MVKRPSKeyResolveDSAtt {
+	uint16_t depthMTLPixelFormat = 0;
+	uint16_t stencilMTLPixelFormat = 0;
+	uint8_t  sampleCount = 1;
+	uint8_t  depthResolveMode = 0;
+	uint8_t  stencilResolveMode = 0;
+	uint8_t  flags = 0;
+
+	bool operator==(const MVKRPSKeyResolveDSAtt& rhs) const {
+		return std::memcmp(this, &rhs, sizeof(*this)) == 0;
+	}
+	std::size_t hash() const {
+		uint64_t raw = 0;
+		std::memcpy(&raw, this, sizeof(raw));
+		return (std::size_t)raw;
+	}
+} MVKRPSKeyResolveDSAtt;
+static_assert(sizeof(MVKRPSKeyResolveDSAtt) == sizeof(uint64_t), "MVKRPSKeyResolveDSAtt must pack into 8 bytes without padding");
+
+typedef struct MVKResolveDSParams {
+	uint32_t rectOffsetX = 0;
+	uint32_t rectOffsetY = 0;
+	uint32_t rectWidth = 0;
+	uint32_t rectHeight = 0;
+	uint32_t attachmentWidth = 0;
+	uint32_t attachmentHeight = 0;
+	uint32_t srcDepthBaseLayer = 0;
+	uint32_t srcStencilBaseLayer = 0;
+} MVKResolveDSParams;
+static_assert(sizeof(MVKResolveDSParams) == 32, "MVKResolveDSParams must be 32 bytes");
+
+namespace std {
+	template <>
+	struct hash<MVKRPSKeyResolveDSAtt> {
+		std::size_t operator()(const MVKRPSKeyResolveDSAtt& k) const { return k.hash(); }
+	};
 }
 
 
@@ -401,13 +450,23 @@ protected:
 	id<MTLFunction> newBlitFragFunction(MVKRPSKeyBlitImg& blitKey);
 	id<MTLFunction> newClearVertFunction(MVKRPSKeyClearAtt& attKey);
 	id<MTLFunction> newClearFragFunction(MVKRPSKeyClearAtt& attKey);
+	id<MTLFunction> newResolveDSVertFunction(const MVKRPSKeyResolveDSAtt& rpsKey);
+	id<MTLFunction> newResolveDSFragFunction(const MVKRPSKeyResolveDSAtt& rpsKey);
 	NSString* getMTLFormatTypeString(MTLPixelFormat mtlPixFmt);
     id<MTLFunction> newFunctionNamed(const char* funcName);
 	id<MTLFunction> newMTLFunction(NSString* mslSrcCode, NSString* funcName);
+	template<typename... Objs>
+	void releaseMetalObjects(Objs... objs) {
+		@synchronized (getMTLDevice()) {
+			(([objs release]), ...);
+		}
+	}
 	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLRenderPipelineDescriptor* plDesc,
 														 MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newMTLComputePipelineState(const char* funcName,
 														   MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> compileAndReleaseMTLComputePipelineState(id<MTLFunction> mtlFunc,
+																			 MVKVulkanAPIDeviceObject* owner);
 
 	id<MTLLibrary> _mtlLibrary;
 	std::mutex _noOpFragmentLock;

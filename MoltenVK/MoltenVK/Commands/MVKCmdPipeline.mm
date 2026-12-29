@@ -272,8 +272,20 @@ void MVKCmdBindGraphicsPipeline::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->bindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, _pipeline);
 }
 
-bool MVKCmdBindGraphicsPipeline::isTessellationPipeline() {
-	return ((MVKGraphicsPipeline*)_pipeline)->isTessellationPipeline();
+bool MVKCmdBindGraphicsPipeline::isTessellationPipeline() const {
+	return _pipeline && ((MVKGraphicsPipeline*)_pipeline)->isTessellationPipeline();
+}
+
+bool MVKCmdBindGraphicsPipeline::isGeometryPipeline() const {
+	return _pipeline && ((MVKGraphicsPipeline*)_pipeline)->isGeometryPipeline();
+}
+
+bool MVKCmdBindGraphicsPipeline::isXfbPipeline() const {
+	return _pipeline && ((MVKGraphicsPipeline*)_pipeline)->isXfbPipeline();
+}
+
+VkPrimitiveTopology MVKCmdBindGraphicsPipeline::getVkPrimitiveTopology() const {
+	return _pipeline ? ((MVKGraphicsPipeline*)_pipeline)->getVkPrimitiveTopology() : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 }
 
 

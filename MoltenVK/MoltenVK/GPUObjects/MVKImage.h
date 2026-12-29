@@ -79,6 +79,7 @@ public:
         id<MTLTexture> retiredMemorylessTex = nil;
         MVKSmallVector<id<MTLTexture>, 4> views;
     };
+    void releaseDetachedMTLTextures(MVKDevice* dev, MVKDetachedPlaneTextures& out);
 
     void releaseMTLTexture();
 
@@ -179,6 +180,9 @@ public:
 
     ~MVKImageMemoryBinding();
 
+public:
+	MVKImage* getImage() const { return _image; }
+
 protected:
     friend MVKDeviceMemory;
     friend MVKImagePlane;
@@ -240,6 +244,12 @@ public:
 
 	/** Returns whether this image is allowed to alias another image. */
 	bool getIsAliasable() { return _isAliasable; }
+
+	/** Returns whether this image was created with sparse binding/residency flags. */
+	bool isSparse() const { return _isSparse; }
+
+	/** Returns whether this image is a live placement-sparse aliased resource. */
+	bool isSparseAliased() const { return _registeredSparseAliased; }
 
 	/** Returns whether any virtual tile of this image currently shares a 64 KiB physical tile with >= 1 other virtual tile. */
 	bool isActivelySparseAliased() const {
@@ -425,6 +435,9 @@ public:
 	/** Returns whether the texture has the PixelFormatView usage flag, allowing it to be reinterpreted. */
 	inline bool hasPixelFormatView(uint32_t planeIndex) { return mvkIsAnyFlagEnabled(getMTLTexture(planeIndex).usage, MTLTextureUsagePixelFormatView); }
 
+	/** Returns whether this image is a swapchain-owned image. */
+	bool getIsSwapchainImage() const { return _isSwapchainImage; }
+
 	/** Returns whether any plane memory binding holds a Metal texel buffer. */
 	bool hasTexelBuffer() {
 		for (auto* mb : _memoryBindings) {
@@ -461,6 +474,8 @@ public:
 
 	~MVKImage() override;
 
+	void destroy() override;
+
 protected:
     friend MVKDeviceMemory;
     friend MVKDevice;
@@ -476,9 +491,11 @@ protected:
 	bool validateLinear(const VkImageCreateInfo* pCreateInfo, bool isAttachment);
 	void initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes);
     void releaseIOSurface();
+	void unregisterSparseAliasedResource();
 	bool getIsValidViewFormat(VkFormat viewFormat);
 	VkImageUsageFlags getCombinedUsage() { return _usage | _stencilUsage; }
 	MTLTextureUsage getMTLTextureUsage(MTLPixelFormat mtlPixFmt);
+	bool needsPixelFormatReinterpretation(MTLPixelFormat mtlPixFmt);
 	uint8_t getMemoryBindingCount() const { return (uint8_t)_memoryBindings.size(); }
 	uint8_t getMemoryBindingIndex(uint8_t planeIndex) const;
 	MVKImageMemoryBinding* getMemoryBinding(uint8_t planeIndex);
@@ -731,6 +748,7 @@ protected:
     id<MTLTexture> newMTLTextureFromBaseMTLTexture(id<MTLTexture> baseMTLTexture);
     bool usesHeapAliasView(bool* pIs2dViewOf3d = nullptr, bool* pIsBlockTexelView = nullptr);
     bool matchesMTLTextureViewBase(id<MTLTexture> mtlTexture);
+    void sweepRotatedViews(id<MTLTexture> keepView);
     VkResult initSwizzledMTLPixelFormat(const VkImageViewCreateInfo* pCreateInfo);
     MVKImageViewPlane(MVKImageView* imageView, uint8_t planeIndex, MTLPixelFormat mtlPixFmt, const VkImageViewCreateInfo* pCreateInfo);
 
@@ -815,7 +833,7 @@ public:
 	VkDebugReportObjectTypeEXT getVkDebugReportObjectType() override { return VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_VIEW_EXT; }
 
 	/**  Returns the 3D extent of this image at the specified mipmap level. */
-	VkExtent3D getExtent3D(uint8_t planeIndex = 0, uint32_t mipLevel = 0) { return _image->getExtent3D(planeIndex, mipLevel); }
+	VkExtent3D getExtent3D(uint8_t planeIndex = 0, uint32_t mipLevel = 0) { return _image->getExtent3D(planeIndex < _planes.size() ? _planes[planeIndex]->_planeIndex : planeIndex, _subresourceRange.baseMipLevel + mipLevel); }
 
 	/** Return the underlying image. */
 	MVKImage* getImage() { return _image; }
@@ -871,6 +889,9 @@ public:
 
 	/** Returns the number of planes of this image view. */
 	uint8_t getPlaneCount() { return _planes.size(); }
+
+	/** Returns the base array layer of this image view. */
+	uint32_t getBaseArrayLayer() const { return _subresourceRange.baseArrayLayer; }
 
 	/** Returns whether planeIndex resolves through a heap-alias view (2D-view-of-3D or block-texel view). */
 	bool usesHeapAliasView(uint32_t planeIndex = 0) {

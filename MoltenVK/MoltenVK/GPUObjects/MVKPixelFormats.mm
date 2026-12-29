@@ -625,7 +625,8 @@ MTLTextureUsage MVKPixelFormats::getMTLTextureUsage(VkImageUsageFlags vkImageUsa
                                                     bool isLinear,
                                                     bool needsReinterpretation,
                                                     bool isExtended,
-													bool supportAtomics) {
+													bool supportAtomics,
+													bool isMemoryless, bool allowShaderDSResolve) {
 	bool isDepthFmt = isDepthFormat(mtlFormat);
 	bool isStencilFmt = isStencilFormat(mtlFormat);
 	bool isCombinedDepthStencilFmt = isDepthFmt && isStencilFmt;
@@ -674,10 +675,26 @@ MTLTextureUsage MVKPixelFormats::getMTLTextureUsage(VkImageUsageFlags vkImageUsa
 
 	// Resolving an MSAA color attachment whose format Metal cannot resolve natively, may use a compute shader
 	// to perform theh resolve, by reading from the multisample texture and writing to the single-sample texture.
-	if (mvkIsAnyFlagEnabled(vkImageUsageFlags, (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) &&
-		!mvkIsAnyFlagEnabled(mtlFmtCaps, kMVKMTLFmtCapsResolve)) {
+	if (!isMemoryless &&
+		mvkIsAnyFlagEnabled(vkImageUsageFlags, (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) &&
+		(!mvkIsAnyFlagEnabled(getCapabilities(mtlFormat), kMVKMTLFmtCapsResolve) || needsReinterpretation)) {
 
 		mvkEnableFlags(mtlUsage, samples == VK_SAMPLE_COUNT_1_BIT ? MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead);
+	}
+
+	// Note: AGXMetal executes MTLStoreAction*MultisampleResolve on
+	// Untracked MSAA/resolve depth/stencil textures via an un-fenced post-pass (and Apple9 HW
+	// layered DS resolve misbehaves on non-zero starting slices). Enable ShaderRead (and
+	// PixelFormatView for combined D/S) ONLY on non-memoryless MSAA (> 1x) depth/stencil
+	// attachments when the fenced shader resolve fallback can actually be taken (multiview/layered
+	// or fence-tracked untracked devices) so single-layer tracked memoryless transient attachments
+	// avoid forbidden ShaderRead/PixelFormatView usage flags.
+	if (!isMemoryless && allowShaderDSResolve &&
+		samples > VK_SAMPLE_COUNT_1_BIT &&
+		mvkIsAnyFlagEnabled(vkImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+		(isDepthFmt || isStencilFmt)) {
+		mvkEnableFlags(mtlUsage, MTLTextureUsageShaderRead);
+		if (isCombinedDepthStencilFmt) { mvkEnableFlags(mtlUsage, MTLTextureUsagePixelFormatView); }
 	}
 
 	bool pfv = false;
@@ -693,7 +710,7 @@ MTLTextureUsage MVKPixelFormats::getMTLTextureUsage(VkImageUsageFlags vkImageUsa
 	                                               VK_IMAGE_USAGE_STORAGE_BIT |
 	                                               VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
 
-	if (pfv) {
+	if (!isMemoryless && pfv) {
 		mvkEnableFlags(mtlUsage, MTLTextureUsagePixelFormatView);
 	}
 

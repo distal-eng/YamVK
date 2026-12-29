@@ -127,6 +127,11 @@ public:
 	/** Logs diagnostics and applies device-loss policy for a faulted MTLCommandBuffer. */
 	void handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff, const MVKCommandBufferFaultSummary* pSummary = nullptr);
 
+#pragma mark Barriers
+
+	/** Lazily initializes (once per stage) and returns this queue's MTLFence for (stage, index). */
+	id<MTLFence> getFence(MVKBarrierStage stage, int index);
+
 	uint64_t acquireRetainTicket();
 	void retainTicketRef(uint64_t ticket);
 	void releaseRetainTicket(uint64_t ticket);
@@ -186,6 +191,8 @@ protected:
 	NSString* _mtlCmdBuffLabelInvalidateMappedMemoryRanges = nil;
 	NSString* _mtlCmdBuffLabelCopyImageToMemory = nil;
 	MVKGPUCaptureScope* _submissionCaptureScope = nil;
+	id<MTLFence> _barrierFences[kMVKBarrierStageCount][kMVKBarrierFenceCount] = {};
+	std::once_flag _barrierStageFencesOnce[kMVKBarrierStageCount];
 	float _priority;
 	VkQueueGlobalPriority _globalPriority;
 	uint32_t _index;

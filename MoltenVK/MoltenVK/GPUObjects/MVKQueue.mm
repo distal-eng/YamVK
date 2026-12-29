@@ -509,6 +509,29 @@ MVKQueue::~MVKQueue() {
 	[_mtlCmdBuffLabelInvalidateMappedMemoryRanges release];
 }
 
+id<MTLFence> MVKQueue::getFence(MVKBarrierStage stage, int index) {
+	if (false) {
+		return nil;
+	}
+	if (stage < 0 || stage >= kMVKBarrierStageCount ||
+		index < 0 || index >= (int)kMVKBarrierFenceCount) {
+		return nil;
+	}
+	std::call_once(_barrierStageFencesOnce[stage], [this, stage] {
+		@autoreleasepool {
+			id<MTLDevice> mtlDev = _device->getPhysicalDevice()->getMTLDevice();
+			NSString* stageName = mvkBarrierStageName(stage);
+			uint32_t qfIdx = _queueFamily->getIndex();
+			for (int idx = 0; idx < (int)kMVKBarrierFenceCount; ++idx) {
+				id<MTLFence> fence = [mtlDev newFence];
+				[fence setLabel:[NSString stringWithFormat:@"%@ Queue(%u,%u) Fence %d", stageName, qfIdx, _index, idx]];
+				_barrierFences[stage][idx] = fence;
+			}
+		}
+	});
+	return _barrierFences[stage][index];
+}
+
 // Destroys the execution dispatch queue.
 void MVKQueue::destroyExecQueue() {
 	if (_execQueue) {

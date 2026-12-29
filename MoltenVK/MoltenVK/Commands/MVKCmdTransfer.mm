@@ -43,6 +43,16 @@ static inline MTLSize mvkClampMTLSize(MTLSize size, MTLOrigin origin, MTLSize ma
 }
 
 
+static inline void mvkEmitIntraTransferCopyBarrier(MVKCommandEncoder* cmdEncoder) {
+	if (!false && cmdEncoder->getDevice()->barriersUseFences()) {
+		cmdEncoder->endCurrentMetalEncoding();
+		cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
+	} else {
+		cmdEncoder->endCurrentMetalEncoding();
+	}
+}
+
+
 #pragma mark -
 #pragma mark MVKCmdCopyImage
 

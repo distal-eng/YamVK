@@ -48,6 +48,9 @@ public:
 						const VkCommandBuffer* pCommandBuffers);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKArrayRef<const MVKCommandBuffer*const> getSecondaryCommandBuffers() const override {
+		return MVKArrayRef<const MVKCommandBuffer*const>(_secondaryCommandBuffers.data(), _secondaryCommandBuffers.size());
+	}
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -142,7 +145,7 @@ class MVKCmdBindPipeline : public MVKCommand {
 public:
 	VkResult setContent(MVKCommandBuffer* cmdBuff, VkPipeline pipeline);
 
-	virtual bool isTessellationPipeline() { return false; };
+	virtual bool isTessellationPipeline() const { return false; };
 	bool isTimestampPassSafeState() const override { return true; }
 
 	/** The recorded pipeline (read by encode-time look-ahead scans). */
@@ -163,7 +166,10 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
 
-	bool isTessellationPipeline() override;
+	bool isTessellationPipeline() const override;
+	bool isGeometryPipeline() const;
+	bool isXfbPipeline() const;
+	VkPrimitiveTopology getVkPrimitiveTopology() const;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

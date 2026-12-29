@@ -44,6 +44,7 @@ class MVKDevice;
 class MVKQueue;
 class MVKQueueFamily;
 class MVKSurface;
+struct BarrierFenceSlots;
 
 NSString* mvkBarrierStageName(MVKBarrierStage stage);
 void mvkLogOccupancyObs(const char* fmt, ...);
@@ -858,6 +859,12 @@ public:
 	/** Returns the queue at the specified index within the specified family. */
 	MVKQueue* getQueue(uint32_t queueFamilyIndex, uint32_t queueIndex);
 
+	/** Returns the queue at the specified index if created by the device, or nullptr. */
+	MVKQueue* getQueueIfPresent(uint32_t queueFamilyIndex, uint32_t queueIndex);
+
+	/** Returns the total number of Vulkan queues created across all queue families. */
+	uint32_t getTotalQueueCount() const;
+
 	/** Returns the queue described by the specified structure. */
 	MVKQueue* getQueue(const VkDeviceQueueInfo2* queueInfo);
 
@@ -1471,11 +1478,28 @@ public:
 	/** Releases all unused draw ICBs held in the device-level shared pool (L2). */
 	void releaseFreeDrawICBs() MVK_EXCLUDES(_drawICBPoolLock);
 
+	/** Registers a live Metal 4 placement-sparse aliased resource on this device. */
+	void registerSparseAliasedResource() {
+		_sparseAliasedResourceCount.fetch_add(1, std::memory_order_release);
+	}
+
+	/** Unregisters a Metal 4 placement-sparse aliased resource on this device. */
+	void unregisterSparseAliasedResource() {
+		if (!false) {
+			uint32_t prev = _sparseAliasedResourceCount.fetch_sub(1, std::memory_order_acq_rel);
+			assert(prev > 0 && "MVKDevice::_sparseAliasedResourceCount underflow");
+			(void)prev;
+		}
+	}
+
 	/** Returns the number of currently live placement-sparse aliased resources on this device. */
 	uint32_t getSparseAliasedResourceCount() const { return _sparseAliasedResourceCount.load(std::memory_order_acquire); }
 
 	/** Returns whether any placement-sparse aliased resource is currently live on this device. */
 	bool hasSparseAliasedResources() const { return getSparseAliasedResourceCount() > 0; }
+
+	/** Returns the monotonically increasing sparse resource-state mapping epoch for this device. */
+	uint64_t getSparseResourceStateEpoch() const { return _sparseResourceStateEpoch.load(std::memory_order_acquire); }
 
 	struct MVKGPUCBInterval {
 		uint64_t gpuStartNs = 0;
@@ -1629,6 +1653,17 @@ public:
 		return _sparseAliasedDescriptorSetCount.load(std::memory_order_acquire) > 0u;
 	}
 	std::mutex& getSparseAliasLock() const MVK_RETURN_CAPABILITY(_sparseAliasLock) { return _sparseAliasLock; }
+
+	void updateSparseBufferAliasMappings(MVKBuffer* mvkBuff, uint64_t firstTile, uint64_t tileCount,
+										 MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) MVK_EXCLUDES(_sparseAliasLock);
+	void updateSparseImageOpaqueAliasMappings(MVKImage* mvkImg, uint64_t firstTile, uint64_t tileCount,
+											  MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) MVK_EXCLUDES(_sparseAliasLock);
+	void updateSparseImageBlockAliasMappings(MVKImage* mvkImg,
+											 uint32_t mip, uint32_t layer,
+											 uint32_t tx, uint32_t ty, uint32_t tz,
+											 uint32_t tw, uint32_t th, uint32_t td,
+											 uint32_t tilesX, uint32_t tilesY,
+											 MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) MVK_EXCLUDES(_sparseAliasLock);
 	void clearSparseBufferAliases(MVKBuffer* mvkBuff) MVK_EXCLUDES(_sparseAliasLock);
 	void clearSparseImageAliases(MVKImage* mvkImg) MVK_EXCLUDES(_sparseAliasLock);
 	void noteDescriptorSetSparseAliased(const MVKDescriptorSet* set) MVK_EXCLUDES(_sparseAliasedDescSetsLock);
@@ -1755,6 +1790,7 @@ protected:
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
 	std::atomic<uint32_t> _sparseAliasedResourceCount{0};
+	std::atomic<uint64_t> _sparseResourceStateEpoch{0};
 	std::atomic<bool> _warnedLargeTBDRRenderPass{false};
 	std::mutex _drawICBPoolLock;
 	MVKDeviceDrawICBPool::BucketArray _meshDrawsICBs MVK_GUARDED_BY(_drawICBPoolLock);

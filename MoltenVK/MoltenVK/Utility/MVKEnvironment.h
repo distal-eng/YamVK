@@ -189,7 +189,7 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 
 /** Advertise specialized queue families (GCT, GT, CT, T when MTLEvent semaphores are active). Enabled by default. */
 #ifndef MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES
-#   define MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES    0
+#   define MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES    1
 #endif
 
 /** If the Vulkan app selects a high-power GPU, force the system to use it. Enabled by default. */
@@ -451,5 +451,14 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
  */
 #ifndef MVK_CONFIG_CB_ERROR_ATTRIBUTION
 #   define MVK_CONFIG_CB_ERROR_ATTRIBUTION 0
+#endif
+
+/**
+ * Enable MTLHazardTrackingModeUntracked on non-external, non-host-visible DEVICE_LOCAL
+ * MTLHeap, MTLBuffer, and MTLTexture allocations when stage-fence barriers are active
+ * and multi-queue MTLEvent synchronization is active (default-on).
+ */
+#ifndef MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES
+#   define MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES 1
 #endif
 

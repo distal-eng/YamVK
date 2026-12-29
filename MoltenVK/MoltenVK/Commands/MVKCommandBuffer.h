@@ -286,9 +286,9 @@ private:
 
 /** Tracks current render subpass information. */
 typedef struct MVKCurrentSubpassInfo {
-	MVKRenderPass* renderpass;
-	uint32_t subpassIndex;
-	uint32_t subpassViewMask;
+	MVKRenderPass* renderpass = nullptr;
+	uint32_t subpassIndex = 0;
+	uint32_t subpassViewMask = 0;
 
 	void beginRenderpass(MVKRenderPass* rp);
 	void nextSubpass();
@@ -372,8 +372,16 @@ public:
 
 	/** Called when a timestamp command is added. */
 	void recordTimestampCommand();
+
+	MVKCommand* getHeadCommand() const { return _head; }
 	inline MVKCmdBeginRenderingBase* getActiveDynamicRenderingCmd() const { return _activeDynamicRenderingCmd; }
 	bool mayBindObjectMeshPipeline() const { return _hasObjectMeshPipelineBind; }
+	bool hasSecondaryInheritanceRenderingRemap() const {
+		return _hasSecondaryInheritanceColorAttachmentLocations ||
+			   _hasSecondaryInheritanceColorAttachmentInputIndices ||
+			   _hasSecondaryInheritanceDepthAttachmentInputIndex ||
+			   _hasSecondaryInheritanceStencilAttachmentInputIndex;
+	}
 
 
 #pragma mark Tessellation constituent command management
@@ -468,6 +476,7 @@ protected:
 
 /*** Holds a collection of active queries for each query pool. */
 typedef std::unordered_map<MVKQueryPool*, MVKSmallVector<uint32_t, kMVKDefaultQueryCount>> MVKActivatedQueries;
+static constexpr uint32_t kMVKICBMinDrawCount = 64;
 
 /** 
  * MVKCommandEncoder uses a visitor design pattern iterate the commands in a MVKCommandBuffer, 
@@ -576,9 +585,34 @@ public:
 	/** Clips the scissor to ensure it fits inside the render area.  */
 	MTLScissorRect clipToRenderArea(MTLScissorRect scissor);
 
+	/** Returns the active render area and entire-attachment flag for subpass resolve helpers. */
+	VkRect2D getRenderArea() const { return _renderArea; }
+	bool isRenderingEntireAttachment() const { return _isRenderingEntireAttachment; }
+	void markDeferredSubpassResolve() { _hasDeferredSubpassResolve = true; }
+	void markDeferredUntrackedDSResolve() { _hasDeferredUntrackedDSResolve = true; }
+	void clearDeferredUntrackedDSResolve() { _hasDeferredUntrackedDSResolve = false; }
+	bool hasDeferredUntrackedDSResolve() const { return _hasDeferredUntrackedDSResolve; }
+
 	static constexpr uint32_t kMVKMaxColorAttachmentMaskBits = 8u;
 	static constexpr uint32_t kMVKDepthAttachmentMaskBit     = 8u;
 	static constexpr uint32_t kMVKStencilAttachmentMaskBit   = 9u;
+
+	bool isBoundRenderPassAttachmentMemoryless(uint32_t bit) const {
+		return (_boundRenderPassMemorylessAttachmentMask & (uint16_t(1u) << bit)) != 0;
+	}
+	bool isBoundRenderPassAttachmentResolvable(uint32_t bit) const {
+		return (_boundRenderPassResolveAttachmentMask & (uint16_t(1u) << bit)) != 0;
+	}
+	void clearBoundRenderPassAttachmentMasks() {
+		_boundRenderPassMemorylessAttachmentMask = 0;
+		_boundRenderPassResolveAttachmentMask = 0;
+	}
+	bool hasPlannedHoistedICB(const MVKCommand* cmd) const {
+		for (const MVKHoistedCountDraw& h : _hoistedCountDraws) {
+			if (h.cmd == cmd && h.viaICB) { return true; }
+		}
+		return false;
+	}
 
 	/** Updates the color attachment locations. */
 	void updateColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs);
@@ -709,6 +743,7 @@ public:
 	 * bare constant. No-op unless the env var names a log file.
 	 */
 	void flushTempAllocObservations();
+	bool hasSparseAliasedAttachment(bool conservative);
 
 	/** Copy the bytes to a temporary MTLBuffer that will be returned to a pool after the command buffer is finished. */
 	const MVKMTLBufferAllocation* copyToTempMTLBufferAllocation(const void* bytes, NSUInteger length, bool isDedicated = false);
@@ -771,6 +806,49 @@ public:
 	void barrierUpdate(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder);
 	void barrierUpdate(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder);
 
+#pragma mark Indirect-count draw prep hoist
+
+	/**
+	 * One vkCmdDraw[Indexed]IndirectCount whose GPU-side prep (blit ICB reset + clamp / ICB-build
+	 * dispatch) was encoded at the START of its render subpass by mvkPlanIndirectCountPrep
+	 * (MVKCmdDraw.mm), so the draw itself no longer leaves and restarts the Metal render pass.
+	 * The predicted encoder state the prep was baked against is kept so the draw can VERIFY it at
+	 * its own encode position and take the per-draw path on any mismatch — a misprediction costs
+	 * one restart (today's cost), never correctness. Resources follow the getTempMTLBuffer /
+	 * getTempPlainDrawsICB lifecycle (returned when this Metal command buffer completes).
+	 */
+	struct MVKHoistedCountDraw {
+		MVKCommand* cmd = nullptr;					/**< The count-draw command this prep belongs to. */
+		MVKGraphicsPipeline* pipeline = nullptr;
+		MVKIndexMTLBufferBinding indexBuffer = {};	/**< mtlBuffer nil for a non-indexed draw. */
+		id<MTLIndirectCommandBuffer> icb = nil;		/**< Chunk 0 ICB. */
+		id<MTLIndirectCommandBuffer> icb1 = nil;	/**< Chunk 1 ICB (inline: zero heap alloc for K <= 2). */
+		const MVKMTLBufferAllocation* rangeBuff = nullptr;
+		union {
+			const MVKMTLBufferAllocation* tempBuff = nullptr;	/**< Clamp class temp buffer. */
+			uint32_t overflowOffset;							/**< ICB class K > 2: start index in *_hoistedOverflowICBs for chunks 2..K-1. */
+		};
+		uint32_t maxDrawCount = 0;
+		uint8_t argWords = 0;						/**< Input argument words per draw (3=mesh, 4=plain, 5=indexed). */
+		uint8_t outWords = 0;						/**< Clamped temp output words per draw (12=dual-grid mesh, else argWords). */
+		bool isDualMeshGrid = false;				/**< true: tempBuff holds 48 B {fastNativeGrid, slabObjectGrid, clampedFullGrid}. */
+		bool trackHoist = true;						/**< true: count in HSTAT draws/execClamp/mispred/legacy (hasCount || in ICB range). */
+		uint8_t chunkCount = 0;
+		uint8_t primType = 0;						/**< MTLPrimitiveType baked into the commands. */
+		bool viaICB = false;						/**< true: ICB build hoisted; false: clamp hoisted. */
+		bool consumed = false;						/**< The draw took (or rejected) it — never handed out twice. */
+		bool isMesh = false;						/**< true: vkCmdDrawMeshTasksIndirectCountEXT. */
+		bool hasCountBuffer = false;				/**< true: GPU count buffer bound. */
+		uint16_t rangeSlotBase = 0;				/**< Starting slot index inside shared per-pass rangeBuff. */
+	};
+
+	/** Discards any planned prep (subpass begin, pass end, encode-session begin). */
+	void resetHoistedCountDraws() {
+		_hoistedCountDraws.clear();
+		_hoistedCountDrawCursor = 0;
+		if (_hoistedOverflowICBs) { _hoistedOverflowICBs->clear(); }
+	}
+
 	/** : one pre-raster hoisted GS draw (Feeder VS + Gather computed before render pass). */
 	struct MVKHoistedGSDraw {
 		const MVKCommand* cmd = nullptr;
@@ -808,6 +886,7 @@ public:
 
     /** Flushes any pending stage-timestamp samples whose start could not attach to a following Metal pass. */
     void flushPendingStageTimestamps();
+    void endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc = nil, MVKBarrierStage stage = kMVKBarrierStageCopy);
 
     /** Reset a range of queries. */
     void resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);
@@ -880,6 +959,10 @@ public:
 					  MVKPrefillMetalCommandBuffersStyle prefillStyle = MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_NO_PREFILL);
 
 	~MVKCommandEncoder() override;
+
+	// Full-state-reissue chaos knob (MVK_FORCE_FULL_STATE_REISSUE): finalize calls since
+	// the last forced reissue. See the knob comment above finalizeDrawState in the .mm.
+	uint32_t _forceReissueTick = 0;
 
 	// Argument-observation instrument state: one shared snapshot buffer per observed draw
 	// (word 0 = count, then the argument-buffer prefix). Same ownership pattern.
@@ -1010,6 +1093,7 @@ protected:
 	uint32_t _encoderWaitedStagesMask = 0;
 	uint32_t _encoderVertexWaitedStagesMask = 0;
 	uint32_t _encoderObjectMeshWaitedStagesMask = 0;
+	bool _hasDeferredSubpassResolve = false;
 	bool _hasDeferredUntrackedDSResolve = false;
 	bool _remainingSecondaryCBsMayHaveObjectMesh = false;	// packed in 6B alignment padding before _pDeferredEncodeState
 	uint8_t _passClearedDSAspectMask = 0;		// Proposal A: bit0=depth cleared, bit1=stencil cleared via vkCmdClearAttachments
@@ -1017,6 +1101,7 @@ protected:
 	bool _inCoalescedRenderGap = false;			// Proposal B: true strictly in P_k.End -> P_{k+1}.Begin gap
 	bool _coalescedChainAbortedNeedsStore = false;	// Proposal B: sticky until endRenderpass() -> forces storeOverride=true
 	static constexpr uint8_t kMVKSubpassModeUnfused          = 1u << 0;
+	static constexpr uint8_t kMVKSubpassModeDynLocalReadAtt  = 1u << 1;
 	static constexpr uint8_t kMVKSubpassModeElidedRODS       = 1u << 2; // Part 2 elided an RO-D/S LATE_FT barrier in current Metal encoder
 	static constexpr uint8_t kMVKSubpassModePendingRODSChain = 1u << 3; // Chained across fused NextSubpass or elided COLOR_OUT->FRAG barrier
 	static constexpr uint8_t kMVKSubpassModeNeedsSync        = 1u << 4; // Dirty on bindPipeline / pass-subpass transition / chain latch
@@ -1084,6 +1169,10 @@ protected:
 	// bits 0..5 = dst stages; bytes 6..7 always 0). Synthesized via flushPendingBarriers() on close.
 	// sizeof(MVKCommandEncoder) remains 18008 B (+0 B).
 	uint64_t _pendingBarrierDstBySrcPacked = 0;
+
+	// Indirect-count draw prep hoist: the current subpass's plan (see MVKHoistedCountDraw).
+	MVKSmallVector<MVKHoistedCountDraw, 8> _hoistedCountDraws;
+	uint32_t _hoistedCountDrawCursor = 0;
 	// Uses [18020..18024) tail padding so sizeof(MVKCommandEncoder) remains unchanged.
 	uint16_t _rtCompactIFBRingCursor = 0;
 
@@ -1097,6 +1186,7 @@ public:
 	}
 	bool isInCoalescedRenderGap() const { return _inCoalescedRenderGap; }
 	bool isInUnfusedSubpassEncoder() const { return (_subpassModeFlags & kMVKSubpassModeUnfused) != 0u; }
+	bool isInDynamicLocalReadAttIdxMode() const { return (_subpassModeFlags & kMVKSubpassModeDynLocalReadAtt) != 0u; }
 	void clearRODSPassState() { _subpassModeFlags &= uint8_t(~(kMVKSubpassModeElidedRODS | kMVKSubpassModePendingRODSChain)); }
 	void markSubpassModeNeedsSync() { _subpassModeFlags |= kMVKSubpassModeNeedsSync; }
 	const MVKCommandEncodingContext* getEncodingContext() const { return _pEncodingContext; }
