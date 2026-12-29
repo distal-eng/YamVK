@@ -2223,6 +2223,52 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 	}
 }
 
+/**
+ * Inline lock-free fast-hit check for MVKSamplerRecordSpecMemo (<= 2-3 ns steady state,
+ * zero acquire loads and zero out-of-line calls on steady-state draw/dispatch hits).
+ * Memory model: every pointer/epoch/revision stored in `memo` was previously acquired on
+ * this encoder thread via resolveMemoized()/extractKey(); equality on relaxed loads implies
+ * no newer publication occurred and preserves full happens-before, while any mismatch falls
+ * back to the acquire path in MVKSamplerRecordSpecCache::resolveMemoized().
+ */
+static inline id mvkTryFastHitSamplerRecordSpecMemo(
+	const MVKSamplerRecordSpecMemo& memo,
+	const MVKSamplerRecordSpecCache* sc,
+	id fallbackPSO,
+	MVKArrayRef<MVKDescriptorSet* const> vkDescSets) {
+	if (__builtin_expect(!memo.allowFastHit ||
+	                     memo.specCache != sc ||
+	                     memo.fallbackPSO != fallbackPSO ||
+	                     !memo.publishedEpochPtr, 0)) {
+		return nil;
+	}
+	if (__builtin_expect(memo.publishedEpochPtr->load(std::memory_order_relaxed) != memo.publishedEpoch, 0)) {
+		return nil;
+	}
+	if (__builtin_expect(memo.skipSetCheckOnFastHit, 1)) {
+		return memo.resolvedPSO;
+	}
+	uint8_t m = memo.watchedSetMask;
+	while (m) {
+		uint32_t s = static_cast<uint32_t>(__builtin_ctz(m));
+		m &= static_cast<uint8_t>(m - 1u);
+		const MVKDescriptorSet* ds = (s < vkDescSets.size()) ? vkDescSets[s] : nullptr;
+		if (__builtin_expect(ds != memo.sets[s], 0)) {
+			return nil;
+		}
+		if (ds) {
+			const MVKDescriptorSetSamplerRecords* curSr = ds->samplerRecords.load(std::memory_order_relaxed);
+			if (__builtin_expect(curSr != memo.srPtrs[s], 0)) {
+				return nil;
+			}
+			if (curSr && __builtin_expect(curSr->recordRevision.load(std::memory_order_relaxed) != memo.revisions[s], 0)) {
+				return nil;
+			}
+		}
+	}
+	return memo.resolvedPSO;
+}
+
 void MVKMetalGraphicsCommandEncoderState::prepareDraw(
   id<MTLRenderCommandEncoder> encoder,
   MVKCommandEncoder& mvkEncoder,
@@ -2780,12 +2826,18 @@ void MVKCommandEncoderState::offsetZeroDivisorVertexBuffers(MVKCommandEncoder& m
 
 void MVKCommandEncoderState::beginGraphicsEncoding(VkSampleCountFlags sampleCount) {
 	_mtlGraphics.reset(sampleCount);
+	if (_vkGraphics._samplerRecordGatherState) {
+		_vkGraphics._samplerRecordGatherState->specMemo.reset();
+	}
 	_mtlShared.reset();
 	_mtlActiveEncoder = CommandEncoderClass::Graphics;
 }
 
 void MVKCommandEncoderState::beginComputeEncoding() {
 	_mtlCompute.reset();
+	if (_vkCompute._samplerRecordGatherState) {
+		_vkCompute._samplerRecordGatherState->specMemo.reset();
+	}
 	_mtlShared.reset();
 	_mtlActiveEncoder = CommandEncoderClass::Compute;
 }

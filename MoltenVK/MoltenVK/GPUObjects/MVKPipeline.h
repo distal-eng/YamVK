@@ -467,6 +467,7 @@ struct MVKMeshSlabCompanionSlot {
 	std::string fnName MVK_GUARDED_BY(lock);
 	MVKSmallVector<VkSpecializationMapEntry> specEntries MVK_GUARDED_BY(lock);
 	MVKSmallVector<char> specData MVK_GUARDED_BY(lock);
+	std::vector<mvk::SPIRVToMSLSamplerRecordFC> samplerRecordFCs MVK_GUARDED_BY(lock);
 	bool companionTried MVK_GUARDED_BY(lock) = false;
 	// Immutable after pipeline creation / twin publish (before compileState=2 release).
 	bool emitsDispatch = false;
@@ -529,6 +530,46 @@ struct MVKLazyFeederSlotBank {
 	void detachMetalObjects(MVKSmallVector<id, 32>& outMetalObjs) MVK_EXCLUDES(_waitLock);
 };
 
+/**
+ * Hybrid function_constant specialization for scalar dynamic sampler records.
+ * Lossless canonicalization collapses unused record fields so distinct samplers sharing
+ * identical active behavior (e.g., mode==0 without bias -> {0,0}) share one specialized PSO.
+ */
+static constexpr uint32_t kMVKMaxSamplerRecordSpecFCs      = 16; // up to 8/stage (VS+FS) or 8 (CS)
+static constexpr uint32_t kMVKMaxSamplerRecordSpecVariants = 4;
+
+static inline MVKSamplerRecord mvkCanonicalizeSamplerRecordForFC(MVKSamplerRecord rec, uint32_t usageFlags) {
+	const bool usedRed      = (usageFlags & mvk::kSPIRVToMSLSamplerRecordFCUsedForReduction) != 0u;
+	const bool usedBias     = (usageFlags & mvk::kSPIRVToMSLSamplerRecordFCUsedForLodBias)   != 0u;
+	const bool usedQueryLod = (usageFlags & mvk::kSPIRVToMSLSamplerRecordFCUsedForQueryLod)  != 0u;
+	if (usedRed && (rec.y & 0x3u) != 0u) {
+		return rec;
+	}
+	const uint32_t biasWord = rec.y & 0xFFFF0000u;
+	if (usedQueryLod && biasWord != 0u) {
+		return { rec.x, biasWord | (rec.y & 16u) };
+	}
+	if (usedBias) {
+		return { 0u, biasWord };
+	}
+	return { 0u, 0u };
+}
+
+struct MVKSamplerRecordSpecKey {
+	uint8_t count = 0;
+	MVKSamplerRecord records[kMVKMaxSamplerRecordSpecFCs] = {};
+
+	bool operator==(const MVKSamplerRecordSpecKey& other) const {
+		if (count != other.count) { return false; }
+		for (uint8_t i = 0; i < count; ++i) {
+			if (records[i].x != other.records[i].x || records[i].y != other.records[i].y) {
+				return false;
+			}
+		}
+		return true;
+	}
+};
+
 class MVKSamplerRecordSpecCache;
 struct MVKDescriptorSetSamplerRecords;
 
@@ -561,6 +602,144 @@ struct MVKSamplerRecordSpecMemo {
 			revisions[i] = 0;
 		}
 	}
+};
+
+/**
+ * Self-contained, zero-hitch async specialization cache for scalar dynamic sampler-record
+ * function constants . All claims (Variants 0..3) compile asynchronously on
+ * mvkGetSamplerSpecAsyncQueue(), probing any live VkPipelineCache MTLBinaryArchive off-thread
+ * via FailOnBinaryArchiveMiss and publishing lock-free via atomic state/epoch.
+ */
+class MVKSamplerRecordSpecCache {
+public:
+	struct StageInit {
+		id<MTLLibrary> mtlLibrary = nil;                 /**< Unretained input; retained by create(). */
+		MTLFunctionConstantValues* baseFCValues = nil;   /**< Unretained input; copied by create(). */
+		std::string functionName;
+		MVKArrayRef<const mvk::SPIRVToMSLSamplerRecordFC> samplerRecordFCs;
+	};
+
+	static std::unique_ptr<MVKSamplerRecordSpecCache> createCompute(
+		MVKDevice* device,
+		const MVKPipelineLayout* layout,
+		MTLComputePipelineDescriptor* templateDesc,
+		const StageInit& computeStage,
+		std::shared_ptr<MVKLivePipelineCacheHandle> livePipelineCache,
+		bool hasShaderSubstitute,
+		uint64_t hashKey);
+
+	static std::unique_ptr<MVKSamplerRecordSpecCache> createGraphics(
+		MVKDevice* device,
+		const MVKPipelineLayout* layout,
+		MTLRenderPipelineDescriptor* templateDesc,
+		bool requiredPlainPSOSupportsICB,
+		const StageInit& vertexStage,
+		const StageInit& fragmentStage,
+		std::shared_ptr<MVKLivePipelineCacheHandle> livePipelineCache,
+		bool hasShaderSubstitute,
+		uint64_t hashKey);
+
+	~MVKSamplerRecordSpecCache();
+
+	void cancel();
+
+	uint8_t watchedSetMask() const;
+	uint32_t publishedEpoch() const;
+
+	id<MTLComputePipelineState> resolveComputeMemoized(
+		MVKSamplerRecordSpecMemo& memo,
+		id<MTLComputePipelineState> fallbackPSO,
+		const MVKCommandEncoder& mvkEncoder,
+		MVKArrayRef<MVKDescriptorSet* const> vkDescSets);
+
+	id<MTLRenderPipelineState> resolveRenderMemoized(
+		MVKSamplerRecordSpecMemo& memo,
+		id<MTLRenderPipelineState> fallbackPSO,
+		const MVKCommandEncoder& mvkEncoder,
+		MVKArrayRef<MVKDescriptorSet* const> vkDescSets);
+
+private:
+	struct StageTemplate {
+		id<MTLLibrary> mtlLibrary = nil;                 // +1 retained
+		MTLFunctionConstantValues* baseFCValues = nil;   // +1 retained
+		std::string functionName;
+		bool hasEntries = false;
+	};
+	struct Entry {
+		uint8_t stageIdx = 0;                            // 0 = Compute or Vertex, 1 = Fragment
+		uint8_t descriptorSet = 0;
+		bool isUpdateAfterBind = false;
+		uint32_t recordOffsetInSet = 0;
+		uint32_t constantIdX = 0;
+		uint32_t constantIdY = 0;
+		uint32_t usageFlags = 0;
+	};
+	struct VariantSlot {
+		static constexpr uint8_t kEmpty     = 0u;
+		static constexpr uint8_t kCompiling = 1u;
+		static constexpr uint8_t kReady     = 2u;
+		static constexpr uint8_t kFailed    = 3u;
+
+		MVKSamplerRecordSpecKey key = {};
+		id pso = nil;                                    // +1 retained when kReady
+		std::atomic<uint8_t> state{kEmpty};
+	};
+	struct State {
+		MVKDevice* device = nullptr;
+		id<MTLDevice> mtlDevice = nil;                   // +1 retained
+		std::shared_ptr<MVKLivePipelineCacheHandle> livePipelineCache;
+		uint64_t hashKey = 0;
+		bool isGraphics = false;
+		bool requiredPlainPSOSupportsICB = false;
+		bool hasShaderSubstitute = false;
+		bool hasAnyUpdateAfterBind = false;
+		uint8_t watchedSetMask = 0;
+		id templateDesc = nil;                           // +1 retained deep [desc copy]
+		StageTemplate stages[2];
+		MVKSmallVector<Entry, kMVKMaxSamplerRecordSpecFCs> entries;
+
+		std::mutex lock;                                 // Strict leaf lock
+		VariantSlot variants[kMVKMaxSamplerRecordSpecVariants];
+		uint32_t claimedCount MVK_GUARDED_BY(lock) = 0;
+		std::atomic<int32_t> fastVariantIdx{-1};
+		std::atomic<uint32_t> publishedEpoch{0};
+		std::atomic<bool> cancelled{false};
+
+		~State();
+	};
+
+	explicit MVKSamplerRecordSpecCache(std::shared_ptr<State> state) : _state(std::move(state)) {}
+
+	static std::unique_ptr<MVKSamplerRecordSpecCache> createImpl(
+		MVKDevice* device,
+		const MVKPipelineLayout* layout,
+		bool isGraphics,
+		id templateDesc,
+		bool requiredPlainPSOSupportsICB,
+		const StageInit& stage0,
+		const StageInit& stage1,
+		std::shared_ptr<MVKLivePipelineCacheHandle> livePipelineCache,
+		bool hasShaderSubstitute,
+		uint64_t hashKey);
+
+	id resolveMemoized(MVKSamplerRecordSpecMemo& memo,
+					   id fallbackPSO,
+					   const MVKCommandEncoder& mvkEncoder,
+					   MVKArrayRef<MVKDescriptorSet* const> vkDescSets);
+	static bool extractKey(const State& st,
+						   MVKArrayRef<MVKDescriptorSet* const> vkDescSets,
+						   MVKSamplerRecordSpecKey& outKey,
+						   const MVKDescriptorSetSamplerRecords* (&outSrPtrs)[kMVKMaxDescriptorSetCount],
+						   uint64_t (&outRevisions)[kMVKMaxDescriptorSetCount]);
+	id resolveState(const MVKSamplerRecordSpecKey& key,
+					id fallbackPSO);
+	static id compileVariantAsync(const State& st,
+								  uint32_t claimIdx,
+								  MVKSamplerReductionCompileSink* sink,
+								  MVKDeferredCompileDiagnostics& deferredDiag,
+								  bool& outArchiveHit);
+
+	std::shared_ptr<State> _state;
 };
 
 /** By-value snapshot of fused subpass / local-read framebuffer-fetch metadata (zero post-ctor MVKRenderPass* derefs). */
@@ -612,7 +791,7 @@ struct MVKGraphicsPipelineSamplerLoweringState {
 
 		MVKMeshSlabCompanionSlot meshSlabSlot;
 		std::unique_ptr<MVKGSArgBufFallbackSlot> gsArgBufFallback;
-		const MVKSamplerRecordSpecCache* specCache = nullptr;
+		std::unique_ptr<MVKSamplerRecordSpecCache> specCache;
 
 		std::array<uint64_t, kMVKMaxDescriptorSetCount> compiledBiasMask = {};
 		std::array<uint64_t, kMVKMaxDescriptorSetCount> compiledReductionMask = {};
@@ -754,6 +933,26 @@ public:
 	}
 
 	/**
+	 * Mesh shader slab dispatch: the mesh-only slab-companion PSO — an object+mesh variant of this
+	 * pipeline whose object stub slices an over-cap mesh grid into per-spawn slabs under
+	 * Metal's maxTotalThreadgroupsPerMeshGrid (the direct >cap and ALL indirect mesh-only
+	 * draws route through it). Compiled lazily on first use (never on the pipeline-creation
+	 * path); returns nil when unavailable (no-task-stage precondition unmet, stub or
+	 * specialization failed, or the companion compile failed) — callers then keep the plain
+	 * dispatch and its documented over-cap-drop deviation.
+	 */
+	id<MTLRenderPipelineState> getMeshSlabCompanionPSO(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) MVK_EXCLUDES(_meshSlabSlot.lock);
+
+	/**
+	 * Mesh shader ICB companion PSO — an object+mesh variant using the buffer-free
+	 * mvkMeshICBObjectStub (`inheritBuffers = YES`, `maxTotalThreadgroupsPerMeshGrid = 1`,
+	 * `supportIndirectCommandBuffers = YES`) so mesh-only indirect draws >= 2^20 do not hit
+	 * AGX's silent mesh-grid drop cliff. Compiled lazily and memoized on first use.
+	 */
+	id<MTLRenderPipelineState> getMeshICBCompanionPSO(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary,
+													  bool* outRequiredButFailed = nullptr) MVK_EXCLUDES(_meshSlabSlot.lock);
+
+	/**
 	 * Pure side-effect-free predicate reporting whether `slot` is eligible to execute mesh draws
 	 * through an ICB (never triggers companion PSO compilation on `Primary` or unhydrated twins).
 	 */
@@ -874,6 +1073,16 @@ public:
 
 	/** Returns whether this pipeline retains cold lazy-twin state for sampler lowering. */
 	bool hasLazySamplerLoweringTwin() const { return _samplerLowering != nullptr; }
+
+	/** Returns whether this pipeline may execute with sampler lowering enabled. */
+	bool usesSamplerLowering() const { return _primaryLoweringMask != 0 || _samplerLowering != nullptr; }
+
+	/** Returns the active sampler-record FC specialization cache for `slot`, or nullptr if none. */
+	MVKSamplerRecordSpecCache* getSamplerRecordSpecCache(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const {
+		if (slot == MVKSamplerLoweringSlot::Primary) { return _primarySpecCache.get(); }
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->specCache.get(); }
+		return nullptr;
+	}
 
 	/** Returns the MVKSamplerLoweringBits mask baked into the primary PSOs at creation. */
 	uint8_t getPrimaryLoweringMask() const { return _primaryLoweringMask; }
@@ -1049,6 +1258,7 @@ protected:
 	id<MTLComputePipelineState> compileComputePipeline(MTLComputePipelineDescriptor* plDesc, const char* compilerType, MVKGraphicsCompileContext& ctx);
 	id<MTLRenderPipelineState> getOrCompilePipeline(MTLMeshRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState>& plState, MVKGraphicsCompileContext& ctx);
 	bool compileTessVertexStageState(MTLComputePipelineDescriptor* vtxPLDesc, MVKMTLFunction* pVtxFunctions, VkPipelineCreationFeedback* pVertexFB, MVKGraphicsCompileContext& ctx);
+	void compileGSOverlappedFeederAndMesh(MTLComputePipelineDescriptor* feederPLDesc, MVKMTLFunction* pVtxFunctions, VkPipelineCreationFeedback* pVertexFB, MTLMeshRenderPipelineDescriptor* meshPLDesc, MVKGraphicsCompileContext& ctx);
 	bool compileTessControlStageState(MTLComputePipelineDescriptor* tcPLDesc, VkPipelineCreationFeedback* pTessCtlFB, MVKGraphicsCompileContext& ctx);
 	void initDynamicState(const VkGraphicsPipelineCreateInfo* pCreateInfo);
 	void initSampleLocations(const VkGraphicsPipelineCreateInfo* pCreateInfo);
@@ -1099,6 +1309,7 @@ protected:
 												MVKShaderStage slotStage,
 												const MVKGraphicsCompileContext& ctx,
 												uint32_t descBufferCount);
+	bool canUseSamplerRecordFC(uint32_t viewMask) const;
 	MVKMTLFunction getMTLFunction(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
 								  const VkPipelineShaderStageCreateInfo* pShaderStage,
 								  VkPipelineCreationFeedback* pStageFB,
@@ -1112,6 +1323,22 @@ protected:
 	bool shouldAbortForFBFetchDemotion(const MVKGraphicsCompileContext& ctx) const;
 	MVKGraphicsPipelineSamplerLoweringState::TwinSlot* readyTwinSlot(MVKSamplerLoweringSlot slot);
 	const MVKGraphicsPipelineSamplerLoweringState::TwinSlot* readyTwinSlot(MVKSamplerLoweringSlot slot) const;
+	id<MTLRenderPipelineState> compileMeshCompanionPSO(MTLMeshRenderPipelineDescriptor* descTmpl,
+													   id<MTLLibrary> slabLib,
+													   id<MTLFunction> preSpecializedMeshFn,
+													   const std::string& fnName,
+													   const MVKSmallVector<VkSpecializationMapEntry>& specEntries,
+													   const MVKSmallVector<char>& specData,
+													   bool emitsSlabDispatch,
+													   bool needsSpecConst,
+													   uint32_t slabSpecConstID,
+													   bool loweredActive,
+													   bool forICB,
+													   bool* outCompiled,
+													   const char** outErr,
+													   bool* outHasSlabGate = nullptr,
+													   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr,
+													   MVKArrayRef<const mvk::SPIRVToMSLSamplerRecordFC> reservedSamplerRecordFCs = {});
 
 	MVKRenderStateFlags _dynamicStateFlags;
 	MVKRenderStateFlags _staticStateFlags;
@@ -1216,7 +1443,7 @@ protected:
 	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryLodBiasMask = {};
 	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryReductionMask = {};
 	std::unique_ptr<MVKGraphicsPipelineSamplerLoweringState> _samplerLowering;
-	const MVKSamplerRecordSpecCache* _primarySpecCache = nullptr;
+	std::unique_ptr<MVKSamplerRecordSpecCache> _primarySpecCache;
 };
 
 
@@ -1235,7 +1462,7 @@ struct MVKComputeSamplerLoweringState {
 		std::condition_variable waitCV;
 		id<MTLComputePipelineState> loweredPipelineState = nil;
 		MVKPipelineStageResourceInfo loweredStageResources = {};
-		const MVKSamplerRecordSpecCache* specCache = nullptr;
+		std::unique_ptr<MVKSamplerRecordSpecCache> specCache;
 	};
 
 	MVKShaderModule* retainedModule = nullptr;
@@ -1277,11 +1504,27 @@ public:
 	/** Returns whether this pipeline retains cold lazy-twin state for sampler lowering. */
 	bool hasLazySamplerLoweringTwin() const { return _samplerLowering != nullptr; }
 
+	/** Returns whether this pipeline may execute with sampler lowering enabled. */
+	bool usesSamplerLowering() const { return _primaryLoweringMask != 0 || _samplerLowering != nullptr; }
+
 	/** Returns the MVKSamplerLoweringBits mask baked into the primary PSO at creation. */
 	uint8_t getPrimaryLoweringMask() const { return _primaryLoweringMask; }
 
 	/** Returns the effective MVKSamplerLoweringBits mask of the active slot. */
 	uint8_t activeLoweringMask(MVKSamplerLoweringSlot slot) const;
+
+	/** Returns the active sampler-record FC specialization cache for `slot`, or nullptr if none. */
+	MVKSamplerRecordSpecCache* getSamplerRecordSpecCache(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const {
+		if (slot == MVKSamplerLoweringSlot::Primary) { return _primarySpecCache.get(); }
+		uint32_t slotIdx = mvkSamplerTwinSlotIndex(slot);
+		if (slotIdx < 4u && _samplerLowering) {
+			const auto& ts = _samplerLowering->slots[slotIdx];
+			if (ts.compileState.load(std::memory_order_acquire) == 2 && ts.loweredPipelineState) {
+				return ts.specCache.get();
+			}
+		}
+		return nullptr;
+	}
 
 	/** Returns the per-set bitmask of mutable dynamic samplers statically used with lod-bias lowering. */
 	uint64_t getUsedMutableLodBiasMask(uint32_t setIndex) const {
@@ -1296,6 +1539,11 @@ public:
 		       ? _samplerLowering->usedMutableReductionMask[setIndex]
 		       : 0;
 	}
+
+	/** Ensures the requested twin slot is compiled (once, single-flight) and returns the active slot, PSO, and resources. */
+	MVKSamplerLoweringSlot resolveSamplerLoweringSlot(const MVKDynamicSamplerLoweringReq& dynReq,
+													  id<MTLComputePipelineState>* outPSO,
+													  const MVKPipelineStageResourceInfo** outResources);
 
 	/** Returns a list of implicit buffers used by the given stage. */
 	const MVKImplicitBufferBindings& getImplicitBuffers(MVKShaderStage stage = kMVKShaderStageCompute) const { return getStageResources(stage).implicitBuffers; }
@@ -1368,7 +1616,7 @@ protected:
 	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryLodBiasMask = {};
 	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryReductionMask = {};
 	std::unique_ptr<MVKComputeSamplerLoweringState> _samplerLowering;
-	const MVKSamplerRecordSpecCache* _primarySpecCache = nullptr;
+	std::unique_ptr<MVKSamplerRecordSpecCache> _primarySpecCache;
 };
 
 
@@ -1806,6 +2054,26 @@ public:
 	void commitMTLBinaryArchiveAdd() MVK_EXCLUDES(_shaderCacheLock);
 
 	/**
+	 * Dispatches a post-compile MTLBinaryArchive add* asynchronously onto this cache's
+	 * serial overcommit `_archiveAddQueue` when the cache is NOT externally synchronized
+	 * (Branch B). Returns false when the caller must run inline (EXTERNALLY_SYNCHRONIZED,
+	 * fault-injection knob, or descriptor copy failure). Never blocks and acquires zero locks.
+	 */
+	bool tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
+								   MTLMeshRenderPipelineDescriptor* desc,
+								   const MVKBinaryArchiveSnapshot& snap);
+
+	/** As above, for compute pipeline descriptors. */
+	bool tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
+								   MTLComputePipelineDescriptor* desc,
+								   const MVKBinaryArchiveSnapshot& snap);
+
+	/** As above, for plain-raster render pipeline descriptors. */
+	bool tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
+								   MTLRenderPipelineDescriptor* desc,
+								   const MVKBinaryArchiveSnapshot& snap);
+
+	/**
 	 * Drains all pending asynchronous `_archiveAddQueue` insertions before serialization,
 	 * merge, or teardown. Must be called strictly outside `_shaderCacheLock`.
 	 */
@@ -1950,6 +2218,24 @@ public:
 	 */
 	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLMeshRenderPipelineDescriptor* mtlRPLDesc,
 														 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+
+	/**
+	 * Begins an asynchronous mesh render pipeline compilation (and optional unlocked binary archive
+	 * population under `pBinArchSnap->gate->ioLock`) on an overcommit compile-init queue without
+	 * blocking the caller. Must be paired with awaitMTLRenderPipelineState and destroy.
+	 */
+	void beginAsyncMTLRenderPipelineState(MTLMeshRenderPipelineDescriptor* mtlRPLDesc,
+										  const MVKBinaryArchiveSnapshot* pBinArchSnap = nullptr,
+										  bool suppressOccupancyObs = false);
+
+	/**
+	 * Begins an asynchronous plain-raster render pipeline compilation (and optional unlocked binary
+	 * archive probe under `pBinArchSnap->gate->ioLock`) on an overcommit compile-init queue without
+	 * blocking the caller. Must be paired with awaitMTLRenderPipelineState and destroy.
+	 */
+	void beginAsyncMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc,
+										  const MVKBinaryArchiveSnapshot* pBinArchSnap = nullptr,
+										  bool suppressOccupancyObs = false);
 
 	/**
 	 * Awaits a mesh render pipeline compilation initiated by beginAsyncMTLRenderPipelineState.

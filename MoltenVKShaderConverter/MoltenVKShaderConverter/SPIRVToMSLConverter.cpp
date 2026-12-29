@@ -1116,6 +1116,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			}
 		}
 
+		conversionResult.resultInfo.samplerRecordFCs.clear();
 		conversionResult.msl = pMSLCompiler->compile();
 		conversionResult.resultInfo.needsSamplerRecordsBuffer = pMSLCompiler->needs_sampler_records_buffer();
 		conversionResult.resultInfo.needsRobustZeroBuffer = pMSLCompiler->needs_robust_zero_buffer();
@@ -1123,6 +1124,19 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 		conversionResult.resultInfo.needsMeshSlabSpecConstant = pMSLCompiler->needs_mesh_slab_spec_constant();
 		conversionResult.resultInfo.hasDemotedFramebufferFetchInput = pMSLCompiler->has_demoted_msl_framebuffer_fetch_subpass_input();
 		conversionResult.resultInfo.meshSlabSpecConstantID = pMSLCompiler->get_mesh_slab_spec_constant_id();
+		const auto& scSamplerFCs = pMSLCompiler->get_sampler_record_function_constants();
+		conversionResult.resultInfo.samplerRecordFCs.reserve(scSamplerFCs.size());
+		for (const auto& fc : scSamplerFCs) {
+			SPIRVToMSLSamplerRecordFC outFC;
+			outFC.descriptorSet = fc.desc_set;
+			outFC.binding = fc.binding;
+			outFC.constantIdX = fc.constant_id_x;
+			outFC.constantIdY = fc.constant_id_y;
+			outFC.usageFlags = (fc.used_for_reduction ? kSPIRVToMSLSamplerRecordFCUsedForReduction : 0u) |
+							   (fc.used_for_lod_bias  ? kSPIRVToMSLSamplerRecordFCUsedForLodBias   : 0u) |
+							   (fc.used_for_query_lod ? kSPIRVToMSLSamplerRecordFCUsedForQueryLod  : 0u);
+			conversionResult.resultInfo.samplerRecordFCs.push_back(outFC);
+		}
 
         if (shouldLogMSL) { logSource(conversionResult.resultLog, conversionResult.msl, "MSL", "Converted"); }
 

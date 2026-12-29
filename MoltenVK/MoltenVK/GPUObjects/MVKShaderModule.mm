@@ -187,6 +187,84 @@ void mvkSnapshotReflectedFunctionConstants(NSArray<MTLFunctionConstant*>* mtlFCs
 	});
 }
 
+void mvkPopulateMTLFunctionConstantValues(const MVKSmallVector<MVKReflectedFunctionConstant, 16>& reflectedFCs,
+										  const VkSpecializationMapEntry* pMapEntries,
+										  uint32_t mapEntryCount,
+										  const void* pData,
+										  size_t dataSize,
+										  MTLFunctionConstantValues* outVals,
+										  std::string* outCanonicalKey,
+										  const char* entryPointCStr,
+										  uint32_t reservedGateConstantID,
+										  bool* outHasReservedGate,
+										  MVKArrayRef<const mvk::SPIRVToMSLSamplerRecordFC> reservedSamplerRecordFCs) {
+	if (outHasReservedGate) { *outHasReservedGate = false; }
+	if (outCanonicalKey) {
+		outCanonicalKey->clear();
+		if (entryPointCStr && *entryPointCStr) {
+			outCanonicalKey->append(entryPointCStr);
+		}
+		outCanonicalKey->push_back('\0');
+	}
+	const uint8_t* rawBytes = static_cast<const uint8_t*>(pData);
+	for (const MVKReflectedFunctionConstant& fc : reflectedFCs) {
+		if (reservedGateConstantID != UINT32_MAX && fc.index == reservedGateConstantID) {
+			uint8_t gateOn = 1u;
+			if (outVals) { [outVals setConstantValue: &gateOn type: fc.type atIndex: fc.index]; }
+			if (outHasReservedGate) { *outHasReservedGate = true; }
+			continue;
+		}
+		// Vulkan §10.7: ignore app specialization entries colliding with reserved synthetic
+		// sampler-record function constants so fallback PSOs keep spvSmpRecHasConst_k == false.
+		bool isReservedSamplerRecordFC = false;
+		for (const auto& srFC : reservedSamplerRecordFCs) {
+			if (fc.index == srFC.constantIdX || fc.index == srFC.constantIdY) {
+				isReservedSamplerRecordFC = true;
+				break;
+			}
+		}
+		if (isReservedSamplerRecordFC) { continue; }
+		const VkSpecializationMapEntry* matched = nullptr;
+		if (pMapEntries && rawBytes && mapEntryCount > 0) {
+			for (uint32_t i = 0; i < mapEntryCount; ++i) {
+				const VkSpecializationMapEntry& me = pMapEntries[i];
+				if (me.constantID == fc.index) {
+					if (me.size > 0 && me.offset <= dataSize && me.size <= (dataSize - me.offset)) {
+						matched = &me;
+					}
+					break;
+				}
+			}
+		}
+		if (!matched) { continue; }
+		uint8_t valBuf[64] = {};
+		size_t valWidth = 0;
+		if (fc.type == MTLDataTypeBool) {
+			uint32_t rawBool = 0;
+			size_t copyLen = std::min<size_t>(matched->size, sizeof(uint32_t));
+			memcpy(&rawBool, rawBytes + matched->offset, copyLen);
+			valBuf[0] = (rawBool != 0u) ? 1u : 0u;
+			valWidth = 1;
+		} else {
+			valWidth = std::min<size_t>(mvkMTLDataTypeByteSize(fc.type), sizeof(valBuf));
+			size_t copyLen = std::min<size_t>(matched->size, valWidth);
+			memcpy(valBuf, rawBytes + matched->offset, copyLen);
+		}
+		if (outVals) {
+			[outVals setConstantValue: valBuf type: fc.type atIndex: fc.index];
+		}
+		if (outCanonicalKey) {
+			uint32_t idxLE = fc.index;
+			uint32_t typeLE = static_cast<uint32_t>(fc.type);
+			uint8_t widthByte = static_cast<uint8_t>(valWidth);
+			outCanonicalKey->append(reinterpret_cast<const char*>(&idxLE), sizeof(idxLE));
+			outCanonicalKey->append(reinterpret_cast<const char*>(&typeLE), sizeof(typeLE));
+			outCanonicalKey->push_back(static_cast<char>(widthByte));
+			outCanonicalKey->append(reinterpret_cast<const char*>(valBuf), valWidth);
+		}
+	}
+}
+
 // If the size of the workgroup dimension is specialized, extract it from the
 // specialization info, otherwise use the value specified in the SPIR-V shader code.
 static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgDim, const VkSpecializationInfo* pSpecInfo) {

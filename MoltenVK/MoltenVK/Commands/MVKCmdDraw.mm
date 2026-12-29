@@ -5823,7 +5823,7 @@ static bool mvkEncodeMeshDrawsICB(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipe
 	id<MTLRenderPipelineState> overridePSO = nil;
 	if ( !pipeline->hasTaskStage() && !noMeshOnlySlab ) {
 		bool companionFailed = false;
-		overridePSO = ((id<MTLRenderPipelineState>)nil);
+		overridePSO = pipeline->getMeshICBCompanionPSO(cmdEncoder->drawSamplerLoweringSlot(), &companionFailed);
 		if (companionFailed) { return false; }
 	}
 	const bool adaptiveDual = !pipeline->hasTaskStage() && !noMeshOnlySlab && (overridePSO != nil);
@@ -6821,7 +6821,7 @@ static bool mvkExecuteHoistedMeshDrawsICB(MVKCommandEncoder* cmdEncoder, MVKComm
 	id<MTLRenderPipelineState> overridePSO = nil;
 	if ( !livePipe->hasTaskStage() && !noMeshOnlySlab ) {
 		bool companionFailed = false;
-		overridePSO = ((id<MTLRenderPipelineState>)nil);
+		overridePSO = livePipe->getMeshICBCompanionPSO(liveSlot, &companionFailed);
 		if (companionFailed) { return false; }
 	}
 	// If Pass 3 built dual ranges (fastNativeRange + companionRange), we MUST have a non-nil
@@ -6841,7 +6841,7 @@ static bool mvkTakeHoistedMeshClamp(MVKCommandEncoder* cmdEncoder, MVKCommandEnc
 	MVKSamplerLoweringSlot liveSlot = cmdEncoder->drawSamplerLoweringSlot();
 	if (h->isDualMeshGrid) {
 		if (!livePipe || !livePipe->isMeshShaderPipeline() || livePipe->hasTaskStage() ||
-			false || ((id<MTLRenderPipelineState>)nil) == nil) {
+			false || livePipe->getMeshSlabCompanionPSO(liveSlot) == nil) {
 			return false;
 		}
 	}
@@ -7191,7 +7191,7 @@ void MVKCmdDrawMeshTasks::encode(MVKCommandEncoder* cmdEncoder) {
 	if ( !pipeline->hasTaskStage() ) {
 		uint64_t totalTGs = (uint64_t)objectGrid.width * objectGrid.height * objectGrid.depth;
 		if (totalTGs > kMVKMeshSlabSpawnBudget) {
-			id<MTLRenderPipelineState> companion = ((id<MTLRenderPipelineState>)nil);
+			id<MTLRenderPipelineState> companion = pipeline->getMeshSlabCompanionPSO(useLowered);
 			if (companion) {
 				cmdEncoder->getMtlGraphics().bindOverridePipeline(cmdEncoder->_mtlRenderEncoder, companion);
 				uint32_t grid[3] = { (uint32_t)objectGrid.width, (uint32_t)objectGrid.height, (uint32_t)objectGrid.depth };
@@ -7304,7 +7304,7 @@ static void mvkEncodeMeshTasksIndirectDraws(MVKCommandEncoder* cmdEncoder,
 	// slab companion, whose object stub clamps to 65535 per axis in-register and slices > 2^20-1
 	// diagnostic), bypass the companion so >65535 grids hit Metal's raw drop cliff.
 	if ( !pipeline->hasTaskStage() && !false ) {
-		id<MTLRenderPipelineState> companion = ((id<MTLRenderPipelineState>)nil);
+		id<MTLRenderPipelineState> companion = pipeline->getMeshSlabCompanionPSO(useLowered);
 		if (companion) {
 			cmdEncoder->getMtlGraphics().bindOverridePipeline(cmdEncoder->_mtlRenderEncoder, companion);
 			for (uint32_t i = 0; i < drawCount; i++) {
@@ -7423,7 +7423,7 @@ static void mvkEncodeMeshIndirectCountDrawFromTemp(MVKCommandEncoder* cmdEncoder
 		id<MTLRenderPipelineState> slotMainPSO = (subpass && subpass->isMultiview())
 			? pipeline->getMultiviewPipelineState(subpass->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex()), useLowered)
 			: pipeline->getMainPipelineState(useLowered);
-		id<MTLRenderPipelineState> companion = ((id<MTLRenderPipelineState>)nil);
+		id<MTLRenderPipelineState> companion = pipeline->getMeshSlabCompanionPSO(useLowered);
 		for (uint32_t i = 0; i < maxDrawCount; i++) {
 			mvkBindMeshDrawId(cmdEncoder, pipeline, i, useLowered);
 			if (slotMainPSO) {
@@ -7448,7 +7448,7 @@ static void mvkEncodeMeshIndirectCountDrawFromTemp(MVKCommandEncoder* cmdEncoder
 
 	// Mesh shader slab dispatch: mesh-only draws without dual-grid route through the slab companion.
 	if ( !pipeline->hasTaskStage() && !false ) {
-		id<MTLRenderPipelineState> companion = ((id<MTLRenderPipelineState>)nil);
+		id<MTLRenderPipelineState> companion = pipeline->getMeshSlabCompanionPSO(useLowered);
 		if (companion) {
 			cmdEncoder->getMtlGraphics().bindOverridePipeline(cmdEncoder->_mtlRenderEncoder, companion);
 			for (uint32_t i = 0; i < maxDrawCount; i++) {
@@ -7537,7 +7537,7 @@ void MVKCmdDrawMeshTasksIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 	const bool useDualGrid = !pipeline->hasTaskStage() && !unclamped &&
 							 !false &&
 							 pipeline->emitsMeshSlabDispatch(useLowered) &&
-							 ((id<MTLRenderPipelineState>)nil) != nil &&
+							 pipeline->getMeshSlabCompanionPSO(useLowered) != nil &&
 							 _maxDrawCount <= 4096u;
 	const uint32_t outWords = useDualGrid ? 12u : 3u;
 	const uint32_t argWordsAndFlags = 3u |

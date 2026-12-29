@@ -29,6 +29,7 @@
 #include <shared_mutex>
 #include <atomic>
 #include <set>
+#include <unordered_map>
 
 #import <Metal/Metal.h>
 
@@ -115,6 +116,18 @@ struct MVKSPIRVSpecConstantDesc {
 
 void mvkSnapshotReflectedFunctionConstants(NSArray<MTLFunctionConstant*>* mtlFCs,
 										   MVKSmallVector<MVKReflectedFunctionConstant, 16>& outFCs);
+
+void mvkPopulateMTLFunctionConstantValues(const MVKSmallVector<MVKReflectedFunctionConstant, 16>& reflectedFCs,
+										  const VkSpecializationMapEntry* pMapEntries,
+										  uint32_t mapEntryCount,
+										  const void* pData,
+										  size_t dataSize,
+										  MTLFunctionConstantValues* outVals,
+										  std::string* outCanonicalKey = nullptr,
+										  const char* entryPointCStr = nullptr,
+										  uint32_t reservedGateConstantID = UINT32_MAX,
+										  bool* outHasReservedGate = nullptr,
+										  MVKArrayRef<const mvk::SPIRVToMSLSamplerRecordFC> reservedSamplerRecordFCs = {});
 
 typedef struct MVKShaderMacroValue {
 	union {
@@ -237,6 +250,7 @@ protected:
 	bool _maySpecializeWithMacro;
 	/** Can only be populated when _maySpecializeWithMacro is true */
 	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary *> _specializationVariants;
+	static constexpr size_t kMaxCachedSpecializedFunctions = 64;
 	/**
 	 * Shared across MVKShaderLibrary clones of the same retained id<MTLLibrary> so only the
 	 * first specialization hydrates Metal's per-library specialization/FSCache state while

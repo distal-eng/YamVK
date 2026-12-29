@@ -783,6 +783,12 @@ VkResult mvkWaitSemaphores(MVKDevice* device,
 void mvkEmitMetalCompileObs(const std::string& record);
 
 /**
+ * Returns a standalone serial overcommit dispatch queue from a fixed 2-slot immortal pool
+ * for asynchronous scalar sampler-record function-constant PSO specialization.
+ */
+dispatch_queue_t mvkGetSamplerSpecAsyncQueue(uint64_t hashKey);
+
+/**
  * Buffers compile errors, warnings, and observation records produced while a caller holds a
  * mutex (such as MVKShaderLibraryHydrationGate::lock, _meshSlabLock, or liveCache->lock) so
  * logging, VkDebugUtilsMessengerEXT callbacks, and file I/O execute strictly outside locks.

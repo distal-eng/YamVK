@@ -1170,6 +1170,23 @@ static dispatch_queue_t getMVKCompileInitQueue() {
 	return sPool.queues[sNext.fetch_add(1, std::memory_order_relaxed) % kQueueCount];
 }
 
+// Standalone 2-slot serial overcommit pool for background sampler-record specialization.
+// Caps concurrent background Metal XPC jobs at <= 2 while avoiding non-overcommit global queues.
+dispatch_queue_t mvkGetSamplerSpecAsyncQueue(uint64_t hashKey) {
+	static constexpr uint32_t kQueueCount = 2;
+	struct Pool {
+		dispatch_queue_t queues[kQueueCount];
+		Pool() {
+			qos_class_t qos = MVK_APPLE_SILICON_ONLY ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT;
+			dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0);
+			queues[0] = dispatch_queue_create("com.moltenvk.sampler-spec.0", attr);
+			queues[1] = dispatch_queue_create("com.moltenvk.sampler-spec.1", attr);
+		}
+	};
+	static Pool sPool;
+	return sPool.queues[hashKey % kQueueCount];
+}
+
 static void mvkFormatMetalCompileObs(std::string& obsOut,
 									 const std::string& compilerType,
 									 uint64_t compObsStartNs,

@@ -431,6 +431,37 @@ namespace mvk {
 		bool isSigned;
 	} MSLSpecializationMacroInfo;
 
+	/** Usage bitmask for a reflected scalar dynamic sampler-record function constant . */
+	enum SPIRVToMSLSamplerRecordFCUsageFlags : uint32_t {
+		kSPIRVToMSLSamplerRecordFCUsedForReduction = 1u << 0,
+		kSPIRVToMSLSamplerRecordFCUsedForLodBias   = 1u << 1,
+		kSPIRVToMSLSamplerRecordFCUsedForQueryLod  = 1u << 2,
+	};
+
+	/**
+	 * Reflected hybrid [[function_constant]] pair for a scalar dynamic sampler record.
+	 *
+	 * THIS STRUCT IS STREAMED OUT AS PART OF THE PIPELINE CACHE.
+	 * CHANGES TO THIS STRUCT SHOULD BE CAPTURED IN THE STREAMING LOGIC OF THE PIPELINE CACHE.
+	 */
+	typedef struct SPIRVToMSLSamplerRecordFC {
+		uint32_t descriptorSet = 0;
+		uint32_t binding       = 0;
+		uint32_t constantIdX   = 0;
+		uint32_t constantIdY   = 0;
+		uint32_t usageFlags    = 0;
+
+		bool operator==(const SPIRVToMSLSamplerRecordFC& other) const {
+			return descriptorSet == other.descriptorSet &&
+				   binding == other.binding &&
+				   constantIdX == other.constantIdX &&
+				   constantIdY == other.constantIdY &&
+				   usageFlags == other.usageFlags;
+		}
+	} SPIRVToMSLSamplerRecordFC;
+	static_assert(sizeof(SPIRVToMSLSamplerRecordFC) == 20 && alignof(SPIRVToMSLSamplerRecordFC) == 4,
+				  "SPIRVToMSLSamplerRecordFC layout changed; update Cereal archive padding.");
+
 	/**
 	 * Contains information about a shader conversion that can be used to populate a pipeline.
 	 *
@@ -520,6 +551,9 @@ namespace mvk {
 		// is true (0 when omitted on zero-grid-builtin mesh-only shaders).
 		uint32_t taskPayloadSize = 0;
 		uint32_t meshSlabSpecConstantID = 0;
+
+		// reflected hybrid [[function_constant]] bindings for scalar dynamic sampler records.
+		std::vector<SPIRVToMSLSamplerRecordFC> samplerRecordFCs;
 
 	} SPIRVToMSLConversionResultInfo;
 

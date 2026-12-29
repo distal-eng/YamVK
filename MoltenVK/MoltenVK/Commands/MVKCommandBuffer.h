@@ -1137,6 +1137,11 @@ public:
 		}
 	}
 
+	/** Returns true when this encoder is prefilling a command buffer prior to vkQueueSubmit(). */
+	bool isPrefillingCommandBuffer() const {
+		return _cmdBuffer && _cmdBuffer->isPrefillingMTLCommandBuffer(_mtlCmdBuffer);
+	}
+
 	/** 
 	 * Returns the current Metal compute encoder for the specified use,
 	 * which determines the label assigned to the returned encoder.
