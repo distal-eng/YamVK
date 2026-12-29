@@ -47,6 +47,9 @@ public:
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -84,6 +87,9 @@ public:
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override {
 		return (_binding.vkIndexType != VK_INDEX_TYPE_UINT8) ? MVKCoalesceGapRole::Safe : MVKCoalesceGapRole::Stop;
 	}
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 	VkIndexType getVkIndexType() const { return _binding.vkIndexType; }
 
 	/**
@@ -135,6 +141,13 @@ public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
 	void encodeIndexedIndirect(MVKCommandEncoder* cmdEncoder);
 	bool encodesMetalRenderDraw() const override { return _vertexCount > 0 && _instanceCount > 0; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdDraw; }
+	void getDrawParams(uint32_t& vertexCount, uint32_t& instanceCount, uint32_t& firstVertex, uint32_t& firstInstance) const {
+		vertexCount = _vertexCount;
+		instanceCount = _instanceCount;
+		firstVertex = _firstVertex;
+		firstInstance = _firstInstance;
+	}
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -161,6 +174,14 @@ public:
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool encodesMetalRenderDraw() const override { return _indexCount > 0 && _instanceCount > 0; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdDrawIndexed; }
+	void getDrawIndexedParams(uint32_t& indexCount, uint32_t& instanceCount, uint32_t& firstIndex, int32_t& vertexOffset, uint32_t& firstInstance) const {
+		indexCount = _indexCount;
+		instanceCount = _instanceCount;
+		firstIndex = _firstIndex;
+		vertexOffset = _vertexOffset;
+		firstInstance = _firstInstance;
+	}
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

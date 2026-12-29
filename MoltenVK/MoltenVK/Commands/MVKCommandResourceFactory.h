@@ -489,6 +489,18 @@ public:
 	 */
 	id<MTLComputePipelineState> newCmdDrawGSGatherRestartToListMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
+	/** : multi-TG 3-pass core & 5-pass modulo SIMD restart scan compute pipelines. */
+	id<MTLComputePipelineState> newCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdGSRestartFusedDualSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdGSRestartModWinBlockMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdGSRestartModWinSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdGSRestartModCountBlockMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdGSRestartModSumSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdGSRestartScatterMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdXfbGSDynBlockScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdXfbGSDynSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
 	/**
 	 * Returns the retained named function from the build-time internal-shader metallib
 	 * embedded in the dylib, or nil if this build carries no embedded metallib (the

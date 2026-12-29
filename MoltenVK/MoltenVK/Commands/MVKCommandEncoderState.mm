@@ -443,6 +443,31 @@ static void bindImplicitBufferData(uint32_t* target, MVKDescriptorSetLayout* lay
 	}
 }
 
+struct MVKDescriptorSetLayoutScanResult {
+	bool hasOffModeSet = false;
+	bool hasGSDirectBindSet = false;
+};
+
+static MVKDescriptorSetLayoutScanResult scanDescriptorSetLayouts(MVKPipelineLayout* layout, uint32_t firstSet, uint32_t setCount, bool checkGSDirectBind) {
+	MVKDescriptorSetLayoutScanResult res;
+	if (!layout) {
+		res.hasOffModeSet = true;
+		return res;
+	}
+	const size_t layoutSetCount = layout->getDescriptorSetCount();
+	for (uint32_t i = 0; i < setCount; i++) {
+		MVKDescriptorSetLayout* dsl = (firstSet + i < layoutSetCount) ? layout->getDescriptorSetLayout(firstSet + i) : nullptr;
+		if (!dsl || dsl->argBufMode() == MVKArgumentBufferMode::Off) {
+			res.hasOffModeSet = true;
+			if (!checkGSDirectBind || res.hasGSDirectBindSet) { break; }
+		} else if (checkGSDirectBind && dsl->hasGeometryDirectBindBindings()) {
+			res.hasGSDirectBindSet = true;
+			if (res.hasOffModeSet) { break; }
+		}
+	}
+	return res;
+}
+
 static inline bool descriptorSetsHaveOffModeSet(MVKPipelineLayout* layout, uint32_t firstSet, uint32_t setCount) {
 	if (!layout) { return true; }
 	const size_t layoutSetCount = layout->getDescriptorSetCount();
@@ -1949,7 +1974,7 @@ void MVKCommandEncoderState::pushDescriptorSet(MVKDescriptorUpdateTemplate* upda
 }
 
 void MVKCommandEncoderState::bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers) {
-	mvkCopy(&_vkGraphics._vertexBuffers[firstBinding], buffers.data(), buffers.size());
+	_vkGraphics.bindVertexBuffers(firstBinding, buffers);
 }
 
 void MVKCommandEncoderState::bindIndexBuffer(const MVKIndexMTLBufferBinding& buffer) {

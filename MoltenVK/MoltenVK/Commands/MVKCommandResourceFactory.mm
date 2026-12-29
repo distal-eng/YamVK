@@ -898,6 +898,46 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSGatherRestart
 	return newMTLComputePipelineState("cmdDrawGSGatherRestartToList", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdGSRestartBlockCountAndLocalWin", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartFusedDualSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdGSRestartFusedDualSpine", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartModWinBlockMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdGSRestartModWinBlock", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartModWinSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdGSRestartModWinSpine", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartModCountBlockMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdGSRestartModCountBlock", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartModSumSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdGSRestartModSumSpine", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdGSRestartScatterMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdGSRestartScatter", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynBlockScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbGSDynBlockScan", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynSpineMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbGSDynSpine", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdXfbGSDynAddBlockOffsets", owner);
+}
+
 
 #pragma mark Support methods
 

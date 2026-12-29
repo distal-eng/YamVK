@@ -311,6 +311,18 @@ public:
 	 */
 	id<MTLComputePipelineState> getCmdDrawGSGatherRestartToListMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
+	/** : multi-TG 3-pass core & 5-pass modulo SIMD restart scan compute pipelines. */
+	id<MTLComputePipelineState> getCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdGSRestartFusedDualSpineMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdGSRestartModWinBlockMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdGSRestartModWinSpineMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdGSRestartModCountBlockMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdGSRestartModSumSpineMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdGSRestartScatterMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdXfbGSDynBlockScanMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdXfbGSDynSpineMTLComputePipelineState() MVK_EXCLUDES(_lock);
+	id<MTLComputePipelineState> getCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
 	/** Returns a MTLComputePipelineState for converting indirect-draw arguments into the
 	 *  emulated geometry-shader pipeline chain's dispatch args + params (Emulated geometry shader). The
 	 *  indexed variant reads MTLDrawIndexedPrimitivesIndirectArguments and drives the feeder

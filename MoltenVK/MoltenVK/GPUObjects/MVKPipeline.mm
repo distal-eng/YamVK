@@ -664,6 +664,24 @@ void MVKMeshSlabCompanionSlot::detachMetalObjects(MVKSmallVector<id, 32>& outMet
 	icbState.store(0, std::memory_order_relaxed);
 }
 
+void MVKGSArgBufFallbackSlot::detachMetalObjects(MVKSmallVector<id, 32>& outMetalObjs) {
+	std::lock_guard<std::mutex> lk(lock);
+	if (templateDesc) {
+		outMetalObjs.push_back(templateDesc);
+		templateDesc = nil;
+	}
+	if (pso) {
+		outMetalObjs.push_back(pso);
+		pso = nil;
+	}
+	publishedPSO.store(nil, std::memory_order_relaxed);
+	spvSnapshot.reset();
+	specEntries.clear();
+	specData.clear();
+	livePipelineCache.reset();
+	compileState.store(0u, std::memory_order_relaxed);
+}
+
 struct MVKGraphicsCompileContext {
 	MVKPipelineStageResourceInfo stageResources[kMVKShaderStageFragment + 1] = {};
 	id<MTLRenderPipelineState> mainPSO = nil;
@@ -698,6 +716,7 @@ struct MVKGraphicsCompileContext {
 	bool gsInputIsAdjacency = false;
 	uint32_t gsInvocations = 1;
 	uint32_t gsRasterizationStream = 0;
+	std::unique_ptr<MVKGSArgBufFallbackSlot> gsArgBufFallback;
 
 	bool plainPSOSupportsICB = false;
 	bool meshPSOSupportsICB = false;
@@ -783,6 +802,10 @@ struct MVKGraphicsCompileContext {
 		take(meshSlabMTLFunction);
 		take(meshSlabCompanionPSO);
 		take(meshICBCompanionPSO);
+		if (gsArgBufFallback) {
+			gsArgBufFallback->detachMetalObjects(metalObjs);
+			gsArgBufFallback.reset();
+		}
 		if (!metalObjs.empty()) {
 			@synchronized (mtlDev) {
 				for (id obj : metalObjs) {
@@ -2104,6 +2127,10 @@ static void mvkArchiveCompiledMeshDescriptor(id<MTLDevice> mtlDev,
 											 MTLMeshRenderPipelineDescriptor* desc,
 											 const MVKBinaryArchiveSnapshot& snap,
 											 std::string& outWarning);
+static void mvkArchiveCompiledComputeDescriptor(id<MTLDevice> mtlDev,
+												MTLComputePipelineDescriptor* desc,
+												const MVKBinaryArchiveSnapshot& snap,
+												std::string& outWarning);
 
 // Either returns an existing pipeline state or compiles a new one.
 id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc,
@@ -2298,6 +2325,32 @@ void MVKGraphicsPipeline::compileGraphicsPipeline(const VkGraphicsPipelineCreate
 			ctx.hasValidPSOs = false;
 		}
 		[meshPLDesc release];		// temp release
+	} else if (isGeometryPipeline()) {
+		// Emulated geometry shader: two Metal pipelines — a mesh render pipeline whose mesh function is the
+		// GS lowered by the GS->mesh transform, and the VS-as-compute feeder (three index
+		// variants, same machinery and state fields as the tessellation vertex stage). The mesh
+		// stage converts FIRST: the lowering reports the input record's member list, which
+		// shapes the feeder's masked/padded output interface.
+		SPIRVToMSLConversionConfiguration shaderConfig;
+		initShaderConversionConfig(shaderConfig, pCreateInfo, reflectData, ctx);
+		// Cull-to-clip/GS lowering: every stage of a geometry pipeline keeps the RAW clip/cull interface —
+		// the GS's cull rides the mesh transform's per-primitive CullPrimitiveEXT, the feeder VS
+		// captures unmerged gl_in values, and the fragment stage consumes raw user(clip/cull)
+		// varyings — so the cull->clip lowering pre-pass is suppressed pipeline-wide.
+		shaderConfig.gsSuppressCullToClipLowering = true;
+
+		MVKMTLFunction vtxFunctions[3] = {};
+		MTLMeshRenderPipelineDescriptor* meshPLDesc = newMTLGSMeshRasterStageDescriptor(pCreateInfo, shaderConfig, ctx, pGeometrySS, pGeometryFB, pFragmentSS, pFragmentFB);	// temp retained
+		MTLComputePipelineDescriptor* feederPLDesc = (meshPLDesc && !shouldAbortForFBFetchDemotion(ctx)) ? newMTLGSFeederStageDescriptor(pCreateInfo, shaderConfig, ctx, pVertexSS, pVertexFB, vtxFunctions) : nil;	// temp retained
+		if (feederPLDesc && meshPLDesc && !shouldAbortForFBFetchDemotion(ctx)) {
+			if (compileTessVertexStageState(feederPLDesc, vtxFunctions, pVertexFB, ctx)) {
+				getOrCompilePipeline(meshPLDesc, ctx.mainPSO, ctx);
+			}
+		} else {
+			ctx.hasValidPSOs = false;
+		}
+		[feederPLDesc release];		// temp release
+		[meshPLDesc release];		// temp release
 	} else if (!isTessellationPipeline()) {
 		MTLRenderPipelineDescriptor* plDesc = newMTLRenderPipelineDescriptor(pCreateInfo, reflectData, ctx, pVertexSS, pVertexFB, pFragmentSS, pFragmentFB);	// temp retain
 		if (plDesc && !shouldAbortForFBFetchDemotion(ctx)) {
@@ -2389,6 +2442,8 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 	for (uint32_t s = 0; s <= kMVKShaderStageFragment; s++) {
 		_stageResources[s] = std::move(ctx.stageResources[s]);
 	}
+	_usesGSDirectBind = _stageResources[kMVKShaderStageGeometry].usesStageDirectBind;
+	_gsArgBufFallback = std::move(ctx.gsArgBufFallback);
 	_mtlPipelineState = ctx.mainPSO;
 	_multiviewMTLPipelineStates = std::move(ctx.multiviewPSOs);
 	if (ctx.tessVertexStageState) { _feederBank.storeEager(0u, ctx.tessVertexStageState); ctx.tessVertexStageState = nil; }
@@ -3228,6 +3283,70 @@ MTLComputePipelineDescriptor* MVKGraphicsPipeline::newMTLGSFeederStageDescriptor
 	return plDesc;
 }
 
+// Returns a retained MTLMeshRenderPipelineDescriptor for the render stage of an emulated
+// geometry-shader draw (mesh function = the GS lowered by the GS->mesh transform), or nil if an
+// error occurs. It is the responsibility of the caller to release the returned descriptor.
+MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLGSMeshRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo,
+																						SPIRVToMSLConversionConfiguration& shaderConfig,
+																						MVKGraphicsCompileContext& ctx,
+																						const VkPipelineShaderStageCreateInfo* pGeometrySS,
+																						VkPipelineCreationFeedback* pGeometryFB,
+																						const VkPipelineShaderStageCreateInfo* pFragmentSS,
+																						VkPipelineCreationFeedback* pFragmentFB) {
+	MTLMeshRenderPipelineDescriptor* plDesc = [MTLMeshRenderPipelineDescriptor new];	// retained
+
+	SPIRVShaderOutputs gsOutputs;
+	std::string errorLog;
+	MVKScopedModuleSPIRV gsSPV(ctx.geometryModule);
+	SPIRVToMSLConversionConfiguration gsReflectCfg;
+	gsReflectCfg.options.entryPointStage = spv::ExecutionModelGeometry;
+	gsReflectCfg.options.entryPointName = pGeometrySS->pName;
+	if (!getShaderOutputs(gsSPV.get(), spv::ExecutionModelGeometry, pGeometrySS->pName, gsOutputs, errorLog,
+						  gsReflectCfg.fixedSpecConstants, /*split64BitIntStageIO=*/true) ) {
+		if (!ctx.isTwinCompile) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get geometry outputs: %s", errorLog.c_str()));
+		} else {
+			MVKLogError("Failed to get geometry outputs for sampler-reduction twin: %s", errorLog.c_str());
+		}
+		[plDesc release];
+		return nil;
+	}
+
+	// Add shader stages. Compile the geometry (mesh) function before the fragment stage just in
+	// case conversion changes anything...like rasterization disable.
+	if (!addGeometryShaderToPipeline(plDesc, pCreateInfo, shaderConfig, ctx, pGeometrySS, pGeometryFB, pFragmentSS)) {
+		[plDesc release];
+		return nil;
+	}
+
+	// Fragment shader - only add if rasterization is enabled
+	if (!addFragmentShaderToPipeline(plDesc, pCreateInfo, shaderConfig, ctx, gsOutputs, pFragmentSS, pFragmentFB)) {
+		[plDesc release];
+		return nil;
+	}
+
+	// Output
+	addFragmentOutputToPipeline(plDesc, pCreateInfo, ctx);
+
+	// Metal does not allow the name of the pipeline to be changed after it has been created,
+	// and we need to create the Metal pipeline immediately to provide error feedback to app.
+	// The best we can do at this point is set the pipeline name from the layout.
+	((MVKPipelineLayout*)pCreateInfo->layout)->setMetalObjectDebugLabel(plDesc);
+
+	// capture the fully populated MTLMeshRenderPipelineDescriptor (with fragment
+	// shader, attachment formats, blending, rasterizationEnabled, and TG hints) for lazy argbuf
+	// fallback if a bound GS set is later copy-tainted via vkCopyDescriptorSets(!GS -> GS).
+	if (ctx.gsArgBufFallback) {
+		MTLMeshRenderPipelineDescriptor* tmpl = [plDesc copy];	// retained
+		tmpl.meshFunction = nil;
+		tmpl.binaryArchives = nil;
+		std::lock_guard<std::mutex> fbLk(ctx.gsArgBufFallback->lock);
+		ctx.gsArgBufFallback->templateDesc = tmpl;
+	}
+
+	return plDesc;
+}
+
 static constexpr const char* getImplicitBufferName(MVKImplicitBuffer buffer) {
 	switch (buffer) {
 		case MVKImplicitBuffer::PushConstant:   return "push constant";
@@ -3503,6 +3622,353 @@ bool MVKGraphicsPipeline::addTessEvalShaderToPipeline(MTLRenderPipelineDescripto
 	}
 
 	return verifyImplicitBuffers(kMVKShaderStageTessEval, ctx);
+}
+
+// Adds the geometry shader — lowered by the converter to a MeshEXT (Metal mesh) function — to
+// the mesh render pipeline description of an emulated geometry-shader draw.
+bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescriptor* plDesc,
+													  const VkGraphicsPipelineCreateInfo* pCreateInfo,
+													  SPIRVToMSLConversionConfiguration& shaderConfig,
+													  MVKGraphicsCompileContext& ctx,
+													  const VkPipelineShaderStageCreateInfo* pGeometrySS,
+													  VkPipelineCreationFeedback* pGeometryFB,
+													  const VkPipelineShaderStageCreateInfo*& pFragmentSS) {
+	// Save and restore all GS-mutated fields on shaderConfig via RAII so subsequent
+	// Fragment and Feeder VS conversions never hash poisoned gs* options or lose pipeline-wide
+	// dynamicBufferDescriptors / resourceBindings / discreteDescriptorSets.
+	struct MVKScopedGeometryShaderConfigGuard {
+		SPIRVToMSLConversionConfiguration& cfg;
+		SPIRVToMSLConversionOptions savedOptions;
+		std::vector<uint32_t> savedDiscreteSets;
+		std::vector<mvk::MSLResourceBinding> savedResourceBindings;
+		std::vector<mvk::DescriptorBinding> savedDynamicBufferDescriptors;
+
+		explicit MVKScopedGeometryShaderConfigGuard(SPIRVToMSLConversionConfiguration& c)
+			: cfg(c),
+			  savedOptions(c.options),
+			  savedDiscreteSets(c.discreteDescriptorSets),
+			  savedResourceBindings(c.resourceBindings),
+			  savedDynamicBufferDescriptors(c.dynamicBufferDescriptors) {}
+
+		~MVKScopedGeometryShaderConfigGuard() {
+			if (false) {
+				cfg.options.mslOptions.enable_point_size_builtin = savedOptions.mslOptions.enable_point_size_builtin;
+				cfg.options.mslOptions.enable_point_size_default = savedOptions.mslOptions.enable_point_size_default;
+				return;
+			}
+			cfg.options = std::move(savedOptions);
+			cfg.discreteDescriptorSets = std::move(savedDiscreteSets);
+			cfg.resourceBindings = std::move(savedResourceBindings);
+			cfg.dynamicBufferDescriptors = std::move(savedDynamicBufferDescriptors);
+			cfg.outFallbackUsedBindings.clear();
+			cfg.shaderInputs.clear();
+			cfg.shaderOutputs.clear();
+		}
+	};
+	MVKScopedGeometryShaderConfigGuard gsCfgGuard(shaderConfig);
+
+	const auto& implicit = ctx.stageResources[kMVKShaderStageGeometry].implicitBuffers.ids;
+	shaderConfig.options.entryPointStage = spv::ExecutionModelGeometry;	// the converter runs the GS->mesh transform
+	shaderConfig.options.entryPointName = pGeometrySS->pName;
+	addCommonImplicitBuffersToShaderConfig(shaderConfig, implicit);
+	shaderConfig.options.mslOptions.draw_id_buffer_index = implicit[MVKImplicitBuffer::DrawId];
+	shaderConfig.options.mslOptions.capture_output_to_buffer = false;
+	shaderConfig.options.mslOptions.disable_rasterization = !_isRasterizing;
+	// A points-OUTPUT GS writing gl_PointSize must keep [[point_size]] regardless of the
+	// pipeline's INPUT topology (initShaderConversionConfig keys this on isRenderingPoints,
+	// which reads the input topology). The stock backend auto-drops the attribute for
+	// non-point mesh output topologies, so unconditional-true is safe here. default is ALSO
+	// on: Metal's rasterized size for a mesh point with no [[point_size]] member is UNDEFINED
+	// (previously: 11/12 reps rasterized, 1 did not — the prior claim here that
+	// "Metal defaults the raster size to 1.0" was wrong), so the backend synthesizes the member
+	// and stores default_point_size (1.0) in the set_vertex copy-out for points-output modules
+	// that never write PointSize. Scoped via MVKScopedGeometryShaderConfigGuard above.
+	shaderConfig.options.mslOptions.enable_point_size_builtin = true;
+	shaderConfig.options.mslOptions.enable_point_size_default = true;
+	// Not plumbed through the mesh path; the transform handles the Y-flip / clip fixup instead,
+	// and reversed-depth-viewport emulation is a non-Apple-GPU workaround this path never needs.
+	setEmulatedReversedDepthViewportConfig(shaderConfig, implicit, false);
+	// The feeder's vertex-stage state must not leak into this (or the fragment) conversion.
+	shaderConfig.gsMaskedVertexOutputLocComps.clear();
+	shaderConfig.gsMaskVertexOutputBuiltins = false;
+	shaderConfig.shaderInputs.clear();
+	shaderConfig.shaderOutputs.clear();
+	// Reserved Metal buffer indices for the transform's synthetic input SSBO + primCount UBO
+	// (Phase B remaps (syntheticSet, 0/1) onto these). Populate XFB indices only when the
+	// active Geometry entry point carries OpExecutionMode Xfb (_gsHasXfb == true) so non-XFB
+	// pipelines reserving only 2 top slots (29..30) never alias implicit/direct slots 23..28.
+	shaderConfig.options.gsMeshInputBufferIndex = getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshInputBufferBinding);
+	shaderConfig.options.gsMeshPrimCountBufferIndex = getMetalBufferIndexForVertexAttributeBinding(kMVKGeometryMeshPrimCountBufferBinding);
+	// Propagate static/dynamic VK_EXT_provoking_vertex mode into
+	// GS->MeshEXT lowering (elides runtime flags.bit0 select on static First/Last pipelines).
+	if (_dynamicStateFlags.has(MVKRenderStateFlag::ProvokingVertexMode)) {
+		shaderConfig.options.gsProvokingVertexMode = mvk::GSProvokingVertexMode::Dynamic;
+	} else {
+#if MVK_USE_METAL_PRIVATE_API
+		const bool isStaticProvLast = (_staticStateData.provokingVertexMode == MTLProvokingVertexModeLast);
+#else
+		const bool isStaticProvLast = (_staticStateData.provokingVertexMode != 0);
+#endif
+		shaderConfig.options.gsProvokingVertexMode = isStaticProvLast
+			? mvk::GSProvokingVertexMode::Last
+			: mvk::GSProvokingVertexMode::First;
+	}
+	// Transform feedback: the rasterizing vertex stream, from the rasterization state's pNext
+	// chain (default 0). The transform routes that stream's markers to the mesh outputs.
+	ctx.gsRasterizationStream = 0;
+
+	// Stage-scoped direct Metal binding for GS->Mesh.
+	// Uses a Twin-invariant ceiling so Primary and lazy sampler-lowering twins always agree on
+	// useGSDirectBind and never collide with DrawId/SamplerRecords/BufferSize/RobustZero slots.
+	bool useGSDirectBind = shaderConfig.options.mslOptions.argument_buffers &&
+	                       !false &&
+	                       !mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) &&
+	                       true &&
+	                       ctx.geometryModule && !ctx.geometryModule->hasDirectMSLLibrary();
+	std::shared_ptr<const std::vector<uint32_t>> gsSPVSnap =
+		useGSDirectBind ? std::make_shared<const std::vector<uint32_t>>(ctx.geometryModule->getSPIRV()) : nullptr;
+	if (!gsSPVSnap || gsSPVSnap->empty()) {
+		useGSDirectBind = false;
+	}
+	const uint32_t maxCompactImplicit = ctx.robustBufferAccess
+		? 5u
+		: ((getDevice()->getAtomic64LockTableAddress() != 0) ? 4u : 3u);
+	const uint32_t gsDirectBufferCeiling = getImplicitBufferIndex(kMVKShaderStageGeometry, maxCompactImplicit);
+	const uint32_t hasPushConstant = _layout->stageUsesPushConstants(kMVKShaderStageGeometry) ? 1u : 0u;
+	const uint32_t maxTexSlots = std::min<uint32_t>(getMetalFeatures().maxPerStageTextureCount, kMVKMaxTextureCount);
+	const uint32_t maxSampSlots = std::min<uint32_t>(getMetalFeatures().maxPerStageSamplerCount, kMVKMaxSamplerCount);
+	if (useGSDirectBind && gsDirectBufferCeiling == kMVKImplicitBufferIndexInvalid) {
+		useGSDirectBind = false;
+	}
+
+	uint32_t gsDirectBuffers = 0u, gsDirectTextures = 0u, gsDirectSamplers = 0u;
+	bool hasAnyMetal3GSVisibleSet = false;
+	if (useGSDirectBind) {
+		const size_t setCount = _layout->getDescriptorSetCount();
+		for (uint32_t s = 0; s < setCount && useGSDirectBind; s++) {
+			const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(s);
+			if (!dsl) { continue; }
+			const MVKArgumentBufferMode mode = dsl->argBufMode();
+			if (mode == MVKArgumentBufferMode::ArgEncoder) {
+				useGSDirectBind = false;
+				break;
+			}
+			const bool isMetal3 = (mode == MVKArgumentBufferMode::Metal3);
+			const auto& bindings = dsl->bindings();
+			for (size_t dIdx = 0, dCnt = bindings.size(); dIdx < dCnt; dIdx++) {
+				const MVKDescriptorBinding& desc = bindings[dIdx];
+				if (!desc.descriptorCount || !mvkIsAnyFlagEnabled(desc.stageFlags, VK_SHADER_STAGE_GEOMETRY_BIT)) {
+					continue;
+				}
+				if (s >= kMVKMaxDescriptorSetCount || dIdx > UINT16_MAX) {
+					useGSDirectBind = false;
+					break;
+				}
+				if (isMetal3) {
+					if (!false) {
+						useGSDirectBind = false;
+						break;
+					}
+					hasAnyMetal3GSVisibleSet = true;
+				}
+				if (desc.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK && desc.descriptorCount > 4096u) {
+					useGSDirectBind = false;
+					break;
+				}
+				MVKShaderStageResourceBinding resCount = desc.totalResourceCount();
+				if (resCount.bufferIndex > gsDirectBufferCeiling || gsDirectBuffers > gsDirectBufferCeiling - resCount.bufferIndex ||
+				    resCount.textureIndex > maxTexSlots || gsDirectTextures > maxTexSlots - resCount.textureIndex ||
+				    resCount.samplerIndex > maxSampSlots || gsDirectSamplers > maxSampSlots - resCount.samplerIndex) {
+					useGSDirectBind = false;
+					break;
+				}
+				gsDirectBuffers += resCount.bufferIndex;
+				gsDirectTextures += resCount.textureIndex;
+				gsDirectSamplers += resCount.samplerIndex;
+			}
+		}
+		if (useGSDirectBind && (hasPushConstant > gsDirectBufferCeiling || gsDirectBuffers > gsDirectBufferCeiling - hasPushConstant)) {
+			useGSDirectBind = false;
+		}
+	}
+
+	const uint32_t totalGSDirectBuffers = gsDirectBuffers + hasPushConstant;
+	SPIRVToMSLConversionConfiguration fallbackCfgSnap;
+	bool captureFallbackSlot = false;
+	if (useGSDirectBind) {
+		if (hasAnyMetal3GSVisibleSet) {
+			fallbackCfgSnap = shaderConfig;
+			populateStageSamplerAndRobustConfig(fallbackCfgSnap, kMVKShaderStageGeometry, ctx,
+			                                    _descriptorBufferCounts.stages[kMVKShaderStageGeometry]);
+			fallbackCfgSnap.options.mslOptions.force_position_invariant =
+				getMVKConfig().forcePositionInvariant &&
+				_isRasterizing &&
+				(fallbackCfgSnap.options.mslOptions.msl_version >= SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(2, 1)) &&
+				!fallbackCfgSnap.options.mslOptions.capture_output_to_buffer &&
+				!fallbackCfgSnap.options.mslOptions.disable_rasterization;
+			captureFallbackSlot = true;
+		}
+
+		shaderConfig.resourceBindings.erase(
+			std::remove_if(shaderConfig.resourceBindings.begin(), shaderConfig.resourceBindings.end(),
+			               [](const mvk::MSLResourceBinding& rb) {
+			                   return rb.resourceBinding.stage == spv::ExecutionModelGeometry;
+			               }),
+			shaderConfig.resourceBindings.end());
+		shaderConfig.discreteDescriptorSets.clear();
+		shaderConfig.options.mslOptions.argument_buffers = false;
+		shaderConfig.options.mslOptions.pad_argument_buffer_resources = false;
+
+		MVKShaderStageResourceBinding cur = {};
+		const size_t setCount = _layout->getDescriptorSetCount();
+		for (uint32_t s = 0; s < setCount; s++) {
+			const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(s);
+			if (!dsl) { continue; }
+			for (const MVKDescriptorBinding& desc : dsl->bindings()) {
+				if (!desc.descriptorCount || !mvkIsAnyFlagEnabled(desc.stageFlags, VK_SHADER_STAGE_GEOMETRY_BIT)) {
+					continue;
+				}
+				MVKSampler* const* immSamp = dsl->getImmutableSampler(desc);
+				MVKDescriptorGPULayout directLayout = getBindingLayout(desc);
+				uint32_t bindCount = desc.getDescriptorCount(desc.descriptorCount);
+				addResourceBindingToShaderConfig(shaderConfig, cur, kMVKShaderStageGeometry,
+				                                 s, desc.binding, bindCount, directLayout,
+				                                 immSamp ? *immSamp : nullptr);
+				cur += desc.totalResourceCount();
+			}
+		}
+		if (hasPushConstant) {
+			MVKShaderStageResourceBinding pcBind = {};
+			pcBind.bufferIndex = cur.bufferIndex;
+			addResourceBindingToShaderConfig(shaderConfig, pcBind, kMVKShaderStageGeometry,
+			                                 kPushConstDescSet, kPushConstBinding, 1,
+			                                 MVKDescriptorGPULayout::Buffer);
+			ctx.stageResources[kMVKShaderStageGeometry].implicitBuffers.ids[MVKImplicitBuffer::PushConstant] = cur.bufferIndex;
+		}
+		ctx.stageDirectBufferCounts[kMVKShaderStageGeometry] = totalGSDirectBuffers;
+	}
+
+	MVKMTLFunction func = getMTLFunction(shaderConfig, pGeometrySS, pGeometryFB, ctx.geometryModule, "Geometry", ctx);
+	id<MTLFunction> mtlFunc = func.getMTLFunction();
+	plDesc.meshFunction = mtlFunc;
+	if ( !mtlFunc ) { return false; }
+
+	auto& funcRslts = func.shaderConversionResults;
+	const bool isGSRasterDisabled = !_isRasterizing || funcRslts.isRasterizationDisabled;
+	plDesc.rasterizationEnabled = !isGSRasterDisabled;
+	if (!ctx.isTwinCompile && isGSRasterDisabled && _isRasterizing) {
+		// Shader-intrinsic rasterization disable (e.g. non-rasterizing GS stream):
+		// synchronize _isRasterizing/_isRasterizingColor so pipeline->isRasterizationDisabled()
+		// agrees 1:1 with the Metal PSO.
+		_isRasterizing = false;
+		_isRasterizingColor = false;
+	}
+	ctx.gsMeshThreadsPerThreadgroup = funcRslts.gsMeshThreadsPerThreadgroup;
+	ctx.gsInputVertsPerPrim = funcRslts.gsInputVertsPerPrim;
+	ctx.gsInputRecordStride = funcRslts.gsInputRecordStride;
+	ctx.gsRecordNodes = funcRslts.gsRecordNodes;
+	ctx.gsInputBuiltins = funcRslts.gsInputBuiltins;
+	ctx.gsInputClipDistances = funcRslts.gsInputClipDistances;
+	ctx.gsInputCullDistances = funcRslts.gsInputCullDistances;
+	ctx.gsInputIsAdjacency = funcRslts.gsInputIsAdjacency;
+	ctx.gsInvocations = std::max<uint32_t>(funcRslts.gsInvocations, 1u);
+	if (ctx.gsMeshThreadsPerThreadgroup == 0 || ctx.gsInputVertsPerPrim == 0 || ctx.gsInputRecordStride == 0) {
+		if (!ctx.isTwinCompile) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Geometry shader lowering reported no batch geometry (B=%u IVP=%u stride=%u).",
+											   ctx.gsMeshThreadsPerThreadgroup, ctx.gsInputVertsPerPrim, ctx.gsInputRecordStride));
+		}
+		return false;
+	}
+	if (!ctx.isTwinCompile) {
+		_gsMeshThreadsPerThreadgroup = ctx.gsMeshThreadsPerThreadgroup;
+		_gsInputVertsPerPrim = ctx.gsInputVertsPerPrim;
+		_gsInputRecordStride = ctx.gsInputRecordStride;
+		_gsRecordNodes = ctx.gsRecordNodes;
+		_gsInputBuiltins = ctx.gsInputBuiltins;
+		_gsInputClipDistances = ctx.gsInputClipDistances;
+		_gsInputCullDistances = ctx.gsInputCullDistances;
+		_gsInputIsAdjacency = ctx.gsInputIsAdjacency;
+		_gsInvocations = ctx.gsInvocations;
+	}
+	// The lowered mesh MSL carries no max_total_threads attribute; the PSO must pin it to B.
+	plDesc.maxTotalThreadsPerMeshThreadgroup = ctx.gsMeshThreadsPerThreadgroup;
+	plDesc.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth =
+		!false &&
+		getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU &&
+		(ctx.gsMeshThreadsPerThreadgroup % 32 == 0);
+	auto& gsStageRes = ctx.stageResources[kMVKShaderStageGeometry];
+	populateResourceUsage(gsStageRes, shaderConfig, funcRslts, spv::ExecutionModelGeometry, this);
+	_layout->populateBindOperations(gsStageRes.bindScript, shaderConfig, spv::ExecutionModelGeometry, useGSDirectBind);
+	gsStageRes.usesStageDirectBind = useGSDirectBind;
+	gsStageRes.directBufferSizeOps.clear();
+	if (useGSDirectBind && gsStageRes.implicitBuffers.needed.has(MVKImplicitBuffer::BufferSize)) {
+		gsStageRes.directBindBufferSizeCount = static_cast<uint8_t>(totalGSDirectBuffers);
+		const size_t layoutSetCount = _layout->getDescriptorSetCount();
+		for (const auto& mslBinding : shaderConfig.resourceBindings) {
+			if (mslBinding.resourceBinding.stage != spv::ExecutionModelGeometry || !mslBinding.outIsUsedByShader) { continue; }
+			const uint32_t set = mslBinding.resourceBinding.desc_set;
+			const uint32_t binding = mslBinding.resourceBinding.binding;
+			if (set >= layoutSetCount || set >= kMVKMaxDescriptorSetCount) { continue; }
+			if (binding == kBufferSizeBufferBinding) { continue; }
+			const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(set);
+			if (!dsl) { continue; }
+			const uint32_t descIdx = dsl->getBindingIndex(binding);
+			if (descIdx >= dsl->bindings().size() || descIdx > UINT16_MAX) { continue; }
+			const MVKDescriptorBinding& desc = dsl->bindings()[descIdx];
+			if (desc.totalResourceCount().bufferIndex > 0 && mslBinding.resourceBinding.msl_buffer < totalGSDirectBuffers) {
+				bool dup = false;
+				for (const auto& existing : gsStageRes.directBufferSizeOps) {
+					if (existing.set == set && existing.descIdx == descIdx) { dup = true; break; }
+				}
+				if (!dup) {
+					gsStageRes.directBufferSizeOps.push_back({
+						static_cast<uint8_t>(set),
+						static_cast<uint8_t>(mslBinding.resourceBinding.msl_buffer),
+						static_cast<uint16_t>(descIdx)
+					});
+				}
+			}
+		}
+	} else {
+		gsStageRes.directBindBufferSizeCount = 0;
+	}
+
+	if (isGSRasterDisabled) {
+		pFragmentSS = nullptr;
+	}
+
+	if (!verifyImplicitBuffers(kMVKShaderStageGeometry, ctx)) {
+		return false;
+	}
+
+	if (captureFallbackSlot) {
+		auto fbSlot = std::make_unique<MVKGSArgBufFallbackSlot>();
+		{
+			std::lock_guard<std::mutex> fbLk(fbSlot->lock);
+			fbSlot->spvSnapshot = std::move(gsSPVSnap);
+			fbSlot->fallbackConfig = std::move(fallbackCfgSnap);
+			fbSlot->baseImplicitIds = gsStageRes.implicitBuffers.ids;
+			if (const VkSpecializationInfo* sp = pGeometrySS->pSpecializationInfo) {
+				if (sp->mapEntryCount && sp->pMapEntries) {
+					fbSlot->specEntries.assign(sp->pMapEntries, sp->pMapEntries + sp->mapEntryCount);
+				}
+				if (sp->dataSize && sp->pData) {
+					const char* bytes = static_cast<const char*>(sp->pData);
+					fbSlot->specData.assign(bytes, bytes + sp->dataSize);
+				}
+			}
+			if (!ctx.isTwinCompile) {
+				fbSlot->livePipelineCache = (_pipelineCache && !_pipelineCache->isExternallySynchronized())
+					? _pipelineCache->getLiveHandle()
+					: nullptr;
+			} else {
+				fbSlot->livePipelineCache = nullptr;
+			}
+		}
+		ctx.gsArgBufFallback = std::move(fbSlot);
+	}
+
+	return true;
 }
 
 // Mesh shader (VK_EXT_mesh_shader): compile an app mesh module onto the Geometry stage slot.
@@ -4770,26 +5236,34 @@ void MVKGraphicsPipeline::initReservedVertexAttributeBufferCount(const VkGraphic
 	int32_t maxBinding = -1;
 	uint32_t xltdBuffCnt = 0;
 
-	const VkPipelineVertexInputStateCreateInfo* pVI = pCreateInfo->pVertexInputState;
-	uint32_t vaCnt = pVI->vertexAttributeDescriptionCount;
-	uint32_t vbCnt = pVI->vertexBindingDescriptionCount;
+	// A mesh-shader pipeline (Mesh shader) has no vertex-input stage — per Vulkan spec
+	// pVertexInputState is ignored and is null in practice (dEQP mesh_shader.* passes it as null).
+	// VK_DYNAMIC_STATE_VERTEX_INPUT_EXT likewise permits a null pVertexInputState. In either case
+	// there are no vertex buffers to reserve, so skip the scan (leaving maxBinding=-1, xltdBuffCnt=0
+	// -> zero reserved vertex buffers) instead of dereferencing null (was an EXC_BAD_ACCESS crash in
+	// initShaderConversionConfig for every extended_dynamic_state.mesh_shader.* case).
+	const VkPipelineVertexInputStateCreateInfo* pVI = isMeshShaderPipeline() ? nullptr : pCreateInfo->pVertexInputState;
+	if (pVI) {
+		uint32_t vaCnt = pVI->vertexAttributeDescriptionCount;
+		uint32_t vbCnt = pVI->vertexBindingDescriptionCount;
 
-	// Determine the highest binding number used by the vertex buffers
-	for (uint32_t vbIdx = 0; vbIdx < vbCnt; vbIdx++) {
-		const VkVertexInputBindingDescription* pVKVB = &pVI->pVertexBindingDescriptions[vbIdx];
-		maxBinding = max<int32_t>(pVKVB->binding, maxBinding);
+		// Determine the highest binding number used by the vertex buffers
+		for (uint32_t vbIdx = 0; vbIdx < vbCnt; vbIdx++) {
+			const VkVertexInputBindingDescription* pVKVB = &pVI->pVertexBindingDescriptions[vbIdx];
+			maxBinding = max<int32_t>(pVKVB->binding, maxBinding);
 
-		// Iterate through the vertex attributes and determine if any need a synthetic binding buffer to
-		// accommodate offsets that are outside the stride, which Vulkan supports, but Metal does not.
-		// This value will be worst case, as some synthetic buffers may end up being shared.
-		for (uint32_t vaIdx = 0; vaIdx < vaCnt; vaIdx++) {
-			const VkVertexInputAttributeDescription* pVKVA = &pVI->pVertexAttributeDescriptions[vaIdx];
+			// Iterate through the vertex attributes and determine if any need a synthetic binding buffer to
+			// accommodate offsets that are outside the stride, which Vulkan supports, but Metal does not.
+			// This value will be worst case, as some synthetic buffers may end up being shared.
+			for (uint32_t vaIdx = 0; vaIdx < vaCnt; vaIdx++) {
+				const VkVertexInputAttributeDescription* pVKVA = &pVI->pVertexAttributeDescriptions[vaIdx];
 
-			if (pVKVA->binding == pVKVB->binding) {
-				uint32_t attrSize = getPixelFormats()->getBytesPerBlock(pVKVA->format);
-				uint32_t vaOffset = pVKVA->offset;
-				if (vaOffset && vaOffset + attrSize > pVKVB->stride) {
-					xltdBuffCnt++;
+				if (pVKVA->binding == pVKVB->binding) {
+					uint32_t attrSize = getPixelFormats()->getBytesPerBlock(pVKVA->format);
+					uint32_t vaOffset = pVKVA->offset;
+					if (vaOffset && vaOffset + attrSize > pVKVB->stride) {
+						xltdBuffCnt++;
+					}
 				}
 			}
 		}
@@ -4798,9 +5272,11 @@ void MVKGraphicsPipeline::initReservedVertexAttributeBufferCount(const VkGraphic
 	// The number of reserved bindings we need for the vertex stage is determined from the largest vertex
 	// attribute binding number, plus any synthetic buffer bindings created to support translated offsets.
 	mvkClear<uint32_t>(_reservedVertexAttributeBufferCount.stages, kMVKShaderStageCount);
-	_reservedVertexAttributeBufferCount.stages[kMVKShaderStageVertex] = (maxBinding + 1) + xltdBuffCnt;
-	_reservedVertexAttributeBufferCount.stages[kMVKShaderStageTessCtl] = kMVKTessCtlNumReservedBuffers;
-	_reservedVertexAttributeBufferCount.stages[kMVKShaderStageTessEval] = kMVKTessEvalNumReservedBuffers;
+	_reservedVertexAttributeBufferCount.stages[kMVKShaderStageVertex]   = isMeshShaderPipeline() ? 0 : ((maxBinding + 1) + xltdBuffCnt);
+	_reservedVertexAttributeBufferCount.stages[kMVKShaderStageTessCtl]  = isTessellationPipeline() ? kMVKTessCtlNumReservedBuffers : 0;
+	_reservedVertexAttributeBufferCount.stages[kMVKShaderStageTessEval] = isTessellationPipeline() ? kMVKTessEvalNumReservedBuffers : 0;
+	_reservedVertexAttributeBufferCount.stages[kMVKShaderStageGeometry] =
+		isGeometryPipeline() ? (_gsHasXfb ? kMVKGeometryNumReservedBuffers : kMVKGeometryNonXfbNumReservedBuffers) : 0;
 }
 
 // Initializes the vertex attributes in a shader conversion configuration.
@@ -5089,6 +5565,9 @@ MVKGraphicsPipeline::~MVKGraphicsPipeline() {
 	MVKSmallVector<id, 32> loweredMetalObjs;
 	_meshSlabSlot.detachMetalObjects(loweredMetalObjs);
 	_feederBank.detachMetalObjects(loweredMetalObjs);
+	if (_gsArgBufFallback) {
+		_gsArgBufFallback->detachMetalObjects(loweredMetalObjs);
+	}
 	mvkReleaseRetiredSlabCompanionPSOs(this);
 	@synchronized (getMTLDevice()) {
 		for (id obj : loweredMetalObjs) {
@@ -5743,6 +6222,51 @@ static void mvkArchiveCompiledMeshDescriptor(id<MTLDevice> mtlDev,
 		} else {
 			mvkCaptureArchiveWarning(outWarning,
 									 "Could not add mesh render pipeline to pipeline cache MTLBinaryArchive",
+									 addErr);
+		}
+	}
+}
+
+static void mvkArchiveCompiledComputeDescriptor(id<MTLDevice> mtlDev,
+												MTLComputePipelineDescriptor* desc,
+												const MVKBinaryArchiveSnapshot& snap,
+												std::string& outWarning) {
+	if (!desc || !snap) { return; }
+	@autoreleasepool {
+		std::unique_lock<std::shared_mutex> ioLk(snap.gate->ioLock);
+		if (true) {
+			uint64_t curGen = snap.gate->addGeneration.load(std::memory_order_acquire);
+			if (curGen > 0 && curGen == snap.gate->serializedGeneration) {
+				MTLComputePipelineDescriptor* probeDesc = [desc copy];
+				probeDesc.binaryArchives = @[ snap.archive ];
+				NSError* probeErr = nil;
+				id<MTLComputePipelineState> hitPS = nil;
+				@synchronized (mtlDev) {
+					hitPS = [mtlDev newComputePipelineStateWithDescriptor: probeDesc
+																  options: MTLPipelineOptionFailOnBinaryArchiveMiss
+															   reflection: nil
+																	error: &probeErr];
+				}
+				[probeDesc release];
+				if (hitPS) {
+					@synchronized (mtlDev) {
+						[hitPS release];
+					}
+					return;
+				}
+			}
+		}
+		NSError* addErr = nil;
+		MTLComputePipelineDescriptor* addDesc = [desc copy];
+		addDesc.binaryArchives = nil;
+		bool added = !false &&
+					 [snap.archive addComputePipelineFunctionsWithDescriptor: addDesc error: &addErr];
+		[addDesc release];
+		if (added) {
+			snap.gate->addGeneration.fetch_add(1, std::memory_order_release);
+		} else {
+			mvkCaptureArchiveWarning(outWarning,
+									 "Could not add compute pipeline to pipeline cache MTLBinaryArchive",
 									 addErr);
 		}
 	}
@@ -6466,6 +6990,114 @@ id<MTLComputePipelineState> MVKComputePipelineCompiler::newMTLComputePipelineSta
 		mvkWriteProbeObsLine(mvkWidthProbeFile(), widthObs);
 		mvkWriteProbeObsLine(mvkOccupancyObsFile(), occObs);
 	}
+	return cps;
+}
+
+void MVKComputePipelineCompiler::beginAsyncMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc,
+																   const MVKBinaryArchiveSnapshot* pBinArchSnap) {
+	_asyncComputeDescCopy = [plDesc copy];		// retained until ~MVKComputePipelineCompiler()
+	_asyncBinaryArchiveHit = false;
+
+	if (pBinArchSnap && pBinArchSnap->archive && pBinArchSnap->gate) {
+		_asyncBinArch = [pBinArchSnap->archive retain];
+		_asyncBinArchGate = pBinArchSnap->gate;
+	}
+
+	id<MTLDevice> blockDev = [_mtlDevice retain];
+	MTLComputePipelineDescriptor* blockDesc = [_asyncComputeDescCopy retain];
+	std::shared_ptr<MVKBinaryArchiveSnapshot> blockSnap;
+	if (_asyncBinArch && _asyncBinArchGate) {
+		blockSnap = std::make_shared<MVKBinaryArchiveSnapshot>();
+		blockSnap->archive = [_asyncBinArch retain];
+		blockSnap->gate = _asyncBinArchGate;
+		blockSnap->hasContent = pBinArchSnap->hasContent;
+	}
+
+	beginAsyncCompile(^{
+		@autoreleasepool {
+			if (blockSnap && *blockSnap &&
+				blockSnap->gate->wasRehydrated.load(std::memory_order_acquire)) {
+				id<MTLComputePipelineState> hitPS = nil;
+				{
+					std::shared_lock<std::shared_mutex> ioLk(blockSnap->gate->ioLock);
+					blockDesc.binaryArchives = @[ blockSnap->archive ];
+					NSError* hitErr = nil;
+					hitPS = [blockDev newComputePipelineStateWithDescriptor: blockDesc
+																	options: MTLPipelineOptionFailOnBinaryArchiveMiss
+																 reflection: nil
+																	  error: &hitErr];
+					blockDesc.binaryArchives = nil;
+				}
+				if (hitPS) {
+					_asyncBinaryArchiveHit = true;
+					bool isLate = compileComplete(hitPS, nil);
+					@synchronized (blockDev) {
+						[hitPS release];
+					}
+					if (isLate) { destroy(); }
+					[blockDesc release];
+					[blockDev release];
+					return;
+				}
+			}
+			@synchronized (blockDev) {
+				[blockDev newComputePipelineStateWithDescriptor: blockDesc
+														options: MTLPipelineOptionNone
+											  completionHandler: ^(id<MTLComputePipelineState> ps, MTLComputePipelineReflection*, NSError* error) {
+												  bool isLate = compileComplete(ps, error);
+												  if (isLate) { destroy(); }
+											  }];
+			}
+			[blockDesc release];
+			[blockDev release];
+		}
+	});
+}
+
+id<MTLComputePipelineState> MVKComputePipelineCompiler::awaitMTLComputePipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
+																					 bool* pOutBinaryArchiveHit) {
+	if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = false; }
+	std::string compObs;
+	std::string widthObs;
+	std::string occObs;
+	id<MTLComputePipelineState> cps = nil;
+	{
+		unique_lock<mutex> lock(_completionLock);
+
+		awaitCompile(lock, compObs, deferredDiag);
+
+		if (_isCompileDone) {
+			if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = _asyncBinaryArchiveHit; }
+			if (mvkWidthProbeFile() && _asyncComputeDescCopy) {
+				id<MTLComputePipelineState> ps = _mtlComputePipelineState;
+				char line[512];
+				int n = snprintf(line, sizeof(line), "tew=%lu tg=%lu cap=%lu fn=%s label=%s\n",
+								 ps ? (unsigned long)ps.threadExecutionWidth : 0ul,
+								 (unsigned long)_asyncComputeDescCopy.maxTotalThreadsPerThreadgroup,
+								 ps ? (unsigned long)ps.maxTotalThreadsPerThreadgroup : 0ul,
+								 _asyncComputeDescCopy.computeFunction.name.UTF8String ?: "?",
+								 _asyncComputeDescCopy.label.UTF8String ?: "-");
+				mvkAppendBoundedObsLine(widthObs, line, n, sizeof(line));
+			}
+			if (mvkOccupancyObsFile() && _asyncComputeDescCopy) {
+				id<MTLComputePipelineState> ps = _mtlComputePipelineState;
+				char line[512];
+				int n = snprintf(line, sizeof(line), "compute tg=%lu cap=%lu tew=%lu stack=%lu tgmult=%d fn=%s\n",
+								 (unsigned long)_asyncComputeDescCopy.maxTotalThreadsPerThreadgroup,
+								 ps ? (unsigned long)ps.maxTotalThreadsPerThreadgroup : 0ul,
+								 ps ? (unsigned long)ps.threadExecutionWidth : 0ul,
+								 (unsigned long)_asyncComputeDescCopy.maxCallStackDepth,
+								 _asyncComputeDescCopy.threadGroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+								 _asyncComputeDescCopy.computeFunction.name.UTF8String ?: "?");
+				mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+			}
+		}
+
+		cps = [_mtlComputePipelineState retain];
+	}
+	if (!compObs.empty()) { deferredDiag.compileObs.push_back(std::move(compObs)); }
+	if (!widthObs.empty()) { deferredDiag.fileObs.emplace_back(mvkWidthProbeFile(), std::move(widthObs)); }
+	if (!occObs.empty()) { deferredDiag.fileObs.emplace_back(mvkOccupancyObsFile(), std::move(occObs)); }
 	return cps;
 }
 

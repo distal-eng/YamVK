@@ -567,6 +567,26 @@ VkPrimitiveTopology MVKCmdBindGraphicsPipeline::getVkPrimitiveTopology() const {
 	return _pipeline ? ((MVKGraphicsPipeline*)_pipeline)->getVkPrimitiveTopology() : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 }
 
+uint8_t MVKCmdBindGraphicsPipeline::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+														 MVKVulkanSharedCommandEncoderState& shared,
+														 bool& outIbUnknown,
+														 bool& outPushDescMutated,
+														 bool& outXfbActive) const {
+	(void)outIbUnknown; (void)outPushDescMutated; (void)outXfbActive;
+	MVKGraphicsPipeline* gp = static_cast<MVKGraphicsPipeline*>(_pipeline);
+	vk._pipeline = gp;
+	if (!gp) { return kMVKGSHoistDirtyNone; }
+	MVKPipelineLayout* layout = gp->getLayout();
+	if (vk._layout != layout) {
+		if (!vk._layout || vk._layout->getPushConstantsLength() < layout->getPushConstantsLength()) {
+			mvkEnsureSize(shared._pushConstants, layout->getPushConstantsLength());
+		}
+		vk.setLayout(layout);
+		return kMVKGSHoistDirtyAll;
+	}
+	return kMVKGSHoistDirtyNone;
+}
+
 
 #pragma mark -
 #pragma mark MVKCmdBindComputePipeline
@@ -615,6 +635,21 @@ void MVKCmdBindDescriptorSetsStatic<N>::encode(MVKCommandEncoder* cmdEncoder, MV
 }
 
 template <size_t N>
+uint8_t MVKCmdBindDescriptorSetsStatic<N>::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+																MVKVulkanSharedCommandEncoderState& shared,
+																bool& outIbUnknown,
+																bool& outPushDescMutated,
+																bool& outXfbActive) const {
+	(void)shared; (void)outIbUnknown; (void)outPushDescMutated; (void)outXfbActive;
+	if (_pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS || _firstSet >= kMVKMaxDescriptorSetCount) { return kMVKGSHoistDirtyNone; }
+	const uint32_t cnt = std::min<uint32_t>(static_cast<uint32_t>(_descriptorSets.size()), kMVKMaxDescriptorSetCount - _firstSet);
+	MVKDescriptorSet* tmpSets[kMVKMaxDescriptorSetCount];
+	for (uint32_t i = 0; i < cnt; i++) { tmpSets[i] = const_cast<MVKDescriptorSet*>(_descriptorSets[i]); }
+	vk.bindDescriptorSets(_pipelineLayout, _firstSet, cnt, tmpSets, 0, nullptr);
+	return kMVKGSHoistDirtyDescSets | kMVKGSHoistDirtyDynOff | kMVKGSHoistDirtyBufSize | kMVKGSHoistDirtySwizzle;
+}
+
+template <size_t N>
 MVKCmdBindDescriptorSetsStatic<N>::~MVKCmdBindDescriptorSetsStatic() {
 	if (_pipelineLayout) { _pipelineLayout->release(); }
 }
@@ -655,6 +690,22 @@ void MVKCmdBindDescriptorSetsDynamic<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	MVKCmdBindDescriptorSetsStatic<N>::encode(cmdEncoder, _dynamicOffsets.contents());
 }
 
+template <size_t N>
+uint8_t MVKCmdBindDescriptorSetsDynamic<N>::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+																 MVKVulkanSharedCommandEncoderState& shared,
+																 bool& outIbUnknown,
+																 bool& outPushDescMutated,
+																 bool& outXfbActive) const {
+	(void)shared; (void)outIbUnknown; (void)outPushDescMutated; (void)outXfbActive;
+	if (this->_pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS || this->_firstSet >= kMVKMaxDescriptorSetCount) { return kMVKGSHoistDirtyNone; }
+	const uint32_t cnt = std::min<uint32_t>(static_cast<uint32_t>(this->_descriptorSets.size()), kMVKMaxDescriptorSetCount - this->_firstSet);
+	MVKDescriptorSet* tmpSets[kMVKMaxDescriptorSetCount];
+	for (uint32_t i = 0; i < cnt; i++) { tmpSets[i] = const_cast<MVKDescriptorSet*>(this->_descriptorSets[i]); }
+	vk.bindDescriptorSets(this->_pipelineLayout, this->_firstSet, cnt, tmpSets,
+						  static_cast<uint32_t>(_dynamicOffsets.size()), _dynamicOffsets.data());
+	return kMVKGSHoistDirtyDescSets | kMVKGSHoistDirtyDynOff | kMVKGSHoistDirtyBufSize | kMVKGSHoistDirtySwizzle;
+}
+
 template class MVKCmdBindDescriptorSetsDynamic<4>;
 template class MVKCmdBindDescriptorSetsDynamic<8>;
 
@@ -681,6 +732,21 @@ VkResult MVKCmdPushConstants<N>::setContent(MVKCommandBuffer* cmdBuff,
 template <size_t N>
 void MVKCmdPushConstants<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->getState().pushConstants(_offset, static_cast<uint32_t>(_pushConstants.byteSize()), _pushConstants.data());
+}
+
+template <size_t N>
+uint8_t MVKCmdPushConstants<N>::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+													 MVKVulkanSharedCommandEncoderState& shared,
+													 bool& outIbUnknown,
+													 bool& outPushDescMutated,
+													 bool& outXfbActive) const {
+	(void)vk; (void)outIbUnknown; (void)outPushDescMutated; (void)outXfbActive;
+	const uint32_t sz = static_cast<uint32_t>(_pushConstants.byteSize());
+	mvkEnsureSize(shared._pushConstants, _offset + sz);
+	if (sz > 0) {
+		memcpy(shared._pushConstants.data() + _offset, _pushConstants.data(), sz);
+	}
+	return kMVKGSHoistDirtyPushConst;
 }
 
 template class MVKCmdPushConstants<64>;
@@ -814,6 +880,18 @@ void MVKCmdPushDescriptorSet::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->getState().pushDescriptorSet(_pipelineBindPoint, _pipelineLayout, _set, static_cast<uint32_t>(_descriptorWrites.size()), _descriptorWrites.data());
 }
 
+uint8_t MVKCmdPushDescriptorSet::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+													  MVKVulkanSharedCommandEncoderState& shared,
+													  bool& outIbUnknown,
+													  bool& outPushDescMutated,
+													  bool& outXfbActive) const {
+	(void)vk; (void)shared; (void)outIbUnknown; (void)outXfbActive;
+	if (_pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+		outPushDescMutated = true;
+	}
+	return kMVKGSHoistDirtyNone;
+}
+
 MVKCmdPushDescriptorSet::~MVKCmdPushDescriptorSet() {
 	clearDescriptorWrites();
 	if (_pipelineLayout) { _pipelineLayout->release(); }
@@ -900,8 +978,21 @@ void MVKCmdPushDescriptorSetWithTemplate::encode(MVKCommandEncoder* cmdEncoder) 
 	cmdEncoder->getState().pushDescriptorSet(_descUpdateTemplate, _pipelineLayout, _set, _pData);
 }
 
+uint8_t MVKCmdPushDescriptorSetWithTemplate::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+																  MVKVulkanSharedCommandEncoderState& shared,
+																  bool& outIbUnknown,
+																  bool& outPushDescMutated,
+																  bool& outXfbActive) const {
+	(void)vk; (void)shared; (void)outIbUnknown; (void)outXfbActive;
+	if (_descUpdateTemplate && _descUpdateTemplate->getBindPoint() == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+		outPushDescMutated = true;
+	}
+	return kMVKGSHoistDirtyNone;
+}
+
 MVKCmdPushDescriptorSetWithTemplate::~MVKCmdPushDescriptorSetWithTemplate() {
 	if (_pipelineLayout) { _pipelineLayout->release(); }
+	if (_descUpdateTemplate) { _descUpdateTemplate->release(); }
 	free(_pData);
 }
 

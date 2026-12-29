@@ -305,7 +305,38 @@ struct MVKPipelineStageResourceInfo {
 	MVKSmallVector<MVKGSDirectBufferSizeOp, 0> directBufferSizeOps;
 };
 
+/**
+ * Cold lazy argbuf-fallback slot for a direct-bound GS->Mesh pipeline.
+ * Activated only when a bound GS-direct-bind descriptor set was tainted by a cross-stage
+ * vkCopyDescriptorSets(!GS -> GS) where srcSet lacked a host CPU shadow.
+ * All Metal compilation runs strictly outside `lock`.
+ */
+struct MVKGSArgBufFallbackSlot {
+	std::mutex lock;
+	std::condition_variable waitCV;
+	std::atomic<uint8_t> compileState{0}; // 0 = uncompiled, 1 = compiling, 2 = ready, 3 = failed
+	std::atomic<id<MTLRenderPipelineState>> publishedPSO{nil};
+	id<MTLRenderPipelineState> pso MVK_GUARDED_BY(lock) = nil;				// retained
+	MVKPipelineStageResourceInfo stageResources = {};						// write-once before compileState==2 release
+	MTLMeshRenderPipelineDescriptor* templateDesc MVK_GUARDED_BY(lock) = nil; // retained
+	std::shared_ptr<const std::vector<uint32_t>> spvSnapshot MVK_GUARDED_BY(lock);
+	mvk::SPIRVToMSLConversionConfiguration fallbackConfig MVK_GUARDED_BY(lock);
+	MVKSmallVector<VkSpecializationMapEntry> specEntries MVK_GUARDED_BY(lock);
+	MVKSmallVector<char> specData MVK_GUARDED_BY(lock);
+	std::shared_ptr<MVKLivePipelineCacheHandle> livePipelineCache MVK_GUARDED_BY(lock);
+	MVKOnePerEnumEntry<uint8_t, MVKImplicitBuffer> baseImplicitIds MVK_GUARDED_BY(lock) = {};
+
+	void detachMetalObjects(MVKSmallVector<id, 32>& outMetalObjs) MVK_EXCLUDES(lock);
+};
+
 struct MVKGraphicsCompileContext;
+
+/** Dynamic sampler-lowering requirements computed from bound descriptor sets at encode time. */
+struct MVKDynamicSamplerLoweringReq {
+	uint8_t needsMask = 0;
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> activeLodBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> activeReductionMask = {};
+};
 
 /** Identifies which compiled variant slot of a pipeline is active. */
 enum class MVKSamplerLoweringSlot : uint8_t {
@@ -392,6 +423,8 @@ struct MVKLazyFeederSlotBank {
 	/** Moves all retained Metal objects out under `_waitLock` for post-unlock release under the MTLDevice lock. */
 	void detachMetalObjects(MVKSmallVector<id, 32>& outMetalObjs) MVK_EXCLUDES(_waitLock);
 };
+
+class MVKSamplerRecordSpecCache;
 
 /** By-value snapshot of fused subpass / local-read framebuffer-fetch metadata (zero post-ctor MVKRenderPass* derefs). */
 struct MVKGraphicsPipelineFBFetchSnapshot {
@@ -529,11 +562,39 @@ public:
 	/** For a geometry pipeline: input vertices per input primitive (1, 2, 3, 4-adj, or 6-adj). */
 	uint32_t getGSInputVertsPerPrim() { return _gsInputVertsPerPrim; }
 
+	/** For a geometry pipeline: true for InputLinesAdjacency (IVP=4) or InputTrianglesAdjacency (IVP=6). */
+	bool isGSInputAdjacency() { return _gsInputIsAdjacency; }
+
+	/** For a geometry pipeline: GS Invocations count (1..32; 1-thread-per-(prim, inv) dispatch). */
+	uint32_t getGSInvocations() { return _gsInvocations; }
+
 	/** For a geometry pipeline: byte stride of one input-vertex record the feeder writes. */
 	uint32_t getGSInputRecordStride() { return _gsInputRecordStride; }
 
+	/** Transform feedback: whether this geometry pipeline captures to transform-feedback buffers. */
+	bool isGSXfbPipeline() { return _gsHasXfb; }
+
+	/**
+	 * Transform feedback: whether this GS xfb pipeline has data-dependent emit counts — its
+	 * capture bindings are redirected to a worst-case scratch buffer and each draw appends the
+	 * post-draw prefix-scan + compaction chain that packs the capture gapless in primitive order.
+	 */
+	bool isGSXfbDynamic() { return _gsXfbDynamic; }
+
+	/** For a GS xfb pipeline: vertices per assembled output primitive (capture record granularity). */
+	uint32_t getGSXfbVertsPerOutPrim() { return _gsXfbVertsPerOutPrim; }
+
+	/** For a GS xfb pipeline: capture records one input primitive produces per draw instance. */
+	uint32_t getGSXfbRecordsPerInputPrim() { return _gsXfbRecordsPerInputPrim; }
+
+	/** Transform feedback: capture records per input primitive on the given vertex stream. */
+	uint32_t getGSXfbRecordsForStream(uint32_t stream) { return _gsXfbStreamRecordsPerInputPrim[stream]; }
+
 	/** Returns the number of output tessellation patch control points. */
 	uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
+
+	/** Returns whether this GS->Mesh pipeline uses stage-scoped direct Metal binding . */
+	bool usesGSDirectBind() const { return _usesGSDirectBind; }
 
 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
 	id<MTLRenderPipelineState> getMainPipelineState() const { return _mtlPipelineState; }
@@ -660,10 +721,12 @@ protected:
 	MTLComputePipelineDescriptor* newMTLTessControlStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB, const VkPipelineShaderStageCreateInfo* pVertexSS, const VkPipelineShaderStageCreateInfo* pTessEvalSS);
 	MTLRenderPipelineDescriptor* newMTLTessRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS);
 	MTLComputePipelineDescriptor* newMTLGSFeederStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, MVKMTLFunction* pVtxFunctions);
+	MTLMeshRenderPipelineDescriptor* newMTLGSMeshRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pGeometrySS, VkPipelineCreationFeedback* pGeometryFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
 	bool addVertexShaderToPipeline(MTLRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo*& pFragmentSS);
 	bool addVertexShaderToPipeline(MTLComputePipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, SPIRVShaderInputs& nextInputs, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, MVKMTLFunction* pVtxFunctions);
 	bool addTessCtlShaderToPipeline(MTLComputePipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, SPIRVShaderOutputs& prevOutput, SPIRVShaderInputs& nextInputs, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB);
 	bool addTessEvalShaderToPipeline(MTLRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, SPIRVShaderOutputs& prevOutput, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo*& pFragmentSS);
+	bool addGeometryShaderToPipeline(MTLMeshRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pGeometrySS, VkPipelineCreationFeedback* pGeometryFB, const VkPipelineShaderStageCreateInfo*& pFragmentSS);
 	template<class T>
     bool addFragmentShaderToPipeline(T* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, SPIRVShaderOutputs& prevOutput, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
 	template<class T>
@@ -746,6 +809,17 @@ protected:
 	uint32_t _gsMeshThreadsPerThreadgroup = 0;
 	uint32_t _gsInputVertsPerPrim = 0;
 	uint32_t _gsInputRecordStride = 0;
+	std::vector<mvk::MVKGSRecordNode> _gsRecordNodes; /**< Recursive Feeder<->GS input record node arena. */
+	uint32_t _gsInputBuiltins = 0;	/**< kGSInputBuiltin* bitmask: gl_in builtins plumbed through the record. */
+	uint32_t _gsInputClipDistances = 0;	/**< gl_in ClipDistance length (valid iff the bitmask flag is set). */
+	uint32_t _gsInputCullDistances = 0;	/**< gl_in CullDistance length (valid iff the bitmask flag is set). */
+	bool _gsInputIsAdjacency = false;	/**< True for InputLinesAdjacency (IVP=4) / InputTrianglesAdjacency (IVP=6). */
+	uint32_t _gsInvocations = 1;		/**< GS Invocations count (1..32; 1-thread-per-(prim,inv) dispatch). */
+	bool _gsHasXfb = false;						/**< Transform feedback: the GS captures to xfb buffers (strides land in _xfbStrides). */
+	bool _gsXfbDynamic = false;					/**< Transform feedback: data-dependent emit counts (scratch capture + scan/compact). */
+	bool _usesGSDirectBind = false;				/**< : GS stage compiled with stage-scoped direct Metal bindings. */
+	std::unique_ptr<MVKGSArgBufFallbackSlot> _gsArgBufFallback; /**< : lazy argbuf fallback for cross-stage copy-tainted sets. */
+	uint32_t _gsXfbVertsPerOutPrim = 0;
 	uint32_t _gsXfbRecordsPerInputPrim = 0;
 	uint32_t _gsXfbBufferStream[4] = {};				/**< Transform feedback: stream captured to each xfb buffer. */
 	uint32_t _gsXfbStreamRecordsPerInputPrim[4] = {};	/**< Transform feedback: capture records per input prim, per stream. */
@@ -1172,6 +1246,21 @@ public:
 	 */
 	id<MTLComputePipelineState> newMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc,
 														   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+
+	/**
+	 * Initiates an asynchronous compute pipeline compilation on getMVKCompileInitQueue()
+	 * without blocking the caller, probing `pBinArchSnap` via FailOnBinaryArchiveMiss under
+	 * `gate->ioLock` first when populated. Must be paired with awaitMTLComputePipelineState.
+	 */
+	void beginAsyncMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc,
+										   const MVKBinaryArchiveSnapshot* pBinArchSnap = nullptr);
+
+	/**
+	 * Awaits a compute pipeline compilation initiated by beginAsyncMTLComputePipelineState().
+	 * Buffers compile/width/occupancy observations and errors into `deferredDiag`.
+	 */
+	id<MTLComputePipelineState> awaitMTLComputePipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
+															 bool* pOutBinaryArchiveHit = nullptr);
 
 
 #pragma mark Construction

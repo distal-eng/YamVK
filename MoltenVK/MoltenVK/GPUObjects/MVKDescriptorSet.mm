@@ -1178,6 +1178,23 @@ static void writeDescriptorSetGPUBuffer(
 	}
 }
 
+static inline id<MTLTexture> resolveImageViewTexWithCache(MVKImageView* img,
+                                                          uint8_t planeIndex,
+                                                          const MVKResolvedIOSurfTexList* ioSurfCache,
+                                                          size_t& cacheIdx) {
+	if (!img) { return nil; }
+	if (__builtin_expect(ioSurfCache != nullptr && img->mayHaveIOSurface(), 0)) {
+		for (size_t k = cacheIdx, n = ioSurfCache->size(); k < n; k++) {
+			const auto& e = (*ioSurfCache)[k];
+			if (e.view == img && e.plane == planeIndex) {
+				cacheIdx = k + 1;
+				return e.tex;
+			}
+		}
+	}
+	return img->getMTLTexture(planeIndex);
+}
+
 template <MVKDescriptorCPULayout Layout>
 static void writeDescriptorSetCPUBuffer(
 	const MVKDescriptorSetLayout* layout,
@@ -2222,6 +2239,12 @@ MVKDescriptorSet* MVKDescriptorPool::allocateDescriptorSet() {
 	} else {
 		return nullptr;
 	}
+}
+
+bool MVKDescriptorPool::usesGSCPUBufferArena(const MVKDescriptorSetLayout* dsl) const {
+	return dsl != nullptr &&
+	       dsl->hasGeometryDirectBindBindings() &&
+	       dsl->argBufMode() == MVKArgumentBufferMode::Metal3;
 }
 
 VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, uint32_t variableDescriptorCount, MVKDescriptorSet* set) {

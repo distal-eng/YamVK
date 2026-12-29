@@ -191,6 +191,7 @@ protected:
 	friend MVKShaderCacheIterator;
 	friend MVKShaderLibraryCache;
 	friend MVKShaderModule;
+	friend class MVKGraphicsPipeline;
 
 	MVKMTLFunction getMTLFunction(const VkSpecializationInfo* pSpecializationInfo,
 								  VkPipelineCreationFeedback* pShaderFeedback,

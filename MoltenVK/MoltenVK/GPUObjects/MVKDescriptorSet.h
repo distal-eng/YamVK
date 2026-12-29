@@ -219,6 +219,23 @@ enum MVKDescriptorBindingFlagBits {
 	MVK_DESCRIPTOR_BINDING_USES_IMMUTABLE_SAMPLERS_BIT     = 0x80,
 };
 
+/**
+ * Per-descriptor metadata a shader can read: `spvDescMeta` in generated MSL, where it is spelled
+ * `uint2` (`.x` is `sizeBytes`, `.y` is `texelOffsetAndFlags`).  The layout is frozen in
+ * internal architectureand is the same 8 bytes in every argument-buffer
+ * mode: one record per argument-buffer resource index in the set's aux array (Metal3 / ArgEncoder),
+ * and one per Metal buffer index in the `BufferSize` implicit buffer (argument buffers off).
+ *
+ * ⚠ THE CONVERTER'S ELEMENT WIDTH IS THIS STRUCT'S WIDTH.  `spirv_msl.cpp` declares the array as
+ * `constant uint2*` and indexes it by resource index, so growing this struct without growing that
+ * declaration makes every shader read a neighbouring descriptor's record. The regression
+ * diagnostic check reads the record back through a real dispatch to verify layout.
+ */
+struct MVKDescriptorGPUMeta {
+	uint32_t sizeBytes;           /**< The descriptor's bound range in BYTES; 0 for a null descriptor. */
+	uint32_t texelOffsetAndFlags; /**< RESERVED, always zero since . See the note below. */
+};
+
 /** Metadata on a single descriptor binding in a descriptor set layout. */
 struct MVKDescriptorBinding {
 	uint32_t binding;                 /**< The Vulkan binding number. */
@@ -630,6 +647,9 @@ public:
 
 	/** Returns whether freeing descriptor sets is allowed. */
 	bool freeAllowed() const { return _freeAllowed; }
+
+	/** Returns whether sets of `dsl` allocate their CPU descriptor shadow from this pool's lazy 16 B-aligned GS arena. */
+	bool usesGSCPUBufferArena(const MVKDescriptorSetLayout* dsl) const;
 
 protected:
 	MVKDescriptorSet* allocateDescriptorSet();

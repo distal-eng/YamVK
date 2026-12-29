@@ -403,6 +403,15 @@ void MVKCommandBuffer::addCommand(MVKCommand* command) {
     }
 
 	_commandCount++;
+	command->_next = nullptr;
+
+    const MVKCommandKind kind = command->getKind();
+    if (__builtin_expect(kind == kMVKCommandKindBeginRenderPass ||
+                         kind == kMVKCommandKindNextSubpass ||
+                         kind == kMVKCommandKindBeginRendering, 0)) {
+        command->setHasHoistCandidate(false);
+        command->setHasGSHoistCandidate(false);
+    }
 
     if(_immediateCmdEncoder) {
         _immediateCmdEncoder->encodeCommands(command);
@@ -416,6 +425,175 @@ void MVKCommandBuffer::addCommand(MVKCommand* command) {
     command->_next = nullptr;
     _tail = command;
     if ( !_head ) { _head = command; }
+
+    if (__builtin_expect(kind != kMVKCommandKindOther, 0)) {
+        switch (kind) {
+            case kMVKCommandKindBeginRenderPass:
+                _activeSubpassCmd = command;
+                if (_hasGSPipelineBind) { command->setHasGSHoistCandidate(true); }
+                _activeDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingEndCmdCount = 0;
+                _hasHoistStopper = true;
+                break;
+            case kMVKCommandKindNextSubpass:
+                // Keep _activeSubpassCmd anchored at the fused group's entry command so indirect-count
+                // draws in later subpasses of the group mark the group entry as a hoist candidate (O(1)).
+                if (!_currentSubpassInfo.renderpass ||
+                    _currentSubpassInfo.subpassIndex == 0u ||
+                    !_currentSubpassInfo.renderpass->isSubpassInSameFusedGroup(_currentSubpassInfo.subpassIndex - 1u,
+                                                                               _currentSubpassInfo.subpassIndex)) {
+                    _activeSubpassCmd = command;
+                }
+                _activeDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingEndCmdCount = 0;
+                break;
+            case kMVKCommandKindBeginRendering:
+                if (!_immediateCmdEncoder && !_isSecondary && _lastEndedDynamicRenderingCmd) {
+                    if ((_commandCount - _lastEndedDynamicRenderingEndCmdCount) <= (kMVKMaxCoalesceGapCommands + 1u)) {
+                        _lastEndedDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecGapHasNextBeginRendering);
+                    }
+                }
+                _lastEndedDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingEndCmdCount = 0;
+                _activeSubpassCmd = command;
+                if (_hasGSPipelineBind) { command->setHasGSHoistCandidate(true); }
+                _activeDynamicRenderingCmd = (!_immediateCmdEncoder && !_isSecondary)
+                    ? static_cast<MVKCmdBeginRenderingBase*>(command) : nullptr;
+                _activeDynamicRenderingStartCmdCount = _commandCount;
+                _hasHoistStopper = true;
+                break;
+            case kMVKCommandKindEndRenderPass:
+                _activeSubpassCmd = nullptr;
+                _activeDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingEndCmdCount = 0;
+                _hasHoistStopper = true;
+                break;
+            case kMVKCommandKindEndRendering:
+                _activeSubpassCmd = nullptr;
+                _hasHoistStopper = true;
+                if (_activeDynamicRenderingCmd) {
+                    _activeDynamicRenderingCmd->setEndRenderingCmd(command);
+                    _activeDynamicRenderingCmd->setPassCommandCount(_commandCount - _activeDynamicRenderingStartCmdCount);
+                    if (!_immediateCmdEncoder && !_isSecondary) {
+                        _lastEndedDynamicRenderingCmd = _activeDynamicRenderingCmd;
+                        _lastEndedDynamicRenderingEndCmdCount = _commandCount;
+                    }
+                    _activeDynamicRenderingCmd = nullptr;
+                }
+                break;
+            case kMVKCommandKindClearAttachments:
+                if (_activeDynamicRenderingCmd) {
+                    _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasClearAttachments);
+                    _activeDynamicRenderingCmd->noteDrawVertices(6u, 1u);
+                }
+                break;
+            case kMVKCommandKindSyncInsidePass:
+                _hasHoistStopper = true;
+                if (_activeDynamicRenderingCmd) {
+                    _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                }
+                if (!_immediateCmdEncoder && !_isSecondary && _lastEndedDynamicRenderingCmd) {
+                    if (!command->isPipelineBarrier() ||
+                        (!false &&
+                         !static_cast<const MVKCmdPipelineBarrierBase*>(command)->hasOnlyZeroSourceBarriers())) {
+                        _lastEndedDynamicRenderingCmd = nullptr;
+                        _lastEndedDynamicRenderingEndCmdCount = 0;
+                    }
+                }
+                break;
+            case kMVKCommandKindExecuteCommands:
+                _hasHoistStopper = true;
+                if (_activeDynamicRenderingCmd) {
+                    _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                }
+                _lastEndedDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingEndCmdCount = 0;
+                break;
+            case kMVKCommandKindWriteTimestamp:
+            case kMVKCommandKindRenderingAttachmentMap:
+            case kMVKCommandKindTransformFeedbackRestart:
+            case kMVKCommandKindComputeWork:
+            case kMVKCommandKindBlitWork:
+            case kMVKCommandKindASWork:
+            case kMVKCommandKindRenderPassDisqualifying:
+                if (_activeDynamicRenderingCmd) {
+                    _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                }
+                _lastEndedDynamicRenderingCmd = nullptr;
+                _lastEndedDynamicRenderingEndCmdCount = 0;
+                break;
+            case kMVKCommandKindDrawIndirect:
+            case kMVKCommandKindDrawIndexedIndirect:
+            case kMVKCommandKindDrawIndirectCount:
+            case kMVKCommandKindDrawIndexedIndirectCount:
+            case kMVKCommandKindDrawMeshTasksIndirectCount:
+                _hasHoistCandidate = true;
+                if (_activeSubpassCmd) { _activeSubpassCmd->setHasHoistCandidate(true); }
+                break;
+            case kMVKCommandKindBindGraphicsPipeline: {
+                auto* bp = static_cast<const MVKCmdBindGraphicsPipeline*>(command);
+                auto* gp = static_cast<const MVKGraphicsPipeline*>(bp->getPipeline());
+                if (!gp || gp->isAnyMeshRasterPipeline()) { _hasObjectMeshPipelineBind = true; }
+                const bool isGS = bp->isGeometryPipeline();
+                _hasGSPipelineBind = isGS;
+                if (isGS && _activeSubpassCmd) { _activeSubpassCmd->setHasGSHoistCandidate(true); }
+                if (_activeDynamicRenderingCmd) {
+                    if (bp->isTessellationPipeline() ||
+                        bp->isGeometryPipeline() ||
+                        bp->isXfbPipeline() ||
+                        mvkTopologyNeedsComputeExpansion(bp->getVkPrimitiveTopology())) {
+                        _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                    }
+                    if (!gp || gp->isAnyMeshRasterPipeline()) {
+                        _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasObjectMeshPipe);
+                    }
+                    if (gp) {
+                        if (gp->hasRemappedAttachmentLocations()) {
+                            _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                        }
+                        const auto& sd = gp->getStaticStateData();
+                        const auto& dyn = gp->getDynamicStateFlags();
+                        if (!dyn.has(MVKRenderStateFlag::SampleLocationsEnable) &&
+                            sd.enable.has(MVKRenderStateEnableFlag::SampleLocations)) {
+                            _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                        }
+                        if (!dyn.has(MVKRenderStateFlag::LineRasterizationMode) &&
+                            sd.lineRasterizationMode == MVKLineRasterizationMode::Bresenham) {
+                            _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasLineRaster);
+                        }
+                    }
+                }
+                break;
+            }
+            case kMVKCommandKindBindIndexBuffer:
+                if (_activeDynamicRenderingCmd &&
+                    static_cast<const MVKCmdBindIndexBuffer*>(command)->getVkIndexType() == VK_INDEX_TYPE_UINT8) {
+                    _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                }
+                break;
+            case kMVKCommandKindSetPrimitiveTopology:
+                if (_activeDynamicRenderingCmd) {
+                    VkPrimitiveTopology topo = static_cast<const MVKCmdSetPrimitiveTopology*>(command)->getValue();
+                    if (mvkTopologyNeedsComputeExpansion(topo)) {
+                        _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasDisqualifyingCmd);
+                    } else if (mvkIsLinePrimitiveTopology(topo)) {
+                        _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasLineRaster);
+                    }
+                }
+                break;
+            case kMVKCommandKindSetPolygonMode:
+                if (_activeDynamicRenderingCmd &&
+                    static_cast<const MVKCmdSetPolygonMode*>(command)->getValue() == VK_POLYGON_MODE_LINE) {
+                    _activeDynamicRenderingCmd->addPassRecordFlags(kMVKDynamicPassRecHasLineRaster);
+                }
+                break;
+            default:
+                break;
+        }
+    }
 }
 
 void MVKCommandBuffer::submit(MVKQueueCommandBufferSubmission* cmdBuffSubmit,
@@ -2751,6 +2929,10 @@ static uint32_t mvkForceFullStateReissueEvery() {
 	return every;
 }
 
+bool MVKCommandEncoder::isForceFullStateReissueArmed() const {
+	return mvkForceFullStateReissueEvery() != 0;
+}
+
 void MVKCommandEncoder::finalizeDrawState(MVKGraphicsStage stage) {
     if (stage == kMVKGraphicsStageVertex) {
         // Must happen before switching encoders.
@@ -2831,13 +3013,21 @@ void MVKCommandEncoder::endRendering() {
 }
 
 void MVKCommandEncoder::endRenderpass() {
-	if (hasMoreMultiviewPasses()) {
+	if (hasMoreMultiviewPasses() && !shouldSkipOOMPass()) {
 		beginNextMultiviewPass();
 		return;
 	}
 
-	encodeStoreActions();
-	endMetalRenderEncoding();
+	encodeStoreActions(_coalescedChainAbortedNeedsStore);
+	endMetalRenderEncoding(true);
+	flushDeferredCmdBufDebugOps();
+	resetCoalescedRenderPassState();
+	_subpassModeFlags = 0;
+	_hasDeferredSubpassResolve = false;
+	_hasDeferredUntrackedDSResolve = false;
+	clearBoundRenderPassAttachmentMasks();
+	clearDeferredInPassBarrierPairs();
+	_renderPassFailed = false;
 	MVKRenderPass *renderPass = _pEncodingContext->getRenderPass();
 	if (renderPass) { renderPass->encodeSubpassDependencyBarriers(this, VK_SUBPASS_EXTERNAL); }
 	if ( !mvkIsAnyFlagEnabled(_pEncodingContext->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT) ) {
@@ -2845,6 +3035,9 @@ void MVKCommandEncoder::endRenderpass() {
 	}
 	_attachments.clear();
 	_renderSubpassIndex = 0;
+	_multiviewPassIndex = 0;
+	resetHoistedCountDraws();	// any unconsumed prep just returns its temps at CB completion
+	resetHoistedGSDraws();
 }
 
 void MVKCommandEncoder::endMetalRenderEncoding(bool isSubpassEnd) {
@@ -4717,6 +4910,37 @@ MVKCommandEncoder::MVKHoistedCountDraw* MVKCommandEncoder::takeHoistedCountDraw(
 		return &h;
 	}
 	return nullptr;
+}
+
+MVKCommandEncoder::MVKHoistedGSDraw& MVKCommandEncoder::addHoistedGSDraw() {
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->hoistedGSDraws) {
+		_pDeferredEncodeState->hoistedGSDraws = new MVKSmallVector<MVKHoistedGSDraw, 8>();
+	}
+	_pDeferredEncodeState->hoistedGSDraws->emplace_back();
+	return _pDeferredEncodeState->hoistedGSDraws->back();
+}
+
+MVKCommandEncoder::MVKHoistedGSDraw* MVKCommandEncoder::takeHoistedGSDraw(const MVKCommand* cmd) {
+	if (!_pDeferredEncodeState || !_pDeferredEncodeState->hoistedGSDraws) { return nullptr; }
+	auto& list = *_pDeferredEncodeState->hoistedGSDraws;
+	const uint32_t n = static_cast<uint32_t>(list.size());
+	for (uint32_t i = _pDeferredEncodeState->hoistedGSDrawCursor; i < n; i++) {
+		MVKHoistedGSDraw& h = list[i];
+		if (h.cmd != cmd) { continue; }
+		_pDeferredEncodeState->hoistedGSDrawCursor = i + 1;
+		if (h.consumed) { return nullptr; }
+		h.consumed = true;
+		return &h;
+	}
+	return nullptr;
+}
+
+void MVKCommandEncoder::resetHoistedGSDraws() {
+	if (_pDeferredEncodeState && _pDeferredEncodeState->hoistedGSDraws) {
+		_pDeferredEncodeState->hoistedGSDraws->clear();
+		_pDeferredEncodeState->hoistedGSDrawCursor = 0;
+	}
 }
 
 MVKCommandEncodingPool* MVKCommandEncoder::getCommandEncodingPool() {

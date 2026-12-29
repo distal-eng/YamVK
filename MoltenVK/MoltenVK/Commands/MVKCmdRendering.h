@@ -47,6 +47,8 @@ public:
 	inline MVKRenderPass* getRenderPass() { return _renderPass; }
 	bool hasHoistCandidate() const override { return _hasHoistCandidate; }
 	void setHasHoistCandidate(bool has) override { _hasHoistCandidate = has; }
+	bool hasGSHoistCandidate() const override { return _hasGSHoistCandidate; }
+	void setHasGSHoistCandidate(bool has) override { _hasGSHoistCandidate = has; }
 
 protected:
 
@@ -55,6 +57,7 @@ protected:
 	VkRect2D _renderArea;
 	VkSubpassContents _contents;
 	bool _hasHoistCandidate = false;
+	bool _hasGSHoistCandidate = false;
 };
 
 
@@ -118,12 +121,15 @@ public:
 	MVKCommandKind getKind() const override { return kMVKCommandKindNextSubpass; }
 	bool hasHoistCandidate() const override { return _hasHoistCandidate; }
 	void setHasHoistCandidate(bool has) override { _hasHoistCandidate = has; }
+	bool hasGSHoistCandidate() const override { return _hasGSHoistCandidate; }
+	void setHasGSHoistCandidate(bool has) override { _hasGSHoistCandidate = has; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
 	VkSubpassContents _contents;
 	bool _hasHoistCandidate = false;
+	bool _hasGSHoistCandidate = false;
 };
 
 
@@ -190,6 +196,8 @@ public:
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::BeginRendering; }
 	bool hasHoistCandidate() const override { return _hasHoistCandidate; }
 	void setHasHoistCandidate(bool has) override { _hasHoistCandidate = has; }
+	bool hasGSHoistCandidate() const override { return _hasGSHoistCandidate; }
+	void setHasGSHoistCandidate(bool has) override { _hasGSHoistCandidate = has; }
 
 protected:
 	VkRenderingInfo _renderingInfo = {};
@@ -199,6 +207,7 @@ protected:
 	uint32_t _passCommandCount = 0;
 	uint32_t _passVertexEstimate = 0;
 	bool _hasHoistCandidate = false;
+	bool _hasGSHoistCandidate = false;
 	uint8_t _passRecordFlags = kMVKDynamicPassRecNone;
 };
 
@@ -222,11 +231,7 @@ public:
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
-	VkRenderingInfo _renderingInfo;
-
 	MVKSmallVector<VkRenderingAttachmentInfo, N> _colorAttachments;
-	VkRenderingAttachmentInfo _depthAttachment;
-	VkRenderingAttachmentInfo _stencilAttachment;
 };
 
 // Concrete template class implementations.
@@ -717,6 +722,9 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCommandKind getKind() const override { return kMVKCommandKindSetPrimitiveTopology; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -731,6 +739,9 @@ class MVKCmdSetPrimitiveRestartEnable : public MVKSingleValueCommand<VkBool32> {
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -760,6 +771,9 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCommandKind getKind() const override { return kMVKCommandKindSetProvokingVertexMode; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

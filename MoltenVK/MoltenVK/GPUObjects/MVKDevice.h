@@ -1262,6 +1262,21 @@ public:
 											const void* handle,
 											VkMemoryMetalHandlePropertiesEXT* pMemoryMetalHandleProperties);
 
+	/**
+	 * MoltenVK: device address of the 64-bit-atomics emulation lock table
+	 * (MVK_CONFIG_EMULATE_INT64_ATOMICS; internal architecture).
+	 * 0 when emulation is off. The buffer is created at device creation, zero-filled,
+	 * and lives in the device residency set, so shaders reach it by raw GPU address
+	 * with no per-encoder useResource.
+	 */
+	uint64_t getAtomic64LockTableAddress() { return _atomic64LockTableBuffer ? _atomic64LockTableBuffer.gpuAddress : 0; }
+
+	/**
+	 * MoltenVK : device-resident 128B shared zero buffer bound at the
+	 * RobustZero implicit buffer slot for branchless device SSBO robustBufferAccess loads <= 128B.
+	 */
+	id<MTLBuffer> getRobustZeroMTLBuffer() const { return _robustZeroMTLBuffer; }
+
 
 	/**
 	 * MoltenVK : the device-owned emergency temp-buffer region for one allocator role,
@@ -1545,6 +1560,12 @@ public:
 		return _usesSamplerRecords ||
 		       (_physicalDevice->isUsingMetalArgumentBuffers() && (hasResidencySet() || _enabledFeatures.geometryShader));
 	}
+
+	/** Returns whether any GS-direct-bind descriptor set on this device has been tainted by a cross-stage copy from a !GS set. */
+	bool hasAnyGSCopyTaintedSet() const { return _hasAnyGSCopyTaintedSet.load(std::memory_order_acquire); }
+
+	/** Marks that at least one GS-direct-bind descriptor set on this device is copy-tainted and requires argbuf fallback. */
+	void noteGSCopyTaintedSet() { _hasAnyGSCopyTaintedSet.store(true, std::memory_order_release); }
 
 	/** Acquires a recycled draw ICB from the bounded device-level shared pool (L2), or nil on miss. */
 	id<MTLIndirectCommandBuffer> acquirePooledDrawICB(bool isMesh, uint32_t bucket, bool& outContended) MVK_EXCLUDES(_drawICBPoolLock);
@@ -1933,6 +1954,8 @@ protected:
 
 	// Active Object/Mesh/GS pipeline refcount & test knobs.
 	std::atomic<uint32_t> _objectMeshPipelineCount{0};
+	// Set once when any cross-stage !GS->GS copy taints a GS direct-bind set.
+	std::atomic<bool> _hasAnyGSCopyTaintedSet{false};
 	// SoC-scaled low-BW coalescing vertex budget.
 	uint32_t _maxCoalescedLowBWVertices = 8192u;
 	// Cached MTLGPUFamilyApple7 capability (uses trailing alignment padding before std::string; +0 B ABI).

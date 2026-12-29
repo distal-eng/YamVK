@@ -32,6 +32,7 @@ class MVKCommandEncoder;
 class MVKGraphicsPipeline;
 class MVKDescriptorSet;
 class MVKOcclusionQueryPool;
+class MVKMTLBufferAllocation;
 
 struct MVKShaderImplicitRezBinding;
 
@@ -248,6 +249,7 @@ struct MVKVulkanGraphicsCommandEncoderState: public MVKVulkanCommonEncoderState 
 	                        const uint32_t* dynamicOffsets);
 	/** Updates `_vertexBuffers` and bumps `_vertexBuffersGeneration` iff any binding's size or stride changed. */
 	void bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers);
+	/** Clones Feeder-VS-visible graphics state (deep-copying push descriptors, fresh sampler-record gather state). */
 
 };
 

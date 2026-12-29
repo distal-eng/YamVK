@@ -554,6 +554,66 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawGSGatherRestartToL
 	});
 }
 
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartBlockCountAndLocalWinComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdGSRestartBlockCountAndLocalWinMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartFusedDualSpineMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartFusedDualSpineComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdGSRestartFusedDualSpineMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartModWinBlockMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartModWinBlockComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdGSRestartModWinBlockMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartModWinSpineMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartModWinSpineComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdGSRestartModWinSpineMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartModCountBlockMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartModCountBlockComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdGSRestartModCountBlockMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartModSumSpineMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartModSumSpineComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdGSRestartModSumSpineMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdGSRestartScatterMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlGSRestartScatterComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdGSRestartScatterMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbGSDynBlockScanMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbGSDynBlockScanComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbGSDynBlockScanMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbGSDynSpineMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbGSDynSpineComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbGSDynSpineMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlXfbGSDynAddBlockOffsetsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdXfbGSDynAddBlockOffsetsMTLComputePipelineState(_commandPool);
+	});
+}
+
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(bool indexed) {
 	size_t idx = indexed ? 1u : 0u;
 	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlDrawIndirectGSConvertBuffersComputePipelineState, idx, [&]() {

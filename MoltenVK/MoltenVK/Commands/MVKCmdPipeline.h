@@ -169,6 +169,9 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	MVKCommandKind getKind() const override { return kMVKCommandKindBindGraphicsPipeline; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 	bool isTessellationPipeline() const override;
 	bool isGeometryPipeline() const;
@@ -217,6 +220,9 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 	~MVKCmdBindDescriptorSetsStatic() override;
 
@@ -257,6 +263,8 @@ public:
 						const uint32_t* pDynamicOffsets);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -290,6 +298,9 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -321,6 +332,9 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 	~MVKCmdPushDescriptorSet() override;
 
@@ -350,6 +364,9 @@ public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdStateUpdate; }
+	uint8_t applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk, MVKVulkanSharedCommandEncoderState& shared,
+								 bool& outIbUnknown, bool& outPushDescMutated, bool& outXfbActive) const override;
 
 	~MVKCmdPushDescriptorSetWithTemplate() override;
 

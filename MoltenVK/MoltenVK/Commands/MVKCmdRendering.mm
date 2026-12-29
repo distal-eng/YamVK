@@ -136,19 +136,38 @@ void MVKCmdEndRenderPass::encode(MVKCommandEncoder* cmdEncoder) {
 template <size_t N>
 VkResult MVKCmdBeginRendering<N>::setContent(MVKCommandBuffer* cmdBuff,
 											 const VkRenderingInfo* pRenderingInfo) {
+	_endRenderingCmd = nullptr;
+	_passCommandCount = 0;
+	_passVertexEstimate = 0;
+	_passRecordFlags = kMVKDynamicPassRecNone;
+	_hasHoistCandidate = false;
+	_hasGSHoistCandidate = false;
+
+	bool hasPNext = (pRenderingInfo->pNext != nullptr);
 	_renderingInfo = *pRenderingInfo;
+	_renderingInfo.pNext = nullptr;
 
 	// Copy attachments content, redirect info pointers to copied content, and remove any stale pNext refs
 	_colorAttachments.assign(_renderingInfo.pColorAttachments,
 							 _renderingInfo.pColorAttachments + _renderingInfo.colorAttachmentCount);
 	_renderingInfo.pColorAttachments = _colorAttachments.data();
-	for (auto caAtt : _colorAttachments) { caAtt.pNext = nullptr; }
+	for (auto& caAtt : _colorAttachments) {
+		if (caAtt.pNext != nullptr) { hasPNext = true; }
+		caAtt.pNext = nullptr;
+	}
 
 	if (mvkSetOrClear(&_depthAttachment, _renderingInfo.pDepthAttachment)) {
+		if (_depthAttachment.pNext != nullptr) { hasPNext = true; }
+		_depthAttachment.pNext = nullptr;
 		_renderingInfo.pDepthAttachment = &_depthAttachment;
 	}
 	if (mvkSetOrClear(&_stencilAttachment, _renderingInfo.pStencilAttachment)) {
+		if (_stencilAttachment.pNext != nullptr) { hasPNext = true; }
+		_stencilAttachment.pNext = nullptr;
 		_renderingInfo.pStencilAttachment = &_stencilAttachment;
+	}
+	if (hasPNext) {
+		_passRecordFlags |= kMVKDynamicPassRecHasDisqualifyingCmd;
 	}
 
 	cmdBuff->_currentSubpassInfo.beginRendering(pRenderingInfo->viewMask);
@@ -553,12 +572,33 @@ void MVKCmdSetPrimitiveTopology::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveTopology)._renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_value);
 }
 
+uint8_t MVKCmdSetPrimitiveTopology::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+														 MVKVulkanSharedCommandEncoderState& shared,
+														 bool& outIbUnknown,
+														 bool& outPushDescMutated,
+														 bool& outXfbActive) const {
+	(void)shared; (void)outIbUnknown; (void)outPushDescMutated; (void)outXfbActive;
+	vk._renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopologyInObj(_value, nullptr);
+	vk._dynamicVkPrimitiveTopology = _value;
+	return kMVKGSHoistDirtyNone;
+}
+
 
 #pragma mark -
 #pragma mark MVKCmdSetPrimitiveRestartEnable
 
 void MVKCmdSetPrimitiveRestartEnable::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveRestartEnable)._renderState.enable.set(MVKRenderStateEnableFlag::PrimitiveRestart, _value);
+}
+
+uint8_t MVKCmdSetPrimitiveRestartEnable::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+															  MVKVulkanSharedCommandEncoderState& shared,
+															  bool& outIbUnknown,
+															  bool& outPushDescMutated,
+															  bool& outXfbActive) const {
+	(void)shared; (void)outIbUnknown; (void)outPushDescMutated; (void)outXfbActive;
+	vk._renderState.enable.set(MVKRenderStateEnableFlag::PrimitiveRestart, _value);
+	return kMVKGSHoistDirtyNone;
 }
 
 
@@ -577,4 +617,16 @@ void MVKCmdSetProvokingVertexMode::encode(MVKCommandEncoder* cmdEncoder) {
 #if MVK_USE_METAL_PRIVATE_API
 	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::ProvokingVertexMode)._renderState.provokingVertexMode = mvkMTLProvokingVertexModeFromVkProvokingVertexMode(_value);
 #endif
+}
+
+uint8_t MVKCmdSetProvokingVertexMode::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
+														   MVKVulkanSharedCommandEncoderState& shared,
+														   bool& outIbUnknown,
+														   bool& outPushDescMutated,
+														   bool& outXfbActive) const {
+	(void)vk; (void)shared; (void)outIbUnknown; (void)outPushDescMutated; (void)outXfbActive;
+#if MVK_USE_METAL_PRIVATE_API
+	vk._renderState.provokingVertexMode = mvkMTLProvokingVertexModeFromVkProvokingVertexMode(_value);
+#endif
+	return kMVKGSHoistDirtyNone;
 }

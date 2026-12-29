@@ -791,6 +791,7 @@ public:
 
 	MVKCommand* getHeadCommand() const { return _head; }
 	inline MVKCmdBeginRenderingBase* getActiveDynamicRenderingCmd() const { return _activeDynamicRenderingCmd; }
+	bool isImmediateEncoding() const { return _immediateCmdEncoder != nullptr; }
 	bool hasHoistCandidate() const { return _hasHoistCandidate; }
 	bool hasHoistStopper() const { return _hasHoistStopper; }
 	bool mayBindObjectMeshPipeline() const { return _hasObjectMeshPipelineBind; }
@@ -1189,6 +1190,8 @@ public:
 
 	/** Prepares the Metal compute pipeline state to dispatch the given stage of the Vulkan render pipeline. */
 	void prepareComputeDispatch() { _state.prepareComputeDispatch(_mtlComputeEncoder, *this); }
+
+	MVKSamplerRecordStats& getSamplerRecordStats() { return _samplerRecordStats; }
 
 	/** Returns the graphics pipeline. */
 	MVKGraphicsPipeline* getGraphicsPipeline() { return getVkGraphics()._pipeline; }
@@ -1729,6 +1732,10 @@ public:
 		bool primitiveRestart = false;
 		bool consumed = false;
 	};
+	MVKHoistedGSDraw& addHoistedGSDraw();
+	MVKHoistedGSDraw* takeHoistedGSDraw(const MVKCommand* cmd);
+	void resetHoistedGSDraws();
+	bool isForceFullStateReissueArmed() const;
 
 	/**
 	 * Defers unsplit in-pass barrier (srcMask, dstMask) pairs recorded while
