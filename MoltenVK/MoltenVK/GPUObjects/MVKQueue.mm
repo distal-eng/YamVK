@@ -152,6 +152,18 @@ template VkResult MVKQueue::submit(uint32_t submitCount, const VkSubmitInfo* pSu
 VkResult MVKQueue::submit(const VkPresentInfoKHR* pPresentInfo) {
 	return submit(new MVKQueuePresentSurfaceSubmission(this, pPresentInfo));
 }
+static thread_local uint32_t tMVKInCompletionCallbackDepth = 0;
+
+struct MVKCompletionCallbackScope {
+	MVKCompletionCallbackScope()  { ++tMVKInCompletionCallbackDepth; }
+	~MVKCompletionCallbackScope() { --tMVKInCompletionCallbackDepth; }
+	MVKCompletionCallbackScope(const MVKCompletionCallbackScope&) = delete;
+	MVKCompletionCallbackScope& operator=(const MVKCompletionCallbackScope&) = delete;
+};
+
+bool MVKQueue::isInCompletionCallback() {
+	return tMVKInCompletionCallbackDepth > 0;
+}
 
 VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
 	if (_execQueue) {
@@ -208,6 +220,79 @@ NSString* MVKQueue::getMTLCommandBufferLabel(MVKCommandUse cmdUse) {
 			return [NSString stringWithFormat: @"%s MTLCommandBuffer on Queue %d-%d", mvkVkCommandName(cmdUse), _queueFamily->getIndex(), _index];
 	}
 #undef CASE_GET_LABEL
+}
+
+static const char* mvkStringFromMTLCommandBufferError(NSInteger code) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	switch (code) {
+		case MTLCommandBufferErrorNone:            return "MTLCommandBufferErrorNone";
+		case MTLCommandBufferErrorInternal:        return "MTLCommandBufferErrorInternal";
+		case MTLCommandBufferErrorTimeout:         return "MTLCommandBufferErrorTimeout";
+		case MTLCommandBufferErrorPageFault:       return "MTLCommandBufferErrorPageFault";
+		case MTLCommandBufferErrorAccessRevoked:   return "MTLCommandBufferErrorAccessRevoked";
+		case MTLCommandBufferErrorNotPermitted:    return "MTLCommandBufferErrorNotPermitted";
+		case MTLCommandBufferErrorOutOfMemory:     return "MTLCommandBufferErrorOutOfMemory";
+		case MTLCommandBufferErrorInvalidResource: return "MTLCommandBufferErrorInvalidResource";
+		case MTLCommandBufferErrorMemoryless:      return "MTLCommandBufferErrorMemoryless";
+#if MVK_MACOS && !MVK_MACCAT
+		case MTLCommandBufferErrorDeviceRemoved:   return "MTLCommandBufferErrorDeviceRemoved";
+#endif
+		case MTLCommandBufferErrorStackOverflow:   return "MTLCommandBufferErrorStackOverflow";
+		default:                                   return "MTLCommandBufferErrorUnknown";
+	}
+#pragma clang diagnostic pop
+}
+
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+static const char* mvkStringFromMTL4CommandQueueError(NSInteger code)
+	API_AVAILABLE(macos(26.0), ios(26.0), tvos(26.0), visionos(26.0)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	switch (code) {
+		case MTL4CommandQueueErrorNone:          return "MTL4CommandQueueErrorNone";
+		case MTL4CommandQueueErrorTimeout:       return "MTL4CommandQueueErrorTimeout";
+		case MTL4CommandQueueErrorNotPermitted:  return "MTL4CommandQueueErrorNotPermitted";
+		case MTL4CommandQueueErrorOutOfMemory:   return "MTL4CommandQueueErrorOutOfMemory";
+		case MTL4CommandQueueErrorDeviceRemoved: return "MTL4CommandQueueErrorDeviceRemoved";
+		case MTL4CommandQueueErrorAccessRevoked: return "MTL4CommandQueueErrorAccessRevoked";
+		case MTL4CommandQueueErrorInternal:      return "MTL4CommandQueueErrorInternal";
+		default:                                 return "MTL4CommandQueueErrorUnknown";
+	}
+#pragma clang diagnostic pop
+}
+#endif
+
+static void mvkFormatNSErrorChain(NSError* err, char* buf, size_t cap) {
+	if (!buf || cap == 0) { return; }
+	buf[0] = '\0';
+	size_t used = 0;
+	NSError* cur = err;
+	for (uint32_t depth = 0; depth < 4 && cur; depth++) {
+		id nextObj = cur.userInfo[NSUnderlyingErrorKey];
+		if (![nextObj isKindOfClass:[NSError class]]) { break; }
+		NSError* next = (NSError*)nextObj;
+		if (next == cur) { break; }
+		const char* dom = next.domain.UTF8String ?: "";
+		const char* desc = next.localizedDescription.UTF8String ?: "";
+		int n = snprintf(buf + used, cap - used, "%s%s(%li):%s",
+						 (used > 0 ? " -> " : ""), dom, (long)next.code, desc);
+		if (n <= 0) { break; }
+		used = ((size_t)n < cap - used) ? (used + (size_t)n) : (cap - 1);
+		if (used + 1 >= cap) { break; }
+		cur = next;
+	}
+}
+
+static void mvkFormatMTLTiming(const char* prefix, CFTimeInterval start, CFTimeInterval end, char* buf, size_t cap) {
+	if (!buf || cap == 0) { return; }
+	if (!std::isfinite(start) || start <= 0.0) {
+		snprintf(buf, cap, "%s_never_started=1", prefix);
+	} else if (!std::isfinite(end) || end <= start) {
+		snprintf(buf, cap, "%s_started_no_end=1", prefix);
+	} else {
+		snprintf(buf, cap, "%s_ms=%.2f", prefix, (end - start) * 1000.0);
+	}
 }
 
 static const char* mvkStringFromMTLCommandEncoderErrorState(MTLCommandEncoderErrorState errState) {
@@ -499,6 +584,61 @@ id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::getActiveMTLCommandBuffer(
 		setActiveMTLCommandBuffer(_queue->getMTLCommandBuffer(_commandUse, needsRetain));
 	}
 	return _activeMTLCommandBuffer;
+}
+
+// Commits the current active MTLCommandBuffer, if it exists, and sets a new active MTLCommandBuffer.
+#pragma mark Long command-buffer attribution (X records)
+
+// The X block: one header line per command buffer whose GPU span exceeded the threshold, then one
+// line per journaled encoder in encode order. Fields are meant to be joined against the P/C/D
+// records in the same file (`t=` is the same CLOCK_MONOTONIC_RAW ms the count-obs lines use;
+// `pres=` the present serial at completion) and against an xctrace capture (`gpu_start=`/`gpu_end=`
+// are Metal's own GPUStartTime/GPUEndTime seconds). Encoder lines:
+//   X.e <ordinal> <kind> <use> wait=<stage>:<slots...>[;<stage>:<slots...>] upd=<stage>:<slot-at-close>[;...]
+//        [area=<w>x<h> att=<tex>:<fmt>:<w>x<h>[:sc] ...]
+// The stalling pass is deterministic in position (e.g. encoder #12 of a 93-encoder setup
+// CB, after 4 dispatches, before 13 clear passes), so one block names its attachments and the
+// fence slots its fragment stage waited on.
+//
+// Then one X.w line per Metal event wait the command buffer carries, joined to the signal that
+// satisfied it (mvkJournalRecordSignal's ring):
+//   X.w <ordinal> <kind> <mtlEvent> value=<v> after_enc=<n> enc_t=<ms> encoded=<0|1> shared=<0|1>
+//        [sig_at_enc=<v>] [blocked_ms=<n>]
+//        [host_signal_t=<ms> | gpu_signal_cb=<ptr> gpu_signal_t=<ms> | signal=none] ring_oldest_t=<ms>
+// This is the discriminator the earlier profile stopped at (profiling): the GPU sat idle
+// 215-340 ms with this command buffer committed and pending, no other GPU client, no allocation
+// churn. A wait whose signal lands at the END of that idle names a late producer; waits all
+// satisfied before the command buffer started puts the stall below Metal. Two fields make that
+// second reading falsifiable rather than an absence: `sig_at_enc` (a MTLSharedEvent's value read
+// when the wait was journaled — >= value settles "already satisfied" with no ring involved) and
+// `ring_oldest_t` (a `signal=none` only means "nothing in this process signalled it" when the
+// ring still reaches back to `enc_t`; otherwise the signal may have been evicted and the reader
+// must report unknown).
+//
+// Then, for a command buffer that ended in ERROR, Metal's per-encoder execution status
+// (MTLCommandBufferEncoderInfoErrorKey), joined to the entries above:
+//   X.fs err=<code> infos=<n> mtl_enc=<n> join=<ok|no-infos|count-mismatch|label-mismatch>
+//        faulted=<ordinal|mtl<k>>[,...]|- desc=<the kernel's description, to end of line>
+//   X.f <journal ordinal|-|?> <completed|faulted|affected|pending|unknown> mtl=<k> label=<Metal's label>
+// in METAL encoder order. `faulted` is the encoder the GPU was executing when it gave up — the one
+// fact a killed command buffer's record could not state. What that list holds was MEASURED, not
+// assumed: one entry per Metal encoder in creation order,
+// INCLUDING empty ones and unlabelled ones; a relabelled encoder reports its LAST label; and an
+// encoder AFTER the faulted one can still read `completed`, so the states are per-encoder facts,
+// not a prefix. ⚠ THE JOURNAL ORDINAL IS NOT THE METAL INDEX (MVKEncoderJournalEntry::mtlEncoder):
+// several entries can share one Metal encoder, and a Metal encoder can have no entry at all (then
+// its line says `-`). The join is therefore CHECKED on every record rather than trusted: the Metal
+// count against ours, then each Metal label against the one the last entry in that encoder set.
+// On a count mismatch every line carries `?` for the ordinal instead of a plausible wrong number;
+// on a label mismatch the ordinals are printed and `join=` says not to take them on trust — the
+// label is on the line, next to the X.e use it has to agree with.
+static NSString* mvkExpectedMTLEncoderLabel(const MVKEncoderJournalEntry& e) {
+	switch (e.kind) {
+		case 'C': return mvkMTLComputeCommandEncoderLabel(e.use);
+		case 'B': return mvkMTLBlitCommandEncoderLabel(e.use);
+		case 'A': return mvkMTLAccelerationStructureCommandEncoderLabel(e.use);
+		default:  return nil;	// A render pass may carry the app's debug name instead; not checked.
+	}
 }
 
 // Commits the current active MTLCommandBuffer, if it exists, and sets a new active MTLCommandBuffer.

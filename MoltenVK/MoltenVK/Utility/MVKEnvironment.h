@@ -375,3 +375,15 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #   define MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES 0
 #endif
 
+/**
+ * attach MTLCommandBufferErrorOptionEncoderExecutionStatus to every
+ * MTLCommandBuffer so a GPU execution fault reports which encoder faulted (the
+ * existing per-encoder walk in MVKQueue::handleMTLCommandBufferError). The same
+ * attribution rides on MVK_CONFIG_DEBUG, but debug mode wedges some titles (some titles:
+ * Bink startup waits); this knob is JUST the fault attribution.
+ * Disabled by default.
+ */
+#ifndef MVK_CONFIG_CB_ERROR_ATTRIBUTION
+#   define MVK_CONFIG_CB_ERROR_ATTRIBUTION 0
+#endif
+

@@ -25,6 +25,8 @@
 #include "MVKOSExtensions.h"
 #include "MVKFoundation.h"
 #include <sys/mman.h>
+#include <atomic>
+#include <pthread.h>
 #include <string>
 
 using namespace std;
@@ -105,25 +107,39 @@ VkResult MVKQueryPool::getResults(uint32_t firstQuery,
 								  VkQueryResultFlags flags) {
 	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
 
-	unique_lock<mutex> lock(_availabilityLock);
-
-	uint32_t endQuery = firstQuery + queryCount;
-
-	if (mvkAreAllFlagsEnabled(flags, VK_QUERY_RESULT_WAIT_BIT)) {
-		_availabilityBlocker.wait(lock, [this, firstQuery, endQuery]{
-			return areQueriesHostAvailable(firstQuery, endQuery);
-		});
-	}
-
 	VkResult rqstRslt = VK_SUCCESS;
-	@autoreleasepool {
-		NSData* srcData = getQuerySourceData(firstQuery, queryCount);
-		uintptr_t pDstData = (uintptr_t)pData;
-		for (uint32_t query = firstQuery; query < endQuery; query++, pDstData += stride) {
-			VkResult qryRslt = getResult(query, srcData, firstQuery, (void*)pDstData, flags);
-			if (rqstRslt == VK_SUCCESS) { rqstRslt = qryRslt; }
+	// the TS observation record is FORMATTED under the lock (it reads _availability) and
+	// WRITTEN after the scope below closes. _availabilityLock is also taken from a Metal
+	// completion-handler thread (writeHostResults(), below), so an fopen()/fprintf()/fclose()
+	// held across it parks that thread on a file for an unbounded time. Capture under the lock,
+	// emit after it — the shape MVKDevice.mm's ADRMAP emitter established.
+	std::string obsRecord;
+	{
+		unique_lock<mutex> lock(_availabilityLock);
+
+		// Queries beyond the pool are invalid usage, but indexing _availability (and the source
+		// data) past the end would turn an app bug into a driver crash. Clamp instead.
+		firstQuery = min(firstQuery, (uint32_t)_availability.size());
+		queryCount = min(queryCount, (uint32_t)_availability.size() - firstQuery);
+		uint32_t endQuery = firstQuery + queryCount;
+
+		if (mvkAreAllFlagsEnabled(flags, VK_QUERY_RESULT_WAIT_BIT)) {
+			_availabilityBlocker.wait(lock, [this, firstQuery, endQuery]{
+				return areQueriesHostAvailable(firstQuery, endQuery);
+			});
+		}
+
+		@autoreleasepool {
+			NSData* srcData = getQuerySourceData(firstQuery, queryCount);
+			uintptr_t pDstData = (uintptr_t)pData;
+			for (uint32_t query = firstQuery; query < endQuery; query++, pDstData += stride) {
+				VkResult qryRslt = getResult(query, srcData, firstQuery, (void*)pDstData, flags);
+				if (rqstRslt == VK_SUCCESS) { rqstRslt = qryRslt; }
+			}
+			noteResultsRead(firstQuery, queryCount, srcData, obsRecord);
 		}
 	}
+	mvkQueryPoolObsEmit(obsRecord);		// outside the lock scope; see above
 	return rqstRslt;
 }
 
@@ -356,11 +372,21 @@ void MVKGPUCounterQueryPool::initMTLCounterSampleBuffer(const VkQueryPoolCreateI
 			reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
 						"Could not create MTLCounterSampleBuffer of size %llu, for %d queries, in query pool of type %s. Reverting to emulated behavior. (Error code %li): %s",
 						(VkDeviceSize)pCreateInfo->queryCount * kMVKQuerySlotSizeInBytes, pCreateInfo->queryCount, queryTypeName, (long)err.code, err.localizedDescription.UTF8String);
+		} else if (getMVKConfig().performanceTracking) {
+			// Round-8 device-loss attribution: an in-flight sample blit references
+			// this buffer from an unretained-references CB, so a pool destroyed
+			// mid-flight is a use-after-free candidate. Correlate these lines
+			// against the loss timestamp.
+			MVKLogInfo("[r8-qpool] created counter pool %p (buffer %p, %u queries, %s)",
+					   this, _mtlCounterBuffer, pCreateInfo->queryCount, queryTypeName);
 		}
 	}
 };
 
 MVKGPUCounterQueryPool::~MVKGPUCounterQueryPool() {
+	if (_mtlCounterBuffer && getMVKConfig().performanceTracking) {
+		MVKLogInfo("[r8-qpool] destroying counter pool %p (buffer %p)", this, _mtlCounterBuffer);
+	}
 	[_mtlCounterBuffer release];
 }
 
@@ -371,6 +397,55 @@ MVKGPUCounterQueryPool::~MVKGPUCounterQueryPool() {
 void MVKTimestampQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->markTimestamp(this, query);
 	MVKQueryPool::endQuery(query, cmdEncoder);
+}
+
+// TS record: what the APP sees as GPU time. The id Tech overlay's "GPU %" is
+// computed from vkCmdWriteTimestamp results, and on Apple GPUs this driver can only sample
+// timestamps at Metal ENCODER boundaries — every stamp is deferred to the end of the encoder
+// batch that was open (MVKCommandEncoder::encodeTimestampStageCounterSamples), so a frame
+// bracket can systematically under-cover the GPU work (its start stamp lands after the first
+// batch; work in command buffers outside the bracket never counts). To compare the app's number
+// against the GPU-timeline truth (MST busy per frame) on the same window, every read of a
+// timestamp pool with >= 2 available stamps logs the span it returned. Same key as P/F/X:
+// MVK_PRESENT_OBS_FILE; rate-limited to 32 lines per 100 ms so a per-pass poller cannot flood
+// the log.
+//   TS t=<runtime ns> tid= pool=%p first= n= avail= min=<ns> max=<ns> span_ms=
+void MVKTimestampQueryPool::noteResultsRead(uint32_t firstQuery, uint32_t queryCount, NSData* srcData, std::string& obsOut) {
+	const char* obsPath = mvkQueryPoolObsPath();
+	if ( !obsPath || queryCount < 2 || !srcData ) { return; }
+	uint64_t nowNs = mvkGetRuntimeNanoseconds();
+	static std::atomic<uint64_t> bucketMs{0};
+	static std::atomic<uint32_t> bucketCount{0};
+	uint64_t nowBucket = nowNs / 100000000ull;			// 100 ms buckets
+	if (bucketMs.load(std::memory_order_relaxed) != nowBucket) {
+		bucketMs.store(nowBucket, std::memory_order_relaxed);
+		bucketCount.store(0, std::memory_order_relaxed);
+	}
+	if (bucketCount.fetch_add(1, std::memory_order_relaxed) >= 32) { return; }
+
+	const uint64_t* vals = (const uint64_t*)srcData.bytes;
+	size_t have = srcData.length / (_queryElementCount * sizeof(uint64_t));
+	uint64_t mn = UINT64_MAX, mx = 0;
+	uint32_t avail = 0;
+	for (uint32_t q = 0; q < queryCount && q < have; q++) {
+		if (_availability[firstQuery + q] != Available) { continue; }
+		uint64_t v = vals[q * _queryElementCount];
+		if ( !v ) { continue; }
+		mn = std::min(mn, v);
+		mx = std::max(mx, v);
+		avail++;
+	}
+	if (avail < 2) { return; }
+	uint64_t tid = 0;
+	pthread_threadid_np(nullptr, &tid);
+	char line[256];
+	int n = snprintf(line, sizeof(line),
+					 "TS t=%llu tid=%llu pool=%p first=%u n=%u avail=%u min=%llu max=%llu span_ms=%.3f\n",
+					 (unsigned long long)nowNs, (unsigned long long)tid, (void*)this, firstQuery, queryCount, avail,
+					 (unsigned long long)mn, (unsigned long long)mx, (double)(mx - mn) / 1.0e6);
+	// Reserve the newline; see the width-probe emitter in MVKPipeline.mm.
+	if (n > 0) { obsOut.append(line, (size_t)std::min(n, (int)sizeof(line) - 1));
+	            if (obsOut.empty() || obsOut[obsOut.size() - 1] != '\n') { obsOut += '\n'; } }
 }
 
 // If not using MTLCounterSampleBuffer, update timestamp values, then mark queries as available

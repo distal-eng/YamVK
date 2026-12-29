@@ -35,6 +35,28 @@ const static uint32_t kMVKDefaultAttachmentCount = 8;
 /** Collection of attachment clears . */
 typedef MVKSmallVector<VkClearAttachment, kMVKDefaultAttachmentCount> MVKClearAttachments;
 
+/**
+ * Describes a contiguous range of Vulkan subpasses [firstSubpass..lastSubpass] that share
+ * a single unified Metal render pass descriptor and tile attachment layout.
+ * Non-fused subpasses are represented as 1:1 singleton groups [s..s] with usesFramebufferFetch = false.
+ */
+struct MVKFusedSubpassGroup {
+	uint32_t firstSubpass = 0;
+	uint32_t lastSubpass = 0;
+	uint32_t unifiedColorSlotCount = 0;
+	uint32_t unifiedColorRPAtts[kMVKMaxColorAttachmentCount] = {
+		VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED,
+		VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED
+	};
+	uint32_t depthRPAtt = VK_ATTACHMENT_UNUSED;
+	uint32_t stencilRPAtt = VK_ATTACHMENT_UNUSED;
+	VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT;
+	bool usesFramebufferFetch = false;
+	bool isDepthReadOnlyAcrossGroup = false;
+	bool isStencilReadOnlyAcrossGroup = false;
+	bool hasDepthOrStencilInputAttachment = false;
+};
+
 #pragma mark -
 #pragma mark MVKRenderSubpass
 
@@ -57,6 +79,9 @@ public:
 
 	/** Returns the number of color attachments, which may be zero for depth-only rendering. */
 	uint32_t getColorAttachmentCount() { return uint32_t(_colorAttachments.size()); }
+
+	/** Render-pass attachment index of the color attachment at colorAttIdx (VK_ATTACHMENT_UNUSED if none). Long-CB attribution journal. */
+	uint32_t getColorAttachmentIndex(uint32_t colorAttIdx) { return colorAttIdx < _colorAttachments.size() ? _colorAttachments[colorAttIdx].attachment : VK_ATTACHMENT_UNUSED; }
 
 	/** Returns the clear-attachments color index for the color attachment. */
 	uint32_t getClearColorAttachmentIndex(uint32_t colorAttIdx);
@@ -376,6 +401,7 @@ protected:
 	MVKSmallVector<MVKAttachmentDescription> _attachments;
 	MVKSmallVector<MVKRenderSubpass> _subpasses;
 	MVKSmallVector<MVKSubpassDependency> _subpassDependencies;
+	MVKSmallVector<MVKFusedSubpassGroup, 4> _fusedSubpassGroups;
 	VkRenderingFlags _renderingFlags = 0;
 
 };

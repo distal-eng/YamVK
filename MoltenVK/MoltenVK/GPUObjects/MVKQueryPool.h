@@ -70,6 +70,17 @@ public:
 						VkDeviceSize stride,
 						VkQueryResultFlags flags);
 
+	/**
+	 * Called by getResults(), under the availability lock, after the results were produced —
+	 * an observation hook (the TS record, MVKTimestampQueryPool). Default does nothing.
+	 *
+	 * ⚠ FORMATS ONLY; IT MUST NOT DO I/O . It reads _availability, so it has to run under
+	 * _availabilityLock — and that lock is also taken from a Metal completion-handler thread
+	 * (writeHostResults()), so an fopen() here parks that thread on a file. The record is
+	 * appended to obsOut and getResults() writes it AFTER its lock scope has ended.
+	 */
+	virtual void noteResultsRead(uint32_t firstQuery, uint32_t queryCount, NSData* srcData, std::string& obsOut) {}
+
 	/** Encodes commands to copy the results of the specified queries into device memory. */
 	void encodeCopyResults(MVKCommandEncoder* cmdEncoder,
 						   uint32_t firstQuery,
@@ -236,6 +247,8 @@ class MVKTimestampQueryPool : public MVKGPUCounterQueryPool {
 public:
 	void endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) override;
 	void finishQueries(MVKArrayRef<const uint32_t> queries) override;
+	/** TS record: the span of the available timestamps an app read (MVK_PRESENT_OBS_FILE armed). */
+	void noteResultsRead(uint32_t firstQuery, uint32_t queryCount, NSData* srcData, std::string& obsOut) override;
 
 #pragma mark Construction
 

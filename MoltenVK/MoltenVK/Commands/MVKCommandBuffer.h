@@ -181,6 +181,14 @@ enum MVKCBFaultSummaryFlags : uint8_t {
 	kMVKCBSummaryHadOOM    = 1u << 2,
 };
 
+enum MVKPeakRPFlags : uint8_t {
+	kMVKPeakRPAttachmentless = 1u << 0,
+	kMVKPeakRPMultiview      = 1u << 1,
+	kMVKPeakRPElidedLayers   = 1u << 2,
+	kMVKPeakRPEmptyCollapsed = 1u << 3,
+	kMVKPeakRPFailClosedTBDR = 1u << 4,
+};
+
 struct MVKCommandBufferFaultSummary {
 	uint64_t peakRPTiles32        = 0;
 	uint32_t peakRPWidth          = 0;
@@ -210,6 +218,20 @@ struct MVKCommandBufferFaultSummary {
 		}
 	}
 };
+static_assert(sizeof(MVKCommandBufferFaultSummary) == 56, "keep CB fault summary compact");
+static_assert(std::is_trivially_copyable<MVKCommandBufferFaultSummary>::value, "POD value capture");
+static_assert(std::is_trivially_destructible<MVKCommandBufferFaultSummary>::value, "no destructor in ObjC block");
+
+static inline bool mvkMTLRenderPassHasAttachments(MTLRenderPassDescriptor* mtlRPDesc, uint32_t colorAttCnt) {
+	const uint32_t caCnt = std::min(colorAttCnt, 8u);
+	for (uint32_t i = 0; i < caCnt; i++) {
+		MTLRenderPassColorAttachmentDescriptor* ca = mtlRPDesc.colorAttachments[i];
+		if (ca.texture || ca.resolveTexture) { return true; }
+	}
+	if (mtlRPDesc.depthAttachment.texture || mtlRPDesc.depthAttachment.resolveTexture) { return true; }
+	if (mtlRPDesc.stencilAttachment.texture || mtlRPDesc.stencilAttachment.resolveTexture) { return true; }
+	return false;
+}
 
 /** One deferred MTLCommandBuffer debug group push/pop recorded while inside a coalesced render pass gap. */
 struct MVKDeferredCmdBufDebugOp {
@@ -349,6 +371,7 @@ public:
 
 	/** Called when a timestamp command is added. */
 	void recordTimestampCommand();
+	bool mayBindObjectMeshPipeline() const { return _hasObjectMeshPipelineBind; }
 
 
 #pragma mark Tessellation constituent command management
@@ -426,6 +449,7 @@ protected:
 	bool _hasSecondaryInheritanceColorAttachmentInputIndices;
 	bool _hasSecondaryInheritanceDepthAttachmentInputIndex;
 	bool _hasSecondaryInheritanceStencilAttachmentInputIndex;
+	bool _hasObjectMeshPipelineBind = false;
 };
 
 
@@ -478,6 +502,11 @@ public:
 	/** Returns whether dynamic rendering is active. */
 	bool isDynamicRendering();
 
+	struct MVKAttachmentlessPassDrawInfo {
+		bool hasDraws;
+		bool mayWriteLayer;
+	};
+
 	/** Begins a Metal render pass for the current render subpass. */
 	void beginMetalRenderPass(MVKCommandUse cmdUse);
 
@@ -501,6 +530,11 @@ public:
 	bool _oomSkipRestOfPass = false;
 	bool _renderPassFailed = false;
 	bool shouldSkipOOMPass() const { return _oomSkipRestOfPass && !false; }
+	bool shouldSkipOOMOrFailedRenderPass() const { return shouldSkipOOMPass() || _renderPassFailed; }
+	size_t getConsumedLookAheadTimestampCount() const { return _consumedLookAheadTimestamps.size(); }
+	void rollbackConsumedLookAheadTimestamps(size_t prevCount) {
+		if (prevCount < _consumedLookAheadTimestamps.size()) { _consumedLookAheadTimestamps.resize(prevCount); }
+	}
 
 	/** Returns the render subpass that is currently active. */
 	MVKRenderSubpass* getSubpass();
@@ -531,6 +565,10 @@ public:
 
 	/** Clips the scissor to ensure it fits inside the render area.  */
 	MTLScissorRect clipToRenderArea(MTLScissorRect scissor);
+
+	static constexpr uint32_t kMVKMaxColorAttachmentMaskBits = 8u;
+	static constexpr uint32_t kMVKDepthAttachmentMaskBit     = 8u;
+	static constexpr uint32_t kMVKStencilAttachmentMaskBit   = 9u;
 
 	/** Updates the color attachment locations. */
 	void updateColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs);
@@ -702,6 +740,9 @@ public:
 	/** Context for tracking information across multiple encodings. */
 	MVKCommandEncodingContext* _pEncodingContext;
 
+	/** Owning queue submission when encoding for queue submit (nullptr during prefill). */
+	MVKQueueCommandBufferSubmission* _cmdSubmission = nullptr;
+
 	/** The command buffer whose commands are being encoded. */
 	MVKCommandBuffer* _cmdBuffer;
 
@@ -754,15 +795,33 @@ protected:
 		uint32_t query = 0;
 	} GPUCounterQuery;
 
+	struct ConsumedTimestampSample {
+		const MVKCommand* cmd = nullptr;
+		uint32_t query = 0;
+	};
+
 	VkRect2D _renderArea;
 	MVKCommand* _lastMultiviewPassCmd;
 	MVKCommand* _currentEncodeCmd = nullptr;
     MVKActivatedQueries* _pActivatedQueries;
 	MVKSmallVector<GPUCounterQuery, 16> _timestampStageCounterQueries;
+	MVKSmallVector<ConsumedTimestampSample, 8> _consumedLookAheadTimestamps;
+	bool _mtlRenderEncoderHasVertexWork = false;
+	bool _mtlRenderEncoderHasObjectMeshWork = false;
+	bool _hasDeferredUntrackedDSResolve = false;
+	bool _remainingSecondaryCBsMayHaveObjectMesh = false;	// packed in 6B alignment padding before _pDeferredEncodeState
+	uint8_t _passClearedDSAspectMask = 0;		// Proposal A: bit0=depth cleared, bit1=stencil cleared via vkCmdClearAttachments
+	static constexpr uint8_t kMVKSubpassModeUnfused          = 1u << 0;
+	static constexpr uint8_t kMVKSubpassModeElidedRODS       = 1u << 2; // Part 2 elided an RO-D/S LATE_FT barrier in current Metal encoder
+	static constexpr uint8_t kMVKSubpassModePendingRODSChain = 1u << 3; // Chained across fused NextSubpass or elided COLOR_OUT->FRAG barrier
+	uint8_t _subpassModeFlags = 0;		// 1B in remaining padding hole (sizeof == 18024)
 	MVKSmallVector<VkClearValue, kMVKDefaultAttachmentCount> _clearValues;
 	MVKSmallVector<MVKImageView*, kMVKDefaultAttachmentCount> _attachments;
 	id<MTLComputeCommandEncoder> _mtlComputeEncoder;
 	id<MTLBlitCommandEncoder> _mtlBlitEncoder;
+	bool _isEncodingSecondary = false;
+	uint16_t _boundRenderPassMemorylessAttachmentMask = 0;
+	uint16_t _boundRenderPassResolveAttachmentMask = 0;
 	id<MTLFence> _stageCountersMTLFence;
 	MVKPrefillMetalCommandBuffersStyle _prefillStyle;
 	VkSubpassContents _subpassContents;
@@ -778,6 +837,8 @@ protected:
 	bool _isRenderingEntireAttachment;
 
 public:
+	bool isInUnfusedSubpassEncoder() const { return (_subpassModeFlags & kMVKSubpassModeUnfused) != 0u; }
+	void clearRODSPassState() { _subpassModeFlags &= uint8_t(~(kMVKSubpassModeElidedRODS | kMVKSubpassModePendingRODSChain)); }
 };
 
 
@@ -792,3 +853,7 @@ NSString* mvkMTLBlitCommandEncoderLabel(MVKCommandUse cmdUse);
 
 /** Returns a name, suitable for use as a MTLComputeCommandEncoder label, based on the MVKCommandUse. */
 NSString* mvkMTLComputeCommandEncoderLabel(MVKCommandUse cmdUse);
+
+/** Returns a name, suitable for use as a MTLAccelerationStructureCommandEncoder label, based on the MVKCommandUse. */
+NSString* mvkMTLAccelerationStructureCommandEncoderLabel(MVKCommandUse cmdUse);
+

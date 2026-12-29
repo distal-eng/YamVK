@@ -1666,6 +1666,14 @@ bool MVKGraphicsPipeline::addTessEvalShaderToPipeline(MTLRenderPipelineDescripto
 	return verifyImplicitBuffers(kMVKShaderStageTessEval);
 }
 
+template<typename Vo>
+static bool mvkShaderOutputsWriteLayer(const Vo& outputs) {
+	for (const auto& out : outputs) {
+		if (out.builtin == spv::BuiltInLayer && out.isUsed) { return true; }
+	}
+	return false;
+}
+
 bool MVKGraphicsPipeline::addFragmentShaderToPipeline(MTLRenderPipelineDescriptor* plDesc,
 													  const VkGraphicsPipelineCreateInfo* pCreateInfo,
 													  SPIRVToMSLConversionConfiguration& shaderConfig,

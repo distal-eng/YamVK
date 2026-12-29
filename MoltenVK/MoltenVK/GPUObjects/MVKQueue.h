@@ -1,4 +1,3 @@
-// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKQueue.h
  *
@@ -17,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -103,6 +103,9 @@ public:
 
 	/** Block the current thread until this queue is idle. */
 	VkResult waitIdle(MVKCommandUse cmdUse);
+
+	/** Returns true when called from within a Metal command-buffer / MTL4 commit completion callback. */
+	static bool isInCompletionCallback();
 
 #pragma mark Metal
 

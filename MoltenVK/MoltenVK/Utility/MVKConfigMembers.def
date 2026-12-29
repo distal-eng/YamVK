@@ -3,7 +3,7 @@
  *
  * Copyright (c) 2015-2026 The Brenwill Workshop Ltd. (http://www.brenwill.com)
  *
- * Licensed under the Apache License, Version 2.0 (the "License", Int64)
+ * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  * 
@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /**
  * The items in the list below describe the members of the MVKConfiguration struct.
  * When a new member is added to the MVKConfiguration struct, a corresponding description
@@ -86,6 +87,7 @@ MVK_CONFIG_MEMBER(useMetalPrivateAPI,                     VkBool32,             
 MVK_CONFIG_MEMBER_STRING(shaderDumpDir,                   char*,                                    SHADER_DUMP_DIR)
 MVK_CONFIG_MEMBER(shaderLogEstimatedGLSL,                 VkBool32,                                 SHADER_LOG_ESTIMATED_GLSL)
 MVK_CONFIG_MEMBER(liveCheckAllResources,                  VkBool32,                                 LIVE_CHECK_ALL_RESOURCES)
+MVK_CONFIG_MEMBER(cbErrorAttribution,                     VkBool32,                                 CB_ERROR_ATTRIBUTION)
 
 #undef MVK_CONFIG_MEMBER
 #undef MVK_CONFIG_MEMBER_STRING
@@ -101,5 +103,5 @@ MVK_CONFIG_MEMBER(liveCheckAllResources,                  VkBool32,             
  * Once  MVKConfiguration and the list above are in agreement, it may be necessary to modify
  * this value if the internal padding has changed as a result of new MVKConfiguration members.
  */
-#define kMVKConfigurationInternalPaddingByteCount  4
+#define kMVKConfigurationInternalPaddingByteCount  8	/* sizeof(MVKConfiguration) == 192 - .def sum 184 = 8. */
 

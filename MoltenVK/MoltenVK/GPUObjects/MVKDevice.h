@@ -42,6 +42,7 @@ class MVKDevice;
 class MVKQueue;
 class MVKQueueFamily;
 class MVKSurface;
+void mvkLogOccupancyObs(const char* fmt, ...);
 class MVKSemaphoreImpl;
 class MVKResource;
 class MVKBuffer;
@@ -418,7 +419,10 @@ public:
 	uint32_t getExternalResourceMemoryTypeBits(VkExternalMemoryHandleTypeFlagBits handleType, const void* handle) const;
 
 	/** Returns the amount of memory currently consumed by the GPU. */
-	size_t getCurrentAllocatedSize();
+	size_t getCurrentAllocatedSize() const;
+
+	/** Returns the recommended maximum working set size for the GPU. */
+	uint64_t getRecommendedMaxWorkingSetSize() const;
 
 
 #pragma mark Metal
@@ -484,7 +488,6 @@ protected:
 	void setMemoryHeap(uint32_t heapIndex, VkDeviceSize heapSize, VkMemoryHeapFlags heapFlags);
 	void setMemoryType(uint32_t typeIndex, uint32_t heapIndex, VkMemoryPropertyFlags propertyFlags);
 	uint64_t getVRAMSize();
-	uint64_t getRecommendedMaxWorkingSetSize();
 	uint32_t getMaxSamplerCount();
 	uint32_t getMaxPerSetDescriptorCount();
 	void initExternalMemoryProperties();
@@ -684,6 +687,16 @@ public:
 	explicit MVKUniqueLock(std::mutex& m) MVK_ACQUIRE(m) : _lk(m) {}
 private:
 	std::unique_lock<std::mutex> _lk;
+};
+
+struct MVK_SCOPED_CAPABILITY MVKUniqueLockCapability {
+	explicit MVKUniqueLockCapability(std::unique_lock<std::mutex>& lk, std::mutex& m) MVK_ACQUIRE(m) {
+		(void)lk; (void)m;
+		assert(lk.owns_lock() && lk.mutex() == &m);
+	}
+	~MVKUniqueLockCapability() MVK_RELEASE() {}
+	MVKUniqueLockCapability(const MVKUniqueLockCapability&) = delete;
+	MVKUniqueLockCapability& operator=(const MVKUniqueLockCapability&) = delete;
 };
 
 /** Represents a Vulkan logical GPU device, associated with a physical device. */
@@ -942,13 +955,13 @@ public:
 	void addSemaphore(MVKSemaphoreImpl* sem4);
 
 	/** Removes the specified host semaphore. */
-	void removeSemaphore(MVKSemaphoreImpl* sem4);
+	void removeSemaphore(MVKSemaphoreImpl* sem4) MVK_EXCLUDES(_sem4Lock);
 
 	/** Adds the specified timeline semaphore to be woken at the specified value upon device loss. */
 	void addTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value);
 
 	/** Removes the specified timeline semaphore. */
-	void removeTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value);
+	void removeTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value) MVK_EXCLUDES(_sem4Lock);
 
 	/** Applies the specified global memory barrier to all resource issued by this device. */
 	void applyMemoryBarrier(MVKPipelineBarrier& barrier,
@@ -1188,9 +1201,14 @@ public:
 		uint32_t qfIdx = 0;
 		uint32_t qIdx = 0;
 	};
+	bool hasObjectMeshPipelines() const { return _objectMeshPipelineCount.load(std::memory_order_acquire) > 0u; }
+	bool exchangeWarnedLargeTBDRRenderPass() { return _warnedLargeTBDRRenderPass.exchange(true, std::memory_order_relaxed); }
 
 protected:
 	friend class MVKDeviceTrackingMixin;
+	friend class MVKSemaphoreImpl;
+	friend class MVKFence;
+	friend class MVKTimelineSemaphoreMTLEvent;
 
 	void propagateDebugName() override  {}
 	MVKBuffer* addBuffer(MVKBuffer* mvkBuff);
@@ -1271,6 +1289,7 @@ protected:
 #if MVK_XCODE_16
 	id<MTLResidencySet> _residencySet = nil;
 #endif
+	std::mutex _sparseFinishMutex;
 	uint32_t _visibilityBufferCount = 0;
 	int _capturePipeFileDesc = -1;
 	bool _isPerformanceTracking = false;
@@ -1278,6 +1297,7 @@ protected:
 	std::atomic<uint8_t> _createdSamplerLoweringMask{0};
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
+	std::atomic<bool> _warnedLargeTBDRRenderPass{false};
 	static constexpr uint64_t kAsyncDrainWaitingBit  = 1ull << 63;
 	static constexpr uint32_t kAsyncDrainGenShift    = 48u;
 	static constexpr uint32_t kAsyncDrainGenMask     = 0x7FFFu;
@@ -1290,6 +1310,9 @@ protected:
 	bool _asyncCompletionsDrained MVK_GUARDED_BY(_asyncCompletionMutex) = false;
 	uint64_t _asyncDrainTargetEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	uint64_t _asyncDrainedEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
+
+	// Active Object/Mesh/GS pipeline refcount & test knobs.
+	std::atomic<uint32_t> _objectMeshPipelineCount{0};
 	// Cached MTLGPUFamilyApple7 capability (uses trailing alignment padding before std::string; +0 B ABI).
 	bool _supportsApple7 = false;
 };

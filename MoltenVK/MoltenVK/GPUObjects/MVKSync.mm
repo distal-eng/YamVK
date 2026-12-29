@@ -20,6 +20,7 @@
 #include "MVKSync.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
+#include <pthread.h>
 #include <mach/mach_time.h>
 
 using namespace std;
@@ -43,9 +44,16 @@ bool MVKSemaphoreImpl::release() {
     return isClear();
 }
 
+void MVKSemaphoreImpl::releaseAll() {
+	lock_guard<mutex> lock(_lock);
+	_isReleasedAll = true;
+	_reservationCount = 0;
+	_blocker.notify_all();
+}
+
 void MVKSemaphoreImpl::reserve() {
 	lock_guard<mutex> lock(_lock);
-	_reservationCount++;
+	if (!_isReleasedAll) { _reservationCount++; }
 }
 
 bool MVKSemaphoreImpl::isReserved() {
@@ -59,28 +67,44 @@ uint32_t MVKSemaphoreImpl::getReservationCount() {
 }
 
 bool MVKSemaphoreImpl::wait(uint64_t timeout, bool reserveAgain) {
-    unique_lock<mutex> lock(_lock);
+	unique_lock<mutex> lock(_lock);
+	MVKUniqueLockCapability lockCap(lock, _lock);
 
-    bool isDone;
-    if (timeout == 0) {
+	bool isDone = false;
+	if (timeout == 0) {
 		isDone = isClear();
 	} else if (timeout == UINT64_MAX) {
-		_blocker.wait(lock, [this]{ return isClear(); });
+		while (!isClear()) { _blocker.wait(lock); }
 		isDone = true;
 	} else {
-        // Limit timeout to avoid overflow since wait_for() uses wait_until()
-        uint64_t nanoTimeout = min(timeout, kMVKUndefinedLargeUInt64);
-        chrono::nanoseconds nanos(nanoTimeout);
-        isDone = _blocker.wait_for(lock, nanos, [this]{ return isClear(); });
-    }
+		// Limit timeout to avoid overflow since wait_until() adds to steady_clock::now().
+		uint64_t nanoTimeout = min(timeout, kMVKUndefinedLargeUInt64);
+		auto deadline = chrono::steady_clock::now() + chrono::nanoseconds(nanoTimeout);
+		while (!isClear()) {
+			if (_blocker.wait_until(lock, deadline) == cv_status::timeout) { break; }
+		}
+		isDone = isClear();
+	}
 
-	if (reserveAgain) { _reservationCount++; }
-    return isDone;
+	if (reserveAgain && !_isReleasedAll) { _reservationCount++; }
+	return isDone;
 }
 
 MVKSemaphoreImpl::~MVKSemaphoreImpl() {
     // Acquire the lock to ensure proper ordering.
     lock_guard<mutex> lock(_lock);
+}
+
+// Y records: how long each Metal compile blocked its caller (see MVKMetalCompiler::compile).
+// Threshold in ms, MVK_COMPILE_OBS_MS, default 1.0 — 0 records every compile.
+static double mvkCompileObsThresholdMs() {
+	static const double ms = [] {
+		const char* s = getenv("MVK_COMPILE_OBS_MS");
+		if ( !s || !*s ) { return 1.0; }
+		double v = strtod(s, nullptr);
+		return v >= 0.0 ? v : 1.0;
+	}();
+	return ms;
 }
 
 

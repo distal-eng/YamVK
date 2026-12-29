@@ -81,6 +81,8 @@ enum MVKApiBucket : uint8_t {
 
 /** Whether T records are armed (MVK_PRESENT_OBS_FILE, same key as the X and Y records). */
 bool mvkApiAccountArmed();
+/** Adds elapsed nanoseconds to the calling thread's bucket AND to the process-wide cumulative one. */
+void mvkApiAccount(MVKApiBucket bucket, uint64_t ns);
 /**
  * Emits this thread's F record and resets its per-thread buckets. Called from vkQueuePresentKHR
  * with the (first) swapchain being presented, which the record carries as `sc=` so an analyzer can
@@ -134,20 +136,26 @@ public:
 	 * Subsequent calls to a wait() function will block until a corresponding call
      * is made to the release() function.
 	 */
-	void reserve();
+	void reserve() MVK_EXCLUDES(_lock);
 
 	/**
 	 * Depending on configuration, releases one or all reservations. When all reservations
 	 * have been released, unblocks all waiting threads to continue processing.
 	 * Returns true if the last reservation was released.
 	 */
-	bool release();
+	bool release() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Permanently releases all current and future reservations (used on device loss so
+	 * concurrent reserveAgain=true waiters cannot re-arm _reservationCount and re-sleep).
+	 */
+	void releaseAll() MVK_EXCLUDES(_lock);
 
 	/** Returns whether this instance is in a reserved state. */
-	bool isReserved();
+	bool isReserved() MVK_EXCLUDES(_lock);
 
 	/** Returns the number of outstanding reservations. */
-	uint32_t getReservationCount();
+	uint32_t getReservationCount() MVK_EXCLUDES(_lock);
 
 	/**
 	 * Blocks processing on the current thread until any or all (depending on configuration) outstanding
@@ -159,7 +167,7 @@ public:
 	 *
 	 * Returns true if all reservations were cleared, or false if the timeout interval expired.
 	 */
-	bool wait(uint64_t timeout = UINT64_MAX, bool reserveAgain = false);
+	bool wait(uint64_t timeout = UINT64_MAX, bool reserveAgain = false) MVK_EXCLUDES(_lock);
 
 
 #pragma mark Construction
@@ -182,12 +190,13 @@ public:
 
 private:
 	bool operator()();
-    bool isClear() { return _reservationCount == 0; }    // Not thread-safe
+    bool isClear() const MVK_REQUIRES(_lock) { return _isReleasedAll || (_reservationCount == 0); }
 
-	std::mutex _lock;
+	std::mutex _lock MVK_ACQUIRED_AFTER(MVKDevice::_sem4Lock);
 	std::condition_variable _blocker;
-	uint32_t _reservationCount;
+	uint32_t _reservationCount MVK_GUARDED_BY(_lock);
 	bool _shouldWaitAll;
+	bool _isReleasedAll MVK_GUARDED_BY(_lock) = false;
 };
 
 

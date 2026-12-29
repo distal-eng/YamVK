@@ -30,6 +30,8 @@
 #include "MVKOSExtensions.h"
 #include "MVKCodec.h"
 #include <memory>
+#include <mach/mach.h>
+#include <pthread.h>
 
 #import "MTLSamplerDescriptor+MoltenVK.h"
 #import "CAMetalLayer+MoltenVK.h"

@@ -3449,7 +3449,7 @@ uint64_t MVKPhysicalDevice::getVRAMSize() {
 }
 
 // If possible, retrieve from the MTLDevice, otherwise from available memory size, or a fixed conservative estimate.
-uint64_t MVKPhysicalDevice::getRecommendedMaxWorkingSetSize() {
+uint64_t MVKPhysicalDevice::getRecommendedMaxWorkingSetSize() const {
 	if ( [_mtlDevice respondsToSelector: @selector(recommendedMaxWorkingSetSize)]) {
 		return _mtlDevice.recommendedMaxWorkingSetSize;
 	}
@@ -3458,7 +3458,7 @@ uint64_t MVKPhysicalDevice::getRecommendedMaxWorkingSetSize() {
 }
 
 // If possible, retrieve from the MTLDevice, otherwise use the current memory used by this process.
-size_t MVKPhysicalDevice::getCurrentAllocatedSize() {
+size_t MVKPhysicalDevice::getCurrentAllocatedSize() const {
 	return _mtlDevice.currentAllocatedSize;
 }
 

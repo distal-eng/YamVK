@@ -632,7 +632,7 @@ void MVKCommandEncoder::beginRenderpass(MVKCommand* passCmd,
 }
 
 void MVKCommandEncoder::beginNextSubpass(MVKCommand* subpassCmd, VkSubpassContents contents) {
-	if (hasMoreMultiviewPasses()) {
+	if (hasMoreMultiviewPasses() && !shouldSkipOOMPass()) {
 		beginNextMultiviewPass();
 	} else {
 		setSubpass(subpassCmd, contents, _renderSubpassIndex + 1, kMVKCommandUseNextSubpass);
@@ -992,15 +992,20 @@ void MVKCommandEncoder::signalEvent(MVKEvent* mvkEvent, bool status) {
 
 VkRect2D MVKCommandEncoder::clipToRenderArea(VkRect2D rect) {
 
-	uint32_t raLeft = max(_renderArea.offset.x, 0);
-	uint32_t raRight = raLeft + _renderArea.extent.width;
-	uint32_t raBottom = max(_renderArea.offset.y, 0);
-	uint32_t raTop = raBottom + _renderArea.extent.height;
+	uint64_t raLeft   = (uint64_t)max(_renderArea.offset.x, 0);
+	uint64_t raRight  = raLeft + (uint64_t)_renderArea.extent.width;
+	uint64_t raBottom = (uint64_t)max(_renderArea.offset.y, 0);
+	uint64_t raTop    = raBottom + (uint64_t)_renderArea.extent.height;
+	if (raRight <= raLeft || raTop <= raBottom) {
+		return { { 0, 0 }, { 0, 0 } };
+	}
 
-	rect.offset.x      = mvkClamp<uint32_t>(rect.offset.x, raLeft, max(raRight - 1, raLeft));
-	rect.offset.y      = mvkClamp<uint32_t>(rect.offset.y, raBottom, max(raTop - 1, raBottom));
-	rect.extent.width  = min<uint32_t>(rect.extent.width, raRight - rect.offset.x);
-	rect.extent.height = min<uint32_t>(rect.extent.height, raTop - rect.offset.y);
+	uint64_t x = mvkClamp<uint64_t>((uint64_t)max(rect.offset.x, 0), raLeft, raRight - 1);
+	uint64_t y = mvkClamp<uint64_t>((uint64_t)max(rect.offset.y, 0), raBottom, raTop - 1);
+	rect.offset.x      = (int32_t)min<uint64_t>(x, INT32_MAX);
+	rect.offset.y      = (int32_t)min<uint64_t>(y, INT32_MAX);
+	rect.extent.width  = (uint32_t)min<uint64_t>((uint64_t)rect.extent.width, raRight - x);
+	rect.extent.height = (uint32_t)min<uint64_t>((uint64_t)rect.extent.height, raTop - y);
 
 	return rect;
 }
@@ -1226,6 +1231,7 @@ void MVKCommandEncoder::setVertexBytes(id<MTLRenderCommandEncoder> mtlEncoder,
                                        const void* bytes,
                                        NSUInteger length,
                                        uint32_t mtlBuffIndex) {
+	if (!mtlEncoder) { return; }
 	auto& mtlFeats = getMetalFeatures();
 	if (mtlFeats.dynamicMTLBufferSize && length <= mtlFeats.dynamicMTLBufferSize) {
 		getMtlGraphics().bindVertexBytes(mtlEncoder, bytes, length, mtlBuffIndex);
@@ -1239,6 +1245,7 @@ void MVKCommandEncoder::setFragmentBytes(id<MTLRenderCommandEncoder> mtlEncoder,
                                          const void* bytes,
                                          NSUInteger length,
                                          uint32_t mtlBuffIndex) {
+	if (!mtlEncoder) { return; }
 	auto& mtlFeats = getMetalFeatures();
 	if (mtlFeats.dynamicMTLBufferSize && length <= mtlFeats.dynamicMTLBufferSize) {
 		getMtlGraphics().bindFragmentBytes(mtlEncoder, bytes, length, mtlBuffIndex);
@@ -1252,6 +1259,7 @@ void MVKCommandEncoder::setComputeBytes(id<MTLComputeCommandEncoder> mtlEncoder,
                                         const void* bytes,
                                         NSUInteger length,
                                         uint32_t mtlBuffIndex) {
+	if (!mtlEncoder) { return; }
 	auto& mtlFeats = getMetalFeatures();
 	if (mtlFeats.dynamicMTLBufferSize && length <= mtlFeats.dynamicMTLBufferSize) {
 		getMtlCompute().bindBytes(mtlEncoder, bytes, length, mtlBuffIndex);

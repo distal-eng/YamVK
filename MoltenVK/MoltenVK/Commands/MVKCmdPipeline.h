@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKCmdPipeline.h
  *
@@ -109,6 +110,9 @@ public:
 	VkResult setContent(MVKCommandBuffer* cmdBuff, VkPipeline pipeline);
 
 	virtual bool isTessellationPipeline() { return false; };
+
+	/** The recorded pipeline (read by encode-time look-ahead scans). */
+	MVKPipeline* getPipeline() const { return _pipeline; }
 
 protected:
 	MVKPipeline* _pipeline;

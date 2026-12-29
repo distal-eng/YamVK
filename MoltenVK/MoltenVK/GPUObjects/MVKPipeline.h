@@ -271,6 +271,9 @@ public:
 	/** Returns the fixed post-pre-rasterization output topology class, or MTLPrimitiveTopologyClassUnspecified if IA-driven. */
 	MTLPrimitiveTopologyClass getOutputPrimitiveTopologyClass() const { return _outputPrimitiveTopologyClass; }
 
+	/** Returns true if any rasterized stage may write BuiltInLayer (fail-closed default: true). */
+	bool writesLayer() const { return _writesLayer; }
+
 	/** Returns the number of output tessellation patch control points. */
 	uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
 
@@ -435,6 +438,7 @@ protected:
 	bool _isTessellationPipeline = false;
 	bool _isGeometryPipeline = false;
 	bool _isMeshShaderPipeline = false;
+	bool _writesLayer = true;
 	bool _inputAttachmentIsDSAttachment = false;
 	bool _hasRemappedAttachmentLocations = false;
 };

@@ -456,6 +456,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkQueueSubmit(
 	VkFence                                     fence) {
 
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiSubmit);
 	MVKQueue* mvkQ = MVKQueue::getMVKQueue(queue);
 	VkResult rslt = mvkQ->submit(submitCount, pSubmits, fence, kMVKCommandUseQueueSubmit);
 	MVKTraceVulkanCallEnd();
@@ -466,6 +467,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkQueueWaitIdle(
     VkQueue                                     queue) {
 	
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiWait);
 	MVKQueue* mvkQ = MVKQueue::getMVKQueue(queue);
 	VkResult rslt = mvkQ->waitIdle(kMVKCommandUseQueueWaitIdle);
 	MVKTraceVulkanCallEnd();
@@ -476,6 +478,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkDeviceWaitIdle(
     VkDevice                                    device) {
 	
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiWait);
 	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
 	VkResult rslt = mvkDev->waitIdle();
 	MVKTraceVulkanCallEnd();
@@ -489,6 +492,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkAllocateMemory(
     VkDeviceMemory*                             pMem) {
 	
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiAlloc);
 	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
 	MVKDeviceMemory* mvkMem = mvkDev->allocateMemory(pAllocateInfo, pAllocator);
 	VkResult rslt = mvkMem->getConfigurationResult();
@@ -518,6 +522,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkMapMemory(
    void**                                      ppData) {
 
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiAlloc);
 	VkMemoryMapInfo mapInfo = {};
 	mapInfo.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO;
 	mapInfo.pNext = nullptr;
@@ -746,6 +751,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkWaitForFences(
     uint64_t                                    timeout) {
 	
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiWait);
 	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
 	VkResult rslt = mvkWaitForFences(mvkDev, fenceCount, pFences, waitAll, timeout);
 	MVKTraceVulkanCallEnd();
@@ -880,6 +886,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetQueryPoolResults(
 	VkQueryResultFlags                          flags) {
 
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiQuery);
 	MVKQueryPool* mvkQP = (MVKQueryPool*)queryPool;
 	VkResult rslt = mvkQP->getResults(firstQuery, queryCount, dataSize, pData, stride, flags);
 	MVKTraceVulkanCallEnd();
@@ -1095,6 +1102,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateGraphicsPipelines(
     VkPipeline*                                 pPipelines) {
 	
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiPipeline);
     MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
 	VkResult rslt = mvkDev->createPipelines<MVKGraphicsPipeline, VkGraphicsPipelineCreateInfo>(pipelineCache, count, pCreateInfos, pAllocator, pPipelines);
 	MVKTraceVulkanCallEnd();
@@ -1110,6 +1118,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateComputePipelines(
     VkPipeline*                                 pPipelines) {
 	
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiPipeline);
     MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
     VkResult rslt = mvkDev->createPipelines<MVKComputePipeline, VkComputePipelineCreateInfo>(pipelineCache, count, pCreateInfos, pAllocator, pPipelines);
 	MVKTraceVulkanCallEnd();
@@ -2537,6 +2546,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkWaitSemaphores(
 	uint64_t									timeout) {
 
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiWait);
 	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
 	VkResult rslt = mvkWaitSemaphores(mvkDev, pWaitInfo, timeout);
 	MVKTraceVulkanCallEnd();
@@ -2915,6 +2925,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkQueueSubmit2(
     VkFence                                     fence) {
 
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiSubmit);
 	MVKQueue* mvkQ = MVKQueue::getMVKQueue(queue);
 	VkResult rslt = mvkQ->submit(submitCount, pSubmits, fence, kMVKCommandUseQueueSubmit);
 	MVKTraceVulkanCallEnd();
@@ -3066,6 +3077,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkMapMemory2(
     void** ppData) {
 
     MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiAlloc);
     MVKDeviceMemory* mvkMem = (MVKDeviceMemory*)pMemoryMapInfo->memory;
     VkResult rslt = mvkMem->map(pMemoryMapInfo, ppData);
     MVKTraceVulkanCallEnd();
@@ -3570,6 +3582,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkAcquireNextImageKHR(
     uint32_t*                                    pImageIndex) {
 
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiAcquire);
     MVKSwapchain* mvkSwapchain = (MVKSwapchain*)swapchain;
     VkResult rslt = mvkSwapchain->acquireNextImage(timeout, semaphore, fence, ~0u, pImageIndex);
 	MVKTraceVulkanCallEnd();
@@ -3581,8 +3594,18 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkQueuePresentKHR(
     const VkPresentInfoKHR*                      pPresentInfo) {
 
 	MVKTraceVulkanCallStart();
-    MVKQueue* mvkQ = MVKQueue::getMVKQueue(queue);
-    VkResult rslt = mvkQ->submit(pPresentInfo);
+	MVKQueue* mvkQ = MVKQueue::getMVKQueue(queue);
+	VkResult rslt;
+	{
+		// Scoped so the present call's own cost is folded into its bucket BEFORE the record is
+		// emitted; otherwise present= would always read zero for the frame it belongs to.
+		MVKApiScope _mvkApiScope(kMVKApiPresent);
+		rslt = mvkQ->submit(pPresentInfo);
+	}
+	// One F record per present: this thread's buckets (v1) plus the process-wide cumulative
+	// buckets and the swapchain (v2), so an analyzer can difference consecutive presents of ONE
+	// swapchain across application 14-thread present pool.
+	mvkApiAccountEmitPresent((pPresentInfo && pPresentInfo->swapchainCount) ? (const void*)pPresentInfo->pSwapchains[0] : nullptr);
 	MVKTraceVulkanCallEnd();
 	return rslt;
 }
@@ -3631,6 +3654,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkAcquireNextImage2KHR(
 	uint32_t*                                   pImageIndex) {
 
 	MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiAcquire);
 	MVKSwapchain* mvkSwapchain = (MVKSwapchain*)pAcquireInfo->swapchain;
 	VkResult rslt = mvkSwapchain->acquireNextImage(pAcquireInfo->timeout,
 												   pAcquireInfo->semaphore,

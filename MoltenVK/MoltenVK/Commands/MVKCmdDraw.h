@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommand.h"
@@ -150,6 +151,7 @@ public:
 						uint32_t stride);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool encodesMetalRenderDraw() const override { return _drawCount > 0; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -182,6 +184,7 @@ public:
 						uint32_t directCmdFirstInstance);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool encodesMetalRenderDraw() const override { return _drawCount > 0; }
 	void encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig);
 
 protected:
