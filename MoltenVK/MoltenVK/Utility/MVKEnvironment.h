@@ -434,6 +434,23 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * emulate shaderBufferInt64Atomics through a device-owned 32-bit-CAS
+ * lock table with elected-lane SIMD serialization (internal architecture;
+ * initial design validation).
+ * Permanent opt-in exception (default 0, explicit opt-in): on Apple Silicon AGX,
+ * heavy multi-atomic contention (e.g. dEQP-VK.memory_model.message_passing.ext.u64.*) can
+ * trigger CAS-spinlock convoys, CDM Kill timeouts, and WindowServer watchdog resets, while
+ * Metal 4.1 still lacks native 64-bit load/store/exchange/add/CAS. When opted in (1),
+ * advertises VK_KHR_shader_atomic_int64 and shaderBufferInt64Atomics on Apple7+ (Xcode 16+)
+ * and allocates the lock table / lowers 64-bit buffer atomics only on VkDevices that enable
+ * shaderBufferInt64Atomics; non-atomic64 devices pay 0 bytes (no lock table, no residency
+ * set) and preserve native Apple9+ void-u64 atomicMin/atomicMax.
+ */
+#ifndef MVK_CONFIG_EMULATE_INT64_ATOMICS
+#   define MVK_CONFIG_EMULATE_INT64_ATOMICS 0
+#endif
+
+/**
  * present swapchain drawables via [MTLCommandBuffer presentDrawable:] so
  * the drawable can latch only after its present command buffer (the encoded semaphore
  * waits) completes. The upstream scheduled-handler pattern ([MTLDrawable present] at

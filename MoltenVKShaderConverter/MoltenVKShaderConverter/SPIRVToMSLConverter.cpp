@@ -1135,6 +1135,9 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 	conversionResult.resultInfo.needsViewRangeBuffer = pMSLCompiler && pMSLCompiler->needs_view_mask_buffer();
 	conversionResult.resultInfo.needsDrawId = pMSLCompiler && pMSLCompiler->has_active_builtin(spv::BuiltInDrawIndex, spv::StorageClassInput);
 	conversionResult.resultInfo.usesPhysicalStorageBufferAddressesCapability = usesPhysicalStorageBufferAddressesCapability(pMSLCompiler);
+	conversionResult.resultInfo.needsAtomic64LockTable = pMSLCompiler && pMSLCompiler->needs_atomic64_lock_table();
+	conversionResult.resultInfo.usesEmulatedInt64Atomics = pMSLCompiler && pMSLCompiler->uses_emulated_int64_atomics();
+	conversionResult.resultInfo.emulatedInt64AtomicsMinMaxOnly = pMSLCompiler && pMSLCompiler->emulated_int64_atomics_min_max_only();
 	populateSpecializationMacros(pMSLCompiler, conversionResult.resultInfo.specializationMacros);
 
 	// When using Metal argument buffers, if the shader is provided with dynamic buffer offsets,

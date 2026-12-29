@@ -104,6 +104,7 @@ MVK_EXTENSION(KHR_robustness2,                          KHR_ROBUSTNESS_2,       
 MVK_EXTENSION(KHR_sampler_mirror_clamp_to_edge,         KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE,         DEVICE,   10.11, 14.0,  1.0)
 MVK_EXTENSION(KHR_sampler_ycbcr_conversion,             KHR_SAMPLER_YCBCR_CONVERSION,             DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_separate_depth_stencil_layouts,       KHR_SEPARATE_DEPTH_STENCIL_LAYOUTS,       DEVICE,   10.11,  8.0,  1.0)
+MVK_EXTENSION(KHR_shader_atomic_int64,                  KHR_SHADER_ATOMIC_INT64,                  DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_shader_draw_parameters,               KHR_SHADER_DRAW_PARAMETERS,               DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_shader_expect_assume,                 KHR_SHADER_EXPECT_ASSUME,                 DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_shader_float_controls,                KHR_SHADER_FLOAT_CONTROLS,                DEVICE,   10.11,  8.0,  1.0)

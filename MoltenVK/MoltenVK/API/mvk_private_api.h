@@ -252,6 +252,7 @@ typedef struct {
 	VkBool32 disableBinaryArchives;                                            /**< MVK_CONFIG_DISABLE_BINARY_ARCHIVES */
 	VkBool32 forceMaxIndirectDrawCount;                                        /**< MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT */
 	VkBool32 emulateSparseBinding;                                             /**< MVK_CONFIG_EMULATE_SPARSE_BINDING */
+	VkBool32 emulateInt64Atomics;                                              /**< MVK_CONFIG_EMULATE_INT64_ATOMICS */
 	VkBool32 cbErrorAttribution;                                               /**< MVK_CONFIG_CB_ERROR_ATTRIBUTION */
 	VkBool32 rtDispatchEncoderSplit;                                           /**< MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT */
 	VkBool32 presentStrict;                                                    /**< MVK_CONFIG_PRESENT_STRICT */

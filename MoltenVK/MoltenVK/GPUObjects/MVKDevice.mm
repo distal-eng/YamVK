@@ -3755,7 +3755,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 30;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 31;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
@@ -4311,6 +4311,38 @@ uint32_t MVKVisibilityBuffer::advanceOffset() {
 		return 0;
 	}
 	return _currentOffset;
+}
+
+#pragma mark -
+#pragma mark MVKDevice
+
+// the emulated-atomic64 lock table's size, shared by the allocation in
+// MVKDevice::init and the converter option set in MVKPipeline, so the emitted hash can never
+// address more cells than exist. See MVKDevice.h for the full rationale and the getenv rule.
+// Parsed once. An unparsable or out-of-range value falls back to the shipped default rather
+// than half-applying, because a driver/shader mismatch here is silent memory corruption.
+uint32_t mvkAtomic64LockCellsLog2() {
+	static const uint32_t cellsLog2 = [] {
+		constexpr uint32_t kDefault = 12;	// 4096 cells, 16 KB — the shipped size
+		const char* s = getenv("MVK_ATOMIC64_LOCK_CELLS_LOG2");
+		if ( !s || !*s ) { return kDefault; }
+		char* end = nullptr;
+		unsigned long v = strtoul(s, &end, 0);
+		if (end == s || *end || v < 8 || v > 22) { return kDefault; }
+		return (uint32_t)v;
+	}();
+	return cellsLog2;
+}
+
+// the emulated-atomic64 measurement mode (MVKDevice.h). Parsed once, and only an
+// exact "1" arms it — anything else, including "true"/"yes"/"0"/junk, leaves the lock in place.
+// A racy-by-construction lowering is not something to enable on a typo.
+bool mvkAtomic64LockFreeUnsafe() {
+	const bool lockFree = [] {
+		const char* s = getenv("MVK_ATOMIC64_LOCK_FREE_UNSAFE");
+		return s && s[0] == '1' && s[1] == '\0';
+	}();
+	return lockFree;
 }
 
 
@@ -6242,6 +6274,43 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	// early init point; resident for the device's lifetime so shaders reach it by raw GPU address.
 	// (MVK_XCODE_16-gated with the residency set: the table is reached by raw GPU
 	// address, which is only lifetime-safe through device-set residency.)
+#if MVK_XCODE_16
+	if (_enabledShaderAtomicInt64Features.shaderBufferInt64Atomics) {
+		NSUInteger a64Cells = (NSUInteger)1 << mvkAtomic64LockCellsLog2();
+		_atomic64LockTableBuffer = [_physicalDevice->getMTLDevice() newBufferWithLength: a64Cells * sizeof(uint32_t)
+		                                                                        options: MTLResourceStorageModeShared];	// retained
+		if ( !_atomic64LockTableBuffer ) {
+			// Left nil on purpose: getAtomic64LockTableAddress() and ~MVKDevice both test it. No early
+			// return — the MVK_MACOS switch-GPU block below must still run.
+			reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the %lu-byte int64-atomic emulation lock table; int64 atomics stay unemulated on this device.", (unsigned long)(a64Cells * sizeof(uint32_t)));
+		} else {
+		memset(_atomic64LockTableBuffer.contents, 0, _atomic64LockTableBuffer.length);
+		setMetalObjectLabel(_atomic64LockTableBuffer, @"Atomic64 emulation lock table");
+		makeResident(_atomic64LockTableBuffer);
+		}
+		// Delivery control for MVK_ATOMIC64_LOCK_CELLS_LOG2. A size sweep whose rungs cannot be
+		// shown to have applied is worthless — "no effect" and "never delivered" look identical
+		// in the result, which is the string-holder aliasing trap. Logged only when
+		// the knob moves the size, so default runs stay quiet.
+		if (_atomic64LockTableBuffer && mvkAtomic64LockCellsLog2() != 12) {
+			MVKLogInfo("Atomic64 emulation lock table sized to %lu cells (%lu KB) by "
+					   "MVK_ATOMIC64_LOCK_CELLS_LOG2=%u; default is 4096.",
+					   (unsigned long)a64Cells,
+					   (unsigned long)(_atomic64LockTableBuffer.length >> 10),
+					   mvkAtomic64LockCellsLog2());
+		}
+		// Delivery proof for the measurement mode, at WARNING so it survives filtered log levels.
+		// The table above is still allocated and still resident on purpose — the arms must differ
+		// by the emitted lock alone. This is the loud half; the emitted MSL carries the other.
+		if (_atomic64LockTableBuffer && _atomic64LockFreeUnsafe) {
+			reportWarning(VK_SUCCESS,
+						  "MVK_ATOMIC64_LOCK_FREE_UNSAFE=1: emulated 64-bit atomics are being lowered "
+						  "WITHOUT the lock table. This is a MEASUREMENT MODE "
+						  "and is RACY BY CONSTRUCTION — concurrent SIMD-groups on one address can lose "
+						  "updates. Do not ship or benchmark correctness with this armed.");
+		}
+	}
+#endif
 
 	// Design note: the NULL ACCELERATION-STRUCTURE RANGE.
 	// A null acceleration-structure descriptor holds THIS buffer's address, never 0, because no
@@ -6802,6 +6871,10 @@ MVKDevice::~MVKDevice() {
 
 	[_encoderSerialFence release];
 
+	if (_atomic64LockTableBuffer) {
+		removeResidency(_atomic64LockTableBuffer);
+		[_atomic64LockTableBuffer release];
+	}
 
 
 	// the null acceleration-structure range. Every descriptor set that holds

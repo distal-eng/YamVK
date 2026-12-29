@@ -430,6 +430,14 @@ namespace mvk {
 		bool needsDrawId = false;
 		bool usesPhysicalStorageBufferAddressesCapability = false;
 
+		// the per-instance SBT-offset table used to be delivered through an implicit
+		// table-address argument (non-RT stages) and a reflected ray-query TLAS binding; both
+		// are gone since inline-header layout of the inline AS header — the
+		// table lives inside each acceleration structure's own range and the converter reads it
+		// through the address every shader already has. No reflection field remains.
+		bool needsAtomic64LockTable = false;
+		bool usesEmulatedInt64Atomics = false;
+		bool emulatedInt64AtomicsMinMaxOnly = false;
 		bool emitsMeshSlabDispatch = false;
 		bool needsMeshSlabSpecConstant = false;
 		bool hasDemotedFramebufferFetchInput = false;

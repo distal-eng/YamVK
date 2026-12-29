@@ -35,6 +35,7 @@
 #include <thread>
 #include <condition_variable>
 #include <memory>
+#include <atomic>
 #include <unordered_set>
 #include <vector>
 #include <os/lock.h>
@@ -513,6 +514,9 @@ public:
 
 	/** Returns whether VK_EXT_sampler_filter_minmax / samplerFilterMinmax is advertised. */
 	bool advertisesSamplerReduction() const { return _gpuCapabilities.supportsSamplerReduction || _emulatesSamplerReduction; }
+
+	/** Returns whether shader-emulated 64-bit buffer atomics are available on this physical device. */
+	bool emulatesInt64Atomics() const { return _emulatesInt64Atomics; }
 
 	/** Returns whether VK_{KHR,NV}_fragment_shader_barycentric (including PerVertexKHR via Metal 4 vertex_value<T>) is supported. */
 	bool supportsFragmentShaderBarycentric() const { return _metalFeatures.shaderBarycentricCoordinates && _gpuCapabilities.supportsVertexValue && (_metalFeatures.mslVersion >= 40000); }
@@ -1440,6 +1444,29 @@ public:
 	/** MoltenVK : max(kMVKEmergencyRegionLength, mtlBufferAlignment), or 0 if none was created. */
 	NSUInteger getEmergencyRegionLength() { return _emergencyRegionLength; }
 
+	/**
+	 * MoltenVK: cardinality-limited (once per device per flavor) warnings when a
+	 * pipeline stage actually lowers 64-bit atomics through the emulated lock table.
+	 * Visible at MVK_CONFIG_LOG_LEVEL >= warning; censuses run at level 1 (errors)
+	 * and stay silent.
+	 */
+	void warnAtomic64EmulationUse(bool minMaxOnly) {
+		if (!_atomic64EmulationWarned.exchange(true, std::memory_order_relaxed)) {
+			reportWarning(VK_SUCCESS,
+						  "This workload uses EMULATED 64-bit buffer atomics (MVK_CONFIG_EMULATE_INT64_ATOMICS "
+						  "lock-table path) — orders of magnitude slower than native atomics under same-address "
+						  "contention. Reported once per device.");
+		}
+		if (minMaxOnly && _physicalDevice->_gpuCapabilities.supportsApple9 &&
+			!_atomic64MinMaxOnlyWarned.exchange(true, std::memory_order_relaxed)) {
+			reportWarning(VK_SUCCESS,
+						  "A shader routed through the emulated 64-bit-atomics path uses ONLY unused-result "
+						  "unsigned min/max — disabling shaderBufferInt64Atomics or setting "
+						  "MVK_CONFIG_EMULATE_INT64_ATOMICS=0 restores native Apple9 void uint64_t "
+						  "atomicMin/atomicMax without the lock table. Reported once per device.");
+		}
+	}
+
 	/** Once-per-device developer logs for active software emulations, fallbacks, and dropped states. */
 	void warnSamplerReductionEmulationUse(uint32_t mode);
 	void warnSamplerLodBiasDropped(float bias);
@@ -1706,10 +1733,8 @@ public:
 		return _physicalDevice->_vkSemaphoreStyle == MVKSemaphoreStyleSingleQueue;
 	}
 
-	/** Returns a Metal fence by its stage and slot index. */
-	id<MTLFence> getFence(MVKBarrierStage stage, int index) {
-		return _barrierFences[stage][index];
-	}
+	/** Diagnostic test hooks for queue-scoped fences and per-device barrier tests. */
+	bool isAtomic64LockFreeUnsafe() const { return _atomic64LockFreeUnsafe; }
 	bool disableIndirectCountICB() const { return _disableIndirectCountICB; }
 
 	/** Returns a shared global fence when global test fences are armed. */
@@ -2068,6 +2093,7 @@ protected:
 	bool _robustBufferAccessByDefault = false;	// see robustBufferAccessByDefault
 
 	id<MTLFence> _encoderSerialFence = nil;
+	bool _atomic64LockFreeUnsafe = false;
 	bool _disableIndirectCountICB = false;
 
 	MVKPerformanceStatistics _performanceStats;
@@ -2113,6 +2139,7 @@ protected:
 	id<MTLBuffer> _atomic64LockTableBuffer = nil;	/**< MoltenVK: 64-bit-atomics emulation lock table (MVK_CONFIG_EMULATE_INT64_ATOMICS). Created only under MVK_XCODE_16 — its raw-GPU-address delivery requires the residency set. */
 	id<MTLBuffer> _robustZeroMTLBuffer = nil;		/**< MoltenVK : 128B read-only zero buffer for branchless device SSBO robustBufferAccess loads. */
 	std::atomic<bool> _atomic64EmulationWarned = false;
+	std::atomic<bool> _atomic64MinMaxOnlyWarned = false;
 	bool _isAppleGPU = false;								/**< MoltenVK : MTLGPUFamilyApple1 capability on the underlying Metal device. */
 	bool _concurrentAppComputeArmed = false;				/**< MoltenVK : concurrentComputeDispatch AND an MTLGPUFamilyApple1 Metal device (set in the constructor). */
 	bool _useUntrackedMetalResources = false;
@@ -2240,6 +2267,54 @@ protected:
 	std::atomic<uint32_t> _confirmedMetalFXSentinels{0};
 };
 using MVKSparsePhysTileKey = MVKDevice::MVKSparsePhysTileKey;
+
+/**
+ * MoltenVK: log2 of the emulated-atomic64 lock table's cell count — the SINGLE source of
+ * truth. MVKDevice allocates 2^n cells and MVKPipeline passes the same n to the converter as
+ * CompilerMSL::Options::atomic64_lock_table_cells_log2, so the emitted hash's shift/mask and
+ * the real allocation cannot drift. The dangerous direction is a shader emitted for MORE cells
+ * than were allocated: it indexes off the end of a 16 KB buffer and corrupts whatever follows.
+ * Sharing this one function is what makes that unconstructible.
+ *
+ * Tunable with MVK_ATOMIC64_LOCK_CELLS_LOG2 to sweep table sizes without a rebuild, clamped to
+ * [8, 22] (256 cells .. 4 M cells / 16 MB). Default 12 = 4096 cells = the shipped size this
+ * generalizes, so the knob is behavior-identical when unset.
+ *
+ * A bigger table only relieves FALSE sharing — distinct addresses colliding in the hash. True
+ * same-address contention is unaffected by it, so a null result from a sweep is itself a
+ * measurement, not a failed experiment.
+ *
+ * ⚠ getenv, NOT getMVKConfig: the driver's convention for instruments. The four in-game runs
+ * lost were NOT config-system delivery failures — that was a
+ * misdiagnosis of a shared-string-holder bug in our own env init, previously.
+ * Numeric members like this one were never affected by it in any case.
+ */
+uint32_t mvkAtomic64LockCellsLog2();
+
+/**
+ * MoltenVK: MEASUREMENT MODE — emit the 64-bit-atomics emulation with the lock and its two
+ * device seq_cst fences removed (MVK_ATOMIC64_LOCK_FREE_UNSAFE=1; off unless set to exactly "1").
+ * The elected-lane protocol, the ballots, the broadcasts and the read-modify-write all stay, so
+ * distinct addresses and intra-SIMD-group same-address work remain exact; two SIMD-groups hitting
+ * one address concurrently can lose an update. **RACY BY CONSTRUCTION — never a shipping config.**
+ *
+ * Profiling showed lock contention dominated lookup cost; this lock-free design removes it
+ * mode as the decisive A/B. Its target is application multi-second monster frames, which profiling's trace
+ * localized to the one encoder carrying the game's single emulated-atomics call site
+ *. Readout is the
+ * MONSTER RATE on the present-obs channel, not a per-encoder time.
+ *
+ * The driver side is deliberately unchanged: the lock table is still allocated, still resident,
+ * still delivered by raw GPU address. Only the emitted shader differs, so the arms differ by one
+ * variable. It is serialized into the pipeline-cache key, so a cache written in one arm cannot
+ * rehydrate into the other.
+ *
+ * ⚠ getenv, NOT getMVKConfig: the driver's instrument convention, as with the sibling knob above.
+ * ⚠ Delivery is self-reporting — the driver logs when this is armed, and the emitted MSL carries
+ *   `SPV_A64_LOCK_FREE_UNSAFE` while losing `spvA64Acquire`. Check one of those before believing
+ *   any result: "no effect" and "never delivered" are indistinguishable in the measurement itself.
+ */
+bool mvkAtomic64LockFreeUnsafe();
 
 
 #pragma mark -

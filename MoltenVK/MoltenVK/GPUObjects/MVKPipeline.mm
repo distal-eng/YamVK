@@ -944,6 +944,8 @@ static MVKShaderStage mvkSlotStageForExecModel(spv::ExecutionModel execModel) {
 static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLConversionConfiguration& src, SPIRVToMSLConversionResultInfo& results, spv::ExecutionModel stage, const MVKPipeline* pipeline = nullptr) { (void)pipeline;
 	// cardinality-limited emulated-64-bit-atomics warnings (once per
 	// device per flavor; every pipeline type and stage funnels through here).
+	if (results.usesEmulatedInt64Atomics)
+		pipeline->getDevice()->warnAtomic64EmulationUse(results.emulatedInt64AtomicsMinMaxOnly);
 	dst.usesPhysicalStorageBufferAddresses |= results.usesPhysicalStorageBufferAddressesCapability;
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::Swizzle,       results.needsSwizzleBuffer);
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::Output,        results.needsOutputBuffer);
@@ -953,6 +955,7 @@ static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLC
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::DispatchBase,  results.needsDispatchBaseBuffer);
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::ViewRange,     results.needsViewRangeBuffer);
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::DrawId,        results.needsDrawId);
+	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::Atomic64LockTable,  results.needsAtomic64LockTable);
 
 	typedef SPIRV_CROSS_NAMESPACE::SPIRType SPIRType;
 	bool isArgBuf[kMVKMaxDescriptorSetCount] = {};
@@ -3617,6 +3620,7 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
 	dst.options.mslOptions.swizzle_buffer_index = src[MVKImplicitBuffer::Swizzle];
 	dst.options.mslOptions.buffer_size_buffer_index = src[MVKImplicitBuffer::BufferSize];
 	dst.options.mslOptions.dynamic_offsets_buffer_index = src[MVKImplicitBuffer::DynamicOffset];
+	dst.options.mslOptions.atomic64_lock_table_buffer_index = src[MVKImplicitBuffer::Atomic64LockTable];
 }
 
 static void setEmulatedReversedDepthViewportConfig(SPIRVToMSLConversionConfiguration& shaderConfig, const MVKOnePerEnumEntry<uint8_t, MVKImplicitBuffer>& implicit, bool enable) {
@@ -5342,6 +5346,14 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	// (the lowering carries no zero-address guard). Single-owner rule: when emulating,
 	// the native unused-result min/max fast path must be OFF — a native atomic_max and
 	// a lock-table op on the same address would not exclude each other.
+	if (getDevice()->getAtomic64LockTableAddress() != 0) {
+		shaderConfig.options.mslOptions.emulate_device_atomic64 = true;
+		shaderConfig.options.mslOptions.supports_device_atomic64_min_max = false;
+		shaderConfig.options.mslOptions.atomic64_lock_table_cells_log2 = mvkAtomic64LockCellsLog2();
+		// Measurement mode (MVKDevice.h): drops the emitted lock, keeps every other part of
+		// the lowering AND the whole driver-side lock-table plumbing, so the arms differ by one thing.
+		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = false;
+	}
 	// Diagnostic A/B (MVK_CONFIG_SAFE_SUBGROUP_REDUCE): lower integer subgroup
 	// add-reduce/exclusive-scan to an explicit fold over the reported active lanes
 	// instead of simd_sum()/simd_prefix_exclusive_sum(). Isolates inactive-lane
@@ -7222,6 +7234,14 @@ void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConf
 	shaderConfig.options.mslOptions.replace_recursive_inputs = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
 	shaderConfig.options.mslOptions.supports_device_atomic64_min_max = getPhysicalDevice()->getMTLDeviceCapabilities().supportsApple9;
 	// full 64-bit atomic emulation (lock table; see the graphics-side note).
+	if (getDevice()->getAtomic64LockTableAddress() != 0) {
+		shaderConfig.options.mslOptions.emulate_device_atomic64 = true;
+		shaderConfig.options.mslOptions.supports_device_atomic64_min_max = false;
+		shaderConfig.options.mslOptions.atomic64_lock_table_cells_log2 = mvkAtomic64LockCellsLog2();
+		// Measurement mode (MVKDevice.h): drops the emitted lock, keeps every other part of
+		// the lowering AND the whole driver-side lock-table plumbing, so the arms differ by one thing.
+		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = false;
+	}
 	shaderConfig.options.mslOptions.safe_subgroup_reduce = mvkGetSafeSubgroupReduce();
 	shaderConfig.options.mslOptions.subgroup_op_barrier = mvkGetSubgroupOpBarrier();
 	configureAppleSiliconMSLOptions(shaderConfig.options.mslOptions, /*isRayTracing=*/true);
@@ -7583,11 +7603,16 @@ static bool mvkBuildMonolithicRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc,
 		outResult.resultInfo.isPositionInvariant |= rinfo.isPositionInvariant;
 		outResult.resultInfo.needsDynamicOffsetBuffer |= rinfo.needsDynamicOffsetBuffer;
 		outResult.resultInfo.usesPhysicalStorageBufferAddressesCapability |= rinfo.usesPhysicalStorageBufferAddressesCapability;
+		outResult.resultInfo.needsAtomic64LockTable |= rinfo.needsAtomic64LockTable;
 			anyFastMathPragmas |= (monoJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
 		                       monoJobs[j].config.options.mslOptions.supports_msl_version(3, 2));
+		if (rinfo.usesEmulatedInt64Atomics) {
+			anyAtomic64 = true;
+			if (!rinfo.emulatedInt64AtomicsMinMaxOnly) { anyAtomic64Full = true; }
+		}
 	}
-	(void)anyAtomic64;
-	(void)anyAtomic64Full;
+	outResult.resultInfo.usesEmulatedInt64Atomics = anyAtomic64;
+	outResult.resultInfo.emulatedInt64AtomicsMinMaxOnly = anyAtomic64 && !anyAtomic64Full;
 
 	std::string& msl = outResult.msl;
 	msl.reserve(16384);
@@ -7893,11 +7918,16 @@ static bool mvkBuildHybridRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>&
 		outResult.resultInfo.isPositionInvariant |= rinfo.isPositionInvariant;
 		outResult.resultInfo.needsDynamicOffsetBuffer |= rinfo.needsDynamicOffsetBuffer;
 		outResult.resultInfo.usesPhysicalStorageBufferAddressesCapability |= rinfo.usesPhysicalStorageBufferAddressesCapability;
+		outResult.resultInfo.needsAtomic64LockTable |= rinfo.needsAtomic64LockTable;
 			anyFastMathPragmas |= (hybridJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
 		                       hybridJobs[j].config.options.mslOptions.supports_msl_version(3, 2));
+		if (rinfo.usesEmulatedInt64Atomics) {
+			anyAtomic64 = true;
+			if (!rinfo.emulatedInt64AtomicsMinMaxOnly) { anyAtomic64Full = true; }
+		}
 	}
-	(void)anyAtomic64;
-	(void)anyAtomic64Full;
+	outResult.resultInfo.usesEmulatedInt64Atomics = anyAtomic64;
+	outResult.resultInfo.emulatedInt64AtomicsMinMaxOnly = anyAtomic64 && !anyAtomic64Full;
 
 	std::string& msl = outResult.msl;
 	msl.reserve(16384);
@@ -10555,8 +10585,12 @@ namespace SPIRV_CROSS_NAMESPACE {
 				// the vertex-input guard, and the guard's buffer index and table size are baked
 				// into the MSL, so all three belong in the cache key.
 				opt.supports_device_atomic64_min_max,
+				opt.emulate_device_atomic64,
 				opt.safe_subgroup_reduce,
 				opt.subgroup_op_barrier,
+				opt.atomic64_lock_table_buffer_index,
+				opt.atomic64_lock_table_cells_log2,
+				opt.atomic64_lock_free_unsafe,
 				opt.demote_fp64_to_fp32,
 				opt.force_fragment_with_side_effects_execution,
 				opt.input_attachment_is_ds_attachment,
@@ -10800,6 +10834,9 @@ namespace mvk {
 				scr.needsViewRangeBuffer,
 				scr.needsDrawId,
 				scr.usesPhysicalStorageBufferAddressesCapability,
+				scr.needsAtomic64LockTable,
+				scr.usesEmulatedInt64Atomics,
+				scr.emulatedInt64AtomicsMinMaxOnly,
 				scr.emitsMeshSlabDispatch,
 				scr.needsMeshSlabSpecConstant,
 				scr.hasDemotedFramebufferFetchInput,
@@ -11362,13 +11399,13 @@ static int64_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 // is the overwhelmingly likely shape, since nearly every new option is a bool.
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(14);		// sizeof 212, archive 198, pad 14
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(12);		// sizeof 220, archive 208, pad 12
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(74);		// sizeof 336, archive 262, pad 74 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(72);		// sizeof 344, archive 272, pad 72 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
@@ -11376,8 +11413,8 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(218);		// sizeof 576, archive 358, pad 218 (contains collections)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(57);		// sizeof 224, archive 167, pad 57 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(216);		// sizeof 584, archive 368, pad 216 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(62);		// sizeof 232, archive 170, pad 62 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection
