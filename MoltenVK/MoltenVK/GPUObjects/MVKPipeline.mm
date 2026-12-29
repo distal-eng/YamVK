@@ -47,6 +47,40 @@
 #endif
 
 using namespace std;
+
+// Subgroup-reduction A/B (converter audit): MVK_CONFIG_SAFE_SUBGROUP_REDUCE=1 makes
+// SPIRV-Cross lower integer subgroup add-reduce/exclusive-scan to an explicit fold over
+// the lanes simd_active_threads_mask() reports active, instead of simd_sum() /
+// simd_prefix_exclusive_sum(). SPIR-V defines those ops over ACTIVE lanes only; the
+// direct mapping inherits whatever the hardware does with inactive ones. The fold
+// cannot observe an inactive lane's register residue by construction, so artifacts
+// that change under this knob implicate exactly that class of defect — the remaining
+// way our stack could produce counted-but-unwritten indirect-draw records.
+// Costs a 32-step fold per reduction; diagnostic only, never a shipping default.
+static bool mvkGetSafeSubgroupReduce() {
+	static const bool enabled = [] {
+		const char* s = getenv("MVK_CONFIG_SAFE_SUBGROUP_REDUCE");
+		return s && strtoul(s, nullptr, 0) != 0;
+	}();
+	return enabled;
+}
+
+// . macOS 27's Metal compiler folds two textually identical simd_* subgroup operations into
+// one even when they execute under different ACTIVE-LANE MASKS, so the second silently returns the
+// first one's result. A separator after each mask-reading subgroup op prevents it: a fence on MSL
+// 3.2+, a simdgroup_barrier below. Measurements: tests
+//
+// ⚠ DEFAULTS ON, unlike mvkGetSafeSubgroupReduce above. That one is a diagnostic lowering and is
+// opt-in; this is a correctness workaround for a defect present on the shipping OS, so the safe
+// state is armed and the knob exists to turn it OFF -- for an A/B, and for the day the platform is
+// fixed and the separators become pure cost.
+static bool mvkGetSubgroupOpBarrier() {
+	static const bool enabled = [] {
+		const char* s = getenv("MVK_CONFIG_SUBGROUP_OP_BARRIER");
+		return s ? (strtoul(s, nullptr, 0) != 0) : true;
+	}();
+	return enabled;
+}
 using namespace mvk;
 using namespace SPIRV_CROSS_NAMESPACE;
 
@@ -75,6 +109,58 @@ static uint32_t mvkDefaultFixedSubgroupSize(const MVKPhysicalDeviceMetalFeatures
 	}
 	uint32_t minSubgroupSize = false ? 8u : mtlFeats.minSubgroupSize;
 	return (minSubgroupSize == mtlFeats.maxSubgroupSize) ? mtlFeats.maxSubgroupSize : 0;
+}
+
+static bool mvkExtractRequiredSubgroupSize(const VkPipelineShaderStageCreateInfo* pSS, uint32_t& outReqSize) {
+	outReqSize = 0;
+	if (!pSS) { return false; }
+	for (const auto* next = (const VkBaseInStructure*)pSS->pNext; next; next = next->pNext) {
+		if ((uint32_t)next->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO) {
+			auto* pReqSize = (const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*)next;
+			outReqSize = pReqSize->requiredSubgroupSize;
+			return true;
+		}
+	}
+	return false;
+}
+
+static uint32_t mvkExtractRequiredSubgroupSizeOrZero(const VkPipelineShaderStageCreateInfo* pSS) {
+	uint32_t reqSize = 0;
+	return mvkExtractRequiredSubgroupSize(pSS, reqSize) ? reqSize : 0u;
+}
+
+// Validate any chained VkPipelineShaderStageRequiredSubgroupSizeCreateInfo against
+// mtlFeats.maxSubgroupSize and resolve the effective CompilerMSL::Options::fixed_subgroup_size
+// across Compute, Task, and Mesh stages.
+static bool mvkResolveStageFixedSubgroupSize(MVKPipeline* pipeline,
+											 const MVKPhysicalDeviceMetalFeatures& mtlFeats,
+											 const VkPipelineShaderStageCreateInfo* pSS,
+											 const char* apiName,
+											 bool isTwinCompile,
+											 uint32_t* pOutFixedSubgroupSize,
+											 bool* pOutHasReq = nullptr,
+											 uint32_t* pOutReqSize = nullptr) {
+	uint32_t reqSize = 0;
+	bool hasReq = mvkExtractRequiredSubgroupSize(pSS, reqSize);
+	uint32_t resolved = 0;
+	if (hasReq) {
+		if (reqSize != mtlFeats.maxSubgroupSize) {
+			if (!isTwinCompile && pipeline) {
+				pipeline->setConfigurationResult(pipeline->reportError(
+					VK_ERROR_INITIALIZATION_FAILED,
+					"%s: Metal executes SIMD-groups at exactly %u lanes; a requiredSubgroupSize of %u cannot be honored.",
+					apiName, mtlFeats.maxSubgroupSize, reqSize));
+			}
+			return false;
+		}
+		resolved = mtlFeats.maxSubgroupSize;
+	} else {
+		resolved = mvkDefaultFixedSubgroupSize(mtlFeats, pSS ? pSS->flags : 0u);
+	}
+	if (pOutFixedSubgroupSize) { *pOutFixedSubgroupSize = resolved; }
+	if (pOutHasReq) { *pOutHasReq = hasReq; }
+	if (pOutReqSize) { *pOutReqSize = hasReq ? mtlFeats.maxSubgroupSize : 0u; }
+	return true;
 }
 
 
@@ -3222,6 +3308,8 @@ namespace SPIRV_CROSS_NAMESPACE {
 				// keyed — the same vertex module converts with and without
 				// the vertex-input guard, and the guard's buffer index and table size are baked
 				// into the MSL, so all three belong in the cache key.
+				opt.safe_subgroup_reduce,
+				opt.subgroup_op_barrier,
 				opt.demote_fp64_to_fp32,
 				opt.force_fragment_with_side_effects_execution,
 				opt.input_attachment_is_ds_attachment,
@@ -3249,6 +3337,7 @@ namespace SPIRV_CROSS_NAMESPACE {
 				// so the cache key is exact and the archive-size validator stays satisfied.
 				// Mesh shader slab dispatch: keyed — the same mesh module converts with the slab
 				// machinery in a mesh-only pipeline and without it under a task stage.
+				opt.subgroup_ballot_32bit,
 				opt.agx_sanitize_infinite_position_w,
 				opt.force_position_invariant);
 	}
@@ -3535,17 +3624,17 @@ static size_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(7);		// sizeof 160, archive 153, pad 7
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(8);		// sizeof 164, archive 156, pad 8
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(25);		// sizeof 200, archive 175, pad 25 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(30);		// sizeof 208, archive 178, pad 30 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 32, archive 29, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(105);		// sizeof 320, archive 215, pad 105 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(110);		// sizeof 328, archive 218, pad 110 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(40);		// sizeof 104, archive 64, pad 40 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
