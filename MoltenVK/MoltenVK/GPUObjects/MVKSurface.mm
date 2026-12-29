@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKSurface.h"
 #include "MVKSwapchain.h"
 #include "MVKInstance.h"
@@ -52,6 +53,11 @@ static constexpr VkExtent2D kMVKUndefinedExtent = {0xFFFFFFFF, 0xFFFFFFFF};
 CAMetalLayer* MVKSurface::getCAMetalLayer() {
 	std::lock_guard<std::mutex> lock(_layerLock);
 	return _mtlCAMetalLayer;
+}
+
+CAMetalLayer* MVKSurface::retainCAMetalLayer() {
+	std::lock_guard<std::mutex> lock(_layerLock);
+	return [_mtlCAMetalLayer retain];
 }
 
 VkExtent2D MVKSurface::getExtent() {

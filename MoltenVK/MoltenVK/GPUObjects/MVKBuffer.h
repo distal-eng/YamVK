@@ -172,6 +172,10 @@ public:
 	/** Returns the cached GPU address without invoking getMTLBuffer() or touching _deviceMemory. */
 	uint64_t peekCachedGPUAddress() const { return _gpuAddress.load(std::memory_order_acquire); }
 
+	/** MetalFX: lock-free sentinel buffer tag for zero-extension vkCmdUpdateBuffer dispatch. */
+	bool isMetalFXSentinel() const { return _isMetalFXSentinel.load(std::memory_order_acquire); }
+	void markMetalFXSentinel(MVKDevice* device = nullptr);
+
 #pragma mark Construction
 	
 	MVKBuffer(MVKDevice* device, const VkBufferCreateInfo* pCreateInfo);

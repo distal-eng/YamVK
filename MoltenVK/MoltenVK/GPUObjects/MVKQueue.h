@@ -229,7 +229,9 @@ public:
 	void commitMTL3CommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool hasWaitSemaphores, uint64_t committedMetalFXSeq = 0) {
 		if (!mtlCmdBuff) { return; }
 		[mtlCmdBuff commit];
-		(void)committedMetalFXSeq; (void)hasWaitSemaphores;
+		if (committedMetalFXSeq != 0u) {
+			noteCommittedMetalFXPostEventSeq(committedMetalFXSeq, !hasWaitSemaphores);
+		}
 	}
 	bool hasPendingTimelineWait() const { return false; }
 	std::shared_ptr<std::atomic<uint64_t>> getPendingTimelineWaitCounter() const { return nullptr; }
@@ -254,6 +256,29 @@ public:
 #endif
 		return false;
 	}
+
+	/** Read-only check for whether any render/compute/blit encoder kind still needs a sparse RS barrier for targetEpoch. */
+	bool needsSparseResourceStateBarrierForMetalFX(uint64_t targetEpoch) const {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+		if (targetEpoch == 0u) { return false; }
+		return (_consumedSparseRSEpoch[0].load(std::memory_order_acquire) < targetEpoch) ||
+		       (_consumedSparseRSEpoch[1].load(std::memory_order_acquire) < targetEpoch) ||
+		       (_consumedSparseRSEpoch[2].load(std::memory_order_acquire) < targetEpoch);
+#else
+		(void)targetEpoch;
+		return false;
+#endif
+	}
+
+	/** MetalFX: per-queue MTLEvent synchronization across post-encode consumers and CB boundaries. */
+	id<MTLEvent> getMetalFXSyncEvent() { return _metalFXPostEventSync.getEvent(getMTLDevice()); }
+	uint64_t allocateMetalFXSyncSeq() { return _metalFXPostEventSync.allocateSeq(); }
+	void noteCommittedMetalFXPostEventSeq(uint64_t seq, bool isWaitFree) { _metalFXPostEventSync.noteCommitted(seq, isWaitFree); }
+	bool hasCommittedMetalFXPostEventSeq() const { return _metalFXPostEventSync.hasCommitted(); }
+	uint64_t peekCommittedMetalFXPostEventSeq() const { return _metalFXPostEventSync.peekCommitted(); }
+	uint64_t getLastWaitFreeCommittedMetalFXSeq() const { return _metalFXPostEventSync.getLastWaitFreeCommitted(); }
+	void encodeMetalFXPostEventWaitValue(id<MTLCommandBuffer> mtlCmdBuff, uint64_t seq);
+	void encodePendingMetalFXPostEventWait(id<MTLCommandBuffer> mtlCmdBuff);
 
 #pragma mark Barriers
 
@@ -357,6 +382,34 @@ protected:
 		slots.resetUnsignaled();
 		return slots;
 	}();
+	struct MVKMetalFXPostEventSync {
+		id<MTLEvent> _event = nil;
+		std::once_flag _eventOnce;
+		std::atomic<uint64_t> _seq{0};
+		std::atomic<uint64_t> _committedSeq{0};
+		std::atomic<uint64_t> _lastWaitFreeCommittedSeq{0};
+
+		~MVKMetalFXPostEventSync();
+		id<MTLEvent> getEvent(id<MTLDevice> mtlDev);
+		uint64_t allocateSeq() { return _seq.fetch_add(1u, std::memory_order_acq_rel) + 1u; }
+		void noteCommitted(uint64_t seq, bool isWaitFree) {
+			if (seq == 0u) { return; }
+			uint64_t cur = _committedSeq.load(std::memory_order_acquire);
+			while (seq > cur && !_committedSeq.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+			if (isWaitFree) {
+				uint64_t wfCur = _lastWaitFreeCommittedSeq.load(std::memory_order_acquire);
+				while (seq > wfCur && !_lastWaitFreeCommittedSeq.compare_exchange_weak(wfCur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+			}
+		}
+		uint64_t consumeCommitted() {
+			if (_committedSeq.load(std::memory_order_acquire) == 0u) { return 0u; }
+			return _committedSeq.exchange(0u, std::memory_order_acq_rel);
+		}
+		uint64_t peekCommitted() const { return _committedSeq.load(std::memory_order_acquire); }
+		uint64_t getLastWaitFreeCommitted() const { return _lastWaitFreeCommittedSeq.load(std::memory_order_acquire); }
+		bool hasCommitted() const { return _committedSeq.load(std::memory_order_acquire) != 0u; }
+	};
+	MVKMetalFXPostEventSync _metalFXPostEventSync;
 	float _priority;
 	VkQueueGlobalPriority _globalPriority;
 	uint32_t _index;

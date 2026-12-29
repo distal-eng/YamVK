@@ -26,6 +26,7 @@
 #include "MVKInlineObjectConstructor.h"
 #include "MVKInstance.h"
 #include "MVKImage.h"
+#include "MVKMetalFXManager.h"
 #include "MVKOSExtensions.h"
 #include <cstdio>
 #include <mutex>
@@ -613,6 +614,8 @@ void MVKDescriptorBinding::populate(const VkDescriptorSetLayoutBinding& vk) {
 }
 
 #pragma mark - MVKDescriptorSetLayout
+
+static std::atomic<uint32_t> sActiveMetalFXInteropLayoutCount{0};
 
 MVKDescriptorSetLayout::MVKDescriptorSetLayout(MVKDevice* device): MVKVulkanAPIDeviceObject(device) {}
 
@@ -2105,66 +2108,257 @@ static bool mvkDescriptorWriteHasSparseAliasedResource(MVKDevice* device,
 	}
 }
 
-void mvkUpdateDescriptorSets(uint32_t numWrites, const VkWriteDescriptorSet* pDescriptorWrites,
-                             uint32_t numCopies, const VkCopyDescriptorSet* pDescriptorCopies)
+[[clang::noinline]] static void mvkUpdateDescriptorSetsMetalFXSlow(
+	uint32_t numWrites, const VkWriteDescriptorSet* pDescriptorWrites,
+	uint32_t numCopies, const VkCopyDescriptorSet* pDescriptorCopies);
+
+template<bool CheckMetalFX>
+[[clang::noinline]] static void mvkUpdateDescriptorSetsCore(
+	uint32_t numWrites, const VkWriteDescriptorSet* pDescriptorWrites,
+	uint32_t numCopies, const VkCopyDescriptorSet* pDescriptorCopies)
 {
-	DescriptorSetUpdateLockTracker locks;
-	MVKDescriptorSet* lastDstSet = nullptr;
-	MVKDescriptorSet* lastSrcSet = nullptr;
+	// Pre-mark sparse-aliased writes BEFORE acquiring argEnc->_lock / writing GPU descriptors
+	// so concurrent UPDATE_AFTER_BIND / UPDATE_UNUSED_WHILE_PENDING submits observe the flag first.
 	for (const auto& write : MVKArrayRef(pDescriptorWrites, numWrites)) {
 		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(write.descriptorType);
-		uint32_t stride = getDescriptorUpdateStride(type);
 		const void* src = getDescriptorWriteSource(write, type);
 		if (!src)
 			continue;
 		MVKDescriptorSet* set = reinterpret_cast<MVKDescriptorSet*>(write.dstSet);
 		const MVKDescriptorSetLayout* layout = set->layout;
-		const MVKDescriptorBinding* binding = layout->getBinding(write.dstBinding);
-		id<MTLArgumentEncoder> enc = nullptr;
-		if (layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
-			enc = set->argEnc->getEncoder();
-			if (lastDstSet != set) {
-				lastDstSet = set;
-				locks.lockDstForWrite(set->argEnc);
-				[enc setArgumentBuffer:set->gpuBufferObject offset:set->gpuBufferOffset];
+		if constexpr (CheckMetalFX) {
+			if (__builtin_expect(layout->isMetalFXInteropLayout(), 0)) {
+				return mvkUpdateDescriptorSetsMetalFXSlow(numWrites, pDescriptorWrites, numCopies, pDescriptorCopies);
 			}
 		}
-		writeDescriptorSetBinding(layout, binding, set, enc, src, type, stride, write.dstArrayElement, write.descriptorCount);
+		MVKDevice* dvc = layout->getDevice();
+		if (mvkDescriptorWriteHasSparseAliasedResource(dvc, type, src, getDescriptorUpdateStride(type), write.descriptorCount)) {
+			dvc->noteDescriptorSetSparseAliased(set);
+		}
 	}
-	for (const auto& copy : MVKArrayRef(pDescriptorCopies, numCopies)) {
-		MVKDescriptorSet* srcSet = reinterpret_cast<MVKDescriptorSet*>(copy.srcSet);
-		MVKDescriptorSet* dstSet = reinterpret_cast<MVKDescriptorSet*>(copy.dstSet);
-		assert(srcSet->layout->argBufMode() == dstSet->layout->argBufMode());
-		const MVKDescriptorSetLayout* srcLayout = srcSet->layout;
-		const MVKDescriptorSetLayout* dstLayout = dstSet->layout;
-		const MVKDescriptorBinding* srcBinding = srcLayout->getBinding(copy.srcBinding);
-		const MVKDescriptorBinding* dstBinding = dstLayout->getBinding(copy.dstBinding);
-		id<MTLArgumentEncoder> srcEnc = nullptr;
-		id<MTLArgumentEncoder> dstEnc = nullptr;
-		if (dstLayout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
-			// Lock the required argument encoders...
-			bool needsSrcEnc = needsSourceArgumentEncoderToCopy(dstBinding);
-			dstEnc = dstSet->argEnc->getEncoder();
-			if (needsSrcEnc && srcSet->argEnc != dstSet->argEnc) {
-				// Needs src and dst encoders
-				srcEnc = srcSet->argEnc->getEncoder();
-				if (lastSrcSet != srcSet || lastDstSet != dstSet) {
-					locks.lockSrcDst(srcSet->argEnc, dstSet->argEnc);
-					[srcEnc setArgumentBuffer:srcSet->gpuBufferObject offset:srcSet->gpuBufferOffset];
-					[dstEnc setArgumentBuffer:dstSet->gpuBufferObject offset:dstSet->gpuBufferOffset];
+	struct SparseAliasCopyEdge {
+		MVKDevice* srcDvc;
+		const MVKDescriptorSet* srcSet;
+		MVKDevice* dstDvc;
+		const MVKDescriptorSet* dstSet;
+	};
+	MVKSmallVector<SparseAliasCopyEdge, 4> sparseAliasedCopyEdges;
+	{
+		DescriptorSetUpdateLockTracker locks;
+		MVKDescriptorSet* lastDstSet = nullptr;
+		MVKDescriptorSet* lastSrcSet = nullptr;
+		for (const auto& write : MVKArrayRef(pDescriptorWrites, numWrites)) {
+			MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(write.descriptorType);
+			uint32_t stride = getDescriptorUpdateStride(type);
+			const void* src = getDescriptorWriteSource(write, type);
+			if (!src)
+				continue;
+			MVKDescriptorSet* set = reinterpret_cast<MVKDescriptorSet*>(write.dstSet);
+			const MVKDescriptorSetLayout* layout = set->layout;
+			const MVKDescriptorBinding* binding = layout->getBinding(write.dstBinding);
+			id<MTLArgumentEncoder> enc = nullptr;
+			if (layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+				enc = set->argEnc->getEncoder();
+				if (lastDstSet != set) {
+					lastDstSet = set;
+					locks.lockDstForWrite(set->argEnc);
+					[enc setArgumentBuffer:set->gpuBufferObject offset:set->gpuBufferOffset];
+				}
+			}
+			writeDescriptorSetBinding(layout, binding, set, enc, src, type, stride, write.dstArrayElement, write.descriptorCount);
+		}
+		for (const auto& copy : MVKArrayRef(pDescriptorCopies, numCopies)) {
+			MVKDescriptorSet* srcSet = reinterpret_cast<MVKDescriptorSet*>(copy.srcSet);
+			MVKDescriptorSet* dstSet = reinterpret_cast<MVKDescriptorSet*>(copy.dstSet);
+			const MVKDescriptorSetLayout* srcLayout = srcSet->layout;
+			const MVKDescriptorSetLayout* dstLayout = dstSet->layout;
+			if constexpr (CheckMetalFX) {
+				if (__builtin_expect((srcLayout->isMetalFXInteropLayout() && srcLayout->getDevice()->hasConfirmedMetalFXSentinel()) ||
+				                     (dstLayout->isMetalFXInteropLayout() && dstLayout->getDevice()->hasConfirmedMetalFXSentinel()), 0)) {
+					continue;
+				}
+			}
+			assert(srcLayout->argBufMode() == dstLayout->argBufMode());
+			const MVKDescriptorBinding* srcBinding = srcLayout->getBinding(copy.srcBinding);
+			const MVKDescriptorBinding* dstBinding = dstLayout->getBinding(copy.dstBinding);
+			id<MTLArgumentEncoder> srcEnc = nullptr;
+			id<MTLArgumentEncoder> dstEnc = nullptr;
+			if (dstLayout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+				// Lock the required argument encoders...
+				bool needsSrcEnc = needsSourceArgumentEncoderToCopy(dstBinding);
+				dstEnc = dstSet->argEnc->getEncoder();
+				if (needsSrcEnc && srcSet->argEnc != dstSet->argEnc) {
+					// Needs src and dst encoders
+					srcEnc = srcSet->argEnc->getEncoder();
+					if (lastSrcSet != srcSet || lastDstSet != dstSet) {
+						locks.lockSrcDst(srcSet->argEnc, dstSet->argEnc);
+						[srcEnc setArgumentBuffer:srcSet->gpuBufferObject offset:srcSet->gpuBufferOffset];
+						[dstEnc setArgumentBuffer:dstSet->gpuBufferObject offset:dstSet->gpuBufferOffset];
+					}
+				} else {
+					// Only needs dst encoder, which needs to be locked.
+					if (needsSrcEnc)
+						srcEnc = dstEnc;
+					if (lastDstSet != dstSet) {
+						locks.lockDst(dstSet->argEnc);
+						[dstEnc setArgumentBuffer:dstSet->gpuBufferObject offset:dstSet->gpuBufferOffset];
+					}
+				}
+			}
+			copyDescriptorSetBinding(dstLayout, srcBinding, srcSet, srcEnc, dstBinding, dstSet, dstEnc, copy.srcArrayElement, copy.dstArrayElement, copy.descriptorCount);
+			MVKDevice* srcDvc = srcLayout->getDevice();
+			if (srcDvc && srcDvc->hasSparseAliasedResources()) {
+				sparseAliasedCopyEdges.push_back({ srcDvc, srcSet, dstLayout->getDevice(), dstSet });
+			}
+		}
+	}
+	// Resolve copy edges sequentially AFTER locks release and writes are committed so same-call
+	// write -> copy and chained copy -> copy propagate without nesting locks under argEnc->_lock.
+	for (const auto& edge : sparseAliasedCopyEdges) {
+		if (edge.srcDvc && edge.dstDvc && edge.srcDvc->isDescriptorSetSparseAliased(edge.srcSet)) {
+			edge.dstDvc->noteDescriptorSetSparseAliased(edge.dstSet);
+		}
+	}
+}
+
+static bool mvkDispatchMetalFXInteropBatch(MVKDevice* dvc,
+                                           uint32_t numWrites,
+                                           const VkWriteDescriptorSet* pWrites) {
+	if (!dvc || !pWrites || numWrites == 0u) { return false; }
+	const VkWriteDescriptorSet* lastUboWrite = nullptr;
+	bool anyImageWrite = false;
+	for (uint32_t i = 0u; i < numWrites; ++i) {
+		const VkWriteDescriptorSet& w = pWrites[i];
+		if (w.dstBinding == MVK_METALFX_BINDING_UNIFORM &&
+		    w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+		    w.pBufferInfo && w.descriptorCount >= 1u) {
+			lastUboWrite = &w;
+		} else if (((w.dstBinding == MVK_METALFX_BINDING_SAMPLED &&
+		             w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
+		            (w.dstBinding == MVK_METALFX_BINDING_STORAGE &&
+		             w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) &&
+		           w.pImageInfo && w.descriptorCount >= 1u && w.dstArrayElement < MVK_METALFX_SLOT_COUNT) {
+			anyImageWrite = true;
+		}
+	}
+	if (lastUboWrite) {
+		// Validate sentinel UBO strictly BEFORE instantiating MVKMetalFXManager so a coincidental
+		// non-NGX layout with an ordinary UBO never allocates MVKMetalFXManager or drops writes.
+		if (!MVKMetalFXManager::isValidInteropUboWrite(*lastUboWrite)) {
+			if (auto* mfx = dvc->getMetalFXManagerIfExists()) {
+				mfx->clearPendingInteropSet(lastUboWrite->dstSet);
+			}
+			return false;
+		}
+		return dvc->getMetalFXManager()->handleInteropDescriptorWrites(numWrites, pWrites);
+	}
+	if (!anyImageWrite) {
+		return false;
+	}
+	return dvc->getMetalFXManager()->handleInteropDescriptorWrites(numWrites, pWrites);
+}
+
+[[clang::noinline]] static void mvkUpdateDescriptorSetsMetalFXSlow(
+	uint32_t numWrites, const VkWriteDescriptorSet* pDescriptorWrites,
+	uint32_t numCopies, const VkCopyDescriptorSet* pDescriptorCopies)
+{
+	MVKSmallVector<VkWriteDescriptorSet, 8> normalWrites;
+	bool homogeneousHandled = false;
+
+	// Homogeneous single-dstSet nvngx_mvk fast path.
+	if (numWrites > 0u) {
+		const VkDescriptorSet dst0 = pDescriptorWrites[0].dstSet;
+		const MVKDescriptorSet* set0 = reinterpret_cast<const MVKDescriptorSet*>(dst0);
+		if (set0 && set0->layout && set0->layout->isMetalFXInteropLayout()) {
+			bool homogeneous = true;
+			for (uint32_t i = 1u; i < numWrites; ++i) {
+				if (pDescriptorWrites[i].dstSet != dst0) {
+					homogeneous = false;
+					break;
+				}
+			}
+			if (homogeneous) {
+				const bool consumed = mvkDispatchMetalFXInteropBatch(set0->layout->getDevice(), numWrites, pDescriptorWrites);
+				if (consumed) {
+					if (numCopies == 0u) { return; }
+					homogeneousHandled = true;
+				} else {
+					if (numCopies == 0u) {
+						return mvkUpdateDescriptorSetsCore<false>(numWrites, pDescriptorWrites, 0u, nullptr);
+					}
+					for (uint32_t i = 0u; i < numWrites; ++i) {
+						normalWrites.push_back(pDescriptorWrites[i]);
+					}
+					homogeneousHandled = true;
+				}
+			}
+		}
+	}
+
+	// Mixed-batch path: partition interop writes by (device, dstSet) and forward non-interop
+	// writes (plus any unconsumed candidate writes) and non-confirmed-interop copies to Core<false>().
+	if (!homogeneousHandled && numWrites > 0u) {
+		struct InteropGroup {
+			MVKDevice* device;
+			VkDescriptorSet dstSet;
+		};
+		MVKSmallVector<InteropGroup, 4> groups;
+		for (uint32_t i = 0u; i < numWrites; ++i) {
+			const MVKDescriptorSet* set = reinterpret_cast<const MVKDescriptorSet*>(pDescriptorWrites[i].dstSet);
+			if (set && set->layout && set->layout->isMetalFXInteropLayout()) {
+				if (MVKDevice* dvc = set->layout->getDevice()) {
+					bool seen = false;
+					for (const auto& g : groups) {
+						if (g.device == dvc && g.dstSet == pDescriptorWrites[i].dstSet) { seen = true; break; }
+					}
+					if (!seen) { groups.push_back({ dvc, pDescriptorWrites[i].dstSet }); }
 				}
 			} else {
-				// Only needs dst encoder, which needs to be locked.
-				if (needsSrcEnc)
-					srcEnc = dstEnc;
-				if (lastDstSet != dstSet) {
-					locks.lockDst(dstSet->argEnc);
-					[dstEnc setArgumentBuffer:dstSet->gpuBufferObject offset:dstSet->gpuBufferOffset];
+				normalWrites.push_back(pDescriptorWrites[i]);
+			}
+		}
+		MVKSmallVector<VkWriteDescriptorSet, 8> batch;
+		for (const auto& g : groups) {
+			batch.clear();
+			for (uint32_t i = 0u; i < numWrites; ++i) {
+				if (pDescriptorWrites[i].dstSet == g.dstSet) {
+					batch.push_back(pDescriptorWrites[i]);
+				}
+			}
+			if (!batch.empty() && !mvkDispatchMetalFXInteropBatch(g.device, static_cast<uint32_t>(batch.size()), batch.data())) {
+				for (const auto& w : batch) {
+					normalWrites.push_back(w);
 				}
 			}
 		}
-		copyDescriptorSetBinding(dstLayout, srcBinding, srcSet, srcEnc, dstBinding, dstSet, dstEnc, copy.srcArrayElement, copy.dstArrayElement, copy.descriptorCount);
 	}
+
+	MVKSmallVector<VkCopyDescriptorSet, 4> normalCopies;
+	for (uint32_t i = 0u; i < numCopies; ++i) {
+		const MVKDescriptorSet* src = reinterpret_cast<const MVKDescriptorSet*>(pDescriptorCopies[i].srcSet);
+		const MVKDescriptorSet* dst = reinterpret_cast<const MVKDescriptorSet*>(pDescriptorCopies[i].dstSet);
+		const bool srcInterop = src && src->layout && src->layout->isMetalFXInteropLayout() &&
+		                        src->layout->getDevice()->hasConfirmedMetalFXSentinel();
+		const bool dstInterop = dst && dst->layout && dst->layout->isMetalFXInteropLayout() &&
+		                        dst->layout->getDevice()->hasConfirmedMetalFXSentinel();
+		if (!srcInterop && !dstInterop) {
+			normalCopies.push_back(pDescriptorCopies[i]);
+		}
+	}
+
+	if (normalWrites.empty() && normalCopies.empty()) { return; }
+	mvkUpdateDescriptorSetsCore<false>(
+		static_cast<uint32_t>(normalWrites.size()), normalWrites.empty() ? nullptr : normalWrites.data(),
+		static_cast<uint32_t>(normalCopies.size()), normalCopies.empty() ? nullptr : normalCopies.data());
+}
+
+void mvkUpdateDescriptorSets(uint32_t numWrites, const VkWriteDescriptorSet* pDescriptorWrites,
+                             uint32_t numCopies, const VkCopyDescriptorSet* pDescriptorCopies)
+{
+	if (__builtin_expect(sActiveMetalFXInteropLayoutCount.load(std::memory_order_relaxed) != 0u, 0)) {
+		return mvkUpdateDescriptorSetsCore<true>(numWrites, pDescriptorWrites, numCopies, pDescriptorCopies);
+	}
+	return mvkUpdateDescriptorSetsCore<false>(numWrites, pDescriptorWrites, numCopies, pDescriptorCopies);
 }
 
 class DescriptorSetWriteLockTracker {

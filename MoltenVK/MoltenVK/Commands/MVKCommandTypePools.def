@@ -165,6 +165,7 @@ MVK_CMD_TYPE_POOL(BuildAccelerationStructure)
 MVK_CMD_TYPE_POOL(CopyAccelerationStructure)
 MVK_CMD_TYPE_POOL(CopyAccelerationStructureToMemory)
 MVK_CMD_TYPE_POOL(CopyMemoryToAccelerationStructure)
+MVK_CMD_TYPE_POOL(MetalFXUpscale)
 MVK_CMD_TYPE_POOL_LAST(WriteAccelerationStructuresProperties)
 
 #undef MVK_CMD_TYPE_POOL

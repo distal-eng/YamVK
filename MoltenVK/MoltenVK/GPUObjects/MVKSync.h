@@ -848,7 +848,6 @@ protected:
 	// compile-completion handler also takes. The Y observation record is therefore FORMATTED
 	// here into obsOut and WRITTEN by the caller after its lock scope has ended, via
 	// mvkEmitMetalCompileObs . Do not add I/O to this call chain.
-	void compile(std::unique_lock<std::mutex>& lock, dispatch_block_t block) { std::string unused; compile(lock, unused, block); }
 	void compile(std::unique_lock<std::mutex>& lock, std::string& obsOut, dispatch_block_t block,
 				 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 	void beginAsyncCompile(dispatch_block_t block);

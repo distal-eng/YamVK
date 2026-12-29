@@ -45,6 +45,8 @@ class MVKPipeline;
 class MVKGraphicsPipeline;
 class MVKComputePipeline;
 class MVKCmdBeginRenderingBase;
+struct MVKMetalFXScalerEntry;
+struct MVKMetalFXScratchEntry;
 
 typedef uint64_t MVKMTLCommandBufferID;
 
@@ -406,6 +408,23 @@ struct MVKEncoderJournal {
 	};
 	uint32_t nextMetalFXSpanId = 0;
 	MVKSmallVector<MVKMetalFXJournalSpan, 4> metalFXSpans;
+};
+
+/** MoltenVK (MetalFX): span bookkeeping returned by encodeMetalFXSpanBegin() and consumed by encodeMetalFXSpanEnd(). */
+struct MVKMetalFXSpanContext {
+	MVKEncoderJournal* journal = nullptr;
+	id<MTLCommandBuffer> mtlCmdBuffer = nil;
+	id<MTLFence> fxFence = nil;
+	uint32_t spanId = 0u;
+	bool fenceSignaledInCB = false;
+};
+
+/** MoltenVK (MetalFX): per-CB retained scalers, refcounted scratch entries, and transient texture views. */
+struct MVKMetalFXCBRetainedState {
+	MVKSmallVector<MVKMetalFXScalerEntry*, 2> scalerEntries;
+	MVKSmallVector<MVKMetalFXScratchEntry*, 8> scratchEntries;
+	MVKSmallVector<id<MTLTexture>, 8> textures;
+	~MVKMetalFXCBRetainedState();
 };
 
 /** Whether the encoder journal + long-CB attribution record are armed (MVK_PRESENT_OBS_FILE set). */
@@ -790,6 +809,9 @@ public:
 	/** Called when a timestamp command is added. */
 	void recordTimestampCommand();
 
+	/** MoltenVK (MetalFX): marks that this CB (or an executed secondary CB) contains a MetalFX upscale command. */
+	void recordMetalFXUpscaleCommand() { _hasMetalFXUpscaleCommand = true; }
+
 	MVKCommand* getHeadCommand() const { return _head; }
 	inline MVKCmdBeginRenderingBase* getActiveDynamicRenderingCmd() const { return _activeDynamicRenderingCmd; }
 	bool isImmediateEncoding() const { return _immediateCmdEncoder != nullptr; }
@@ -944,11 +966,18 @@ public:
 	MVKVulkanAPIObject* getVulkanAPIObject() override { return _cmdBuffer->getVulkanAPIObject(); };
 
 	/** Encode commands from the command buffer onto the Metal command buffer. */
-	void encode(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandEncodingContext* pEncodingContext);
+	void encode(id<MTLCommandBuffer> mtlCmdBuff,
+				MVKCommandEncodingContext* pEncodingContext,
+				MVKQueueCommandBufferSubmission* cmdSubmission = nullptr);
     
-    void beginEncoding(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandEncodingContext* pEncodingContext);
+    void beginEncoding(id<MTLCommandBuffer> mtlCmdBuff,
+                       MVKCommandEncodingContext* pEncodingContext,
+                       MVKQueueCommandBufferSubmission* cmdSubmission = nullptr);
     void encodeCommands(MVKCommand* command);
     void endEncoding();
+
+	/** Splits the active MTLCommandBuffer across a MTLSharedEvent boundary for SPARSE_ALIASED_BIT coherency. */
+	void splitMTLCommandBufferForSparseAlias();
 
 	/** Encode commands from the specified secondary command buffer onto the Metal command buffer. */
 	void encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer);
@@ -1991,6 +2020,8 @@ public:
 	/** Secondary-CB execution lookahead context (0 B inline bloat via DeferredEncodeState + padding). */
 	MVKCommand* getOuterPrimaryEncodeCmd() const { return _pDeferredEncodeState ? _pDeferredEncodeState->outerPrimaryEncodeCmd : nullptr; }
 	bool remainingSecondaryCBsMayHaveObjectMesh() const { return _remainingSecondaryCBsMayHaveObjectMesh; }
+	void setSecondaryExecutionContext(MVKCommand* outerPrimaryCmd, bool remainingMayHaveObjectMesh);
+	void restoreSecondaryExecutionContext(MVKCommand* prevOuterPrimaryCmd, bool prevRemaining);
 
 #pragma mark Queries
 
@@ -2047,6 +2078,24 @@ public:
 	 */
 	void transferRetainedIOSurfaceTexture(id<MTLTexture> retainedTex);
 	inline void flushRetainedIOSurfaceTextures();
+
+	/** MoltenVK (MetalFX): encapsulated command-encoder hooks for MetalFX upscaling. */
+	id<MTLComputeCommandEncoder> beginMetalFXInternalComputeEncoding();
+	void endMetalFXInternalComputeEncoding();
+	bool encodeMetalFXSpanBegin(bool anySparseBound, MVKMetalFXSpanContext& outSpanCtx, bool& outUnsignaledFenceError);
+	void encodeMetalFXSpanEnd(const MVKMetalFXSpanContext& spanCtx);
+	void encodeMetalFXProxyBlit(id<MTLTexture> srcProxy, id<MTLTexture> dstOut,
+	                            uint32_t width, uint32_t height,
+	                            uint32_t dstOffX, uint32_t dstOffY);
+	void reportMetalFXEncodeError(VkResult res, const char* msg);
+	bool hasMetalFXCommandSubmission() const { return _cmdSubmission != nullptr; }
+	const void* getMetalFXQueueKey() const {
+		return (_pEncodingContext && _pEncodingContext->mvkQueue) ? (const void*)_pEncodingContext->mvkQueue : nullptr;
+	}
+	void retainMetalFXScalerForCB(MVKMetalFXScalerEntry* entry);
+	void retainMetalFXScratchForCB(MVKMetalFXScratchEntry* entry);
+	void transferRetainedMetalFXTexture(id<MTLTexture> retainedTex);
+	inline void flushRetainedMetalFXState();
 
 	/** Fence for synchronizing stage GPU counter sampling, resolving, and copying. */
 	id<MTLFence> getStageCountersMTLFence();
@@ -2209,6 +2258,10 @@ protected:
     void addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t query, uint32_t queryCount);
     void finishQueries();
 	inline void flushPendingQueryHostCopies();
+	void flushPendingQueryHostCopiesSlow();
+	void flushRetainedIOSurfaceTexturesSlow();
+	void flushRetainedMetalFXStateSlow();
+	void maybeDeleteDeferredEncodeState();
 	uint32_t planCoalescedDynamicRenderingChain(const MVKCmdBeginRenderingBase* p1,
 												VkRenderingInfo& mergedInfo,
 												VkRenderingAttachmentInfo mergedColorAtts[kMVKMaxColorAttachmentCount],
@@ -2323,8 +2376,10 @@ protected:
 		bool hasGSIndirectScratch = false;
 		MVKSmallVector<MVKHoistedGSDraw, 8>* hoistedGSDraws = nullptr;
 		uint32_t hoistedGSDrawCursor = 0;
+		MVKMetalFXCBRetainedState* retainedMetalFXState = nullptr;
 	};
 	DeferredEncodeState* _pDeferredEncodeState = nullptr;
+	void clearGSIndirectScratchBuffers();
 	MVKSmallVector<VkClearValue, kMVKDefaultAttachmentCount> _clearValues;
 	MVKSmallVector<MVKImageView*, kMVKDefaultAttachmentCount> _attachments;
 	id<MTLComputeCommandEncoder> _mtlComputeEncoder;
@@ -2476,6 +2531,24 @@ static_assert(std::is_trivially_destructible_v<MVKCommandEncoder::MVKHoistedCoun
               "MVKHoistedCountDraw must stay trivially destructible");
 static_assert(std::is_trivially_copyable_v<MVKCommandEncoder::MVKHoistedCountDraw>,
               "MVKHoistedCountDraw must stay trivially copyable");
+
+inline void MVKCommandEncoder::flushPendingQueryHostCopies() {
+	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->queryHostCopies, 0)) {
+		flushPendingQueryHostCopiesSlow();
+	}
+}
+
+inline void MVKCommandEncoder::flushRetainedIOSurfaceTextures() {
+	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->retainedIOSurfaceTextures, 0)) {
+		flushRetainedIOSurfaceTexturesSlow();
+	}
+}
+
+inline void MVKCommandEncoder::flushRetainedMetalFXState() {
+	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->retainedMetalFXState, 0)) {
+		flushRetainedMetalFXStateSlow();
+	}
+}
 
 
 #pragma mark -

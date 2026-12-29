@@ -20,7 +20,62 @@
 #include "MVKEnvironment.h"
 #include "MVKOSExtensions.h"
 #include "MVKFoundation.h"
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
+
+static bool mvkAsciiCaseEquals(const char* a, size_t len, const char* lowerLit) {
+	if (strlen(lowerLit) != len) { return false; }
+	for (size_t i = 0; i < len; ++i) {
+		unsigned char c = (unsigned char)a[i];
+		if (c >= 'A' && c <= 'Z') { c = (unsigned char)(c - 'A' + 'a'); }
+		if (c != (unsigned char)lowerLit[i]) { return false; }
+	}
+	return true;
+}
+
+static bool mvkIsAsciiSpace(unsigned char c) {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+// Unified boolean env parser shared in semantics with dlss/nvngx_mvk.c.
+// Returns 1 and writes 0/1 to *outVal on recognized boolean/numeric strings;
+// returns 0 on NULL, empty/whitespace-only, or unrecognized tokens so callers fall through.
+static int mvkParseMetalFXEnvBool(const char* s, int* outVal) {
+	if (!s) { return 0; }
+	const char* start = s;
+	while (*start && mvkIsAsciiSpace((unsigned char)*start)) { ++start; }
+	const char* end = start + strlen(start);
+	while (end > start && mvkIsAsciiSpace((unsigned char)end[-1])) { --end; }
+	const size_t len = (size_t)(end - start);
+	if (len == 0u) { return 0; }
+
+	if (mvkAsciiCaseEquals(start, len, "0") ||
+	    mvkAsciiCaseEquals(start, len, "false") ||
+	    mvkAsciiCaseEquals(start, len, "no") ||
+	    mvkAsciiCaseEquals(start, len, "off")) {
+		*outVal = 0;
+		return 1;
+	}
+	if (mvkAsciiCaseEquals(start, len, "1") ||
+	    mvkAsciiCaseEquals(start, len, "true") ||
+	    mvkAsciiCaseEquals(start, len, "yes") ||
+	    mvkAsciiCaseEquals(start, len, "on")) {
+		*outVal = 1;
+		return 1;
+	}
+
+	char* numEnd = nullptr;
+	double d = strtod(start, &numEnd);
+	if (numEnd != start) {
+		while (numEnd < end && mvkIsAsciiSpace((unsigned char)*numEnd)) { ++numEnd; }
+		if (numEnd == end) {
+			*outVal = (d != 0.0) ? 1 : 0;
+			return 1;
+		}
+	}
+	return 0;
+}
 
 
 #pragma mark Support functions
@@ -81,6 +136,9 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 
 	// Only allow useMetalPrivateAPI to be enabled if we were built with support for it.
 	dstMVKConfig.useMetalPrivateAPI = dstMVKConfig.useMetalPrivateAPI && MVK_USE_METAL_PRIVATE_API;
+
+	// Only allow metalFXUpscaleEnabled to be enabled on platforms built with MetalFX support.
+	dstMVKConfig.metalFXUpscaleEnabled = dstMVKConfig.metalFXUpscaleEnabled && MVK_USE_METALFX;
 
 	// For each string member of the destination MVKConfiguration, store the contents
 	// in a std::string, then repoint the member to the contents of the std::string.
@@ -155,6 +213,24 @@ static void mvkInitGlobalConfigFromEnvVars() {
 	// MVK_CONFIG_MEMBER_STRING is added without bumping kMVKConfigurationStringCount, this
 	// catches it here rather than through a member silently reading another's text.
 	assert(evStrIdx == kMVKConfigurationStringCount);
+
+	// Unified MetalFX boolean env parsing (precedence: MVK_CONFIG_METALFX_UPSCALE_ENABLED >
+	// D3DM_ENABLE_METALFX environment fallback > default). Unconditionally overrides
+	// the raw strtod parse from MVKConfigMembers.def so empty strings fall through and tokens like
+	// "true"/"false"/"yes"/"no"/"on"/"off" parse identically in MoltenVK and nvngx_mvk.
+	{
+		std::string mfxEnvStr;
+		int parsedVal = 0;
+		if (mvkGetEnvVar("MVK_CONFIG_METALFX_UPSCALE_ENABLED", mfxEnvStr) &&
+		    mvkParseMetalFXEnvBool(mfxEnvStr.c_str(), &parsedVal)) {
+			evCfg.metalFXUpscaleEnabled = parsedVal ? VK_TRUE : VK_FALSE;
+		} else if (mvkGetEnvVar("D3DM_ENABLE_METALFX", mfxEnvStr) &&
+		           mvkParseMetalFXEnvBool(mfxEnvStr.c_str(), &parsedVal)) {
+			evCfg.metalFXUpscaleEnabled = parsedVal ? VK_TRUE : VK_FALSE;
+		} else {
+			evCfg.metalFXUpscaleEnabled = MVK_CONFIG_METALFX_UPSCALE_ENABLED ? VK_TRUE : VK_FALSE;
+		}
+	}
 
 	// At this point, debugMode has been set by env var MVK_CONFIG_DEBUG.
 	// MVK_CONFIG_DEBUG replaced the deprecataed MVK_DEBUG env var, so for 

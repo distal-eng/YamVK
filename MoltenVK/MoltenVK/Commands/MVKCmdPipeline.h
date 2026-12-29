@@ -130,7 +130,6 @@ protected:
 	bool coversTextures();
 
 	MVKSmallVector<MVKPipelineBarrier, N> _barriers;
-	VkDependencyFlags _dependencyFlags;
 };
 
 // Concrete template class implementations.

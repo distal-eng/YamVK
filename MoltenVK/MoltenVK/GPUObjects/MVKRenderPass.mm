@@ -2059,12 +2059,40 @@ bool MVKRenderPass::hasInternalSparseAliasRiskForGroup(MVKCommandEncoder* cmdEnc
 }
 
 void MVKRenderPass::encodeSubpassDependencyBarriers(MVKCommandEncoder* cmdEncoder, uint32_t dstSubpass) {
+	MVKDevice* mvkDvc = cmdEncoder->getDevice();
+	bool needSparseAliasSplit = false;
+	bool hoistGroupExternalDeps = false;
+	uint32_t hoistGroupLastSp = dstSubpass;
+	if (dstSubpass != VK_SUBPASS_EXTERNAL && dstSubpass < _subpasses.size()) {
+		const MVKFusedSubpassGroup& grp = _subpasses[dstSubpass].getFusedSubpassGroup();
+		if (grp.usesFramebufferFetch && grp.lastSubpass > grp.firstSubpass && dstSubpass == grp.firstSubpass) {
+			hoistGroupExternalDeps = true;
+			hoistGroupLastSp = grp.lastSubpass;
+		}
+	}
 	for (auto& spDep : _subpassDependencies) {
-		if (spDep.dstSubpass != dstSubpass || spDep.srcSubpass == spDep.dstSubpass) { continue; }
+		const bool matchesDirect = (spDep.dstSubpass == dstSubpass);
+		const bool matchesHoistedExternal = hoistGroupExternalDeps &&
+											(spDep.srcSubpass == VK_SUBPASS_EXTERNAL) &&
+											(spDep.dstSubpass > dstSubpass) &&
+											(spDep.dstSubpass <= hoistGroupLastSp);
+		if (!matchesDirect && !matchesHoistedExternal) { continue; }
 
-		uint64_t sourceStageMask = mvkBarrierStagesFromPipelineStageFlags(spDep.srcStageMask);
-		uint64_t destStageMask = mvkBarrierStagesFromPipelineStageFlags(spDep.dstStageMask);
+		bool omittedOM = false;
+		uint64_t sourceStageMask = mvkBarrierStagesFromPipelineStageFlags(spDep.srcStageMask, mvkDvc);
+		uint64_t destStageMask = mvkBarrierStagesFromPipelineStageFlags(spDep.dstStageMask, mvkDvc, &omittedOM);
+		if (omittedOM && sourceStageMask != 0) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
 		cmdEncoder->setBarrier(sourceStageMask, destStageMask);
+
+		// non-self subpass dependencies (EXTERNAL -> subpass, subpass N -> N+1, subpass -> EXTERNAL)
+		// must also flush Metal 4 placement-sparse UAT aliases across an MTLCommandBuffer split.
+		if (!needSparseAliasSplit && mvkSubpassDependencyNeedsSparseAliasSplit(spDep, cmdEncoder)) {
+			needSparseAliasSplit = true;
+		}
+	}
+	if (needSparseAliasSplit) {
+		cmdEncoder->endCurrentMetalEncoding();
+		cmdEncoder->splitMTLCommandBufferForSparseAlias();
 	}
 }
 

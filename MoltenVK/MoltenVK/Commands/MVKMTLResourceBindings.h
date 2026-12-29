@@ -181,5 +181,11 @@ typedef struct MVKPipelineBarrier {
 		levelCount(vkBarrier.subresourceRange.levelCount)
 		{}
 
+	MVKPipelineBarrier(VkPipelineStageFlags2 srcStageMask, VkPipelineStageFlags2 dstStageMask) :
+		type(None),
+		srcStageMask(srcStageMask),
+		dstStageMask(dstStageMask)
+		{}
+
 } MVKPipelineBarrier;
 

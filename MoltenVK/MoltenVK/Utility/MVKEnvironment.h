@@ -881,3 +881,14 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #   define MVK_CONFIG_FORCE_POSITION_INVARIANT 1
 #endif
 
+/**
+ * Enable native Apple MetalFX temporal upscaling (`MTLFXTemporalScaler`, with `MTLFXSpatialScaler`
+ * and Catmull-Rom compute out-of-scale fallback) for NGX/DLSS Vulkan interop (`dlss/`)
+ * and narrow `+0 B` `MTLTextureUsageRenderTarget` output promotion on qualifying 2D storage images.
+ * When `MVK_CONFIG_METALFX_UPSCALE_ENABLED` is unset, `D3DM_ENABLE_METALFX` acts as a process-wide
+ * fallback knob. Defaults to `MVK_USE_METALFX` (`1` on physical macOS/iOS, `0` on visionOS/tvOS/Mac Catalyst/Simulators).
+ */
+#ifndef MVK_CONFIG_METALFX_UPSCALE_ENABLED
+#   define MVK_CONFIG_METALFX_UPSCALE_ENABLED MVK_USE_METALFX
+#endif
+

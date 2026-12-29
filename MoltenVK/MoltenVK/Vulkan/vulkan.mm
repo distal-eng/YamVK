@@ -26,6 +26,7 @@
 #include "MVKCmdPipeline.h"
 #include "MVKCmdDraw.h"
 #include "MVKCmdTransfer.h"
+#include "MVKCmdMetalFX.h"
 #include "MVKCmdQueries.h"
 #include "MVKImage.h"
 #include "MVKBuffer.h"
@@ -37,6 +38,7 @@
 #include "MVKFramebuffer.h"
 #include "MVKSync.h"
 #include "MVKQueue.h"
+#include "MVKMetalFXWire.h"
 #include "MVKQueryPool.h"
 #include "MVKSwapchain.h"
 #include "MVKSurface.h"
@@ -1758,7 +1760,17 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkCmdUpdateBuffer(
     const void*                                 pData) {
 
 	MVKTraceVulkanCallStart();
-    MVKAddCmd(UpdateBuffer, commandBuffer, dstBuffer, dstOffset, dataSize, pData);
+	if (__builtin_expect(dataSize == sizeof(MVKMetalFXPacket) &&
+	                     dstOffset >= MVK_METALFX_CMD_REGION_OFFSET &&
+	                     dstOffset < MVK_METALFX_SENTINEL_BYTES &&
+	                     ((dstOffset - MVK_METALFX_CMD_REGION_OFFSET) % MVK_METALFX_BANK_STRIDE) == 0u &&
+	                     dstBuffer != VK_NULL_HANDLE && pData != nullptr &&
+	                     reinterpret_cast<MVKBuffer*>(dstBuffer)->isMetalFXSentinel() &&
+	                     mvkMetalFXHasEvalMagic(pData), 0)) {
+		MVKAddCmd(MetalFXUpscale, commandBuffer, dstOffset, pData);
+	} else {
+		MVKAddCmd(UpdateBuffer, commandBuffer, dstBuffer, dstOffset, dataSize, pData);
+	}
 	MVKTraceVulkanCallEnd();
 }
 
@@ -4955,6 +4967,194 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetPastPresentationTimingGOOGLE(
 
 MVK_PUBLIC_VULKAN_CORE_ALIAS(vkCmdDrawIndexedIndirectCount, AMD);
 MVK_PUBLIC_VULKAN_CORE_ALIAS(vkCmdDrawIndirectCount, AMD);
+
+
+#pragma mark -
+#pragma mark VK_NVX_binary_import & VK_NVX_image_view_handle (Streamline MetalFX bridge)
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateCuModuleNVX(
+	VkDevice                                    device,
+	const VkCuModuleCreateInfoNVX*              pCreateInfo,
+	const VkAllocationCallbacks*                pAllocator,
+	VkCuModuleNVX*                              pModule) {
+
+	MVKTraceVulkanCallStart();
+	(void)pCreateInfo;
+	(void)pAllocator;
+	if (pModule) { *pModule = VK_NULL_HANDLE; }
+	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+	VkResult rslt = mvkDev
+		? mvkDev->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateCuModuleNVX(): CUDA binary import is not supported on Metal.")
+		: VK_ERROR_FEATURE_NOT_PRESENT;
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateCuFunctionNVX(
+	VkDevice                                    device,
+	const VkCuFunctionCreateInfoNVX*            pCreateInfo,
+	const VkAllocationCallbacks*                pAllocator,
+	VkCuFunctionNVX*                            pFunction) {
+
+	MVKTraceVulkanCallStart();
+	(void)pCreateInfo;
+	(void)pAllocator;
+	if (pFunction) { *pFunction = VK_NULL_HANDLE; }
+	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+	VkResult rslt = mvkDev
+		? mvkDev->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateCuFunctionNVX(): CUDA binary import is not supported on Metal.")
+		: VK_ERROR_FEATURE_NOT_PRESENT;
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkDestroyCuModuleNVX(
+	VkDevice                                    device,
+	VkCuModuleNVX                               module,
+	const VkAllocationCallbacks*                pAllocator) {
+
+	MVKTraceVulkanCallStart();
+	(void)device;
+	(void)module;
+	(void)pAllocator;
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkDestroyCuFunctionNVX(
+	VkDevice                                    device,
+	VkCuFunctionNVX                             function,
+	const VkAllocationCallbacks*                pAllocator) {
+
+	MVKTraceVulkanCallStart();
+	(void)device;
+	(void)function;
+	(void)pAllocator;
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdCuLaunchKernelNVX(
+	VkCommandBuffer                             commandBuffer,
+	const VkCuLaunchInfoNVX*                    pLaunchInfo) {
+
+	MVKTraceVulkanCallStart();
+	(void)pLaunchInfo;
+	if (MVKCommandBuffer* mvkCmdBuff = MVKCommandBuffer::getMVKCommandBuffer(commandBuffer)) {
+		mvkCmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdCuLaunchKernelNVX(): CUDA binary import is not supported on Metal.");
+	}
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL uint32_t vkGetImageViewHandleNVX(
+	VkDevice                                    device,
+	const VkImageViewHandleInfoNVX*             pInfo) {
+
+	MVKTraceVulkanCallStart();
+	(void)device;
+	(void)pInfo;
+	MVKTraceVulkanCallEnd();
+	return 0u;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL uint64_t vkGetImageViewHandle64NVX(
+	VkDevice                                    device,
+	const VkImageViewHandleInfoNVX*             pInfo) {
+
+	MVKTraceVulkanCallStart();
+	(void)device;
+	(void)pInfo;
+	MVKTraceVulkanCallEnd();
+	return 0ULL;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetImageViewAddressNVX(
+	VkDevice                                    device,
+	VkImageView                                 imageView,
+	VkImageViewAddressPropertiesNVX*            pProperties) {
+
+	MVKTraceVulkanCallStart();
+	(void)imageView;
+	if (pProperties) {
+		pProperties->deviceAddress = 0;
+		pProperties->size = 0;
+	}
+	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+	VkResult rslt = mvkDev
+		? mvkDev->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkGetImageViewAddressNVX(): NVIDIA image view device address lookup is not supported on Metal.")
+		: VK_ERROR_FEATURE_NOT_PRESENT;
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL uint64_t vkGetDeviceCombinedImageSamplerIndexNVX(
+	VkDevice                                    device,
+	uint64_t                                    imageViewIndex,
+	uint64_t                                    samplerIndex) {
+
+	MVKTraceVulkanCallStart();
+	(void)device;
+	(void)imageViewIndex;
+	(void)samplerIndex;
+	MVKTraceVulkanCallEnd();
+	return 0ULL;
+}
+
+
+#pragma mark -
+#pragma mark VK_NV_mesh_shader (NVIDIA Turing+ capability spoof fail-safe stubs)
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdDrawMeshTasksNV(
+	VkCommandBuffer                             commandBuffer,
+	uint32_t                                    taskCount,
+	uint32_t                                    firstTask) {
+
+	MVKTraceVulkanCallStart();
+	(void)taskCount;
+	(void)firstTask;
+	if (MVKCommandBuffer* mvkCmdBuff = MVKCommandBuffer::getMVKCommandBuffer(commandBuffer)) {
+		mvkCmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawMeshTasksNV(): VK_NV_mesh_shader drawing is not supported on Metal; use VK_EXT_mesh_shader.");
+	}
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdDrawMeshTasksIndirectNV(
+	VkCommandBuffer                             commandBuffer,
+	VkBuffer                                    buffer,
+	VkDeviceSize                                offset,
+	uint32_t                                    drawCount,
+	uint32_t                                    stride) {
+
+	MVKTraceVulkanCallStart();
+	(void)buffer;
+	(void)offset;
+	(void)drawCount;
+	(void)stride;
+	if (MVKCommandBuffer* mvkCmdBuff = MVKCommandBuffer::getMVKCommandBuffer(commandBuffer)) {
+		mvkCmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawMeshTasksIndirectNV(): VK_NV_mesh_shader drawing is not supported on Metal; use VK_EXT_mesh_shader.");
+	}
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdDrawMeshTasksIndirectCountNV(
+	VkCommandBuffer                             commandBuffer,
+	VkBuffer                                    buffer,
+	VkDeviceSize                                offset,
+	VkBuffer                                    countBuffer,
+	VkDeviceSize                                countBufferOffset,
+	uint32_t                                    maxDrawCount,
+	uint32_t                                    stride) {
+
+	MVKTraceVulkanCallStart();
+	(void)buffer;
+	(void)offset;
+	(void)countBuffer;
+	(void)countBufferOffset;
+	(void)maxDrawCount;
+	(void)stride;
+	if (MVKCommandBuffer* mvkCmdBuff = MVKCommandBuffer::getMVKCommandBuffer(commandBuffer)) {
+		mvkCmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawMeshTasksIndirectCountNV(): VK_NV_mesh_shader drawing is not supported on Metal; use VK_EXT_mesh_shader.");
+	}
+	MVKTraceVulkanCallEnd();
+}
 
 
 #pragma mark -

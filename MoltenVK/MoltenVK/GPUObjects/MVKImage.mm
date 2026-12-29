@@ -29,6 +29,7 @@
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKCodec.h"
+#include "MVKMetalFXManager.h"
 #include <atomic>
 #include <cstdio>
 #include <memory>
@@ -362,8 +363,15 @@ struct MVKScopedImageTempTextures {
     }
 };
 
-#pragma mark -
-#pragma mark MVKImagePlane
+struct MVKScopedMetalFXBackingInvalidation {
+	MVKImage* image = nullptr;
+	bool active = false;
+	~MVKScopedMetalFXBackingInvalidation() {
+		if (active && image) {
+			image->invalidateMetalFXBacking();
+		}
+	}
+};
 
 MVKVulkanAPIObject* MVKImagePlane::getVulkanAPIObject() { return _image; }
 
@@ -386,6 +394,7 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
                                           dvcMem &&
                                           dvcMem->isDedicatedAllocation() &&
                                           !dvcMem->isDedicatedOwnerImage(_image);
+    MVKScopedMetalFXBackingInvalidation mfxInvalidate{ _image, false };
     MVKScopedImageTempTextures tempRel{ _image->getMTLDevice() };
     bool donorMayHaveIOSurface = false;
     bool donorUnavailable = false;
@@ -423,6 +432,8 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
                     p->_mtlTextureViews.clear();
                 }
                 _image->_hasMaterializedMemorylessBacking.store(true, std::memory_order_release);
+                _image->_metalFXBackingEpoch.fetch_add(1u, std::memory_order_acq_rel);
+                mfxInvalidate.active = true;
             } else {
                 return curTex;
             }
@@ -2381,6 +2392,30 @@ id<MTLTexture> MVKImage::getMTLTexture(uint8_t planeIndex, MTLPixelFormat mtlPix
     return _planes[planeIndex]->getMTLTexture(mtlPixFmt);
 }
 
+id<MTLTexture> MVKImage::tryRetainPlaneMTLTexture(uint8_t planeIndex, uint64_t* outBackingEpoch) {
+	if (outBackingEpoch) { *outBackingEpoch = 0u; }
+	if (_isSwapchainImage) { return nil; }
+	{
+		std::lock_guard<std::mutex> lock(_lock);
+		if (planeIndex >= _planes.size() || !_planes[planeIndex]) { return nil; }
+		id<MTLTexture> tex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_acquire);
+		if (tex != nil && !(tex.storageMode == MTLStorageModeMemoryless &&
+		                    getMTLStorageMode() != MTLStorageModeMemoryless)) {
+			if (outBackingEpoch) { *outBackingEpoch = _metalFXBackingEpoch.load(std::memory_order_relaxed); }
+			return [tex retain];
+		}
+	}
+	// Cold path: trigger lazy creation or memoryless materialization outside _lock, then retain under _lock.
+	(void)getMTLTexture(planeIndex);
+	{
+		std::lock_guard<std::mutex> lock(_lock);
+		if (planeIndex >= _planes.size() || !_planes[planeIndex]) { return nil; }
+		id<MTLTexture> tex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_acquire);
+		if (outBackingEpoch) { *outBackingEpoch = _metalFXBackingEpoch.load(std::memory_order_relaxed); }
+		return tex ? [tex retain] : nil;
+	}
+}
+
 struct MVKScopedDetachedPlane {
 	MVKDevice* dev = nullptr;
 	MVKImagePlane* plane = nullptr;
@@ -2416,6 +2451,7 @@ struct MVKScopedDBIOSurfacePurge {
 
 VkResult MVKImage::setMTLTexture(uint8_t planeIndex, id<MTLTexture> mtlTexture) {
 	MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
+	MVKScopedMetalFXBackingInvalidation mfxInvalidate{ this, false };
 	MVKScopedDBIOSurfacePurge dbIOSurfPurge{ _device, this, false };
 	MVKScopedDetachedPlane scopedDetach{ _device };
 	lock_guard<mutex> lock(_lock);
@@ -2426,6 +2462,8 @@ VkResult MVKImage::setMTLTexture(uint8_t planeIndex, id<MTLTexture> mtlTexture) 
 
 	id<MTLTexture> curTex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_relaxed);
 	if (curTex == mtlTexture) { return VK_SUCCESS; }
+	_metalFXBackingEpoch.fetch_add(1u, std::memory_order_acq_rel);
+	mfxInvalidate.active = true;
 	if (_ioSurface || curTex) { dbIOSurfPurge.active = true; }
 
 	// RP rebase: a MID-LIFE rebase — the plane holds a live MTLTexture and this call is about to
@@ -2491,6 +2529,7 @@ IOSurfaceRef MVKImage::getIOSurface() { return _ioSurface; }
 
 VkResult MVKImage::useIOSurface(IOSurfaceRef ioSurface) {
 	MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
+	MVKScopedMetalFXBackingInvalidation mfxInvalidate{ this, false };
 	MVKScopedDBIOSurfacePurge dbIOSurfPurge{ _device, this, false };
 	MVKScopedDetachedPlanes scopedDetach{ _device };
 	lock_guard<mutex> lock(_lock);
@@ -2500,6 +2539,8 @@ VkResult MVKImage::useIOSurface(IOSurfaceRef ioSurface) {
 		markMayHaveIOSurface();
 		return VK_SUCCESS;
 	}
+	_metalFXBackingEpoch.fetch_add(1u, std::memory_order_acq_rel);
+	mfxInvalidate.active = true;
 	if (_ioSurface) { dbIOSurfPurge.active = true; }
 
     for (uint8_t planeIndex = 0; planeIndex < _planes.size(); planeIndex++) {
@@ -2736,10 +2777,13 @@ bool MVKImage::hasMemorylessAttachmentBacking() const {
 void MVKImage::materializeMemorylessBacking() {
 	if (!hasMemorylessAttachmentBacking()) { return; }
 
+	MVKScopedMetalFXBackingInvalidation mfxInvalidate{ this, false };
 	MVKScopedImageTempTextures tempRel{ getMTLDevice() };
 	lock_guard<mutex> lock(_lock);
 	if (!hasMemorylessAttachmentBacking()) { return; }
 	_hasMaterializedMemorylessBacking.store(true, std::memory_order_release);
+	_metalFXBackingEpoch.fetch_add(1u, std::memory_order_acq_rel);
+	mfxInvalidate.active = true;
 
 	for (MVKImagePlane* plane : _planes) {
 		plane->_mtlResourceID.store(0, std::memory_order_release);
@@ -2779,6 +2823,53 @@ HeapAllocation* MVKImage::getHeapAllocation(uint32_t planeIndex) {
     return (heapAllocation.isValid()) ? &heapAllocation : nullptr;
 }
 
+bool MVKImage::shouldPromoteForMetalFXOutput(MTLPixelFormat mtlPixFmt) const {
+#if !MVK_USE_METALFX
+	(void)mtlPixFmt;
+	return false;
+#else
+	if (_mtlTextureType != MTLTextureType2D ||
+	    _mipLevels != 1u || _arrayLayers != 1u ||
+	    _samples != VK_SAMPLE_COUNT_1_BIT ||
+	    _extent.width < 256u || _extent.height < 144u || _extent.depth != 1u) {
+		return false;
+	}
+	const VkImageUsageFlags combined = _usage | _stencilUsage;
+	constexpr VkImageUsageFlags kDisallowedUsages =
+		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+		VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+		VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+	if (!mvkIsAnyFlagEnabled(combined, VK_IMAGE_USAGE_STORAGE_BIT) ||
+	    mvkIsAnyFlagEnabled(combined, kDisallowedUsages)) {
+		return false;
+	}
+	if (_isLinear || _isLinearForAtomics || _isSparse || _isAliasable ||
+	    _shouldSupportAtomics || _hasMutableFormat || _isSwapchainImage) {
+		return false;
+	}
+	if (!_device || !_device->getMVKConfig().metalFXUpscaleEnabled ||
+	    !_device->supportsApple7() ||
+	    false) {
+		return false;
+	}
+	if (!mvkIsAnyFlagEnabled(getPixelFormats()->getCapabilities(mtlPixFmt), kMVKMTLFmtCapsColorAtt)) {
+		return false;
+	}
+	switch (mtlPixFmt) {
+		case MTLPixelFormatRGBA16Float:
+		case MTLPixelFormatRG11B10Float:
+		case MTLPixelFormatRGBA8Unorm:
+		case MTLPixelFormatBGRA8Unorm:
+		case MTLPixelFormatRGB10A2Unorm:
+		case MTLPixelFormatBGR10A2Unorm:
+			return true;
+		default:
+			return false;
+	}
+#endif
+}
+
 MTLTextureUsage MVKImage::getMTLTextureUsage(MTLPixelFormat mtlPixFmt, uint8_t planeIndex) {
 
 	// In the special case of a dedicated aliasable image, we must presume the texture can be used for anything.
@@ -2800,7 +2891,7 @@ MTLTextureUsage MVKImage::getMTLTextureUsage(MTLPixelFormat mtlPixFmt, uint8_t p
 														   _shouldSupportAtomics && getMetalFeatures().nativeTextureAtomics,
 														   getMTLStorageMode() == MTLStorageModeMemoryless,
 														   allowShaderDSResolve);
-	if (planeIndex == 0 && false) {
+	if (planeIndex == 0 && shouldPromoteForMetalFXOutput(mtlPixFmt)) {
 		mvkEnableFlags(mtlUsage, MTLTextureUsageRenderTarget);
 	}
 
@@ -2841,7 +2932,7 @@ id<MTLTexture> MVKImage::newDedicatedExportMTLTexture(MVKDeviceMemory* dvcMem, b
 												_shouldSupportAtomics && getMetalFeatures().nativeTextureAtomics,
 												stgMode == MTLStorageModeMemoryless,
 												allowShaderDSResolve);
-	if (!_isAliasable && false) {
+	if (!_isAliasable && shouldPromoteForMetalFXOutput(plane0->_mtlPixFmt)) {
 		mvkEnableFlags(mtlUsage, MTLTextureUsageRenderTarget);
 	}
 	VkExtent3D ext = getExtent3D(0, 0);
@@ -3251,7 +3342,26 @@ void MVKImage::unregisterSparseAliasedResource() {
 	}
 }
 
+void MVKImage::invalidateMetalFXBacking() {
+	if (!_hasMetalFXViewRegistrations.load(std::memory_order_acquire) || !_device) { return; }
+	if (auto* mfx = _device->getMetalFXManagerIfExists()) {
+		mfx->invalidateImageBacking(this);
+	}
+}
+
+void MVKImage::unregisterMetalFXImage() {
+	if (_metalFXDestroyed.load(std::memory_order_relaxed)) { return; }
+	_metalFXDestroyed.store(true, std::memory_order_seq_cst);
+	if (!_hasMetalFXViewRegistrations.load(std::memory_order_seq_cst)) { return; }
+	if (_device) {
+		if (auto* mfx = _device->getMetalFXManagerIfExists()) {
+			mfx->unregisterImage(this);
+		}
+	}
+}
+
 void MVKImage::destroy() {
+	unregisterMetalFXImage();
 	for (MVKImageMemoryBinding* binding : _memoryBindings) {
 		if (binding) { MVKDeviceMemory::detachDedicatedDonor(&binding->_deviceMemory, this); }
 	}
@@ -3260,6 +3370,7 @@ void MVKImage::destroy() {
 }
 
 MVKImage::~MVKImage() {
+	unregisterMetalFXImage();
 	unregisterSparseAliasedResource();
 	releaseOpaqueSparseBacking();
 	mvkDestroyContainerContents(_memoryBindings);
@@ -3456,6 +3567,7 @@ void MVKSwapchainImage::destroy() {
 	// crashed outright once a plane held any format view (see releaseMTLTexture()).
 	// reaches releaseMTLTexture() with a non-empty view map and a null _device — the state its
 	// null guards exist for, which no ordinary run produces.
+	unregisterMetalFXImage();
 	if ( !mvkImagePlaneSkipPreDetachRelease() ) {
 		for (MVKImagePlane* plane : _planes) { plane->releaseMTLTexture(); }
 	}
@@ -3521,21 +3633,38 @@ static void signalAndUntrack(const MVKSwapchainSignaler& signaler) {
 
 VkResult MVKPresentableSwapchainImage::acquireAndSignalWhenAvailable(MVKSemaphore* semaphore, MVKFence* fence) {
 
-	// Now that this image is being acquired, release the existing drawable and its texture.
-	// This is not done earlier so the texture is retained for any post-processing such as screen captures, etc.
-	releaseMetalDrawable();
+	id<CAMetalDrawable> oldDrwbl = nil;
+	bool signalNow = false;
+	MVKSwapchainSignaler signaler = {};
 
-	lock_guard<mutex> lock(_availabilityLock);
+	{
+		lock_guard<mutex> lock(_availabilityLock);
 
-	// Upon acquisition, update acquisition ID immediately, to move it to the back of the chain,
-	// so other images will be preferred if either all images are available or no images are available.
-	_availability.acquisitionID = _swapchain->getNextAcquisitionID();
+		// Upon acquisition, update acquisition ID immediately, to move it to the back of the chain,
+		// so other images will be preferred if either all images are available or no images are available.
+		_availability.acquisitionID = _swapchain->getNextAcquisitionID();
 
-	auto signaler = MVKSwapchainSignaler{fence, semaphore, semaphore ? semaphore->deferSignal() : 0};
-	if (_availability.isAvailable) {
-		_availability.isAvailable = false;
+		signaler = MVKSwapchainSignaler{fence, semaphore, semaphore ? semaphore->deferSignal() : 0, false};
+		if (_outstandingAcquires == 0) {
+			// Now that this image is being newly acquired with no queued present in flight, extract any existing drawable.
+			oldDrwbl = takeExistingCAMetalDrawable();
+			_availability.isAvailable = false;
+			_outstandingAcquires = 1;
+			signalNow = true;
+		} else {
+			_outstandingAcquires++;
+			retainUnreadyBinarySignal(signaler);
+			_availabilitySignalers.push_back(signaler);
+			track(signaler);
+		}
+	}
 
-		// If signalling through a MTLEvent, signal through an ephemeral MTLCommandBuffer.
+	if (oldDrwbl) {
+		[oldDrwbl release];
+	}
+
+	if (signalNow) {
+		// If signalling through a MTLEvent, signal through an ephemeral MTLCommandBuffer outside _availabilityLock.
 		// Another option would be to use MTLSharedEvent in MVKSemaphore, but that might
 		// impose unacceptable performance costs to handle this particular case.
 		@autoreleasepool {
@@ -3549,12 +3678,7 @@ VkResult MVKPresentableSwapchainImage::acquireAndSignalWhenAvailable(MVKSemaphor
 			signal(signaler.fence);
 			[mtlCmdBuff commit];
 		}
-
-		_preSignaler = signaler;
-	} else {
-		_availabilitySignalers.push_back(signaler);
 	}
-	track(signaler);
 
 	return getConfigurationResult();
 }
@@ -3794,6 +3918,92 @@ static void mvkReadbackMarker(IOSurfaceRef srf, uint64_t serial, void* obsSwapch
 	}
 }
 
+id<CAMetalDrawable> MVKPresentableSwapchainImage::takeExistingCAMetalDrawable() {
+	lock_guard<mutex> lock(_drawableLock);
+	id<CAMetalDrawable> drwbl = _mtlDrawable;
+	_mtlDrawable = nil;
+	return drwbl;
+}
+
+id<CAMetalDrawable> MVKPresentableSwapchainImage::takeCAMetalDrawable() {
+	if (_mtlTextureHeadless) { return nil; }
+	id<CAMetalDrawable> drwbl = takeExistingCAMetalDrawable();
+	if ( !drwbl ) {
+		getCAMetalDrawable();
+		drwbl = takeExistingCAMetalDrawable();
+	}
+	return drwbl;
+}
+
+MVKVendDrawableResult MVKPresentableSwapchainImage::vendCAMetalDrawableUnlocked(MVKSwapchain* sc,
+																				CAMetalLayer* mtlLayer,
+																				uint32_t attemptCnt) {
+	MVKVendDrawableResult res = {};
+	if ( !sc || attemptCnt == 0u ) {
+		res.poolExhausted = true;
+		return res;
+	}
+
+	@autoreleasepool {
+		bool hasInvalidFormat = false;
+		const char* obsPath = mvkPresentObsPath();
+		uint64_t obsStart = obsPath ? mvkGetRuntimeNanoseconds() : 0;
+
+		// Vend-hold: do not ASK the pool for a drawable until this image's previous
+		// present has a displayed successor. Once per vend, before the first attempt —
+		// a nil attempt is the pool's ~1 s starvation timeout and must not re-wait. The
+		// render thread holds no MVK lock here (both callers: getMTLTexture at encode,
+		// presentCAMetalDrawable at present).
+		const uint64_t holdSeq = _vendHoldSeq.load(std::memory_order_acquire);
+		if (mvkVendHoldEnabled() && holdSeq) {
+			uint64_t waitedNs = 0;
+			int why = sc->waitVendHold(holdSeq, &waitedNs);
+			if (why != 0) {			// engaged: log it. 0 = predicate already true = silent.
+				if (obsPath) {
+					mvkAppendPresentObsFmt(obsPath,
+										   "H t=%llu sc=%p seq=%llu wait_us=%.1f reason=%s\n",
+										   (unsigned long long)mvkGetRuntimeNanoseconds(),
+										   (void*)sc, (unsigned long long)holdSeq,
+										   (double)waitedNs / 1.0e3,
+										   why == 1 ? "confirmed" : why == 2 ? "timeout" : "dying");
+				}
+			}
+		}
+
+		res.perfStartTime = mvkGetTimestamp();
+		for (uint32_t attemptIdx = 0; !res.drawable && attemptIdx < attemptCnt; attemptIdx++) {
+			res.attempts++;
+			res.drawable = [mtlLayer.nextDrawable retain];	// retained
+			hasInvalidFormat = res.drawable && !res.drawable.texture.pixelFormat;
+			if (hasInvalidFormat) {
+				[res.drawable release];
+				res.drawable = nil;
+			} else if (res.drawable) {
+				markMayHaveIOSurface();
+			}
+		}
+		static const double vendObsMs = [] {
+			const char* s = getenv("MVK_DRAWABLE_VEND_OBS_MS");
+			return s ? strtod(s, nullptr) : 4.0;
+		}();
+		double vendMs = obsPath ? (double)(mvkGetRuntimeNanoseconds() - obsStart) / 1.0e6 : 0.0;
+		if (obsPath && (res.attempts > 1 || (vendObsMs > 0.0 && vendMs >= vendObsMs))) {
+			uint64_t vendTid = 0; pthread_threadid_np(nullptr, &vendTid);
+			mvkAppendPresentObsFmt(obsPath,
+								   "N t=%llu sc=%p att=%u ok=%d ms=%.3f blocked=%d tid=%llu\n",
+								   (unsigned long long)mvkGetRuntimeNanoseconds(), (void*)sc,
+								   res.attempts, res.drawable ? 1 : 0, vendMs,
+								   res.attempts > 1 ? 0 : 1, (unsigned long long)vendTid);
+		}
+		if (res.drawable && !hasInvalidFormat && mvkVendStampEnabled()) {
+			mvkVendStampDrawable(res.drawable, (void*)sc);
+		}
+		res.invalidFormat = hasInvalidFormat;
+		res.poolExhausted = (!hasInvalidFormat && !res.drawable);
+	}
+	return res;
+}
+
 // Calling nextDrawable may result in a nil drawable, or a drawable with no pixel format.
 // Attempt several times to retrieve a good drawable, and set an error to trigger the
 // swapchain to be re-established if one cannot be retrieved.
@@ -3801,30 +4011,111 @@ id<CAMetalDrawable> MVKPresentableSwapchainImage::getCAMetalDrawable() {
 
 	if (_mtlTextureHeadless) { return nil; }	// If headless, there is no drawable.
 
-	if ( !_mtlDrawable ) {
-		@autoreleasepool {
-			bool hasInvalidFormat = false;
-			uint32_t attemptCnt = _swapchain->getImageCount();	// Attempt a resonable number of times
-			for (uint32_t attemptIdx = 0; !_mtlDrawable && attemptIdx < attemptCnt; attemptIdx++) {
-				uint64_t startTime = getPerformanceTimestamp();
-				_mtlDrawable = [_swapchain->getCAMetalLayer().nextDrawable retain];	// retained
-				addPerformanceInterval(getPerformanceStats().queue.retrieveCAMetalDrawable, startTime);
-				hasInvalidFormat = _mtlDrawable && !_mtlDrawable.texture.pixelFormat;
-				if (hasInvalidFormat) { releaseMetalDrawable(); }
-			}
-			if (hasInvalidFormat) {
-				setConfigurationResult(reportError(VK_ERROR_OUT_OF_DATE_KHR, "CAMetalDrawable with valid format could not be acquired after %d attempts.", attemptCnt));
-			} else if ( !_mtlDrawable ) {
-				setConfigurationResult(reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "CAMetalDrawable could not be acquired after %d attempts.", attemptCnt));
+	{
+		lock_guard<mutex> lock(_drawableLock);
+		if (_mtlDrawable) { return _mtlDrawable; }
+	}
+
+	uint32_t attemptCnt = _swapchain->getImageCount();	// Attempt a resonable number of times
+	MVKVendDrawableResult res = vendCAMetalDrawableUnlocked(_swapchain, _swapchain->getCAMetalLayer(), attemptCnt);
+	if (res.attempts > 0u) {
+		addPerformanceInterval(getPerformanceStats().queue.retrieveCAMetalDrawable, res.perfStartTime);
+	}
+	if (res.invalidFormat) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DATE_KHR, "CAMetalDrawable with valid format could not be acquired after %d attempts.", attemptCnt));
+	} else if (res.poolExhausted) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "CAMetalDrawable could not be acquired after %d attempts.", attemptCnt));
+	}
+	id<CAMetalDrawable> vendedDrawable = res.drawable;
+
+	if (vendedDrawable) {
+		bool published = false;
+		{
+			lock_guard<mutex> lock(_drawableLock);
+			if ( !_isDetaching && !_mtlDrawable ) {
+				_mtlDrawable = vendedDrawable;
+				published = true;
 			}
 		}
+		if ( !published ) {
+			[vendedDrawable release];
+			lock_guard<mutex> lock(_drawableLock);
+			return _isDetaching ? nil : _mtlDrawable;
+		}
 	}
-	return _mtlDrawable;
+	return vendedDrawable;
 }
 
 // If not headless, retrieve the MTLTexture directly from the CAMetalDrawable.
 id<MTLTexture> MVKPresentableSwapchainImage::getMTLTexture(uint8_t planeIndex) {
 	return _mtlTextureHeadless ? _mtlTextureHeadless : getCAMetalDrawable().texture;
+}
+
+id<MTLTexture> MVKPresentableSwapchainImage::tryRetainCurrentMTLTexture(VkResult* outErr) {
+	if (outErr) { *outErr = VK_SUCCESS; }
+	MVKSwapchain* sc = nullptr;
+	{
+		std::lock_guard<std::mutex> detLock(_detachmentLock);
+		if (!_swapchain || !_device) { return nil; }
+		sc = _swapchain;
+		sc->retain();
+	}
+
+	bool detaching = false;
+	id<MTLTexture> tex = nil;
+	{
+		std::lock_guard<std::mutex> drwLock(_drawableLock);
+		if (_isDetaching) {
+			detaching = true;
+		} else if (_mtlTextureHeadless) {
+			tex = [_mtlTextureHeadless retain];
+		} else if (_mtlDrawable) {
+			tex = [_mtlDrawable.texture retain];
+		}
+	}
+	if (detaching || tex != nil) {
+		sc->release();
+		return tex;
+	}
+
+	// Cold-vend via retained local swapchain + retained CAMetalLayer outside _drawableLock,
+	// re-checking _isDetaching before publish. Uses vendCAMetalDrawableUnlocked so this->_device /
+	// this->_swapchain are never touched if detachSwapchain() races concurrently.
+	id<CAMetalDrawable> vendedDrawable = nil;
+	uint32_t attemptCnt = 0u;
+	CAMetalLayer* mtlLayer = sc->tryRetainCAMetalLayerForColdVend(attemptCnt);
+	if (mtlLayer) {
+		MVKVendDrawableResult res = vendCAMetalDrawableUnlocked(sc, mtlLayer, attemptCnt);
+		[mtlLayer release];
+		vendedDrawable = res.drawable;
+		if (outErr) {
+			if (res.invalidFormat) {
+				*outErr = VK_ERROR_OUT_OF_DATE_KHR;
+			} else if (res.poolExhausted) {
+				*outErr = VK_ERROR_OUT_OF_POOL_MEMORY;
+			}
+		}
+	}
+
+	if (vendedDrawable) {
+		bool published = false;
+		{
+			std::lock_guard<std::mutex> drwLock(_drawableLock);
+			if (!_isDetaching && !_mtlDrawable) {
+				_mtlDrawable = vendedDrawable;
+				published = true;
+				tex = [_mtlDrawable.texture retain];
+			} else if (!_isDetaching && _mtlDrawable) {
+				tex = [_mtlDrawable.texture retain];
+			}
+		}
+		if (!published) {
+			[vendedDrawable release];
+		}
+	}
+
+	sc->release();
+	return tex;
 }
 
 // Present-order observability (corruption-hunt rewind face): MVK_PRESENT_OBS_FILE=<path>
@@ -3858,6 +4149,7 @@ static const char* mvkPresentObsPath() {
 	}();
 	return path;
 }
+static std::atomic<uint64_t> _mvkPresentObsSerial{0};
 
 // R record: one line every time an MVKImageViewPlane resolves its Metal texture view against a
 // base — `derive` when a new MTLTexture view is built, `recycle` when one already derived from
@@ -3977,6 +4269,12 @@ static void mvkPresentObsLogPT(uint64_t serial, uint64_t ptNs) {
 	}
 }
 
+// T records (MVKSwapchain.mm) stamp the most recent present serial into each
+// contents-set event so transaction timing can be joined against P records.
+uint64_t mvkPresentObsCurrentSerial() {
+	return _mvkPresentObsSerial.load(std::memory_order_relaxed);
+}
+
 // Present-serial watermark (MVK_PRESENT_STAMP=1, profiling discriminator): stamp each
 // present's serial into the drawable as a machine-readable block, encoded on the PRESENT
 // command buffer — always the drawable's last writer, so the glass shows the stamp of
@@ -4065,47 +4363,181 @@ static void mvkEncodePresentStamp(id<MTLCommandBuffer> mtlCmdBuff, id<MTLTexture
 // Present the drawable and make myself available only once the command buffer has completed.
 // Pass MVKImagePresentInfo by value because it may not exist when the callback runs.
 VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffer> mtlCmdBuff,
-															  MVKImagePresentInfo presentInfo) {
-	_swapchain->renderWatermark(getMTLTexture(0), mtlCmdBuff);
+															  MVKImagePresentInfo& presentInfo) {
+	mvkNoteDelayLeverPresent();		// arms MVK_DELAY_SIGNAL_MS after its boot-exclusion window
 
-	// According to Apple, it is more performant to call MTLDrawable present from within a
-	// MTLCommandBuffer scheduled-handler than it is to call MTLCommandBuffer presentDrawable:.
-	// But get current drawable now, intead of in handler, because a new drawable might be acquired by then.
-	// Attach present handler before presenting to avoid race condition.
-	id<CAMetalDrawable> mtlDrwbl = getCAMetalDrawable();
+	// Extract the vended drawable before getPresentationSignaler() drops _outstandingAcquires,
+	// closing the window where a concurrent vkAcquireNextImageKHR sees _outstandingAcquires == 0
+	// and releases _mtlDrawable, and avoiding any app-thread pre-encode steal in vkQueuePresentKHR.
+	id<CAMetalDrawable> mtlDrwbl = takeCAMetalDrawable();
+	// Sample both opaque texture pointer and monotonic IOSurface registration sequence BEFORE
+	// getPresentationSignaler() makes this image re-acquirable, eliminating pointer-reuse ABA
+	// in the async addCompletedHandler: purge while keeping 0 retains / 0 locks on non-DB apps.
+	MVKDevice* presentDev = presentInfo.queue ? presentInfo.queue->getDevice() : _device;
+	const void* presentedTexPtr = nullptr;
+	uint64_t presentRegSeq = 0;
+	(void)presentDev; (void)presentedTexPtr; (void)presentRegSeq;
 	MVKSwapchainSignaler signaler = getPresentationSignaler();
-	[mtlCmdBuff addScheduledHandler: ^(id<MTLCommandBuffer> mcb) {
 
-		addPresentedHandler(mtlDrwbl, presentInfo, signaler);
-
-		// Try to do any present mode transitions as late as possible in an attempt
-		// to avoid visual disruptions on any presents already on the queue.
-		if (presentInfo.presentMode != VK_PRESENT_MODE_MAX_ENUM_KHR) {
-			mtlDrwbl.layer.displaySyncEnabledMVK = (presentInfo.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
+	if ( !mtlCmdBuff ) {
+		[mtlDrwbl release];
+		releaseMetalDrawable();
+		releaseUnreadyBinarySignal(signaler);
+		signal(presentInfo.fence);
+		signalAndUntrack(signaler);
+		{
+			lock_guard<mutex> lock(_detachmentLock);
+			if (_swapchain) { _swapchain->notifyPresentComplete(presentInfo); }
 		}
-		if (presentInfo.desiredPresentTime) {
-			[mtlDrwbl presentAtTime: (double)presentInfo.desiredPresentTime * 1.0e-9];
+		VkResult cfgRslt = getConfigurationResult();
+		return (cfgRslt != VK_SUCCESS) ? cfgRslt : VK_ERROR_OUT_OF_POOL_MEMORY;
+	}
+
+	if (signaler.hasUnreadySignal && signaler.semaphore) {
+		signaler.semaphore->retain();
+		presentInfo.unreadySignalSemaphore = signaler.semaphore;
+		signaler.hasUnreadySignal = false;
+	}
+
+	const MVKImagePresentInfo localPresentInfo = presentInfo;
+	MVKDevice* mvkDev = localPresentInfo.queue ? localPresentInfo.queue->getDevice() : _device;
+
+	bool strictPresent = getMVKConfig().presentStrict && !localPresentInfo.desiredPresentTime && mtlDrwbl;
+	bool latePresent = strictPresent && getMVKConfig().presentLate;
+	uint64_t holdSeq = 0;
+	void* obsSc = nullptr;
+	{
+		lock_guard<mutex> dlock(_detachmentLock);
+		obsSc = (void*)_swapchain;
+		if (_swapchain) {
+			_swapchain->renderWatermark(mtlDrwbl ? mtlDrwbl.texture : _mtlTextureHeadless, mtlCmdBuff);
+			if (mvkVendHoldEnabled() && mtlDrwbl) {
+				holdSeq = _swapchain->nextVendHoldSeq();
+				_vendHoldSeq.store(holdSeq, std::memory_order_release);
+			}
+		}
+	}
+	uint64_t obsSerial = 0;
+	const char* obsPath = mvkPresentObsPath();
+	bool stampOn = mvkPresentStampEnabled();
+	if (obsPath || stampOn) {
+		obsSerial = _mvkPresentObsSerial.fetch_add(1, std::memory_order_relaxed) + 1;
+	}
+	IOSurfaceRef obsSrf = mtlDrwbl ? mtlDrwbl.texture.iosurface : NULL;
+	if (obsPath) {
+		uint32_t obsIosid = obsSrf ? (uint32_t)IOSurfaceGetID(obsSrf) : 0;
+		std::string pmBuf;
+		pmBuf.reserve(256u);
+		uint64_t obsTid = localPresentInfo.callingThreadID;
+		if ( !obsTid ) { pthread_threadid_np(nullptr, &obsTid); }
+		mvkAppendStringFmt(pmBuf, "P %llu t=%llu sc=%p dr=%p did=%llu mode=%d strict=%d iosid=%u tid=%llu\n",
+						   (unsigned long long)obsSerial,
+						   (unsigned long long)mvkGetRuntimeNanoseconds(),
+						   obsSc, (void*)mtlDrwbl,
+						   (unsigned long long)mtlDrwbl.drawableID, (int)localPresentInfo.presentMode,
+						   strictPresent ? 1 : 0, obsIosid, (unsigned long long)obsTid);
+		static const uint64_t obsMemStride = [] {
+			const char* s = getenv("MVK_PRESENT_OBS_MEMSTRIDE");
+			uint64_t v = s ? strtoull(s, nullptr, 0) : 0;
+			return v ? v : 64ull;
+		}();
+		if (obsSerial == 1 || (obsSerial % obsMemStride) == 0) {
+			uint64_t obsFoot = 0;
+			task_vm_info_data_t obsVmi;
+			mach_msg_type_number_t obsVmiCnt = TASK_VM_INFO_COUNT;
+			if (task_info(mach_task_self(), TASK_VM_INFO,
+						  (task_info_t)&obsVmi, &obsVmiCnt) == KERN_SUCCESS) {
+				obsFoot = obsVmi.phys_footprint;
+			}
+			id<MTLDevice> obsDev = mvkDev ? mvkDev->getPhysicalDevice()->getMTLDevice() : nil;
+			uint64_t obsMaxWS = 0;
+#if MVK_MACOS
+			if (obsDev) { obsMaxWS = obsDev.recommendedMaxWorkingSetSize; }
+#endif
+			mvkAppendStringFmt(pmBuf, "M %llu t=%llu alloc=%llu max=%llu foot=%llu\n",
+							   (unsigned long long)obsSerial,
+							   (unsigned long long)mvkGetRuntimeNanoseconds(),
+							   (unsigned long long)(obsDev ? obsDev.currentAllocatedSize : 0),
+							   (unsigned long long)obsMaxWS,
+							   (unsigned long long)obsFoot);
+		}
+		mvkAppendPresentObsBytes(obsPath, pmBuf.data(), pmBuf.size());
+		if (mtlDrwbl && (obsSerial % 600) == 0) {
+			mvkPresentObsLayerTreeSnapshot(mtlDrwbl.layer, (const void*)obsSc, obsPath);
+			mvkPresentObsTransactionsWatch(mtlDrwbl.layer, obsPath);
+		}
+		if (mvkDev) {
+			mvkDev->flushGPUQueueIntervals(false);
+		}
+	}
+	if (stampOn && !_mtlTextureHeadless) {
+		mvkEncodePresentStamp(mtlCmdBuff, mtlDrwbl.texture, obsSerial);
+	}
+
+	id<CAMetalDrawable> cbHeldDrwbl = nil;
+	if (strictPresent) {
+		if (localPresentInfo.presentMode != VK_PRESENT_MODE_MAX_ENUM_KHR) {
+			[mtlCmdBuff addScheduledHandler: ^(id<MTLCommandBuffer> mcb) {
+				mtlDrwbl.layer.displaySyncEnabledMVK = (localPresentInfo.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
+			}];
+		}
+		addPresentedHandler(mtlDrwbl, localPresentInfo, signaler, obsSerial, holdSeq);
+		if ( !latePresent ) {
+			[mtlCmdBuff presentDrawable: mtlDrwbl];
+			mvkPresentObsLogPT(obsSerial, mvkGetRuntimeNanoseconds());
+			if (mvkPresentObsReadbackEnabled()) {
+				cbHeldDrwbl = mtlDrwbl;
+			} else {
+				[mtlDrwbl release];
+			}
 		} else {
-			[mtlDrwbl present];
+			cbHeldDrwbl = mtlDrwbl;
 		}
-	}];
+		mtlDrwbl = nil;
+	} else {
+		[mtlCmdBuff addScheduledHandler: ^(id<MTLCommandBuffer> mcb) {
+			addPresentedHandler(mtlDrwbl, localPresentInfo, signaler, obsSerial, holdSeq);
+			if (localPresentInfo.presentMode != VK_PRESENT_MODE_MAX_ENUM_KHR) {
+				mtlDrwbl.layer.displaySyncEnabledMVK = (localPresentInfo.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
+			}
+			if (localPresentInfo.desiredPresentTime) {
+				[mtlDrwbl presentAtTime: (double)localPresentInfo.desiredPresentTime * 1.0e-9];
+			} else {
+				[mtlDrwbl present];
+			}
+		}];
+		[mtlDrwbl release];
+		mtlDrwbl = nil;
+	}
 
-	// Ensure this image, the drawable, and the present fence are not destroyed while
-	// awaiting MTLCommandBuffer completion. We retain the drawable separately because
-	// a new drawable might be acquired by this image by then.
-	// Signal the fence and notify the swapchain that the present has completed
-	// from this callback, because the last one or two presentation completion
-	// callbacks can occasionally stall.
-	retain();
-	[mtlDrwbl retain];
-	auto* fence = presentInfo.fence;
+	const bool skipRetain = false;
+	if ( !skipRetain ) { retain(); }
+	auto* fence = localPresentInfo.fence;
 	if (fence) { fence->retain(); }
+	if (mvkDev) { mvkDev->beginAsyncCompletion(); }
 	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+		if (mvkPresentObsReadbackEnabled() && strictPresent) {
+			mvkReadbackMarker(obsSrf, obsSerial, obsSc);
+		}
+		if (latePresent) {
+			[cbHeldDrwbl present];
+			mvkPresentObsLogPT(obsSerial, mvkGetRuntimeNanoseconds());
+		}
+		if (const char* cRecPath = mvkPresentObsPath()) {
+			if (obsSerial) {
+				mvkAppendPresentObsFmt(cRecPath, "C %llu done=%llu\n", (unsigned long long)obsSerial,
+									   (unsigned long long)mvkGetRuntimeNanoseconds());
+			}
+		}
 		signal(fence);
 		if (fence) { fence->release(); }
-		[mtlDrwbl release];
-		release();
-		if (_swapchain) { _swapchain->notifyPresentComplete(presentInfo); }
+		[cbHeldDrwbl release];
+		{
+			lock_guard<mutex> lock(_detachmentLock);
+			if (_swapchain) { _swapchain->notifyPresentComplete(localPresentInfo); }
+		}
+		if ( !skipRetain ) { release(); }
+		if (mvkDev) { mvkDev->endAsyncCompletion(); }
 	}];
 
 	signal(signaler.semaphore, signaler.semaphoreSignalToken, mtlCmdBuff);
@@ -4116,38 +4548,40 @@ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffe
 MVKSwapchainSignaler MVKPresentableSwapchainImage::getPresentationSignaler() {
 	lock_guard<mutex> lock(_availabilityLock);
 
-	// Mark this image as available if no semaphores or fences are waiting to be signaled.
-	_availability.isAvailable = _availabilitySignalers.empty();
-	if (_availability.isAvailable) {
-		// If this image is available, signal the semaphore and fence that were associated
-		// with the last time this image was acquired while available. This is a workaround for
-		// when an app uses a single semaphore or fence for more than one swapchain image.
-		// Because the semaphore or fence will be signaled by more than one image, it will
-		// get out of sync, and the final use of the image would not be signaled as a result.
-		return _preSignaler;
-	} else {
-		// If this image is not yet available, extract and signal the first semaphore and fence.
-		MVKSwapchainSignaler signaler;
-		auto sigIter = _availabilitySignalers.begin();
-		signaler = *sigIter;
-		_availabilitySignalers.erase(sigIter);
+	if (_outstandingAcquires > 0) { _outstandingAcquires--; }
+	if (!_availabilitySignalers.empty()) {
+		MVKSwapchainSignaler signaler = _availabilitySignalers.front();
+		_availabilitySignalers.erase(_availabilitySignalers.begin());
+		_availability.isAvailable = false;		// leased to the popped acquire (_outstandingAcquires >= 1)
 		return signaler;
 	}
+	_availability.isAvailable = (_outstandingAcquires == 0);
+	return {};
 }
 
 // Pass MVKImagePresentInfo & MVKSwapchainSignaler by value because they may not exist when the callback runs.
 void MVKPresentableSwapchainImage::addPresentedHandler(id<CAMetalDrawable> mtlDrawable,
 													   MVKImagePresentInfo presentInfo,
-													   MVKSwapchainSignaler signaler) {
+													   MVKSwapchainSignaler signaler,
+													   uint64_t obsSerial,
+													   uint64_t holdSeq) {
 	beginPresentation(presentInfo);
 
 #if !MVK_OS_SIMULATOR
+	// holdSeq is captured BY VALUE here, deliberately — see the note at its assignment
+	// in presentCAMetalDrawable. Reading the member at callback time would confirm a
+	// present that has not reached the glass.
 	[mtlDrawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
-		endPresentation(presentInfo, signaler, mtlDrwbl.presentedTime * 1.0e9);
+		if (const char* obsPath = mvkPresentObsPath()) {
+			mvkAppendPresentObsFmt(obsPath, "D %llu presented=%.9f dr=%p\n",
+								   (unsigned long long)obsSerial, mtlDrwbl.presentedTime, (void*)mtlDrwbl);
+		}
+		endPresentation(presentInfo, signaler, mtlDrwbl.presentedTime * 1.0e9, holdSeq);
 	}];
 #else
 	// If MTLDrawable.presentedTime/addPresentedHandler isn't supported,
-	// treat it as if the present happened when requested.
+	// treat it as if the present happened when requested. holdSeq stays 0: the knob is
+	// macOS-only, and without presentedTime nothing could ever confirm a wait.
 	endPresentation(presentInfo, signaler);
 #endif
 }
@@ -4204,25 +4638,43 @@ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& pr
 	release();
 }
 
-// Releases the CAMetalDrawable underlying this image.
+// Releases the CAMetalDrawable underlying this image outside _drawableLock.
 void MVKPresentableSwapchainImage::releaseMetalDrawable() {
-    [_mtlDrawable release];
-	_mtlDrawable = nil;
+	id<CAMetalDrawable> drwbl = takeExistingCAMetalDrawable();
+	if (drwbl) {
+		[drwbl release];
+	}
 }
 
 // Signal, untrack, and release any signalers that are tracking.
-// Release the drawable before the lock, as it may trigger completion callback.
+// Release the drawable and queued signalers outside _availabilityLock.
 void MVKPresentableSwapchainImage::makeAvailable() {
 	releaseMetalDrawable();
-	lock_guard<mutex> lock(_availabilityLock);
-
-	if ( !_availability.isAvailable ) {
-		signalAndUntrack(_preSignaler);
-		for (auto& sig : _availabilitySignalers) {
-			signalAndUntrack(sig);
-		}
+	MVKSmallVector<MVKSwapchainSignaler, 1> pendingSignalers;
+	{
+		lock_guard<mutex> lock(_availabilityLock);
+		pendingSignalers.swap(_availabilitySignalers);
 		_availabilitySignalers.clear();
+		_outstandingAcquires = 0;
 		_availability.isAvailable = true;
+	}
+
+	bool hasLiveSwapchain = false;
+	if (!pendingSignalers.empty()) {
+		lock_guard<mutex> dlock(_detachmentLock);
+		hasLiveSwapchain = (_swapchain != nullptr);
+	}
+	for (auto& sig : pendingSignalers) {
+		releaseUnreadyBinarySignal(sig);
+		if (hasLiveSwapchain && sig.semaphore && sig.semaphore->isUsingCommandEncoding() && _device) {
+			@autoreleasepool {
+				if (id<MTLCommandBuffer> mtlCmdBuff = _device->getAnyQueue()->getMTLCommandBuffer(kMVKCommandUseAcquireNextImage)) {
+					signal(sig.semaphore, sig.semaphoreSignalToken, mtlCmdBuff);
+					[mtlCmdBuff commit];
+				}
+			}
+		}
+		signalAndUntrack(sig);
 	}
 }
 
@@ -4254,9 +4706,19 @@ MVKPresentableSwapchainImage::MVKPresentableSwapchainImage(MVKDevice* device,
 
 
 void MVKPresentableSwapchainImage::destroy() {
-	releaseMetalDrawable();
-	[_mtlTextureHeadless release];
-	_mtlTextureHeadless = nil;
+	unregisterMetalFXImage();
+	id<CAMetalDrawable> detachedDrawable = nil;
+	id<MTLTexture> detachedHeadless = nil;
+	{
+		std::lock_guard<std::mutex> lock(_drawableLock);
+		_isDetaching = true;
+		detachedDrawable = _mtlDrawable;
+		_mtlDrawable = nil;
+		detachedHeadless = _mtlTextureHeadless;
+		_mtlTextureHeadless = nil;
+	}
+	[detachedDrawable release];
+	[detachedHeadless release];
 	MVKSwapchainImage::destroy();
 }
 
@@ -4264,6 +4726,18 @@ void MVKPresentableSwapchainImage::destroy() {
 // Ensure they are signaled and untracked so the fences and semaphores will be released.
 MVKPresentableSwapchainImage::~MVKPresentableSwapchainImage() {
 	makeAvailable();
+	id<CAMetalDrawable> detachedDrawable = nil;
+	id<MTLTexture> detachedHeadless = nil;
+	{
+		std::lock_guard<std::mutex> lock(_drawableLock);
+		_isDetaching = true;
+		detachedDrawable = _mtlDrawable;
+		_mtlDrawable = nil;
+		detachedHeadless = _mtlTextureHeadless;
+		_mtlTextureHeadless = nil;
+	}
+	[detachedDrawable release];
+	[detachedHeadless release];
 }
 
 
@@ -4292,6 +4766,25 @@ VkResult MVKPeerSwapchainImage::bindDeviceMemory2(const VkBindImageMemoryInfo* p
 
 id<MTLTexture> MVKPeerSwapchainImage::getMTLTexture(uint8_t planeIndex) { 
 	return ((MVKSwapchainImage*)_swapchain->getPresentableImage(_swapchainIndex))->getMTLTexture(planeIndex);
+}
+
+id<MTLTexture> MVKPeerSwapchainImage::tryRetainCurrentMTLTexture(VkResult* outErr) {
+	if (outErr) { *outErr = VK_SUCCESS; }
+	MVKSwapchain* sc = nullptr;
+	uint32_t idx = 0u;
+	{
+		std::lock_guard<std::mutex> detLock(_detachmentLock);
+		if (!_swapchain || !_device) { return nil; }
+		sc = _swapchain;
+		idx = _swapchainIndex;
+		sc->retain();
+	}
+	MVKPresentableSwapchainImage* peer = sc->tryRetainPresentableImage(idx);
+	sc->release();
+	if (!peer) { return nil; }
+	id<MTLTexture> tex = peer->tryRetainCurrentMTLTexture(outErr);
+	peer->release();
+	return tex;
 }
 
 
@@ -5140,6 +5633,38 @@ MVKImageViewPlane::~MVKImageViewPlane() {
 #pragma mark -
 #pragma mark MVKImageView
 
+id<MTLTexture> MVKImageView::tryRetainMetalFXMTLTexture(uint8_t planeIndex, uint64_t* outBackingEpoch) {
+	if (outBackingEpoch) { *outBackingEpoch = 0u; }
+	if (planeIndex >= _planes.size() || !_planes[planeIndex] || !_image) { return nil; }
+	if (!_planes[planeIndex]->_useMTLTextureView) {
+		if (_image->getIsSwapchainImage()) {
+			id<MTLTexture> tex = static_cast<MVKSwapchainImage*>(_image)->tryRetainCurrentMTLTexture(nullptr);
+			if (tex && outBackingEpoch) { *outBackingEpoch = _image->getMetalFXBackingEpoch(); }
+			return tex;
+		}
+		return _image->tryRetainPlaneMTLTexture(_planes[planeIndex]->_planeIndex, outBackingEpoch);
+	}
+	for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+		const uint64_t epochBefore = _image->getMetalFXBackingEpoch();
+		(void)getMTLTexture(planeIndex);	// unlocked: materializes memoryless / refreshes view
+		id<MTLTexture> retained = nil;
+		uint64_t epochAfter = 0u;
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			id<MTLTexture> cur = _planes[planeIndex]->_mtlTexture.load(std::memory_order_acquire);
+			epochAfter = _image->getMetalFXBackingEpoch();
+			if (cur && epochAfter == epochBefore) {
+				retained = [cur retain];
+			}
+		}
+		if (retained) {
+			if (outBackingEpoch) { *outBackingEpoch = epochAfter; }
+			return retained;
+		}
+	}
+	return nil;
+}
+
 void MVKImageView::propagateDebugName() {
     for (uint8_t planeIndex = 0; planeIndex < _planes.size(); planeIndex++) {
         _planes[planeIndex]->propagateDebugName();
@@ -5316,6 +5841,13 @@ void MVKImageView::destroy() {
 
 // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
 void MVKImageView::detachMemory() {
+	if (_metalFXRegistrySlot.load(std::memory_order_acquire) != ~0u && _device) {
+		if (auto* mfx = _device->getMetalFXManagerIfExists()) {
+			mfx->unregisterImageView(this);
+		} else {
+			_metalFXRegistrySlot.store(~0u, std::memory_order_release);
+		}
+	}
 	mvkDestroyContainerContents(_planes);
 }
 

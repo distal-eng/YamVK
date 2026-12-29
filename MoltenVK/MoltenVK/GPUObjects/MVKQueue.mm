@@ -299,6 +299,7 @@ VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
 	@autoreleasepool {
 		auto* mtlCmdBuff = getMTLCommandBuffer(cmdUse);
 		if (mtlCmdBuff) {
+			encodePendingMetalFXPostEventWait(mtlCmdBuff);
 			[mtlCmdBuff commit];
 			[mtlCmdBuff waitUntilCompleted];
 		}
@@ -1069,6 +1070,7 @@ id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::getActiveMTLCommandBuffer(
 		}
 		setActiveMTLCommandBuffer(_queue->getMTLCommandBuffer(_commandUse, needsRetain, false));
 		if (_activeMTLCommandBuffer && _queue) {
+			_queue->encodePendingMetalFXPostEventWait(_activeMTLCommandBuffer);
 		}
 	}
 	return _activeMTLCommandBuffer;
@@ -1146,6 +1148,285 @@ static inline void mvkRecordMTLCommandBufferGPUInterval(
 	}
 }
 
+static void mvkWriteEncoderFaultStates(std::string& outBuf, id<MTLCommandBuffer> mtlCB, const MVKEncoderJournal* journal) {
+	if (false) { return; }
+	NSError* err = mtlCB.error;
+	NSArray<id<MTLCommandBufferEncoderInfo>>* infos = err.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+	size_t infoCnt = infos.count;
+	size_t entryCnt = journal->encoders.size();
+
+	struct ResolvedMetalFXSpan {
+		uint32_t journalOrdinal;
+		uint32_t preSpanBeginMtlEncoder;
+		size_t beginInfoIdx;
+		size_t endInfoIdx;
+		size_t extraEncoders;
+	};
+	MVKSmallVector<ResolvedMetalFXSpan, 4> resolvedSpans;
+	size_t totalMetalFXExtra = 0;
+	bool spansValid = true;
+	auto matchesSpanMarker = [](NSString* lbl, NSString* base) -> bool {
+		if (!lbl || !base) { return false; }
+		if ([lbl isEqualToString: base]) { return true; }
+		NSUInteger baseLen = base.length;
+		return lbl.length > baseLen && [lbl hasPrefix: base] && [lbl characterAtIndex: baseLen] == ' ';
+	};
+
+	if (!journal->metalFXSpans.empty() && infoCnt > 0) {
+		for (const auto& sp : journal->metalFXSpans) {
+			NSString* wantBegin = [[NSString alloc] initWithFormat: @"MVKMetalFXSpanBegin:%u", sp.spanId];
+			NSString* wantEnd = [[NSString alloc] initWithFormat: @"MVKMetalFXSpanEnd:%u", sp.spanId];
+			size_t expectedB = (size_t)sp.preSpanBeginMtlEncoder + totalMetalFXExtra;
+			size_t eIdx = ~(size_t)0;
+			if (expectedB >= infoCnt || !matchesSpanMarker(infos[expectedB].label, wantBegin)) {
+				[wantBegin release];
+				[wantEnd release];
+				spansValid = false;
+				break;
+			}
+			for (size_t k = expectedB + 1; k < infoCnt; k++) {
+				if (matchesSpanMarker(infos[k].label, wantEnd)) { eIdx = k; break; }
+			}
+			[wantBegin release];
+			[wantEnd release];
+			if (eIdx == ~(size_t)0 || eIdx <= expectedB) {
+				spansValid = false;
+				break;
+			}
+			size_t extra = eIdx - expectedB - 1;
+			resolvedSpans.push_back({ sp.journalOrdinal, sp.preSpanBeginMtlEncoder, expectedB, eIdx, extra });
+			totalMetalFXExtra += extra;
+		}
+	}
+
+	auto mapJournalMtlIndex = [&](uint32_t rawMtlEnc) -> size_t {
+		size_t mapped = rawMtlEnc;
+		for (const auto& rs : resolvedSpans) {
+			if (rs.preSpanBeginMtlEncoder < rawMtlEnc) {
+				mapped += rs.extraEncoders;
+			}
+		}
+		return mapped;
+	};
+
+	auto findMetalFXSpanOrdinalForInfo = [&](size_t infoIdx, size_t& outOrdinal) -> bool {
+		for (const auto& rs : resolvedSpans) {
+			if (infoIdx > rs.beginInfoIdx && infoIdx <= rs.endInfoIdx) {
+				outOrdinal = rs.journalOrdinal;
+				return true;
+			}
+		}
+		return false;
+	};
+
+	// The join holds when Metal counted the encoders we counted (plus verified MetalFX span internals),
+	// every entry points inside the list, and the entries run in Metal order.
+	const char* join = "ok";
+	if (infoCnt == 0) {
+		join = "no-infos";
+	} else if (!spansValid || infoCnt != (size_t)journal->mtlEncoderCount + totalMetalFXExtra) {
+		join = "count-mismatch";
+	} else {
+		size_t prev = 0;
+		for (size_t i = 0; i < entryCnt; i++) {
+			size_t k = mapJournalMtlIndex(journal->encoders[i].mtlEncoder);
+			if (k >= infoCnt || k < prev) { join = "count-mismatch"; break; }
+			prev = k;
+		}
+	}
+	bool counted = (strcmp(join, "ok") == 0);
+	if (counted) {
+		// Each Metal encoder's label against the label its LAST entry set (a relabel wins — measured).
+		for (size_t i = 0; i < entryCnt; i++) {
+			const MVKEncoderJournalEntry& e = journal->encoders[i];
+			size_t mappedK = mapJournalMtlIndex(e.mtlEncoder);
+			if (i + 1 < entryCnt && mapJournalMtlIndex(journal->encoders[i + 1].mtlEncoder) == mappedK) { continue; }
+			NSString* want = mvkExpectedMTLEncoderLabel(e);
+			NSString* got = infos[mappedK].label;
+			if ( !want || !got.length ) { continue; }	// Labels are not set at all without a label to set.
+			bool rtSplit = e.rtLaunchCount && [got hasPrefix: @"vkCmdTraceRays"];	// MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT
+			if ( ![got hasPrefix: want] && !rtSplit ) { join = "label-mismatch"; break; }
+		}
+	}
+
+	mvkAppendStringFmt(outBuf, "X.fs err=%ld infos=%zu mtl_enc=%u join=%s faulted=", (long)err.code, infoCnt, journal->mtlEncoderCount, join);
+	bool anyFaulted = false;
+	size_t lastFaultedOrd = ~(size_t)0;
+	size_t ei = 0;
+	for (size_t k = 0; k < infoCnt; k++) {
+		bool faulted = (infos[k].errorState == MTLCommandEncoderErrorStateFaulted);
+		bool anyEntry = false;
+		while (counted && ei < entryCnt && mapJournalMtlIndex(journal->encoders[ei].mtlEncoder) == k) {
+			if (faulted && ei != lastFaultedOrd) {
+				mvkAppendStringFmt(outBuf, "%s%zu", anyFaulted ? "," : "", ei);
+				anyFaulted = true;
+				lastFaultedOrd = ei;
+			}
+			anyEntry = true; ei++;
+		}
+		size_t spanOrd = 0;
+		if (counted && !anyEntry && findMetalFXSpanOrdinalForInfo(k, spanOrd)) {
+			if (faulted && spanOrd != lastFaultedOrd) {
+				mvkAppendStringFmt(outBuf, "%s%zu", anyFaulted ? "," : "", spanOrd);
+				anyFaulted = true;
+				lastFaultedOrd = spanOrd;
+			}
+			anyEntry = true;
+		}
+		if (faulted && !anyEntry) {
+			mvkAppendStringFmt(outBuf, "%smtl%zu", anyFaulted ? "," : "", k);
+			anyFaulted = true;
+			lastFaultedOrd = ~(size_t)0;
+		}
+	}
+	const char* desc = err.localizedDescription.UTF8String;
+	if (!anyFaulted) { outBuf.push_back('-'); }
+	if (!journal->metalFXSpans.empty() && counted) {
+		mvkAppendStringFmt(outBuf, " metalfx_extra=%zu", totalMetalFXExtra);
+	}
+	mvkAppendStringFmt(outBuf, " desc=%s\n", desc ? desc : "");
+
+	ei = 0;
+	for (size_t k = 0; k < infoCnt; k++) {
+		id<MTLCommandBufferEncoderInfo> info = infos[k];
+		const char* state = mvkStringFromMTLCommandEncoderErrorState(info.errorState);
+		const char* label = info.label.UTF8String;
+		bool anyEntry = false;
+		while (counted && ei < entryCnt && mapJournalMtlIndex(journal->encoders[ei].mtlEncoder) == k) {
+			mvkAppendStringFmt(outBuf, "X.f %zu %s mtl=%zu label=%s\n", ei, state, k, label ? label : "");
+			anyEntry = true; ei++;
+		}
+		size_t spanOrd = 0;
+		if (counted && !anyEntry && findMetalFXSpanOrdinalForInfo(k, spanOrd)) {
+			mvkAppendStringFmt(outBuf, "X.f %zu %s mtl=%zu label=%s\n", spanOrd, state, k, label ? label : "");
+			anyEntry = true;
+		}
+		if ( !anyEntry ) { mvkAppendStringFmt(outBuf, "X.f %s %s mtl=%zu label=%s\n", counted ? "-" : "?", state, k, label ? label : ""); }
+	}
+}
+
+static void mvkAddLongCommandBufferAttributionHandler(id<MTLCommandBuffer> mtlCmdBuff, MVKEncoderJournal* journal) {
+	if ( !journal ) { return; }
+	const char* obsPath = mvkEncoderJournalObsPath();
+	if ( !obsPath || !mtlCmdBuff ) { delete journal; return; }
+	double thresholdMs = mvkLongCommandBufferThresholdMs();
+	// Runtime clock (mvkGetRuntimeNanoseconds, mach_absolute_time — EXCLUDES system sleep), not
+	// CLOCK_MONOTONIC_RAW/mach_continuous_time, which includes it. The P/C/D present records in this
+	// same obs file use the runtime clock, and so does Metal's GPUStartTime/GPUEndTime; a continuous
+	// clock here put X records hours away from the presents they belong to after any sleep, silently
+	// (previously: a constant +25,751,420 ms == exactly the machine's sleep time). The two
+	// agree only on a machine that has not slept, which is why this survived until it did.
+	uint64_t commitMs = mvkGetRuntimeNanoseconds() / 1000000ull;
+	uint64_t presAtCommit = mvkPresentObsCurrentSerial();
+	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
+		const double gs = mtlCB.GPUStartTime, ge = mtlCB.GPUEndTime; double gpuMs = (std::isfinite(gs) && std::isfinite(ge) && gs > 0.0 && ge > gs && ge < 1.8e10) ? (ge - gs) * 1000.0 : 0.0;
+		// A command buffer that ended in ERROR always writes its block, whatever its span: a buffer
+		// the GPU never started reads gpu_ms=0, and that is how the innocent VICTIM of the
+		// earlier path-tracing hang left no record at all while its two culprits did.
+		bool failed = (mtlCB.status == MTLCommandBufferStatusError);
+		if (gpuMs >= thresholdMs || failed) {
+			std::string outBuf;
+			outBuf.reserve(2048u);
+			uint64_t nowMs = mvkGetRuntimeNanoseconds() / 1000000ull;
+			mvkAppendStringFmt(outBuf, "X t=%llu cb=%p gpu_ms=%.1f gpu_start=%.6f gpu_end=%.6f kernel_start=%.6f kernel_end=%.6f enc=%zu pres_commit=%llu pres_now=%llu commit_t=%llu status=%ld waits=%zu\n",
+							   (unsigned long long)nowMs, (void*)mtlCB, gpuMs,
+							   mtlCB.GPUStartTime, mtlCB.GPUEndTime, mtlCB.kernelStartTime, mtlCB.kernelEndTime,
+							   journal->encoders.size(), (unsigned long long)presAtCommit,
+							   (unsigned long long)mvkPresentObsCurrentSerial(), (unsigned long long)commitMs,
+							   (long)mtlCB.status, journal->waits.size());
+			size_t n = journal->encoders.size();
+			for (size_t i = 0; i < n; i++) {
+				const MVKEncoderJournalEntry& e = journal->encoders[i];
+				mvkAppendStringFmt(outBuf, "X.e %zu %c %s wait=", i, e.kind, mvkVkCommandName(e.use));
+				for (int r = 0; r < 3; r++) {
+					if (e.stages[r] == kMVKBarrierStageNone) { continue; }
+					mvkAppendStringFmt(outBuf, "%s%d:", r ? ";" : "", (int)e.stages[r]);
+					for (int k = 0; k < kMVKBarrierStageCount; k++) { mvkAppendStringFmt(outBuf, "%s%d", k ? "," : "", e.waitSlots[r][k]); }
+				}
+				outBuf.append(" upd=");
+				for (int r = 0; r < 3; r++) {
+					if (e.stages[r] == kMVKBarrierStageNone) { continue; }
+					mvkAppendStringFmt(outBuf, "%s%d:%d", r ? ";" : "", (int)e.stages[r], e.updateSlots[r]);
+				}
+				if (e.kind == 'R') {
+					mvkAppendStringFmt(outBuf, " area=%ux%u", e.renderArea.width, e.renderArea.height);
+					for (const auto& a : e.attachments) {
+						mvkAppendStringFmt(outBuf, " att=%p:%u:%ux%u%s", a.mtlTexture, a.mtlPixelFormat, a.width, a.height, a.isSwapchain ? ":sc" : "");
+					}
+				}
+				outBuf.push_back('\n');
+				// X.d: the kernels that ran in this compute encoder, keyed exactly as
+				// MVK_CONFIG_SHADER_DUMP_DIR names its files, so `X.d 1 shader-cs-<hash> ...`
+				// is a filename. A NEW line type on purpose: every existing reader of this
+				// file keys on the X.e shape, and an added field would have moved it.
+				for (const auto& d : e.dispatches) {
+					if (d.indirect) {
+						mvkAppendStringFmt(outBuf, "X.d %zu shader-cs-%016llx g=indirect t=%ux%ux%u\n", i, (unsigned long long)d.shaderHash,
+										   d.threads[0], d.threads[1], d.threads[2]);
+					} else {
+						mvkAppendStringFmt(outBuf, "X.d %zu shader-cs-%016llx g=%ux%ux%u t=%ux%ux%u\n", i, (unsigned long long)d.shaderHash,
+										   d.groups[0], d.groups[1], d.groups[2], d.threads[0], d.threads[1], d.threads[2]);
+					}
+				}
+				if (e.dispatchCount > e.dispatches.size()) {
+					mvkAppendStringFmt(outBuf, "X.d %zu +%u more dispatch(es) in this encoder, not recorded\n", i,
+									   (uint32_t)(e.dispatchCount - e.dispatches.size()));
+				}
+				// X.r: the ray-tracing PIPELINE launches in this compute encoder. The X.e line
+				// above calls the encoder "vkCmdDispatch" (MVKCmdTraceRays::encodeLaunch), so
+				// without this a launch is an entry with no X.d line and nothing else.
+				// `raygen=` lists the pipeline's raygen stage modules by dump file stem; the
+				// shader binding table picks among them on the GPU. `at=` is the number of this
+				// entry's dispatches encoded before the launch (the X.d lines all print first).
+				// `tg=` is the threadgroup shape the launch was dispatched with (a field
+				// the positional reader in internal tooling still finds `at=` as field 5.
+				for (const auto& l : e.rtLaunches) {
+					if (l.indirect) { mvkAppendStringFmt(outBuf, "X.r %zu rt-launch g=indirect at=%u stages=%u tg=%ux%ux%u raygen=", i, l.afterDispatches, l.stageCount, l.tg[0], l.tg[1], l.tg[2]); }
+					else { mvkAppendStringFmt(outBuf, "X.r %zu rt-launch g=%ux%ux%u at=%u stages=%u tg=%ux%ux%u raygen=", i, l.size[0], l.size[1], l.size[2], l.afterDispatches, l.stageCount, l.tg[0], l.tg[1], l.tg[2]); }
+					uint32_t shown = std::min(l.raygenCount, MVKEncoderJournalEntry::RTLaunch::kMaxRaygen);
+					for (uint32_t r = 0; r < shown; r++) { mvkAppendStringFmt(outBuf, "%sshader-%016llx", r ? "," : "", (unsigned long long)l.raygenHashes[r]); }
+					if (l.raygenCount > shown) { mvkAppendStringFmt(outBuf, ",+%u", l.raygenCount - shown); }
+					if (l.raygenCount == 0) { outBuf.push_back('-'); }
+					outBuf.push_back('\n');
+				}
+				if (e.rtLaunchCount > e.rtLaunches.size()) {
+					mvkAppendStringFmt(outBuf, "X.r %zu +%u more rt-launch(es) in this encoder, not recorded\n", i,
+									   (uint32_t)(e.rtLaunchCount - e.rtLaunches.size()));
+				}
+			}
+			for (uint32_t sp = 0; sp < journal->stageTimestampDummyPasses; sp++) {
+				mvkAppendStringFmt(outBuf, "X.s %u Record GPU Counter Sample RenderEncoder\n", sp);
+			}
+			// The waits, joined to the signal ring. The event is identified by pointer and
+			// never dereferenced — the journal holds no reference to it, the same reason the
+			// encoder entries keep textures as raw pointers. `shared=0` is decisive on its
+			// own: a plain MTLEvent cannot be signalled from the host at all, so no late
+			// host producer can explain a wait on one.
+			size_t wn = journal->waits.size();
+			for (size_t i = 0; i < wn; i++) {
+				const MVKEncoderJournalWait& w = journal->waits[i];
+				mvkAppendStringFmt(outBuf, "X.w %zu %c %p value=%llu after_enc=%u enc_t=%llu encoded=%d shared=%d",
+								   i, w.kind, w.mtlEvent, (unsigned long long)w.value,
+								   w.afterEncoder, (unsigned long long)w.encodeMs,
+								   w.encodesWait ? 1 : 0, w.sharedEvent ? 1 : 0);
+				if (w.sharedEvent) { mvkAppendStringFmt(outBuf, " sig_at_enc=%llu", (unsigned long long)w.sigAtEnc); }
+				if (w.blockedMs) { mvkAppendStringFmt(outBuf, " blocked_ms=%u", w.blockedMs); }
+				uint64_t sigMs = 0, ringOldestMs = 0; char sigSrc = '?'; const void* sigCB = nullptr;
+				if (mvkJournalFindSignal(w.mtlEvent, w.value, &sigMs, &sigSrc, &sigCB, &ringOldestMs)) {
+					if (sigSrc == 'H') { mvkAppendStringFmt(outBuf, " host_signal_t=%llu", (unsigned long long)sigMs); }
+					else { mvkAppendStringFmt(outBuf, " gpu_signal_cb=%p gpu_signal_t=%llu", sigCB, (unsigned long long)sigMs); }
+				} else {
+					outBuf.append(" signal=none");	// Nothing SURVIVING in the ring satisfied it — see ring_oldest_t.
+				}
+				mvkAppendStringFmt(outBuf, " ring_oldest_t=%llu\n", (unsigned long long)ringOldestMs);
+			}
+			if (failed) { mvkWriteEncoderFaultStates(outBuf, mtlCB, journal); }
+			mvkAppendPresentObsBlock(obsPath, outBuf.data(), outBuf.size());
+		}
+		delete journal;
+	}];
+}
+
 void MVKQueueCommandBufferSubmission::setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled) {
 	bool handoff = !false;
 
@@ -1153,7 +1434,7 @@ void MVKQueueCommandBufferSubmission::setActiveMTLCommandBuffer(id<MTLCommandBuf
 	// while persistent live slots (1..63) or a pending MetalFX post-encode MTLEvent remain outstanding
 	// on this queue from an earlier submission. Materialize a live handoff CB before enqueuing the prefilled CB.
 	const bool needFenceHandoff = getDevice()->barriersUseFences() && _encodingContext.fenceSlots.hasAnyLiveSlot();
-	const bool needMetalFXHandoff = (_queue && false);
+	const bool needMetalFXHandoff = (_queue && _queue->hasCommittedMetalFXPostEventSeq());
 	if (isPrefilled && !_activeMTLCommandBuffer && handoff && (needFenceHandoff || needMetalFXHandoff)) {
 		getActiveMTLCommandBuffer();
 	}
@@ -1166,7 +1447,7 @@ void MVKQueueCommandBufferSubmission::setActiveMTLCommandBuffer(id<MTLCommandBuf
 			_encodingContext.resetPrefillCanonical();
 		}
 		commitActiveMTLCommandBuffer(false);
-		if (isPrefilled && handoff && _queue && false) {
+		if (isPrefilled && handoff && _queue && _queue->hasCommittedMetalFXPostEventSeq()) {
 			getActiveMTLCommandBuffer();		// creates live handoff CB + emits encodePendingMetalFXPostEventWait
 			commitActiveMTLCommandBuffer(false);
 		}
@@ -1195,7 +1476,19 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 	// should be more performant when prefilled command buffers aren't used, because we spend time encoding commands
 	// first, thus giving the command buffer signalling these semaphores more time to complete.
 	if ( !_emulatedWaitDone ) {
+		// Long-CB attribution: an emulated semaphore BLOCKS this thread here, so a submission held
+		// at this point has not committed anything yet — a different stall shape from a GPU idling
+		// on an already-committed command buffer, and the record has to tell them apart. Time the
+		// loop and stamp it onto the 'M' waits execute() already journaled. journalIfAny(), not
+		// journal(): the waits are already there if there are any, and creating one here would
+		// hang an X-record handler off every otherwise-empty command buffer.
+		MVKEncoderJournal* journal = _encodingContext.journalIfAny();
+		uint64_t emuStartMs = journal ? mvkGetRuntimeNanoseconds() / 1000000ull : 0;
 		for (auto& ws : _waitSemaphores) { ws.encodeWait(nil); }
+		if (journal) {
+			uint32_t blockedMs = (uint32_t)((mvkGetRuntimeNanoseconds() / 1000000ull) - emuStartMs);
+			for (auto& w : journal->waits) { if (w.kind == 'M') { w.blockedMs = blockedMs; } }
+		}
 		_emulatedWaitDone = true;
 	}
 
@@ -1206,10 +1499,27 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 	if (_encodingContext.visibilityResultBuffer.buffer())
 		_device->returnVisibilityBuffer(std::move(_encodingContext.visibilityResultBuffer));
 
-	// If this is the last command buffer in the submission, we're losing the context and need synchronize
-	// current barrier fences to the ones at index 0, which will be what the next submision starts with.
-	if (isUsingMetalArgumentBuffers() && signalCompletion) {
-		_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer);
+	// BarrierFenceSlots persist across submissions on this MVKQueue, so live submissions skip
+	// Do not re-encode into an already-sealed prefilled CB (`_activeCBIsPrefilled`).
+	const bool syncFencesOnSubmit = false;
+	if (getDevice()->barriersUseFences() && signalCompletion) {
+		if (syncFencesOnSubmit && _activeMTLCommandBuffer && !_activeCBIsPrefilled) {
+			_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer);
+			_encodingContext.resetPrefillCanonical();
+		} else if (_device->usesSingleQueueSemaphores() && !_activeCBIsPrefilled) {
+			// SingleQueue semaphores encode no MTLEvent wait between VkQueueSubmits, so promote any
+			// live producer slots touched in this submission into consumer wait rows on CPU (0 Metal encoders).
+			_encodingContext.promoteUpdatedSlotsToWaits();
+		} else if (_activeCBIsPrefilled && !false) {
+			_encodingContext.resetPrefillCanonical();
+		}
+		if (!_activeCBIsPrefilled) {
+			_encodingContext.onSubmissionCommitted();
+		}
+		if (false) {
+		} else {
+			_queue->getBarrierFenceSlots() = _encodingContext.fenceSlots;
+		}
 	}
 
 	// If we need to signal completion, use getActiveMTLCommandBuffer() to ensure at least
@@ -1219,23 +1529,122 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 	// may destroy this instance before this function ends.
 	id<MTLCommandBuffer> mtlCmdBuff = signalCompletion ? getActiveMTLCommandBuffer() : _activeMTLCommandBuffer;
 	_activeMTLCommandBuffer = nil;
+	_activeCBIsPrefilled = false;
+	_encodingContext.hasPriorMTLCommandBufferWork = false;
+	_encodingContext.crossStageWaitedComputeSlots = 0;
+	_encodingContext.activeCBMayHaveTouchedSparseAlias = false;
+	_encodingContext.activeCBHasUnsplitSparseAliasWrite = false;
+	const uint64_t pendingMfxSeq = _encodingContext.metalFXPendingPostEventSeq;
+	_encodingContext.metalFXPendingPostEventSeq = 0;
 
-	uint64_t startTime = getPerformanceTimestamp();
-	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
-		addPerformanceInterval(getPerformanceStats().queue.mtlCommandBufferExecution, startTime);
-		if (signalCompletion) { this->finish(); }	// Must be the last thing the completetion callback does.
-	}];
+	// Long-CB attribution (long command-buffer stalls): hand this MTLCommandBuffer's encoder journal to a
+	// completed handler that writes the X block when the GPU span crosses the threshold. Registered
+	// BEFORE the finish() handler so it can never run after this submission is destroyed, and it
+	// captures only heap data it owns (never `this`).
+	MVKEncoderJournal* journal = _encodingContext.takeJournal();
+	MVKCommandBufferFaultSummary faultSummary = _encodingContext.takeFaultSummary();
+	if (mtlCmdBuff) {
+		if (journal) { mvkAddLongCommandBufferAttributionHandler(mtlCmdBuff, journal); }
+
+		uint64_t startTime = getPerformanceTimestamp();
+		MVKDevice* mvkDev = _device;
+		auto liveDev = mvkDev->getLiveDeviceToken();
+		std::shared_ptr<MVKDevice::MVKGPUIntervalRecorder> gpuRecorder = mvkDev->getGPUIntervalRecorder();
+		MVKQueue* queue = _queue;
+		const uint32_t qfIdx = queue ? queue->getQueueFamilyIndex() : 0u;
+		const uint32_t qIdx = queue ? queue->getIndex() : 0u;
+		uint64_t ticket = _retainTicket;
+		const bool retainTicketRefForSplit = (!signalCompletion && ticket != 0 && queue != nullptr);
+		if (retainTicketRefForSplit) { queue->retainTicketRef(ticket); }
+		if (queue) { queue->retain(); }
+		mvkDev->beginAsyncCompletion();
+		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
+			// Run BEFORE this->finish() so markLost() is visible before _fence->signal()
+			// wakes vkWaitForFences callers. Qualified `queue->...` keeps lock-I/O checks clean.
+			if (mtlCB.status == MTLCommandBufferStatusError && queue) {
+				queue->handleMTLCommandBufferError(mtlCB, &faultSummary);
+			}
+			if (MVKDevice* dev = liveDev ? liveDev->load(std::memory_order_acquire) : nullptr) {
+				dev->recordCommandBufferCompletionPerf(startTime, mtlCB);
+			}
+			mvkRecordMTLCommandBufferGPUInterval(gpuRecorder, qfIdx, qIdx, mtlCB);
+			if (signalCompletion) { this->finish(); }	// Must be the last thing the submission callback does before ticket/async release.
+			if (retainTicketRefForSplit) { queue->releaseRetainTicket(ticket); }
+			if (queue) { queue->release(); }
+			mvkDev->endAsyncCompletion();
+		}];
+	} else {
+		delete journal;
+	}
+
+	MVKSmallVector<MVKSemaphore*, 4> asyncReleaseSems;
+	if (signalCompletion && _asyncExecHeldUnreadySignals) {
+		_asyncExecHeldUnreadySignals = false;
+		asyncReleaseSems.reserve(_signalSemaphores.size());
+		for (auto& ss : _signalSemaphores) {
+			if (ss.isBinarySemaphore()) {
+				MVKSemaphore* sem = ss.getSemaphore();
+				sem->retain();
+				asyncReleaseSems.push_back(sem);
+			}
+		}
+	}
 
 	// Retrieve the result before committing MTLCommandBuffer, because finish() will destroy this instance.
 	VkResult rslt = mtlCmdBuff ? getConfigurationResult() : VK_ERROR_OUT_OF_POOL_MEMORY;
-	[mtlCmdBuff commit];
+	const bool hasUnreadyWait = _hasUnreadyWait;
+	MVKQueue* commitQueue = _queue;
+	if (commitQueue) {
+		commitQueue->commitMTL3CommandBuffer(mtlCmdBuff, hasUnreadyWait, pendingMfxSeq);
+	} else {
+		[mtlCmdBuff commit];
+	}
 	[mtlCmdBuff release];		// retained
+
+	for (MVKSemaphore* sem : asyncReleaseSems) {
+		sem->releaseUnreadySignal();
+		sem->release();
+	}
 
 	// If we need to signal completion, but an error occurred and the MTLCommandBuffer
 	// was not created, call the finish() function directly.
 	if (signalCompletion && !mtlCmdBuff) { finish(); }
 
 	return rslt;
+}
+
+MVKQueue::MVKMetalFXPostEventSync::~MVKMetalFXPostEventSync() {
+	[_event release];
+	_event = nil;
+}
+
+id<MTLEvent> MVKQueue::MVKMetalFXPostEventSync::getEvent(id<MTLDevice> mtlDev) {
+	if (!mtlDev) { return nil; }
+	std::call_once(_eventOnce, [this, mtlDev] {
+		@autoreleasepool {
+			id<MTLEvent> ev = [mtlDev newEvent];
+			if (ev) {
+				[ev setLabel: @"MoltenVK MetalFX Post-Encode Sync"];
+				_event = ev;
+			}
+		}
+	});
+	return _event;
+}
+
+void MVKQueue::encodeMetalFXPostEventWaitValue(id<MTLCommandBuffer> mtlCmdBuff, uint64_t seq) {
+	if (!mtlCmdBuff || seq == 0u) { return; }
+	if (id<MTLEvent> mfxEv = getMetalFXSyncEvent()) {
+		[mtlCmdBuff encodeWaitForEvent: mfxEv value: seq];
+	}
+}
+
+void MVKQueue::encodePendingMetalFXPostEventWait(id<MTLCommandBuffer> mtlCmdBuff) {
+	if (!mtlCmdBuff) { return; }
+	const uint64_t seq = _metalFXPostEventSync.consumeCommitted();
+	if (seq != 0u) {
+		encodeMetalFXPostEventWaitValue(mtlCmdBuff, seq);
+	}
 }
 
 #if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
@@ -1255,7 +1664,9 @@ void MVKQueue::commitMTL3CommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool has
 		advanceLastWaitFreePreDrainSeq(seq);
 	}
 	[mtlCmdBuff commit];
-	(void)committedMetalFXSeq;
+	if (committedMetalFXSeq != 0u) {
+		noteCommittedMetalFXPostEventSeq(committedMetalFXSeq, isWaitFree);
+	}
 }
 
 id<MTLCommandBuffer> MVKQueue::createPreDrainMTLCommandBuffer() {
@@ -2398,6 +2809,7 @@ VkResult MVKQueuePresentSurfaceSubmission::execute() {
 	// are used only once per frame, and retain so few objects, that blanket retention is still performant.
 	id<MTLCommandBuffer> mtlCmdBuff = _queue->getMTLCommandBuffer(kMVKCommandUseQueuePresent, true);
 	if (mtlCmdBuff && _queue) {
+		_queue->encodePendingMetalFXPostEventWait(mtlCmdBuff);
 	}
 
 	for (auto& ws : _waitSemaphores) {

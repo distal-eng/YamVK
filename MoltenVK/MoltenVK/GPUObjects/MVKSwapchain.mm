@@ -1122,6 +1122,23 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
 	}
 }
 
+MVKPresentableSwapchainImage* MVKSwapchain::tryRetainPresentableImage(uint32_t index) {
+	std::lock_guard<std::mutex> lock(_presentableImagesLock);
+	if (index >= _presentableImages.size()) { return nullptr; }
+	MVKPresentableSwapchainImage* img = _presentableImages[index];
+	if (!img) { return nullptr; }
+	img->retain();
+	return img;
+}
+
+CAMetalLayer* MVKSwapchain::tryRetainCAMetalLayerForColdVend(uint32_t& outAttemptCnt) {
+	outAttemptCnt = 0u;
+	std::lock_guard<std::mutex> lock(_presentableImagesLock);
+	if (_presentableImages.empty() || !_surface) { return nil; }
+	outAttemptCnt = (uint32_t)_presentableImages.size();
+	return _surface->retainCAMetalLayer();
+}
+
 void MVKSwapchain::destroy() {
 	// Vend-hold: wake every waiter and refuse further waits, before the images go. A
 	// render thread parked on this swapchain's CV must not outlive it — the

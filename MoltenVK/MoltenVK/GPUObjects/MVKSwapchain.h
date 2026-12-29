@@ -131,6 +131,12 @@ public:
 	/** Returns the image at the specified index. */
 	MVKPresentableSwapchainImage* getPresentableImage(uint32_t index) { return _presentableImages[index]; }
 
+	/** Atomically retains and returns the presentable image at index, or nullptr if destroying / out of range. */
+	MVKPresentableSwapchainImage* tryRetainPresentableImage(uint32_t index) MVK_EXCLUDES(_presentableImagesLock);
+
+	/** Atomically retains the surface CAMetalLayer and snapshots live presentable image count for cold vend (returns nil if headless or destroying). */
+	CAMetalLayer* tryRetainCAMetalLayerForColdVend(uint32_t& outAttemptCnt) MVK_EXCLUDES(_presentableImagesLock);
+
 	/**
 	 * Returns the array of presentable images associated with this swapchain.
 	 *

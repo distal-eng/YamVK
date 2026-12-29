@@ -74,6 +74,7 @@ class MVKPipelineLayout;
 class MVKPipeline;
 class MVKSampler;
 class MVKSamplerYcbcrConversion;
+class MVKMetalFXManager;
 
 /**
  * Packed 8-byte per-sampler emulation record matching generated MSL's `uint2` element in
@@ -1688,6 +1689,11 @@ public:
 		}
 	}
 #endif
+
+	/** MoltenVK (MetalFX): lazily constructs and returns the per-device MetalFX upscale manager. */
+	MVKMetalFXManager* getMetalFXManager() MVK_EXCLUDES(_metalFXInitLock);
+	MVKMetalFXManager* getMetalFXManagerIfExists() const { return _metalFXManager.load(std::memory_order_acquire); }
+	void noteConfirmedMetalFXSentinel() { _confirmedMetalFXSentinels.fetch_add(1u, std::memory_order_release); }
 	void releaseConfirmedMetalFXSentinel() { _confirmedMetalFXSentinels.fetch_sub(1u, std::memory_order_acq_rel); }
 	bool hasConfirmedMetalFXSentinel() const { return _confirmedMetalFXSentinels.load(std::memory_order_acquire) != 0u; }
 
@@ -2476,7 +2482,13 @@ protected:
 	bool _rtPersistentTelemetryLoaded MVK_GUARDED_BY(_rtPersistentTelemetryLock) = false;
 	uint64_t _rtPersistentTelemetryDirtyGen MVK_GUARDED_BY(_rtPersistentTelemetryLock) = 0;
 	std::unordered_map<uint64_t, uint64_t> _rtPersistentActive2DRaygenMasks MVK_GUARDED_BY(_rtPersistentTelemetryLock);
+
+	std::atomic<MVKMetalFXManager*> _metalFXManager{nullptr};
+	std::mutex _metalFXInitLock;
 	std::atomic<uint32_t> _confirmedMetalFXSentinels{0};
+
+public:
+	bool supportsApple7() const { return _supportsApple7; }
 };
 using MVKSparsePhysTileKey = MVKDevice::MVKSparsePhysTileKey;
 
@@ -2672,7 +2684,7 @@ public:
 	bool needsMetalArgumentBufferEncoders() const { return !MVK_APPLE_SILICON_ONLY && _device->_physicalDevice->_metalFeatures.needsArgumentBufferEncoders; };
 
 	/** Returns info about the pixel format supported by the physical device. */
-	MVKPixelFormats* getPixelFormats() { return &_device->_physicalDevice->_pixelFormats; }
+	MVKPixelFormats* getPixelFormats() const { return &_device->_physicalDevice->_pixelFormats; }
 
 	/** The list of Vulkan extensions, indicating whether each has been enabled by the app for this device. */
 	const MVKExtensionList& getEnabledExtensions() const { return _device->_enabledExtensions; }

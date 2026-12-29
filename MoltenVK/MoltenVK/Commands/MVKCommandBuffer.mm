@@ -29,6 +29,7 @@
 #include "MVKCmdPipeline.h"
 #include "MVKCmdQueries.h"
 #include "MVKCmdRendering.h"
+#include "MVKMetalFXManager.h"
 #include <sys/mman.h>
 #include <unistd.h>
 #include <fcntl.h>			// open(2)/O_APPEND for the census flush: see flushTempAllocObservations
@@ -385,14 +386,27 @@ VkResult MVKCommandBuffer::end() {
 }
 
 void MVKCommandBuffer::checkDeferredEncoding() {
-	if (getMVKConfig().prefillMetalCommandBuffers == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_DEFERRED_ENCODING) {
+	if (_prefilledMTLCmdBuffer && getMVKConfig().prefillMetalCommandBuffers == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_DEFERRED_ENCODING) {
+		if (_hasMetalFXUpscaleCommand) {
+			// Stateful MetalFX temporal history must encode in submission order; release the empty
+			// prefilled CB through clearPrefilledMTLCommandBuffer() so its Metal pool slot returns cleanly.
+			clearPrefilledMTLCommandBuffer();
+			return;
+		}
 		@autoreleasepool {
 			MVKCommandEncodingContext encodingContext;
+			encodingContext.mvkQueue = _commandPool->getQueue();
+			encodingContext.resetPrefillCanonical();
 			MVKCommandEncoder encoder(this);
 			encoder.encode(_prefilledMTLCmdBuffer, &encodingContext);
-			if (isUsingMetalArgumentBuffers()) {
+			// barriersUseFences, not isUsingMetalArgumentBuffers: since the fence
+			// matrix also runs, argument buffers or not, on a device that enabled
+			// VK_KHR_acceleration_structure, and its cross-command-buffer handoff must run with it.
+			if (getDevice()->barriersUseFences() && !false) {
 				encodingContext.syncFences(getDevice(), _prefilledMTLCmdBuffer);
 			}
+			_prefillFaultSummary = encodingContext.takeFaultSummary();
+			_prefillFaultSummary.cbFlags |= kMVKCBSummaryPrefilled;
 
 			// Once encoded onto Metal, if this command buffer is not reusable, we don't need the
 			// MVKCommand instances anymore, so release them in order to reduce memory pressure.
@@ -615,7 +629,7 @@ void MVKCommandBuffer::submit(MVKQueueCommandBufferSubmission* cmdBuffSubmit,
 	} else {
 		cmdBuffSubmit->clearActiveCBIsPrefilled();
 		MVKCommandEncoder encoder(this);
-		encoder.encode(cmdBuffSubmit->getActiveMTLCommandBuffer(), pEncodingContext);
+		encoder.encode(cmdBuffSubmit->getActiveMTLCommandBuffer(), pEncodingContext, cmdBuffSubmit);
 		// the submission sampled every command buffer's configuration result in its own
 		// CONSTRUCTOR (MVKQueueCommandBufferSubmission / MVKQueueFullCommandBufferSubmission), i.e.
 		// before this encode ran, while commitActiveMTLCommandBuffer() reads the SUBMISSION's result
@@ -797,27 +811,60 @@ void MVKCommandBuffer::recordBindPipeline(MVKCmdBindPipeline* mvkBindPipeline) {
 // MVKConfiguration::prefillMetalCommandBuffers is set to immediate prefilling,
 // because that would include app time between command submissions.
 void MVKCommandEncoder::encode(id<MTLCommandBuffer> mtlCmdBuff,
-							   MVKCommandEncodingContext* pEncodingContext) {
+							   MVKCommandEncodingContext* pEncodingContext,
+							   MVKQueueCommandBufferSubmission* cmdSubmission) {
 	uint64_t startTime = getPerformanceTimestamp();
 
-    beginEncoding(mtlCmdBuff, pEncodingContext);
+    beginEncoding(mtlCmdBuff, pEncodingContext, cmdSubmission);
     encodeCommands(_cmdBuffer->_head);
     endEncoding();
 
 	addPerformanceInterval(getPerformanceStats().queue.commandBufferEncoding, startTime);
 }
 
-void MVKCommandEncoder::beginEncoding(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandEncodingContext* pEncodingContext) {
+void MVKCommandEncoder::beginEncoding(id<MTLCommandBuffer> mtlCmdBuff,
+									  MVKCommandEncodingContext* pEncodingContext,
+									  MVKQueueCommandBufferSubmission* cmdSubmission) {
 	_pEncodingContext = pEncodingContext;
+	_cmdSubmission = cmdSubmission;
+	_boundDescSetSparseAliasMask[0] = 0;
+	_boundDescSetSparseAliasMask[1] = 0;
+	_boundDescSetSparseAliasMask[2] = 0;
+	_boundXfbAndIBSparseAliasMask = 0;
+	_boundVBSparseAliasMask = 0;
 
     _subpassContents = VK_SUBPASS_CONTENTS_INLINE;
     _renderSubpassIndex = 0;
     _multiviewPassIndex = 0;
     _canUseLayeredRendering = false;
+    _xfbState = {};
 
     _mtlCmdBuffer = mtlCmdBuff;        // not retained
 
-	_cmdBuffer->setMetalObjectLabel(_mtlCmdBuffer, _cmdBuffer->_debugName);
+	// Count-observation state is per encode session; ownership of any previous session's
+	// buffer/vector already passed to that session's completed handler.
+	_countObsBuf = nil;
+	_countObsMax = nullptr;
+	_argObs = nullptr;
+	_samplerRecordStats = {};
+	_drawSamplerLoweringSlot = MVKSamplerLoweringSlot::Primary;
+	_rtCompactIFBBuf = nullptr;
+	_rtCompactIFBLastEncoder = nil;
+	_rtCompactIFBRingCursor = 0;
+	_rtCompactIFBRingCap = 0;
+	_rtShadowHitSBTInd2Buf = nullptr;
+	_rtShadowHitSBTInd2LastEncoder = nil;
+	clearGSIndirectScratchBuffers();
+	_accelSerializeMTLFence = nil;
+	_accelConvertMTLFence = nil;
+	_stageCountersMTLFence = nil;
+	_state.clearSamplerRecordAllocCaches(true);
+	resetHoistedCountDraws();
+	resetHoistedGSDraws();
+	resetCoalescedRenderPassState();
+	_subpassModeFlags = 0;
+
+	_cmdBuffer->setMetalObjectDebugLabel(_mtlCmdBuffer);
 }
 
 // Multithread autorelease prefill style uses a dedicated autorelease pool when encoding each command.
@@ -879,8 +926,57 @@ void MVKCommandEncoder::encodeCommandsImpl(MVKCommand* command) {
 }
 
 void MVKCommandEncoder::endEncoding() {
-	endCurrentMetalEncoding();
+	endCurrentMetalEncoding();			// itself takes the sound first-boundary sample
+	flushDeferredCmdBufDebugOps();
+	resetCoalescedRenderPassState();
+	_subpassModeFlags = 0;
+	// endCurrentMetalEncoding() flushes the deferred AS inline-header batch, so this is a no-op
+	// today. It is here because the failure mode of a future reordering is SILENT: the headers
+	// simply never reach the GPU, and the damage shows up much later as wrong RT results with
+	// nothing pointing back here. Report, then emit them anyway.
+	if (_pPendingASHeaderCopies && !_pPendingASHeaderCopies->empty()) {
+		getDevice()->reportError(VK_ERROR_UNKNOWN,
+			"vkEndCommandBuffer(): %zu deferred acceleration-structure header copies were still "
+			"pending after every Metal encoder was closed. Emitting them now; this is a driver bug.",
+			(size_t)_pPendingASHeaderCopies->size());
+		flushPendingASHeaderCopies();
+		endCurrentMetalEncoding();
+	}
+	flushPendingStageTimestamps();
+	_consumedLookAheadTimestamps.clear();
+	_stageCountersSignaler = kMVKStageCountersSignalerNone;
+	_encoderWaitedStagesMask = 0;
+	_encoderVertexWaitedStagesMask = 0;
+	_encoderObjectMeshWaitedStagesMask = 0;
+	flushLateArgObservations(true);		// end-of-session contamination probe; no-op unless armed
+	flushDepthBoundsObservations();		// one census line per command buffer; no-op unless armed
+	flushTempAllocObservations();		// temp-alloc size census; no-op unless armed
 	finishQueries();
+	flushPendingQueryHostCopies();		// MUST follow finishQueries() -- see below
+	flushRetainedIOSurfaceTextures();
+	flushRetainedMetalFXState();
+	_state.clearSamplerRecordAllocCaches(false);
+	resetHoistedCountDraws();
+	resetHoistedGSDraws();
+	clearDeferredInPassBarrierPairs();
+	delete _hoistedOverflowICBs; _hoistedOverflowICBs = nullptr;
+	_rtCompactIFBBuf = nullptr;
+	_rtCompactIFBLastEncoder = nil;
+	_rtCompactIFBRingCursor = 0;
+	_rtCompactIFBRingCap = 0;
+	_rtShadowHitSBTInd2Buf = nullptr;
+	_rtShadowHitSBTInd2LastEncoder = nil;
+	clearGSIndirectScratchBuffers();
+	_accelSerializeMTLFence = nil;
+	_accelConvertMTLFence = nil;
+	_stageCountersMTLFence = nil;
+	if ((_samplerRecordStats.scans + _samplerRecordStats.hits) > 0 && false) {
+		fprintf(stderr, "SRSTAT scans=%llu hits=%llu uploads=%llu\n",
+				(unsigned long long)_samplerRecordStats.scans,
+				(unsigned long long)_samplerRecordStats.hits,
+				(unsigned long long)_samplerRecordStats.uploads);
+		fflush(stderr);
+	}
 }
 
 static inline uint32_t mvkSparseAliasBindPointIndex(VkPipelineBindPoint bindPoint) {
@@ -956,6 +1052,63 @@ bool MVKCommandEncoder::hasSparseAliasedAttachment(bool conservative) {
 		}
 	}
 	return false;
+}
+
+void MVKCommandEncoder::splitMTLCommandBufferForSparseAlias() {
+	if (!_cmdSubmission || !_pEncodingContext || !_pEncodingContext->hasPriorMTLCommandBufferWork || _mtlRenderEncoder) { return; }
+	endCurrentMetalEncoding();
+	_occlusionQueryState.flushBeforeCommandBufferSplit(this);
+	endCurrentMetalEncoding();
+	if (_pPendingASHeaderCopies && !_pPendingASHeaderCopies->empty()) {
+		flushPendingASHeaderCopies();
+		endCurrentMetalEncoding();
+	}
+	flushPendingStageTimestamps();
+	_consumedLookAheadTimestamps.clear();
+	flushLateArgObservations(true);
+	if (!isInRenderPass() && !_occlusionQueryState.hasPendingRenderPassQueries()) {
+		finishQueries();
+		flushPendingQueryHostCopies();
+	}
+	flushRetainedIOSurfaceTextures();
+	flushRetainedMetalFXState();
+	_state.clearSamplerRecordAllocCaches(false);
+	resetHoistedCountDraws();
+	resetHoistedGSDraws();
+	clearDeferredInPassBarrierPairs();
+	delete _hoistedOverflowICBs; _hoistedOverflowICBs = nullptr;
+	_rtCompactIFBBuf = nullptr;
+	_rtCompactIFBLastEncoder = nil;
+	_rtCompactIFBRingCursor = 0;
+	_rtCompactIFBRingCap = 0;
+	_rtShadowHitSBTInd2Buf = nullptr;
+	_rtShadowHitSBTInd2LastEncoder = nil;
+	clearGSIndirectScratchBuffers();
+	_accelSerializeMTLFence = nil;
+	_accelConvertMTLFence = nil;
+	_stageCountersMTLFence = nil;
+	_stageCountersSignaler = kMVKStageCountersSignalerNone;
+	_countObsBuf = nil;
+	_countObsMax = nullptr;
+	_argObs = nullptr;
+	_prodObsBuf = nil;
+	_prodObsTag = nullptr;
+	_mtlCmdBuffer = _cmdSubmission->splitActiveMTLCommandBufferForSparseAlias();
+	if (_pEncodingContext) {
+		_pEncodingContext->activeCBHasUnsplitSparseAliasWrite = false;
+		const bool bdaActive = _pEncodingContext->submissionHasPendingWait
+			? _device->hasSparseAliasedBDAResources()
+			: _device->hasActiveSparseAliasedBDABuffers();
+		_pEncodingContext->activeCBMayHaveTouchedSparseAlias =
+			((_boundDescSetSparseAliasMask[0] | _boundDescSetSparseAliasMask[1] | _boundDescSetSparseAliasMask[2]) != 0u) ||
+			(_boundXfbAndIBSparseAliasMask != 0u) ||
+			(_boundVBSparseAliasMask != 0u) ||
+			bdaActive ||
+			false;
+	}
+	if (_mtlCmdBuffer) {
+		_cmdBuffer->setMetalObjectDebugLabel(_mtlCmdBuffer);
+	}
 }
 
 void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
@@ -5607,6 +5760,17 @@ const MVKMTLBufferAllocation* MVKCommandEncoder::acquireGSIndirectScratchBuffer(
 	return alloc;
 }
 
+void MVKCommandEncoder::clearGSIndirectScratchBuffers() {
+	if (_pDeferredEncodeState && _pDeferredEncodeState->hasGSIndirectScratch) {
+		for (uint32_t i = 0; i < kMVKGSIndirectScratchSlotCount; i++) {
+			_pDeferredEncodeState->gsIndirectScratchBufs[i] = nullptr;
+			_pDeferredEncodeState->gsIndirectScratchLastEnc[i] = nil;
+		}
+		_pDeferredEncodeState->hasGSIndirectScratch = false;
+		maybeDeleteDeferredEncodeState();
+	}
+}
+
 const MVKMTLBufferAllocation* MVKCommandEncoder::getTempMTLBuffer(NSUInteger length, bool isPrivate, bool isDedicated,
                                                                   const char* siteFile, int siteLine, bool latchOnOOM) {
     MVKMTLBufferAllocation* mtlBuffAlloc = getCommandEncodingPool()->acquireMTLBufferAllocation(length, isPrivate, isDedicated);
@@ -7313,6 +7477,43 @@ void MVKCommandEncoder::finishQueries() {
     }];
 }
 
+// Runs the vkCmdCopyQueryPoolResults() destination writes that could not be produced by GPU
+// work inside this command buffer (see PendingQueryHostCopy). Called from endEncoding()
+// STRICTLY AFTER finishQueries(): Metal runs completed handlers in the order they were
+// added, and the handler finishQueries() installs is what promotes these queries from
+// DeviceAvailable to Available. Installing this one first would make every query read back
+// as unavailable and write nothing.
+void MVKCommandEncoder::flushPendingQueryHostCopiesSlow() {
+	if ( !_pDeferredEncodeState || !_pDeferredEncodeState->queryHostCopies ) { return; }
+
+	auto* pCopies = _pDeferredEncodeState->queryHostCopies;
+	_pDeferredEncodeState->queryHostCopies = nullptr;
+	maybeDeleteDeferredEncodeState();
+	const bool skipRetain = false;
+
+	if ( !_mtlCmdBuffer ) {
+		for (auto& c : *pCopies) {
+			if (!skipRetain && c.queryPool) { c.queryPool->release(); }
+			[c.destMTLBuffer release];
+		}
+		delete pCopies;
+		return;
+	}
+
+	MVKDevice* mvkDev = getDevice();
+	beginAsyncCompletion();
+	[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mtlCmdBuff) {
+		for (auto& c : *pCopies) {
+			c.queryPool->writeHostResults(c.firstQuery, c.queryCount, c.destMTLBuffer,
+										  c.destOffset, c.stride, c.flags);
+			if (!skipRetain && c.queryPool) { c.queryPool->release(); }
+			[c.destMTLBuffer release];
+		}
+		delete pCopies;
+		mvkDev->endAsyncCompletion();
+	}];
+}
+
 void MVKCommandEncoder::addPendingQueryHostCopy(MVKQueryPool* queryPool,
 												uint32_t firstQuery,
 												uint32_t queryCount,
@@ -7341,6 +7542,424 @@ void MVKCommandEncoder::transferRetainedIOSurfaceTexture(id<MTLTexture> retained
 		[_pDeferredEncodeState->retainedIOSurfaceTextures addObject: retainedTex];
 	}
 	[retainedTex release];
+}
+
+void MVKCommandEncoder::flushRetainedIOSurfaceTexturesSlow() {
+	if (!_pDeferredEncodeState || !_pDeferredEncodeState->retainedIOSurfaceTextures) { return; }
+	NSMutableArray<id<MTLTexture>>* retained = _pDeferredEncodeState->retainedIOSurfaceTextures;
+	_pDeferredEncodeState->retainedIOSurfaceTextures = nil;
+	maybeDeleteDeferredEncodeState();
+	if (_mtlCmdBuffer) {
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) { (void)retained; }];
+	}
+	[retained release];
+}
+
+id<MTLComputeCommandEncoder> MVKCommandEncoder::beginMetalFXInternalComputeEncoding() {
+	// Close any active encoder first so MetalFX Step 2b helper kernels open a fresh compute
+	// encoder. All helper dispatches (prepareMV, reactiveR8, exposure1x1) read disjoint inputs
+	// and write strictly disjoint scratch outputs, so concurrent dispatch has zero hazard.
+	endCurrentMetalEncoding();
+	id<MTLComputeCommandEncoder> ce = getMTLComputeEncoder(kMVKCommandUseDispatch);
+	_state.mtlCompute().reset();
+	_state.mtlShared().reset();
+	return ce;
+}
+
+void MVKCommandEncoder::endMetalFXInternalComputeEncoding() {
+	endCurrentMetalEncoding();
+}
+
+bool MVKCommandEncoder::encodeMetalFXSpanBegin(bool anySparseBound,
+                                               MVKMetalFXSpanContext& outSpanCtx,
+                                               bool& outUnsignaledFenceError) {
+	outSpanCtx = {};
+	outUnsignaledFenceError = false;
+	if (!_mtlCmdBuffer) { return false; }
+
+	if (!_pendingStartTimestamps.empty()) {
+		flushPendingStageTimestamps();
+	}
+
+	MVKEncoderJournal* journal = _pEncodingContext ? _pEncodingContext->journal() : nullptr;
+	outSpanCtx.journal = journal;
+
+	const bool noFenceBridge = false;
+	const bool useFenceBridge = !noFenceBridge &&
+	                            getDevice()->barriersUseFences() &&
+	                            _pEncodingContext &&
+	                            _pEncodingContext->mvkQueue != nullptr;
+
+	const bool placementSparse = _device->getPhysicalDevice()->getMetalFeatures()->placementSparse;
+	const uint64_t rsEpoch = placementSparse ? _device->getSparseResourceStateEpoch() : 0u;
+	// Read-only sparse RS check: NEVER mutates MVKQueue::_consumedSparseRSEpoch[0..3].
+	// For prefill (_cmdSubmission == nullptr), emit conservatively even when rsEpoch == 0u;
+	// for submit-time encoding, needsSparseResourceStateBarrierForMetalFX() returns false if rsEpoch == 0u.
+	const bool needsSparseRS = anySparseBound && placementSparse && !false &&
+	                           (_cmdSubmission != nullptr
+	                                ? (_pEncodingContext && _pEncodingContext->mvkQueue &&
+	                                   _pEncodingContext->mvkQueue->needsSparseResourceStateBarrierForMetalFX(rsEpoch))
+	                                : true);
+
+	id<MTLFence> serialFence = _device->getEncoderSerialFence();
+	const bool needsGatherEnc = useFenceBridge || needsSparseRS || (journal != nullptr) ||
+	                            (serialFence != nil && !noFenceBridge);
+
+	int preWaitSlots[kMVKBarrierStageCount];
+	bool hadPreComputeWaits = false;
+	for (int k = 0; k < kMVKBarrierStageCount; ++k) {
+		if (useFenceBridge && _pEncodingContext) {
+			const auto& fs = _pEncodingContext->fenceSlots;
+			preWaitSlots[k] = fs.wait[kMVKBarrierStageCompute][k];
+			if (preWaitSlots[k] >= 0 || fs.waitExtra[kMVKBarrierStageCompute][k] != 0ull) {
+				hadPreComputeWaits = true;
+			}
+		} else {
+			preWaitSlots[k] = -1;
+		}
+	}
+	int fxSlot = -1;
+
+	// Direct Compute-fence chaining:
+	// When kMVKBarrierStageCompute's own intra-submission fence is already signaled in this
+	// active MTLCommandBuffer (hasPriorMTLCommandBufferWork, not awaiting cross-submit rotation),
+	// no non-Compute stage has waited on curSlot in this MTLCommandBuffer (crossStageWaitedComputeSlots),
+	// neither row Compute nor column Compute carries a cross-stage wait on curSlot, and no
+	// journal/serialFence/sparseRS/stageCounters work is needed, hand the live Compute fence
+	// directly to MetalFX (wait + update) and skip opening an empty MTLBlitCommandEncoder.
+	bool canDirectChainComputeFence = false;
+	if (useFenceBridge && !false && (_cmdSubmission != nullptr) &&
+	    _pEncodingContext->hasPriorMTLCommandBufferWork &&
+	    !needsSparseRS && (journal == nullptr) && (serialFence == nil) &&
+	    (_stageCountersSignaler == kMVKStageCountersSignalerNone)) {
+		const auto& fs = _pEncodingContext->fenceSlots;
+		const int curSlot = fs.update[kMVKBarrierStageCompute];
+		const uint32_t compBit = 1u << kMVKBarrierStageCompute;
+		if (curSlot > 0 &&
+		    ((fs.updatedInSubmissionMask & compBit) != 0u) &&
+		    ((fs.crossSubmitRotateMask & compBit) == 0u) &&
+		    (((_pEncodingContext->crossStageWaitedComputeSlots >> curSlot) & 1ull) == 0ull) &&
+		    (fs.wait[kMVKBarrierStageCompute][kMVKBarrierStageCompute] < 0 ||
+		     fs.wait[kMVKBarrierStageCompute][kMVKBarrierStageCompute] == curSlot) &&
+		    fs.waitExtra[kMVKBarrierStageCompute][kMVKBarrierStageCompute] == 0ull) {
+			canDirectChainComputeFence = true;
+			for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+				if (i == kMVKBarrierStageCompute) { continue; }
+				// Row Compute: Compute waiting on another stage i
+				if (fs.wait[kMVKBarrierStageCompute][i] >= 0 ||
+				    fs.waitExtra[kMVKBarrierStageCompute][i] != 0ull) {
+					canDirectChainComputeFence = false;
+					break;
+				}
+				// Column Compute: another stage i waiting on curSlot
+				if (fs.wait[i][kMVKBarrierStageCompute] == curSlot ||
+				    ((fs.waitExtra[i][kMVKBarrierStageCompute] >> curSlot) & 1ull) != 0ull) {
+					canDirectChainComputeFence = false;
+					break;
+				}
+			}
+		}
+	}
+
+	if (canDirectChainComputeFence) {
+		auto& fs = _pEncodingContext->fenceSlots;
+		const int curSlot = fs.update[kMVKBarrierStageCompute];
+		const uint64_t slotBit = 1ull << curSlot;
+		const uint32_t compBit = 1u << kMVKBarrierStageCompute;
+		if (fs.wait[kMVKBarrierStageCompute][kMVKBarrierStageCompute] == curSlot) {
+			fs.subsumedByUpdate[kMVKBarrierStageCompute] |= compBit;
+		}
+		mvkDisableFlags(fs.updateDirtyBits, compBit);
+		mvkDisableFlags(fs.crossSubmitRotateMask, compBit);
+		fs.lastUpdateRotatedMask &= ~compBit;
+		// Preserve fs.currentUpdateSubsumesSlots[Compute][p] for p != Compute (valid by
+		// transitivity: p -> C0(curSlot) -> MetalFX(waits curSlot, updates curSlot)).
+		fs.currentUpdateSubsumesSlots[kMVKBarrierStageCompute][kMVKBarrierStageCompute] =
+			fs.dominatedByUpdate[kMVKBarrierStageCompute];
+		fs.transitiveWaitedBy[kMVKBarrierStageCompute] = 0;
+		for (int j = 0; j < kMVKBarrierStageCount; ++j) {
+			if (j != kMVKBarrierStageCompute) {
+				fs.currentUpdateSubsumesSlots[j][kMVKBarrierStageCompute] &= ~slotBit;
+				_pEncodingContext->encoderSubsumedSlots[j][kMVKBarrierStageCompute] &= ~slotBit;
+			}
+			fs.transitiveWaitedBy[j] &= ~compBit;
+			fs.pendingByPair[j][kMVKBarrierStageCompute] =
+				(fs.pendingByPair[j][kMVKBarrierStageCompute] & ~fs.dominatedByUpdate[kMVKBarrierStageCompute]) | slotBit;
+			if (j != kMVKBarrierStageCompute) {
+				fs.subsumedByUpdate[j] &= ~compBit;
+				fs.waitedInCurrentEncoder[j] &= ~compBit;
+			}
+		}
+		fs.updatedInSubmissionMask |= compBit;
+		fs.unwaitedStages |= compBit;
+		_pEncodingContext->clearEncoderStageState(kMVKBarrierStageCompute);
+		_encoderWaitedStagesMask = 0;
+		_encoderVertexWaitedStagesMask = 0;
+		_encoderObjectMeshWaitedStagesMask = 0;
+		_pEncodingContext->hasPriorMTLCommandBufferWork = true;
+		fxSlot = curSlot;
+		outSpanCtx.fxFence = _pEncodingContext->mvkQueue->getFence(kMVKBarrierStageCompute, curSlot);
+		outSpanCtx.fenceSignaledInCB = (outSpanCtx.fxFence != nil);
+	} else if (needsGatherEnc) {
+		const bool isFirstEncoderInCB = (!_pEncodingContext || !_pEncodingContext->hasPriorMTLCommandBufferWork);
+		id<MTLBlitCommandEncoder> gatherEnc = [_mtlCmdBuffer blitCommandEncoder];
+		noteMTLEncoderOpened(kMVKEncoderCountBlit);
+		if (isFirstEncoderInCB && !false) {
+			if (const MVKMTLBufferAllocation* stampBuf = tryGetTempMTLBuffer(4, /*isPrivate=*/true)) {
+				[gatherEnc fillBuffer: stampBuf->_mtlBuffer
+				                range: NSMakeRange(stampBuf->_offset, 4)
+				                value: 0];
+			}
+		}
+		waitPendingStageCountersFence(gatherEnc);
+		if (needsSparseRS) {
+#if MVK_XCODE_26 && !MVK_OS_SIMULATOR
+			if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+				if ([gatherEnc respondsToSelector: @selector(barrierAfterQueueStages:beforeStages:)]) {
+					[gatherEnc barrierAfterQueueStages: MTLStageResourceState beforeStages: MTLStageAll];
+				}
+			}
+#endif
+		}
+		_encoderWaitedStagesMask = 0;
+		_encoderVertexWaitedStagesMask = 0;
+		_encoderObjectMeshWaitedStagesMask = 0;
+		if (serialFence != nil) {
+			[gatherEnc waitForFence: serialFence];
+		}
+		if (useFenceBridge) {
+			auto& fs = _pEncodingContext->fenceSlots;
+			barrierWait(kMVKBarrierStageCompute, gatherEnc);
+			if (serialFence != nil) {
+				_encoderWaitedStagesMask |= fs.unwaitedStages;
+			}
+			if (!false) {
+				barrierUpdate(kMVKBarrierStageCompute, gatherEnc);
+				fxSlot = fs.update[kMVKBarrierStageCompute];
+				if (fxSlot >= 0) {
+					if (hadPreComputeWaits) {
+						fs.retireSubsumedWaitsForStage(kMVKBarrierStageCompute, 1ull << kMVKBarrierStageCompute);
+						fs.wait[kMVKBarrierStageCompute][kMVKBarrierStageCompute] = fxSlot;
+						fs.waitExtra[kMVKBarrierStageCompute][kMVKBarrierStageCompute] = 0ull;
+						fs.subsumedByUpdate[kMVKBarrierStageCompute] |= (1u << kMVKBarrierStageCompute);
+					}
+					outSpanCtx.fxFence = _pEncodingContext->mvkQueue->getFence(kMVKBarrierStageCompute, fxSlot);
+					outSpanCtx.fenceSignaledInCB = (outSpanCtx.fxFence != nil);
+				}
+			} else {
+				// diagnostic toggle: omit updateFence to exercise pre-encode fail-fast handling.
+				outSpanCtx.fxFence = _pEncodingContext->mvkQueue->getFence(kMVKBarrierStageCompute, 0);
+				outSpanCtx.fenceSignaledInCB = false;
+				if (serialFence != nil) {
+					[gatherEnc updateFence: serialFence];
+				}
+				_pEncodingContext->clearEncoderStageState(kMVKBarrierStageCompute);
+			}
+		} else if (serialFence != nil && !noFenceBridge) {
+			[gatherEnc updateFence: serialFence];
+			outSpanCtx.fxFence = serialFence;
+			outSpanCtx.fenceSignaledInCB = true;
+		} else if (needsSparseRS && !noFenceBridge && serialFence == nil &&
+		           _pEncodingContext && _pEncodingContext->mvkQueue) {
+			id<MTLFence> rsFence = _pEncodingContext->mvkQueue->getFence(kMVKBarrierStageCompute, 0);
+			if (rsFence != nil) {
+				[gatherEnc updateFence: rsFence];
+				outSpanCtx.fxFence = rsFence;
+				outSpanCtx.fenceSignaledInCB = true;
+			}
+		}
+
+		if (journal != nullptr && !(outSpanCtx.fxFence != nil && !outSpanCtx.fenceSignaledInCB)) {
+			outSpanCtx.spanId = journal->nextMetalFXSpanId++;
+			NSString* lbl = [[NSString alloc] initWithFormat: @"MVKMetalFXSpanBegin:%u", outSpanCtx.spanId];
+			_cmdBuffer->setMetalObjectLabel(gatherEnc, lbl);
+			[lbl release];
+		}
+		[gatherEnc endEncoding];
+		_encoderWaitedStagesMask = 0;
+		_encoderVertexWaitedStagesMask = 0;
+		_encoderObjectMeshWaitedStagesMask = 0;
+	}
+
+	if (outSpanCtx.fxFence != nil && !outSpanCtx.fenceSignaledInCB) {
+		outUnsignaledFenceError = true;
+		return false;
+	}
+
+	if (journal != nullptr) {
+		uint32_t preBeginIdx = journal->mtlEncoderCount - 1u;
+		MVKEncoderJournalEntry je = {};
+		je.kind = 'X';
+		je.use = kMVKCommandUseDispatch;
+		je.mtlEncoder = preBeginIdx;
+		je.stages[0] = kMVKBarrierStageCompute;
+		for (int k = 0; k < kMVKBarrierStageCount; ++k) {
+			je.waitSlots[0][k] = preWaitSlots[k];
+		}
+		je.updateSlots[0] = fxSlot;
+		journal->encoders.push_back(je);
+		journal->metalFXSpans.push_back({ outSpanCtx.spanId, (uint32_t)(journal->encoders.size() - 1u), preBeginIdx });
+	}
+
+	outSpanCtx.mtlCmdBuffer = _mtlCmdBuffer;
+	return true;
+}
+
+void MVKCommandEncoder::encodeMetalFXSpanEnd(const MVKMetalFXSpanContext& spanCtx) {
+	if (!_mtlCmdBuffer) { return; }
+	if (!_cmdSubmission) {
+		MVKAssert(false, "encodeMetalFXSpanEnd() must not be called during immediate prefill.");
+		return;
+	}
+	// MetalFX scalers may execute work asynchronously outside encoder-local MTLFence scope;
+	// serialize post-encode completion via a per-queue MTLEvent signal+wait strictly before
+	// endMark, proxy blit, or any subsequent encoder/CB consumer.
+	if (_pEncodingContext && _pEncodingContext->mvkQueue &&
+		getMetalFeatures().events && !false) {
+		if (id<MTLEvent> mfxEv = _pEncodingContext->mvkQueue->getMetalFXSyncEvent()) {
+			uint64_t seq = _pEncodingContext->mvkQueue->allocateMetalFXSyncSeq();
+			[_mtlCmdBuffer encodeSignalEvent: mfxEv value: seq];
+			[_mtlCmdBuffer encodeWaitForEvent: mfxEv value: seq];
+			_pEncodingContext->metalFXPendingPostEventSeq = seq;
+		}
+	}
+	id<MTLFence> serialFence = _device->getEncoderSerialFence();
+	const bool stageFallback = _cmdBuffer->_hasStageCounterTimestampCommand && false;
+	if ((spanCtx.journal != nullptr) || (serialFence != nil && spanCtx.fxFence != nil) || stageFallback) {
+		id<MTLBlitCommandEncoder> endMark = [_mtlCmdBuffer blitCommandEncoder];
+		noteMTLEncoderOpened(kMVKEncoderCountBlit);
+		if (spanCtx.journal != nullptr) {
+			NSString* lbl = [[NSString alloc] initWithFormat: @"MVKMetalFXSpanEnd:%u", spanCtx.spanId];
+			_cmdBuffer->setMetalObjectLabel(endMark, lbl);
+			[lbl release];
+		}
+		if (spanCtx.fxFence != nil && (serialFence != nil || stageFallback)) {
+			[endMark waitForFence: spanCtx.fxFence];
+		}
+		if (serialFence != nil && spanCtx.fxFence != nil) {
+			[endMark updateFence: serialFence];
+		}
+		if (stageFallback) {
+			if (id<MTLFence> sf = getStageCountersMTLFence()) {
+				[endMark updateFence: sf];
+				_stageCountersSignaler = kMVKStageCountersSignalerBlit;
+			}
+		}
+		[endMark endEncoding];
+	}
+}
+
+void MVKCommandEncoder::encodeMetalFXProxyBlit(id<MTLTexture> srcProxy,
+                                               id<MTLTexture> dstOut,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               uint32_t dstOffX,
+                                               uint32_t dstOffY) {
+	if (!srcProxy || !dstOut || width == 0u || height == 0u) { return; }
+	setBarrier(1ull << kMVKBarrierStageCompute, 1ull << kMVKBarrierStageCompute);
+	id<MTLBlitCommandEncoder> outBlit = getMTLBlitEncoder(kMVKCommandUseDispatch);
+	[outBlit copyFromTexture: srcProxy
+	             sourceSlice: 0
+	             sourceLevel: 0
+	            sourceOrigin: MTLOriginMake(0, 0, 0)
+	              sourceSize: MTLSizeMake(width, height, 1)
+	               toTexture: dstOut
+	        destinationSlice: 0
+	        destinationLevel: 0
+	       destinationOrigin: MTLOriginMake(dstOffX, dstOffY, 0)];
+	endCurrentMetalEncoding();
+}
+
+void MVKCommandEncoder::reportMetalFXEncodeError(VkResult res, const char* msg) {
+	VkResult reported = reportError(res, "%s", msg ? msg : "MetalFX encode error");
+	if (_cmdSubmission) {
+		_cmdSubmission->setConfigurationResult(reported);
+	} else if (_cmdBuffer) {
+		_cmdBuffer->setConfigurationResult(reported);
+	}
+}
+
+void MVKCommandEncoder::retainMetalFXScalerForCB(MVKMetalFXScalerEntry* entry) {
+	if (!entry) { return; }
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->retainedMetalFXState) {
+		_pDeferredEncodeState->retainedMetalFXState = new MVKMetalFXCBRetainedState();
+	}
+	auto& vec = _pDeferredEncodeState->retainedMetalFXState->scalerEntries;
+	for (MVKMetalFXScalerEntry* existing : vec) {
+		if (existing == entry) { return; }
+	}
+	entry->activeRefCount.fetch_add(1u, std::memory_order_acq_rel);
+	vec.push_back(entry);
+}
+
+void MVKCommandEncoder::retainMetalFXScratchForCB(MVKMetalFXScratchEntry* entry) {
+	if (!entry) { return; }
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->retainedMetalFXState) {
+		_pDeferredEncodeState->retainedMetalFXState = new MVKMetalFXCBRetainedState();
+	}
+	auto& vec = _pDeferredEncodeState->retainedMetalFXState->scratchEntries;
+	for (MVKMetalFXScratchEntry* existing : vec) {
+		if (existing == entry) { return; }
+	}
+	entry->activeRefCount.fetch_add(1u, std::memory_order_acq_rel);
+	vec.push_back(entry);
+}
+
+void MVKCommandEncoder::transferRetainedMetalFXTexture(id<MTLTexture> retainedTex) {
+	if (!retainedTex) { return; }
+	if (!_mtlCmdBuffer) {
+		[retainedTex release];
+		return;
+	}
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->retainedMetalFXState) {
+		_pDeferredEncodeState->retainedMetalFXState = new MVKMetalFXCBRetainedState();
+	}
+	auto& vec = _pDeferredEncodeState->retainedMetalFXState->textures;
+	for (id<MTLTexture> existing : vec) {
+		if (existing == retainedTex) {
+			[retainedTex release];
+			return;
+		}
+	}
+	vec.push_back(retainedTex);
+}
+
+MVKMetalFXCBRetainedState::~MVKMetalFXCBRetainedState() {
+	for (MVKMetalFXScalerEntry* e : scalerEntries) {
+		MVKMetalFXManager::releaseScalerEntryRef(e);
+	}
+	for (MVKMetalFXScratchEntry* s : scratchEntries) {
+		MVKMetalFXManager::releaseScratchEntryRef(s);
+	}
+	for (id<MTLTexture> t : textures) {
+		[t release];
+	}
+}
+
+void MVKCommandEncoder::flushRetainedMetalFXStateSlow() {
+	if (!_pDeferredEncodeState || !_pDeferredEncodeState->retainedMetalFXState) { return; }
+	MVKMetalFXCBRetainedState* retained = _pDeferredEncodeState->retainedMetalFXState;
+	_pDeferredEncodeState->retainedMetalFXState = nullptr;
+	maybeDeleteDeferredEncodeState();
+
+	if (_mtlCmdBuffer) {
+		const bool trackDrain = !false;
+		std::shared_ptr<std::atomic<MVKDevice*>> liveDev = trackDrain ? getDevice()->getLiveDeviceToken() : nullptr;
+		if (trackDrain) { beginAsyncCompletion(); }
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) {
+			delete retained;
+			if (trackDrain && liveDev) {
+				if (MVKDevice* d = liveDev->load(std::memory_order_acquire)) {
+					d->endAsyncCompletion();
+				}
+			}
+		}];
+	} else {
+		delete retained;
+	}
 }
 
 
@@ -7374,10 +7993,73 @@ MVKCommandEncoder::MVKCommandEncoder(MVKCommandBuffer* cmdBuffer, MVKPrefillMeta
 }
 
 MVKCommandEncoder::~MVKCommandEncoder() {
+	// One MVKCommandEncoder exists per command-buffer encode pass, so the destructor is the
+	// one place that catches all three creation paths (submit-time, deferred prefill, and
+	// the immediate prefill encoder that never calls encode()).
+	reportBarrierStats();
+	if (_pActivatedQueries) {
+		if ( !false ) {
+			for (auto& qryPair : *_pActivatedQueries) { qryPair.first->release(); }
+		}
+		delete _pActivatedQueries;
+		_pActivatedQueries = nullptr;
+	}
+	// Normally handed to a completion handler by flushPendingQueryHostCopies(); this catches
+	// the encoder that is destroyed without ever reaching endEncoding() (the immediate
+	// prefill encoder that never calls encode()), which would otherwise leak the retains.
+	if (_pDeferredEncodeState) {
+		if (_pDeferredEncodeState->queryHostCopies) {
+			const bool skipRetain = false;
+			for (auto& c : *_pDeferredEncodeState->queryHostCopies) {
+				if (!skipRetain && c.queryPool) { c.queryPool->release(); }
+				[c.destMTLBuffer release];
+			}
+			delete _pDeferredEncodeState->queryHostCopies;
+			_pDeferredEncodeState->queryHostCopies = nullptr;
+		}
+		if (_pDeferredEncodeState->retainedIOSurfaceTextures) {
+			[_pDeferredEncodeState->retainedIOSurfaceTextures release];
+			_pDeferredEncodeState->retainedIOSurfaceTextures = nil;
+		}
+		if (_pDeferredEncodeState->retainedMetalFXState) {
+			delete _pDeferredEncodeState->retainedMetalFXState;
+			_pDeferredEncodeState->retainedMetalFXState = nullptr;
+		}
+		delete _pDeferredEncodeState->deferredInPassBarrierPairs;
+		_pDeferredEncodeState->deferredInPassBarrierPairs = nullptr;
+		delete _pDeferredEncodeState->hoistedGSDraws;
+		_pDeferredEncodeState->hoistedGSDraws = nullptr;
+		_pDeferredEncodeState->hoistedGSDrawCursor = 0;
+		_pDeferredEncodeState->outerPrimaryEncodeCmd = nullptr;
+		delete _pDeferredEncodeState;
+		_pDeferredEncodeState = nullptr;
+	}
+	// Holds no retains (the range buffers are owned by their acceleration structures), so this
+	// is a plain free. A non-empty list here means an encoder died without endEncoding(), the
+	// immediate-prefill path above; those copies were never going to reach the GPU anyway.
+	delete _pPendingASHeaderCopies;
+	_pPendingASHeaderCopies = nullptr;
+	delete _hoistedOverflowICBs;
+	_hoistedOverflowICBs = nullptr;
 	[_mtlRenderEncoder release];
 	[_mtlComputeEncoder release];
 	[_mtlBlitEncoder release];
+	[_mtlAccelerationStructureEncoder release];
 	// _stageCountersMTLFence is released after Metal command buffer completion
+}
+
+void MVKCommandEncoder::maybeDeleteDeferredEncodeState() {
+	if (_pDeferredEncodeState &&
+		!_pDeferredEncodeState->queryHostCopies &&
+		!_pDeferredEncodeState->retainedIOSurfaceTextures &&
+		!_pDeferredEncodeState->retainedMetalFXState &&
+		!_pDeferredEncodeState->deferredInPassBarrierPairs &&
+		!_pDeferredEncodeState->hoistedGSDraws &&
+		!_pDeferredEncodeState->outerPrimaryEncodeCmd &&
+		!_pDeferredEncodeState->hasGSIndirectScratch) {
+		delete _pDeferredEncodeState;
+		_pDeferredEncodeState = nullptr;
+	}
 }
 
 void MVKCommandEncoder::deferInPassBarrierPair(uint64_t srcMask, uint64_t dstMask) {
@@ -7410,6 +8092,23 @@ void MVKCommandEncoder::clearDeferredInPassBarrierPairs() {
 	if (_pDeferredEncodeState && _pDeferredEncodeState->deferredInPassBarrierPairs) {
 		_pDeferredEncodeState->deferredInPassBarrierPairs->clear();
 	}
+}
+
+void MVKCommandEncoder::setSecondaryExecutionContext(MVKCommand* outerPrimaryCmd, bool remainingMayHaveObjectMesh) {
+	if (outerPrimaryCmd || _pDeferredEncodeState) {
+		if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+		_pDeferredEncodeState->outerPrimaryEncodeCmd = outerPrimaryCmd;
+		if (!outerPrimaryCmd) { maybeDeleteDeferredEncodeState(); }
+	}
+	_remainingSecondaryCBsMayHaveObjectMesh = remainingMayHaveObjectMesh;
+}
+
+void MVKCommandEncoder::restoreSecondaryExecutionContext(MVKCommand* prevOuterPrimaryCmd, bool prevRemaining) {
+	if (_pDeferredEncodeState) {
+		_pDeferredEncodeState->outerPrimaryEncodeCmd = prevOuterPrimaryCmd;
+		if (!prevOuterPrimaryCmd) { maybeDeleteDeferredEncodeState(); }
+	}
+	_remainingSecondaryCBsMayHaveObjectMesh = prevRemaining;
 }
 
 

@@ -17,6 +17,10 @@ target_compile_options(MoltenVK PRIVATE ${MVK_THIN_LTO_FLAG})
 target_link_options(MoltenVK PRIVATE ${MVK_THIN_LTO_FLAG})
 
 string(TOLOWER "${CMAKE_OSX_SYSROOT}" _mvk_sysroot_lc)
+if(APPLE AND (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+   AND NOT _mvk_sysroot_lc MATCHES "simulator" AND NOT _mvk_sysroot_lc MATCHES "maccatalyst")
+	target_link_options(MoltenVK PRIVATE "SHELL:-weak_framework MetalFX")
+endif()
 
 # Precompile and embed internal MSL shaders into __TEXT,__mvk_metallib (matching Xcode Release dylib).
 set(MVK_METAL_SDK_NAME "macosx")

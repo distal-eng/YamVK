@@ -38,6 +38,7 @@
 #include "MVKStrings.h"
 #include "MVKAccelerationStructure.h"
 #include "MVKDescriptorSet.h"
+#include "MVKMetalFXManager.h"
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 
 #import "CAMetalLayer+MoltenVK.h"
@@ -7478,10 +7479,27 @@ void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
 	}
 }
 
+MVKMetalFXManager* MVKDevice::getMetalFXManager() {
+	MVKMetalFXManager* mfx = _metalFXManager.load(std::memory_order_acquire);
+	if (__builtin_expect(mfx != nullptr, 1)) { return mfx; }
+	// Load MetalFX.framework via process-global std::call_once strictly OUTSIDE _metalFXInitLock.
+	mvkEnsureMetalFXFrameworkLoaded();
+	std::lock_guard<std::mutex> lock(_metalFXInitLock);
+	mfx = _metalFXManager.load(std::memory_order_relaxed);
+	if (!mfx) {
+		mfx = new MVKMetalFXManager(this);
+		_metalFXManager.store(mfx, std::memory_order_release);
+	}
+	return mfx;
+}
+
 MVKDevice::~MVKDevice() {
 	waitAllQueueExecQueuesIdle();
 	waitAsyncCompletionsIdle();
 
+	if (MVKMetalFXManager* mfx = _metalFXManager.exchange(nullptr, std::memory_order_acq_rel)) {
+		delete mfx;
+	}
 
 	if (_isPerformanceTracking) {
 		auto perfLogStyle = getMVKConfig().activityPerformanceLoggingStyle;
@@ -7865,8 +7883,8 @@ bool MVKDevice::drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
 					std::lock_guard<std::mutex> drainLock(q->getMTL3DrainMutex());
 					qBlocked = q->hasPendingTimelineWait() || (q->getPendingSparseTimelineWaitCount() > 0);
 					wfSeq = q->getLastWaitFreePreDrainSeq();
-					wfMfxSeq = 0u;
-					preMfxWaitSeq = qBlocked ? wfMfxSeq : 0u;
+					wfMfxSeq = q->getLastWaitFreeCommittedMetalFXSeq();
+					preMfxWaitSeq = qBlocked ? wfMfxSeq : q->peekCommittedMetalFXPostEventSeq();
 					if (!qBlocked) {
 						qHadWork = q->exchangeMTL3HasWorkSinceSparseSync(false);
 					}
@@ -7879,6 +7897,11 @@ bool MVKDevice::drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
 							break;
 						}
 						preWaits.push_back({ qPreEv, wfSeq });
+					}
+					if (wfMfxSeq > 0) {
+						if (id<MTLEvent> mfxEv = q->getMetalFXSyncEvent()) {
+							preWaits.push_back({ mfxEv, wfMfxSeq });
+						}
 					}
 					if (!isSparseQ || !needsOpaquePreFlush) {
 						if (isSparseQ && hasResidencySet()) {
@@ -7909,6 +7932,7 @@ bool MVKDevice::drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
 					break;
 				}
 				if (preMfxWaitSeq > 0) {
+					q->encodeMetalFXPostEventWaitValue(preCB, preMfxWaitSeq);
 				}
 				if (isSparseQ && needsOpaquePreFlush && preFlushFn) {
 					preFlushFn(preFlushCtx, preCB);
@@ -7920,8 +7944,12 @@ bool MVKDevice::drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
 					if ((!isSparseQ || !needsOpaquePreFlush) && qBlockedNow) {
 						if (qHadWork) { q->noteMTL3WorkSubmitted(); }
 						if (wfSeq > 0) { preWaits.push_back({ qPreEv, wfSeq }); }
-						const uint64_t wfMfxNow = 0u;
-						(void)wfMfxNow;
+						const uint64_t wfMfxNow = q->getLastWaitFreeCommittedMetalFXSeq();
+						if (wfMfxNow > 0) {
+							if (id<MTLEvent> mfxEv = q->getMetalFXSyncEvent()) {
+								preWaits.push_back({ mfxEv, wfMfxNow });
+							}
+						}
 						[preCB commit];
 						continue;
 					}
@@ -7939,9 +7967,10 @@ bool MVKDevice::drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
 						}
 					}
 					const uint64_t postMfxWaitSeq = (!qBlockedNow && !preCBWaitBlocked)
-														? 0u
-														: 0u;
+														? q->peekCommittedMetalFXPostEventSeq()
+														: q->getLastWaitFreeCommittedMetalFXSeq();
 					if (postMfxWaitSeq > preMfxWaitSeq) {
+						q->encodeMetalFXPostEventWaitValue(preCB, postMfxWaitSeq);
 					}
 					// Signal each queue's independent pre-drain event with zero cross-queue chaining
 					// so an unsatisfied wait on queue i cannot deadlock a signaler on queue j.

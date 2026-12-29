@@ -139,6 +139,19 @@ extern "C" {
 #	define MVK_USE_METAL_PRIVATE_API		0
 #endif
 
+/**
+ * Enable native Apple MetalFX.framework upscaling support.
+ *
+ * Available on physical macOS and iOS targets; compile-isolated on visionOS, tvOS,
+ * Mac Catalyst, and Simulator SDKs where MetalFX temporal scaling is unavailable.
+ */
+#ifndef MVK_USE_METALFX
+#	if (MVK_MACOS || MVK_IOS) && !MVK_VISIONOS && !MVK_TVOS && !MVK_MACCAT && !MVK_OS_SIMULATOR
+#		define MVK_USE_METALFX				1
+#	else
+#		define MVK_USE_METALFX				0
+#	endif
+#endif
 
 /** Directive to identify public symbols. */
 #define MVK_PUBLIC_SYMBOL    __attribute__((visibility("default"))) __attribute__((used))

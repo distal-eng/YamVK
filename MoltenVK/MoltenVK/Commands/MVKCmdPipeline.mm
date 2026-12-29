@@ -95,7 +95,24 @@ VkResult MVKCmdExecuteCommands<N>::setContent(MVKCommandBuffer* cmdBuff,
 
 template <size_t N>
 void MVKCmdExecuteCommands<N>::encode(MVKCommandEncoder* cmdEncoder) {
-    for (auto& cb : _secondaryCommandBuffers) { cmdEncoder->encodeSecondary(cb); }
+	const size_t n = _secondaryCommandBuffers.size();
+	if (n == 0) { return; }
+	MVKCommand* prevOuter = cmdEncoder->getOuterPrimaryEncodeCmd();
+	bool prevRem = cmdEncoder->remainingSecondaryCBsMayHaveObjectMesh();
+	MVKSmallVector<uint8_t, 16> suffixOM(n, 0);
+	bool anyOM = prevRem;
+	for (size_t i = n; i-- > 0; ) {
+		MVKCommandBuffer* sb = _secondaryCommandBuffers[i];
+		if (!sb || sb->mayBindObjectMeshPipeline()) { anyOM = true; }
+		suffixOM[i] = anyOM ? 1u : 0u;
+	}
+	MVKCommand* outerCmd = prevOuter ? prevOuter : static_cast<MVKCommand*>(this);
+	for (size_t i = 0; i < n; i++) {
+		if (cmdEncoder->shouldSkipOOMPass()) { break; }
+		cmdEncoder->setSecondaryExecutionContext(outerCmd, suffixOM[i] != 0u);
+		cmdEncoder->encodeSecondary(_secondaryCommandBuffers[i]);
+	}
+	cmdEncoder->restoreSecondaryExecutionContext(prevOuter, prevRem);
 }
 
 template class MVKCmdExecuteCommands<1>;
@@ -263,13 +280,12 @@ bool MVKCmdPipelineBarrierBase::canAbsorbZeroSourceGapBarrier(const MVKCommandEn
 	return true;
 }
 
-#pragma mark -
-#pragma mark MVKCmdPipelineBarrier
-
 template <size_t N>
 VkResult MVKCmdPipelineBarrier<N>::setContent(MVKCommandBuffer* cmdBuff,
 											  const VkDependencyInfo* pDependencyInfo) {
 	_dependencyFlags = pDependencyInfo->dependencyFlags;
+	_imageLayoutChangeMask = 0;
+	_overflowImageLayoutChange = false;
 
 	_barriers.clear();	// Clear for reuse
 	_barriers.reserve(pDependencyInfo->memoryBarrierCount + 
@@ -283,6 +299,11 @@ VkResult MVKCmdPipelineBarrier<N>::setContent(MVKCommandBuffer* cmdBuff,
 		_barriers.emplace_back(pDependencyInfo->pBufferMemoryBarriers[i]);
 	}
 	for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+		const size_t bIdx = _barriers.size();
+		if (pDependencyInfo->pImageMemoryBarriers[i].oldLayout != pDependencyInfo->pImageMemoryBarriers[i].newLayout) {
+			if (bIdx < 64u) { _imageLayoutChangeMask |= (1ull << bIdx); }
+			else { _overflowImageLayoutChange = true; }
+		}
 		_barriers.emplace_back(pDependencyInfo->pImageMemoryBarriers[i]);
 	}
 
@@ -301,6 +322,8 @@ VkResult MVKCmdPipelineBarrier<N>::setContent(MVKCommandBuffer* cmdBuff,
 											  uint32_t imageMemoryBarrierCount,
 											  const VkImageMemoryBarrier* pImageMemoryBarriers) {
 	_dependencyFlags = dependencyFlags;
+	_imageLayoutChangeMask = 0;
+	_overflowImageLayoutChange = false;
 
 	_barriers.clear();	// Clear for reuse
 	_barriers.reserve(memoryBarrierCount + bufferMemoryBarrierCount + imageMemoryBarrierCount);
@@ -312,7 +335,15 @@ VkResult MVKCmdPipelineBarrier<N>::setContent(MVKCommandBuffer* cmdBuff,
 		_barriers.emplace_back(pBufferMemoryBarriers[i], srcStageMask, dstStageMask);
 	}
 	for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
+		const size_t bIdx = _barriers.size();
+		if (pImageMemoryBarriers[i].oldLayout != pImageMemoryBarriers[i].newLayout) {
+			if (bIdx < 64u) { _imageLayoutChangeMask |= (1ull << bIdx); }
+			else { _overflowImageLayoutChange = true; }
+		}
 		_barriers.emplace_back(pImageMemoryBarriers[i], srcStageMask, dstStageMask);
+	}
+	if (memoryBarrierCount == 0 && bufferMemoryBarrierCount == 0 && imageMemoryBarrierCount == 0) {
+		_barriers.emplace_back(srcStageMask, dstStageMask);
 	}
 
 	return VK_SUCCESS;
@@ -409,6 +440,17 @@ bool MVKCmdPipelineBarrier<N>::provablyConsolidatesIntoOpenCompute(MVKCommandEnc
 
 template <size_t N>
 void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
+	// Proposal B: verified zero-source non-attachment gap barrier inside a coalesced dynamic
+	// rendering chain — zero GPU producers, zero host sync/pull, zero active-attachment aliasing.
+	// Skip memoryBarrierWithScope, fence matrix, and TBDR restart; run pure-CPU layout tracking only.
+	if (cmdEncoder->isInCoalescedRenderGap()) {
+		for (auto& b : _barriers) {
+			if (b.type == MVKPipelineBarrier::Image && b.mvkImage) {
+				b.mvkImage->applyImageMemoryBarrier(b, cmdEncoder, kMVKCommandUsePipelineBarrier);
+			}
+		}
+		return;
+	}
 	
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
 
@@ -456,12 +498,210 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	}
 #endif
 
-	if (!cmdEncoder->_mtlRenderEncoder && cmdEncoder->isUsingMetalArgumentBuffers() && cmdEncoder->getDevice()->hasResidencySet()) {
-		cmdEncoder->endCurrentMetalEncoding();
+	const bool wasInRenderPass = (cmdEncoder->_mtlRenderEncoder != nil);
+	bool hasSparseAliasBarrier = false;
+	if (!false) {
+		MVKDevice* mvkDvc = cmdEncoder->getDevice();
+		MVKCommandEncodingContext* ctx = cmdEncoder->_pEncodingContext;
+		const bool canHitSparseAlias = mvkDvc->hasActiveSparsePhysicalAliases() ||
+									   mvkSparseAliasNeedsConservativeCheck(mvkDvc, ctx);
+		if (false && mvkDvc->hasSparseAliasedResources()) {
+			hasSparseAliasBarrier = true;
+		} else if (canHitSparseAlias) {
+			const bool hasBoundDB = false;
+			for (size_t i = 0; i < _barriers.size(); ++i) {
+				if (mvkBarrierCoversSparseAlias(_barriers[i], barrierHasLayoutChange(i), mvkDvc, ctx, false, false, hasBoundDB)) {
+					hasSparseAliasBarrier = true;
+					break;
+				}
+			}
+		}
+		if (wasInRenderPass && hasSparseAliasBarrier && ctx) {
+			ctx->activeCBHasUnsplitSparseAliasWrite = true;
+		}
+	}
+	const bool forceSplitForSparseAlias = hasSparseAliasBarrier;
 
-		for (auto& b : _barriers) {
-			uint64_t sourceStageMask = mvkBarrierStagesFromPipelineStageFlags(b.srcStageMask), destStageMask = mvkBarrierStagesFromPipelineStageFlags(b.dstStageMask);
-			cmdEncoder->setBarrier(sourceStageMask, destStageMask);
+	if (!cmdEncoder->_mtlRenderEncoder && cmdEncoder->getDevice()->barriersUseFences()) {
+		MVKDevice* mvkDvc = cmdEncoder->getDevice();
+		const size_t barCount = _barriers.size();
+		const bool instrumented = (!forceSplitForSparseAlias && cmdEncoder->barrierConsolidationInstrumented());
+		const bool scanDeferFacts = (!forceSplitForSparseAlias && (instrumented || cmdEncoder->hasLiveBlitEncoder()));
+		const bool legacyZeroSrc = false;
+
+		MVKSmallVector<uint64_t, N> srcStagesCache;
+		MVKSmallVector<uint64_t, N> dstStagesCache;
+		srcStagesCache.reserve(barCount);
+		dstStagesCache.reserve(barCount);
+		uint64_t totalSrcStages = 0;
+		uint64_t totalDstStages = 0;
+		uint8_t dstBySrc[kMVKBarrierStageCount] = {};
+		bool omittedOM = false;
+		bool hostFree = true;
+		bool typesEligible = true;
+		bool allSrcComputeLegacy = true;
+
+		for (size_t i = 0; i < barCount; ++i) {
+			MVKPipelineBarrier& b = _barriers[i];
+			uint64_t bSrc = mvkBarrierSrcStagesForPipelineBarrier(b, mvkDvc, legacyZeroSrc);
+			srcStagesCache.push_back(bSrc);
+			totalSrcStages |= bSrc;
+			if (bSrc != (1ull << kMVKBarrierStageCompute)) { allSrcComputeLegacy = false; }
+			uint64_t bDst = 0;
+			if (bSrc != 0 || legacyZeroSrc) {
+				bool bOmittedOM = false;
+				bDst = mvkBarrierDstStagesForPipelineBarrier(b, mvkDvc, legacyZeroSrc, &bOmittedOM);
+				if (bOmittedOM && bSrc != 0) { omittedOM = true; }
+				totalDstStages |= bDst;
+				MVKCommandEncoder::accumulateBarrierDstBySrc(bSrc, bDst, dstBySrc);
+			}
+			dstStagesCache.push_back(bDst);
+			if (hostFree && (bSrc == 0 || scanDeferFacts)) {
+				if (mvkIsAnyFlagEnabled(b.dstStageMask, VK_PIPELINE_STAGE_HOST_BIT) ||
+					mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT) ||
+					(b.type == MVKPipelineBarrier::Image && b.mvkImage && b.mvkImage->needsHostSyncOrPull(b))) {
+					hostFree = false;
+				}
+			}
+			if (scanDeferFacts) {
+				if (b.type != MVKPipelineBarrier::None && b.type != MVKPipelineBarrier::Memory &&
+					b.type != MVKPipelineBarrier::Buffer &&
+					(b.type != MVKPipelineBarrier::Image || false)) { typesEligible = false; }
+			}
+		}
+
+		// Pure srcStageMask == VK_PIPELINE_STAGE_2_NONE barriers have no GPU producer to wait on,
+		// so skip splitting the compute encoder, stats accounting, and setBarrier() when host-free.
+		const bool skipZeroSrcBarrier = (!forceSplitForSparseAlias && hostFree && totalSrcStages == 0 && !legacyZeroSrc);
+
+		if (!skipZeroSrcBarrier) {
+			// Compute-barrier consolidation (design; initial profiling earlier,
+			// ).
+			//
+			// Only the per-barrier facts predicate are visible here; the rest of predicate is
+			// encoder state, read inside evalComputeBarrierConsolidation. predicate pins every
+			// barrier's source to the Compute bucket exactly: an in-encoder memory barrier can
+			// only order producers living in THIS encoder, a Copy/Vertex/AS source names work in
+			// some earlier one, and TOP/BOTTOM/ALL_COMMANDS fan out across buckets and so fail it
+			// automatically. RAY_TRACING_SHADER maps into the Compute bucket and is allowed.
+			//
+			// Skipped entirely in the default configuration: with neither the stats env nor the
+			// knob armed nothing reads the verdict, and this pass over the barrier list would be
+			// pure added cost on the very hot path this change exists to relieve.
+			bool consolidate = false;
+			if (instrumented) {
+				if (MVKCommandEncoder::barrierStatsEnabled()) {
+					for (uint64_t bSrc : srcStagesCache) {
+						if (bSrc != 0 || legacyZeroSrc) {
+							cmdEncoder->noteBarrierSrcMask(bSrc);
+						}
+					}
+				}
+				const bool srcAllCompute = legacyZeroSrc ? allSrcComputeLegacy : (totalSrcStages == (1ull << kMVKBarrierStageCompute));
+				consolidate = cmdEncoder->evalComputeBarrierConsolidation(typesEligible, hostFree, srcAllCompute,
+																		  totalSrcStages, totalDstStages, dstBySrc);
+			}
+
+			if (consolidate) {
+				// Fold into the live encoder instead of ending it. The scoped barrier orders any
+				// later dispatch in this same encoder (explicit even under serial dispatch, and
+				// correct if the dispatch type ever becomes concurrent); every other consumer
+				// reaches its encoder through endCurrentMetalEncoding(), which synthesizes the
+				// matrix setBarrier() from the masks accumulated here — no path to a consumer
+				// skips the synthesis, because Metal allows one active encoder per CB.
+				const bool narrowTest = false;
+				const bool concurrentWiden = cmdEncoder->liveComputeEncoderIsConcurrent() &&
+											 !false &&
+											 !narrowTest;
+				MTLBarrierScope scope = concurrentWiden ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures) : MTLBarrierScope(0);
+				uint64_t srcStages = 0;
+				uint64_t dstStages = totalDstStages;
+				for (size_t i = 0; i < barCount; ++i) {
+					uint64_t bSrc = srcStagesCache[i];
+					if (bSrc == 0 && !legacyZeroSrc) { continue; }
+					const auto& b = _barriers[i];
+					if (concurrentWiden) {
+						// consolidateComputeBarrier() unconditionally widens concurrent compute encoders
+						// to Buffers | Textures; skip per-barrier alias/atomic scans on this hot path.
+					} else if (narrowTest) {
+						scope |= mvkMTLBarrierScopeFromVkAccessFlags(b.srcAccessMask);
+						scope |= mvkMTLBarrierScopeFromVkAccessFlags(b.dstAccessMask);
+						if (b.type == MVKPipelineBarrier::Image) {
+							scope |= MTLBarrierScopeTextures;
+							if (b.mvkImage && b.mvkImage->hasTexelBuffer()) { scope |= MTLBarrierScopeBuffers; }
+						}
+					} else if (b.type == MVKPipelineBarrier::Buffer) {
+						MTLBarrierScope bScope = MTLBarrierScopeBuffers;
+						VkAccessFlags2 both = b.srcAccessMask | b.dstAccessMask;
+						if ( !b.mvkBuffer ||
+							 mvkIsAnyFlagEnabled(both, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) ||
+							 mvkIsAnyFlagEnabled(b.mvkBuffer->getUsage(), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) ||
+							 b.mvkBuffer->mayAliasImageMemory() ) {
+							bScope |= MTLBarrierScopeTextures;
+						}
+						scope |= bScope;
+					} else if (b.type == MVKPipelineBarrier::Image) {
+						MTLBarrierScope bScope = MTLBarrierScopeTextures;
+						if ( !b.mvkImage ||
+							 b.mvkImage->hasTexelBuffer() ||
+							 b.mvkImage->mayAliasBufferMemory() ) {
+							bScope |= MTLBarrierScopeBuffers;
+						}
+						scope |= bScope;
+					} else {
+						MTLBarrierScope bScope = mvkConsolidatedComputeScopeFromAccess2(b.srcAccessMask) |
+												 mvkConsolidatedComputeScopeFromAccess2(b.dstAccessMask);
+						if (bScope == MTLBarrierScope(0)) {
+							bScope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+						}
+						scope |= bScope;
+					}
+					srcStages |= bSrc;
+				}
+				// RenderTargets scope is render-encoder-only; and an access pair that maps to no
+				// scope at all must still order, so fall back to the full non-render scope.
+				scope &= (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+				if (scope == MTLBarrierScope(0)) { scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures; }
+				if (false) {
+					dstStages |= (1ull << kMVKBarrierStageCompute);
+					for (int s = 0; s < kMVKBarrierStageCount; ++s) {
+						if (dstBySrc[s] != 0u) {
+							dstBySrc[s] |= static_cast<uint8_t>(1u << kMVKBarrierStageCompute);
+						}
+					}
+				}
+
+				if (omittedOM && srcStages != 0) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
+				cmdEncoder->consolidateComputeBarrier(scope, srcStages, dstStages, dstBySrc);
+			} else if (!forceSplitForSparseAlias &&
+					   cmdEncoder->canDeferBlitEncoderBarrier(typesEligible, hostFree, totalSrcStages, totalDstStages, dstBySrc)) {
+				// Defer non-Copy-dst barrier onto open MTLBlitCommandEncoder.
+				// endCurrentMetalEncoding() flushes per-source pending barriers into the fence
+				// matrix before any downstream consumer encoder opens; hostFree guarantees
+				// applyImageMemoryBarrier() below is pure-CPU layout tracking only.
+				if (omittedOM && totalSrcStages != 0) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
+				for (size_t i = 0; i < barCount; ++i) {
+					const uint64_t bSrc = srcStagesCache[i];
+					if (bSrc == 0 && !legacyZeroSrc) { continue; }
+					cmdEncoder->recordPendingBarrier(bSrc, dstStagesCache[i]);
+				}
+			} else {
+				cmdEncoder->endCurrentMetalEncoding();
+
+				if (omittedOM) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
+				bool coversCompute = false;
+				for (size_t i = 0; i < barCount; ++i) {
+					uint64_t sourceStageMask = srcStagesCache[i];
+					uint64_t destStageMask = dstStagesCache[i];
+					cmdEncoder->setBarrier(sourceStageMask, destStageMask);
+					if (mvkIsAnyFlagEnabled(sourceStageMask, 1ull << kMVKBarrierStageCompute) &&
+						mvkIsAnyFlagEnabled(destStageMask, 1ull << kMVKBarrierStageCompute)) {
+						coversCompute = true;
+					}
+				}
+				// Compute stage's fence dirty bit, which setBarrier() above sets for every Compute source.
+				if (coversCompute && false) { (void)0; }
+			}
 		}
 	}
 
@@ -473,23 +713,395 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	// by checking for a VK_IMAGE_LAYOUT_GENERAL layout.
 	// During subpass changes, or with dynamic rendering, if an input attachment is being used,
 	// both VK_DEPENDENCY_BY_REGION_BIT and VK_ACCESS_INPUT_ATTACHMENT_READ_BIT will be set.
+	//
+	// a SHADER-WRITE -> SHADER-READ dependency on a non-attachment resource also needs the
+	// split, and it does NOT arrive with VK_DEPENDENCY_BY_REGION_BIT. Vulkan forbids buffer barriers
+	// and non-attachment image barriers inside a render pass (VUID-vkCmdPipelineBarrier-*-01178 /
+	// -04073), so an app ordering, say, a task-shader storage-image write against a later draw's
+	// mesh-shader read has only ONE legal expression: a plain VkMemoryBarrier under a subpass SELF
+	// dependency, whose dependencyFlags the app is free to leave 0 — which is exactly what
+	// mesh_shader.ext.synchronization.task_to_mesh.*.subpass_dependency does. Keyed on the ACCESS
+	// masks rather than on BY_REGION for that reason. Instead added SHADER_READ to the BY_REGION
+	// arm; that arm never fires for this shape, and measurement confirmed it moved no test
+	// (mesh_shader.ext.synchronization remained 80 P / 1 F), so it is
+	// reverted here rather than left widening a hot path for nothing.
+	//
+	// This stays narrow on purpose: a barrier is only legal inside a render pass when the subpass
+	// declares a matching self dependency, so any barrier we see here is already a deliberate app
+	// sync point, not incidental traffic.
 	if (cmdEncoder->_mtlRenderEncoder && mtlFeats.tileBasedDeferredRendering) {
+		MVKRenderSubpass* curSubpass = cmdEncoder->getSubpass();
+		const bool inFBFetchEncoder = curSubpass &&
+			!cmdEncoder->isInUnfusedSubpassEncoder() &&
+			(cmdEncoder->isDynamicRendering()
+				? cmdEncoder->isInDynamicLocalReadAttIdxMode()
+				: curSubpass->getFusedSubpassGroup().usesFramebufferFetch);
+		const bool byRegionFlagSet = mvkIsAnyFlagEnabled(_dependencyFlags, VK_DEPENDENCY_BY_REGION_BIT);
+		const bool noByRegionElideKnob = false;
+		auto& activeAtts = cmdEncoder->getAttachments();
+
+		auto canElideFBFetchColorByRegionBarrier = [&](size_t barIdx, const MVKPipelineBarrier& b, const char** outReason) -> bool {
+			if (!inFBFetchEncoder) { *outReason = "not_fbfetch_encoder"; return false; }
+			if (noByRegionElideKnob) { *outReason = "no_by_region_knob"; return false; }
+			if (hasSparseAliasBarrier) { *outReason = "sparse_alias"; return false; }
+			if (!byRegionFlagSet) { *outReason = "no_by_region_bit"; return false; }
+
+			// Strictly color-only BY_REGION stage & access masks (ZERO EARLY/LATE_FRAGMENT_TESTS or D/S write!).
+			constexpr VkPipelineStageFlags2 kAllowedColorTileStages =
+				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+				VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+			constexpr VkAccessFlags2 kAllowedColorTileAccesses =
+				VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+				VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+				VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+
+			if (b.srcStageMask == 0u || (b.srcStageMask & ~kAllowedColorTileStages) != 0u ||
+				b.dstStageMask == 0u || (b.dstStageMask & ~kAllowedColorTileStages) != 0u) {
+				*outReason = "non_color_stage";
+				return false;
+			}
+			if (mvkIsAnyFlagEnabled(b.srcStageMask, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
+				!mvkIsAnyFlagEnabled(b.srcAccessMask, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)) {
+				*outReason = "frag_src_without_input_read";
+				return false;
+			}
+			if (mvkIsAnyFlagEnabled(b.dstStageMask, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
+				!mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)) {
+				*outReason = "frag_dst_without_input_read";
+				return false;
+			}
+			if ((b.srcAccessMask & ~kAllowedColorTileAccesses) != 0u ||
+				(b.dstAccessMask & ~kAllowedColorTileAccesses) != 0u) {
+				*outReason = "non_color_access";
+				return false;
+			}
+			if (b.srcAccessMask == 0u && b.dstAccessMask == 0u) {
+				*outReason = "exec_only";
+				return false;
+			}
+			if (b.type == MVKPipelineBarrier::Memory) {
+				*outReason = "ok_mem";
+				return true;
+			}
+			if (b.type == MVKPipelineBarrier::Image) {
+				if (!b.mvkImage || b.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) {
+					*outReason = "non_color_image";
+					return false;
+				}
+				const bool layoutOk = (b.newLayout != VK_IMAGE_LAYOUT_GENERAL) ||
+									  !this->hasBarrierLayoutChange(barIdx);
+				if (!layoutOk) {
+					*outReason = "general_layout_transition";
+					return false;
+				}
+				bool matchesActiveFBFetchColor = false;
+				if (cmdEncoder->isDynamicRendering()) {
+					const uint32_t caCnt = curSubpass->getColorAttachmentCount();
+					for (uint32_t caIdx = 0; caIdx < caCnt; ++caIdx) {
+						uint32_t rpAtt = curSubpass->getColorAttachmentIndex(caIdx);
+						if (rpAtt != VK_ATTACHMENT_UNUSED && rpAtt < activeAtts.size() &&
+							activeAtts[rpAtt] && activeAtts[rpAtt]->getImage() == b.mvkImage) {
+							matchesActiveFBFetchColor = true;
+							break;
+						}
+					}
+				} else {
+					const MVKFusedSubpassGroup& grp = curSubpass->getFusedSubpassGroup();
+					for (uint32_t u = 0; u < grp.unifiedColorSlotCount; ++u) {
+						uint32_t rpAtt = grp.unifiedColorRPAtts[u];
+						if (rpAtt != VK_ATTACHMENT_UNUSED && rpAtt < activeAtts.size() &&
+							activeAtts[rpAtt] && activeAtts[rpAtt]->getImage() == b.mvkImage &&
+							curSubpass->isColorAttachmentFramebufferFetchedInGroup(u)) {
+							matchesActiveFBFetchColor = true;
+							break;
+						}
+					}
+				}
+				if (!matchesActiveFBFetchColor) {
+					*outReason = "non_fbfetch_image";
+					return false;
+				}
+				*outReason = "ok_img";
+				return true;
+			}
+			*outReason = "non_mem_or_img";
+			return false;
+		};
+
+		auto canElideReadOnlyDSByRegionBarrier = [&](const MVKPipelineBarrier& b, const char** outReason) -> bool {
+			if (!curSubpass) { *outReason = "no_subpass"; return false; }
+			if (false) { *outReason = "fbfetch_disabled"; return false; }
+			if (noByRegionElideKnob) { *outReason = "no_by_region_knob"; return false; }
+			if (false) { *outReason = "legacy_inpass_knob"; return false; }
+			if (hasSparseAliasBarrier) { *outReason = "sparse_alias"; return false; }
+			if (!byRegionFlagSet) { *outReason = "no_by_region_bit"; return false; }
+			if (b.type != MVKPipelineBarrier::Memory) { *outReason = "non_memory"; return false; }
+			if (b.srcStageMask == 0u || (b.srcStageMask & ~kMVKRODSPureRARSrcStages) != 0u) {
+				*outReason = "ro_ds_src_stage";
+				return false;
+			}
+			if (b.dstStageMask != kMVKRODSPureRARDstStages) {
+				*outReason = "ro_ds_dst_stage";
+				return false;
+			}
+			if (b.srcAccessMask == 0u || (b.srcAccessMask & ~kMVKRODSPureRARSrcAccesses) != 0u) {
+				*outReason = "ro_ds_src_access";
+				return false;
+			}
+			if (b.dstAccessMask == 0u || (b.dstAccessMask & ~kMVKRODSPureRARDstAccesses) != 0u) {
+				*outReason = "ro_ds_dst_access";
+				return false;
+			}
+			if (cmdEncoder->didClearDSAspectInPass(false) || cmdEncoder->didClearDSAspectInPass(true)) {
+				*outReason = "ro_ds_prior_clear";
+				return false;
+			}
+			if (!curSubpass->hasOnlyStrictColorAndReadOnlyDSLayouts(/*requireFBFetchForColorSelfInput=*/true, inFBFetchEncoder)) {
+				*outReason = "ro_ds_layout";
+				return false;
+			}
+			if (!cmdEncoder->isDynamicRendering() && inFBFetchEncoder) {
+				const MVKFusedSubpassGroup& grp = curSubpass->getFusedSubpassGroup();
+				if ((grp.depthRPAtt != VK_ATTACHMENT_UNUSED && !grp.isDepthReadOnlyAcrossGroup) ||
+					(grp.stencilRPAtt != VK_ATTACHMENT_UNUSED && !grp.isStencilReadOnlyAcrossGroup)) {
+					*outReason = "ro_ds_group_writable";
+					return false;
+				}
+				MVKRenderPass* rp = curSubpass->getRenderPass();
+				if (!rp) { *outReason = "no_renderpass"; return false; }
+				for (uint32_t spIdx = grp.firstSubpass; spIdx <= grp.lastSubpass; ++spIdx) {
+					MVKRenderSubpass* sp = rp->getSubpass(spIdx);
+					if (!sp || !sp->hasOnlyStrictColorAndReadOnlyDSLayouts(/*requireFBFetchForColorSelfInput=*/true, /*inFBFetchEncoder=*/true)) {
+						*outReason = "ro_ds_group_layout";
+						return false;
+					}
+				}
+			}
+			*outReason = "ok_ro_ds_rar";
+			return true;
+		};
+
+		constexpr VkPipelineStageFlags2 kRODSChainSrcStages =
+			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+		constexpr VkPipelineStageFlags2 kRODSChainDstStages =
+			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+			VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
 		bool needsRenderpassRestart = false;
-		for (auto& b : _barriers) {
+		const char* obsRejectReason = nullptr;
+		uint32_t elidedColorCount = 0u;
+		uint32_t elidedRODSCount = 0u;
+		const char* firstElidedColorReason = nullptr;
+		bool hasNonRestartingRODSChainBarrier = false;
+		for (size_t barIdx = 0; barIdx < _barriers.size(); ++barIdx) {
+			auto& b = _barriers[barIdx];
+			const char* elideReason = nullptr;
+			if (canElideFBFetchColorByRegionBarrier(barIdx, b, &elideReason)) {
+				elidedColorCount++;
+				if (!firstElidedColorReason) { firstElidedColorReason = elideReason; }
+				if (mvkIsAnyFlagEnabled(b.srcStageMask, kRODSChainSrcStages) &&
+					mvkIsAnyFlagEnabled(b.dstStageMask, kRODSChainDstStages)) {
+					hasNonRestartingRODSChainBarrier = true;
+				}
+				continue;
+			}
+			const char* roDSReason = nullptr;
+			if (canElideReadOnlyDSByRegionBarrier(b, &roDSReason)) {
+				elidedRODSCount++;
+				continue;
+			}
+			const char* effRejectReason = (b.type == MVKPipelineBarrier::Memory && b.dstStageMask == kMVKRODSPureRARDstStages)
+				? roDSReason : elideReason;
 			if (b.type == MVKPipelineBarrier::Image && b.newLayout == VK_IMAGE_LAYOUT_GENERAL) {
 				needsRenderpassRestart = true;
+				obsRejectReason = effRejectReason;
 				break;
 			}
 			if (mvkIsAnyFlagEnabled(_dependencyFlags, VK_DEPENDENCY_BY_REGION_BIT) &&
 				mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT)) {
 
 				needsRenderpassRestart = true;
+				obsRejectReason = effRejectReason;
 				break;
+			}
+			if (false) {
+				// Diagnostic narrow check: only Memory/Image shader-write -> shader-read.
+				if ((b.type == MVKPipelineBarrier::Memory || b.type == MVKPipelineBarrier::Image) &&
+					mvkIsAnyFlagEnabled(b.srcAccessMask, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) &&
+					mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+														 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)) {
+
+					needsRenderpassRestart = true;
+					obsRejectReason = effRejectReason;
+					break;
+				}
+			} else if (b.type == MVKPipelineBarrier::Memory ||
+					   b.type == MVKPipelineBarrier::Buffer ||
+					   b.type == MVKPipelineBarrier::Image ||
+					   b.type == MVKPipelineBarrier::None) {
+				// + exact data- and execution-hazard predicate (RAW, WAW, and Vulkan §7.1
+				// execution-only / half-labeled WAR) across None, Memory, Buffer, and Image barriers
+				// inside an active Metal render pass, while skipping stage-empty (NONE/TOP/BOTTOM)
+				// no-ops and explicit Read-After-Read (RAR) barriers.
+				constexpr VkPipelineStageFlags2 kMVKInRenderPassActiveStageMask =
+					VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+					VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+					VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+					VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+					VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+					VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+					VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+					VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+					VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+					VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+					VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+					VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+					VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+					VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+					VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT |
+					VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+					VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+					VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+					VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				constexpr VkAccessFlags2 kMVKInRenderPassWriteAccessMask =
+					VK_ACCESS_2_SHADER_WRITE_BIT |
+					VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+					VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+					VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+					VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+					VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
+					VK_ACCESS_2_MEMORY_WRITE_BIT;
+				constexpr VkAccessFlags2 kMVKInRenderPassReadAccessMask =
+					VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+					VK_ACCESS_2_INDEX_READ_BIT |
+					VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+					VK_ACCESS_2_UNIFORM_READ_BIT |
+					VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+					VK_ACCESS_2_SHADER_READ_BIT |
+					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+					VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+					VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+					VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
+					VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+					VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+					VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+					VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+					VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
+					VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+					VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+					VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+					VK_ACCESS_2_MEMORY_READ_BIT;
+				const bool hasActiveSrcStage = mvkIsAnyFlagEnabled(b.srcStageMask, kMVKInRenderPassActiveStageMask);
+				const bool hasActiveDstStage = mvkIsAnyFlagEnabled(b.dstStageMask, kMVKInRenderPassActiveStageMask);
+				const bool hasWriteInSrc = mvkIsAnyFlagEnabled(b.srcAccessMask, kMVKInRenderPassWriteAccessMask);
+				const bool hasReadInSrc = mvkIsAnyFlagEnabled(b.srcAccessMask, kMVKInRenderPassReadAccessMask);
+				const bool hasWriteInDst = mvkIsAnyFlagEnabled(b.dstAccessMask, kMVKInRenderPassWriteAccessMask);
+				const bool hasReadInDst = mvkIsAnyFlagEnabled(b.dstAccessMask, kMVKInRenderPassReadAccessMask);
+				const bool hasLabeledDataHazard =
+					(hasWriteInSrc && (hasReadInDst || hasWriteInDst)) || (hasReadInSrc && hasWriteInDst);
+				const bool isPureReadToRead =
+					(b.srcAccessMask != 0 && !hasWriteInSrc && (b.srcAccessMask & ~kMVKInRenderPassReadAccessMask) == 0) &&
+					(b.dstAccessMask != 0 && !hasWriteInDst && (b.dstAccessMask & ~kMVKInRenderPassReadAccessMask) == 0);
+				const bool hasExecOrWarHazard =
+					hasActiveSrcStage && hasActiveDstStage && !isPureReadToRead && !false;
+				if ((b.type != MVKPipelineBarrier::None && hasLabeledDataHazard) || hasExecOrWarHazard) {
+					needsRenderpassRestart = true;
+					obsRejectReason = effRejectReason;
+					break;
+				}
+			}
+			// Non-restarting barrier (e.g. explicit isPureReadToRead): check if it chains after an elided RO-D/S barrier.
+			if (mvkIsAnyFlagEnabled(b.srcStageMask, kRODSChainSrcStages) &&
+				mvkIsAnyFlagEnabled(b.dstStageMask, kRODSChainDstStages)) {
+				hasNonRestartingRODSChainBarrier = true;
+			}
+		}
+		if (hasSparseAliasBarrier) {
+			needsRenderpassRestart = true;
+			obsRejectReason = "sparse_alias";
+		}
+		if (!needsRenderpassRestart) {
+			if (elidedRODSCount > 0u) {
+				cmdEncoder->noteElidedRODSBarrierInPass();
+				if (__builtin_expect(false, 0)) {
+					fprintf(stderr, "FBFETCH_BYREGION elided=1 reason=ok_ro_ds_rar\n");
+					fflush(stderr);
+				}
+			}
+			if (elidedColorCount > 0u && __builtin_expect(false, 0)) {
+				fprintf(stderr, "FBFETCH_BYREGION elided=1 reason=%s\n", firstElidedColorReason);
+				fflush(stderr);
+			}
+			if (hasNonRestartingRODSChainBarrier && cmdEncoder->hasElidedRODSBarrierInPass()) {
+				cmdEncoder->latchPendingRODSChainGuard();
+			}
+		}
+		if (needsRenderpassRestart && inFBFetchEncoder && __builtin_expect(false, 0)) {
+			fprintf(stderr, "FBFETCH_BYREGION elided=0 reason=%s\n", obsRejectReason ? obsRejectReason : "restart");
+			fflush(stderr);
+		}
+		if (needsRenderpassRestart && __builtin_expect(false, 0)) {
+			static std::atomic<uint32_t> sObsInPassBarrierCount{0};
+			if (sObsInPassBarrierCount.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+				const uint32_t spIdx = curSubpass ? curSubpass->getSubpassIndex() : 0u;
+				for (size_t bi = 0; bi < _barriers.size(); ++bi) {
+					const auto& bb = _barriers[bi];
+					fprintf(stderr, "FBFETCH_INPASS_BARRIER sp=%u dyn=%u inFB=%u reason=%s depFlags=0x%x bar[%zu] type=%u srcStage=0x%llx dstStage=0x%llx srcAccess=0x%llx dstAccess=0x%llx aspect=0x%x newLayout=%d layoutChg=%u\n",
+							spIdx, cmdEncoder->isDynamicRendering() ? 1u : 0u, inFBFetchEncoder ? 1u : 0u,
+							obsRejectReason ? obsRejectReason : "restart",
+							uint32_t(_dependencyFlags), bi, uint32_t(bb.type),
+							(unsigned long long)bb.srcStageMask, (unsigned long long)bb.dstStageMask,
+							(unsigned long long)bb.srcAccessMask, (unsigned long long)bb.dstAccessMask,
+							uint32_t(bb.aspectMask), int(bb.newLayout), this->hasBarrierLayoutChange(bi) ? 1u : 0u);
+				}
+				fflush(stderr);
 			}
 		}
 		if (needsRenderpassRestart) {
 			cmdEncoder->encodeStoreActions(true);
-			cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+			// the fence matrix above is skipped while a render encoder is open, so record the barrier HERE,
+			// in the required order (close, record, open): the closing render encoder rotates and updates its Vertex and
+			// Fragment fences, setBarrier() points the restarted encoder's waits at those slots, and its own close
+			// the restarted encoder waited slots this pass never wrote. A dynamic-rendering barrier takes this path too.
+			if (cmdEncoder->getDevice()->barriersUseFences() && !false) {
+				MVKDevice* mvkDvc = cmdEncoder->getDevice();
+				cmdEncoder->endCurrentMetalEncoding();	// render encoder (+ any occlusion accumulate) closes HERE: V/F rotate + update + deferred drain
+				for (auto& b : _barriers) {
+					bool omittedOM = false;
+					uint64_t srcMask = mvkBarrierSrcStagesFromPipelineStageFlags(b.srcStageMask, mvkDvc);
+					uint64_t dstMask = mvkBarrierDstStagesFromPipelineStageFlags(b.dstStageMask, mvkDvc, &omittedOM);
+					if (srcMask != 0 && dstMask != 0) {
+						if (omittedOM) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
+						cmdEncoder->setBarrier(srcMask, dstMask);
+					}
+				}
+				cmdEncoder->setBarrier(1ull << kMVKBarrierStageFragment, 1ull << kMVKBarrierStageFragment);
+			}
+			if (hasSparseAliasBarrier) {
+				cmdEncoder->endCurrentMetalEncoding();
+				cmdEncoder->splitMTLCommandBufferForSparseAlias();
+			}
+			cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);	// its own close is now a nil walk
+		} else if (cmdEncoder->getDevice()->barriersUseFences() && !false) {
+			// Defer unsplit in-pass barrier pairs so a subsequent mid-pass helper restart
+			// (restartInternalMetalRenderPass) replays them after closing the prior render encoder.
+			MVKDevice* mvkDvc = cmdEncoder->getDevice();
+			for (auto& b : _barriers) {
+				bool omittedOM = false;
+				uint64_t srcMask = mvkBarrierSrcStagesFromPipelineStageFlags(b.srcStageMask, mvkDvc);
+				uint64_t dstMask = mvkBarrierDstStagesFromPipelineStageFlags(b.dstStageMask, mvkDvc, &omittedOM);
+				if (srcMask != 0 && dstMask != 0) {
+					if (omittedOM) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
+					cmdEncoder->deferInPassBarrierPair(srcMask, dstMask);
+				}
+			}
 		}
 	}
 
@@ -513,6 +1125,10 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 			default:
 				break;
 		}
+	}
+
+	if (forceSplitForSparseAlias && !wasInRenderPass) {
+		cmdEncoder->splitMTLCommandBufferForSparseAlias();
 	}
 }
 
@@ -1151,6 +1767,7 @@ void MVKCmdResetEvent::encode(MVKCommandEncoder* cmdEncoder) {
 }
 
 
+
 #pragma mark -
 #pragma mark MVKCmdWaitEvents
 
@@ -1161,8 +1778,35 @@ VkResult MVKCmdWaitEvents<N>::setContent(MVKCommandBuffer* cmdBuff,
 										 const VkDependencyInfo* pDependencyInfos) {
 	_mvkEvents.clear();	// Clear for reuse
 	_mvkEvents.reserve(eventCount);
+	_barriers.clear();
+	_srcStageMask = 0;
+	_dstStageMask = 0;
+	_imageLayoutChangeMask = 0;
+	_overflowImageLayoutChange = false;
+	size_t totalBarriers = 0;
+	if (pDependencyInfos) {
+		for (uint32_t i = 0; i < eventCount; i++) {
+			totalBarriers += pDependencyInfos[i].memoryBarrierCount +
+			                 pDependencyInfos[i].bufferMemoryBarrierCount +
+			                 pDependencyInfos[i].imageMemoryBarrierCount;
+		}
+		_barriers.reserve(totalBarriers);
+	}
 	for (uint32_t i = 0; i < eventCount; i++) {
 		_mvkEvents.push_back((MVKEvent*)pEvents[i]);
+		if (pDependencyInfos) {
+			const VkDependencyInfo& dep = pDependencyInfos[i];
+			for (uint32_t j = 0; j < dep.memoryBarrierCount; j++) { _barriers.emplace_back(dep.pMemoryBarriers[j]); }
+			for (uint32_t j = 0; j < dep.bufferMemoryBarrierCount; j++) { _barriers.emplace_back(dep.pBufferMemoryBarriers[j]); }
+			for (uint32_t j = 0; j < dep.imageMemoryBarrierCount; j++) {
+				const size_t bIdx = _barriers.size();
+				if (dep.pImageMemoryBarriers[j].oldLayout != dep.pImageMemoryBarriers[j].newLayout) {
+					if (bIdx < 64u) { _imageLayoutChangeMask |= (1ull << bIdx); }
+					else { _overflowImageLayoutChange = true; }
+				}
+				_barriers.emplace_back(dep.pImageMemoryBarriers[j]);
+			}
+		}
 	}
 
 	return VK_SUCCESS;
@@ -1185,15 +1829,97 @@ VkResult MVKCmdWaitEvents<N>::setContent(MVKCommandBuffer* cmdBuff,
 	for (uint32_t i = 0; i < eventCount; i++) {
 		_mvkEvents.push_back((MVKEvent*)pEvents[i]);
 	}
+	_srcStageMask = srcStageMask;
+	_dstStageMask = dstStageMask;
+	_imageLayoutChangeMask = 0;
+	_overflowImageLayoutChange = false;
+	_barriers.clear();
+	_barriers.reserve(memoryBarrierCount + bufferMemoryBarrierCount + imageMemoryBarrierCount);
+	for (uint32_t i = 0; i < memoryBarrierCount; i++) { _barriers.emplace_back(pMemoryBarriers[i], srcStageMask, dstStageMask); }
+	for (uint32_t i = 0; i < bufferMemoryBarrierCount; i++) { _barriers.emplace_back(pBufferMemoryBarriers[i], srcStageMask, dstStageMask); }
+	for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
+		const size_t bIdx = _barriers.size();
+		if (pImageMemoryBarriers[i].oldLayout != pImageMemoryBarriers[i].newLayout) {
+			if (bIdx < 64u) { _imageLayoutChangeMask |= (1ull << bIdx); }
+			else { _overflowImageLayoutChange = true; }
+		}
+		_barriers.emplace_back(pImageMemoryBarriers[i], srcStageMask, dstStageMask);
+	}
 
 	return VK_SUCCESS;
 }
 
 template <size_t N>
 void MVKCmdWaitEvents<N>::encode(MVKCommandEncoder* cmdEncoder) {
+	const bool wasInRenderPass = cmdEncoder->isInRenderPass();
+	if (cmdEncoder->_mtlRenderEncoder) { cmdEncoder->encodeStoreActions(true); }
 	cmdEncoder->endCurrentMetalEncoding();
 	for (MVKEvent* mvkEvt : _mvkEvents) {
+		cmdEncoder->journalEventWait(mvkEvt);	// Before the encode: a set event encodes no wait.
 		mvkEvt->encodeWait(cmdEncoder->_mtlCmdBuffer);
+	}
+	const bool noEventBarrier = false;
+	size_t barrierEmitCnt = ((_srcStageMask || _dstStageMask) ? 1u : 0u) + _barriers.size();
+	mvkLogOccupancyObs("event_barrier emitted=%d count=%zu\n", noEventBarrier ? 0 : 1, barrierEmitCnt);
+	MVKDevice* mvkDvc = cmdEncoder->getDevice();
+	const bool legacyZeroSrc = false;
+	if (!noEventBarrier && (_srcStageMask || _dstStageMask)) {
+		bool anyNonZeroSrcAccess = false;
+		bool anyNonZeroDstAccess = false;
+		for (const auto& b : _barriers) {
+			if (b.srcAccessMask != 0) { anyNonZeroSrcAccess = true; }
+			if (b.dstAccessMask != 0) { anyNonZeroDstAccess = true; }
+		}
+		bool omittedOM = false;
+		uint64_t srcMask = (!legacyZeroSrc &&
+							((_srcStageMask & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) != 0 || !anyNonZeroSrcAccess))
+			? mvkBarrierSrcStagesFromPipelineStageFlags(_srcStageMask, mvkDvc)
+			: mvkBarrierStagesFromPipelineStageFlags(_srcStageMask, mvkDvc);
+		uint64_t dstMask = (!legacyZeroSrc &&
+							((_dstStageMask & ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) != 0 || !anyNonZeroDstAccess))
+			? mvkBarrierDstStagesFromPipelineStageFlags(_dstStageMask, mvkDvc, &omittedOM)
+			: mvkBarrierStagesFromPipelineStageFlags(_dstStageMask, mvkDvc, &omittedOM);
+		if (srcMask != 0) {
+			if (omittedOM) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
+			cmdEncoder->setBarrier(srcMask, dstMask);
+		}
+	}
+	MVKCommandUse cmdUse = kMVKCommandUsePipelineBarrier;
+	const bool checkSparseAlias = !false &&
+								  (mvkDvc->hasActiveSparsePhysicalAliases() ||
+								   mvkSparseAliasNeedsConservativeCheck(mvkDvc, cmdEncoder->_pEncodingContext) ||
+								   (false && mvkDvc->hasSparseAliasedResources()));
+	bool hasSparseAliasedTarget = checkSparseAlias && false && mvkDvc->hasSparseAliasedResources();
+	const bool hasBoundDB = false;
+	for (size_t i = 0; i < _barriers.size(); ++i) {
+		auto& b = _barriers[i];
+		if (checkSparseAlias && !hasSparseAliasedTarget && mvkBarrierCoversSparseAlias(b, barrierHasLayoutChange(i), mvkDvc, cmdEncoder->_pEncodingContext, false, false, hasBoundDB)) {
+			hasSparseAliasedTarget = true;
+		}
+		bool omittedOM = false;
+		uint64_t srcMask = mvkBarrierSrcStagesForPipelineBarrier(b, mvkDvc, legacyZeroSrc);
+		uint64_t dstMask = mvkBarrierDstStagesForPipelineBarrier(b, mvkDvc, legacyZeroSrc, &omittedOM);
+		if (!noEventBarrier && srcMask != 0) {
+			if (omittedOM) { cmdEncoder->noteObjectMeshWaitsOmitted(); }
+			cmdEncoder->setBarrier(srcMask, dstMask);
+		}
+		switch (b.type) {
+			case MVKPipelineBarrier::Memory: mvkDvc->applyMemoryBarrier(b, cmdEncoder, cmdUse); break;
+			case MVKPipelineBarrier::Buffer: b.mvkBuffer->applyBufferMemoryBarrier(b, cmdEncoder, cmdUse); break;
+			case MVKPipelineBarrier::Image:  b.mvkImage->applyImageMemoryBarrier(b, cmdEncoder, cmdUse); break;
+			default: break;
+		}
+	}
+	if (wasInRenderPass) {
+		if (!noEventBarrier && mvkDvc->barriersUseFences()) {
+			cmdEncoder->setBarrier(1ull << kMVKBarrierStageFragment, 1ull << kMVKBarrierStageFragment);
+		}
+		if (checkSparseAlias && hasSparseAliasedTarget) {
+			cmdEncoder->splitMTLCommandBufferForSparseAlias();
+		}
+		cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+	} else if (checkSparseAlias && hasSparseAliasedTarget) {
+		cmdEncoder->splitMTLCommandBufferForSparseAlias();
 	}
 }
 

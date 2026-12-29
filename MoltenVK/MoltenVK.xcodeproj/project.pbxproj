@@ -434,6 +434,26 @@
 		ACCE71570000000000000017 /* MVKAddressMap.h in Headers */ = {isa = PBXBuildFile; fileRef = ACCE71570000000000000015 /* MVKAddressMap.h */; };
 		ACCE71570000000000000018 /* MVKAddressMap.h in Headers */ = {isa = PBXBuildFile; fileRef = ACCE71570000000000000015 /* MVKAddressMap.h */; };
 		ACCE71570000000000000019 /* MVKAddressMap.h in Headers */ = {isa = PBXBuildFile; fileRef = ACCE71570000000000000015 /* MVKAddressMap.h */; };
+		B7E580000000000000000004 /* MVKMetalFXWire.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000001 /* MVKMetalFXWire.h */; };
+		B7E580000000000000000005 /* MVKMetalFXWire.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000001 /* MVKMetalFXWire.h */; };
+		B7E580000000000000000006 /* MVKMetalFXWire.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000001 /* MVKMetalFXWire.h */; };
+		B7E580000000000000000007 /* MVKMetalFXWire.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000001 /* MVKMetalFXWire.h */; };
+		B7E580000000000000000008 /* MVKMetalFXManager.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000002 /* MVKMetalFXManager.h */; };
+		B7E580000000000000000009 /* MVKMetalFXManager.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000002 /* MVKMetalFXManager.h */; };
+		B7E58000000000000000000A /* MVKMetalFXManager.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000002 /* MVKMetalFXManager.h */; };
+		B7E58000000000000000000B /* MVKMetalFXManager.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000002 /* MVKMetalFXManager.h */; };
+		B7E58000000000000000000C /* MVKMetalFXManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000003 /* MVKMetalFXManager.mm */; };
+		B7E58000000000000000000D /* MVKMetalFXManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000003 /* MVKMetalFXManager.mm */; };
+		B7E58000000000000000000E /* MVKMetalFXManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000003 /* MVKMetalFXManager.mm */; };
+		B7E58000000000000000000F /* MVKMetalFXManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000003 /* MVKMetalFXManager.mm */; };
+		B7E580000000000000000012 /* MVKCmdMetalFX.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000010 /* MVKCmdMetalFX.h */; };
+		B7E580000000000000000013 /* MVKCmdMetalFX.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000010 /* MVKCmdMetalFX.h */; };
+		B7E580000000000000000014 /* MVKCmdMetalFX.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000010 /* MVKCmdMetalFX.h */; };
+		B7E580000000000000000015 /* MVKCmdMetalFX.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000010 /* MVKCmdMetalFX.h */; };
+		B7E580000000000000000016 /* MVKCmdMetalFX.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000011 /* MVKCmdMetalFX.mm */; };
+		B7E580000000000000000017 /* MVKCmdMetalFX.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000011 /* MVKCmdMetalFX.mm */; };
+		B7E580000000000000000018 /* MVKCmdMetalFX.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000011 /* MVKCmdMetalFX.mm */; };
+		B7E580000000000000000019 /* MVKCmdMetalFX.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000011 /* MVKCmdMetalFX.mm */; };
 		ACCE7157000000000000001B /* MVKAddressMap.cpp in Sources */ = {isa = PBXBuildFile; fileRef = ACCE7157000000000000001A /* MVKAddressMap.cpp */; };
 		ACCE7157000000000000001C /* MVKAddressMap.cpp in Sources */ = {isa = PBXBuildFile; fileRef = ACCE7157000000000000001A /* MVKAddressMap.cpp */; };
 		ACCE7157000000000000001D /* MVKAddressMap.cpp in Sources */ = {isa = PBXBuildFile; fileRef = ACCE7157000000000000001A /* MVKAddressMap.cpp */; };
@@ -799,6 +819,11 @@
 		ACCE7157000000000000000B /* MVKCmdAccelerationStructure.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKCmdAccelerationStructure.h; sourceTree = "<group>"; };
 		ACCE71570000000000000010 /* MVKCmdAccelerationStructure.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKCmdAccelerationStructure.mm; sourceTree = "<group>"; };
 		ACCE71570000000000000015 /* MVKAddressMap.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKAddressMap.h; sourceTree = "<group>"; };
+		B7E580000000000000000001 /* MVKMetalFXWire.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKMetalFXWire.h; sourceTree = "<group>"; };
+		B7E580000000000000000002 /* MVKMetalFXManager.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKMetalFXManager.h; sourceTree = "<group>"; };
+		B7E580000000000000000003 /* MVKMetalFXManager.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKMetalFXManager.mm; sourceTree = "<group>"; };
+		B7E580000000000000000010 /* MVKCmdMetalFX.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKCmdMetalFX.h; sourceTree = "<group>"; };
+		B7E580000000000000000011 /* MVKCmdMetalFX.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKCmdMetalFX.mm; sourceTree = "<group>"; };
 		ACCE7157000000000000001A /* MVKAddressMap.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = MVKAddressMap.cpp; sourceTree = "<group>"; };
 		DCFD7F622A45BC6E007BBBF7 /* libMoltenVK.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libMoltenVK.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -930,8 +955,10 @@
 				A94FB7731C7DFB4800632CA3 /* MVKCmdRendering.mm */,
 				A94FB76C1C7DFB4800632CA3 /* MVKCmdTransfer.h */,
 				ACCE7157000000000000000B /* MVKCmdAccelerationStructure.h */,
+				B7E580000000000000000010 /* MVKCmdMetalFX.h */,
 				A94FB76D1C7DFB4800632CA3 /* MVKCmdTransfer.mm */,
 				ACCE71570000000000000010 /* MVKCmdAccelerationStructure.mm */,
+				B7E580000000000000000011 /* MVKCmdMetalFX.mm */,
 				A94FB7761C7DFB4800632CA3 /* MVKCommand.h */,
 				A94FB7781C7DFB4800632CA3 /* MVKCommandBuffer.h */,
 				A94FB7791C7DFB4800632CA3 /* MVKCommandBuffer.mm */,
@@ -970,6 +997,8 @@
 				A94FB7881C7DFB4800632CA3 /* MVKFramebuffer.mm */,
 				A94FB7891C7DFB4800632CA3 /* MVKImage.h */,
 				A94FB78A1C7DFB4800632CA3 /* MVKImage.mm */,
+				B7E580000000000000000002 /* MVKMetalFXManager.h */,
+				B7E580000000000000000003 /* MVKMetalFXManager.mm */,
 				A94FB78B1C7DFB4800632CA3 /* MVKInstance.h */,
 				A94FB78C1C7DFB4800632CA3 /* MVKInstance.mm */,
 				A94FB78D1C7DFB4800632CA3 /* MVKPipeline.h */,
@@ -1039,6 +1068,7 @@
 				ACCE7157000000000000001A /* MVKAddressMap.cpp */,
 				A98149441FB6A3F7005F00B4 /* MVKFoundation.h */,
 				ACCE71570000000000000015 /* MVKAddressMap.h */,
+				B7E580000000000000000001 /* MVKMetalFXWire.h */,
 				A9AB95292B3EDFCC00C4E967 /* MVKInflectionMap.h */,
 				AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */,
 				1667EB802D5BDEF500ECF248 /* MVKInlineArray.h */,
@@ -1214,6 +1244,7 @@
 				2FEA0A6F24902F9F00EEF3AD /* MVKBlockObserver.h in Headers */,
 				2FEA0A7024902F9F00EEF3AD /* MVKCmdTransfer.h in Headers */,
 				ACCE7157000000000000000C /* MVKCmdAccelerationStructure.h in Headers */,
+				B7E580000000000000000012 /* MVKCmdMetalFX.h in Headers */,
 				2FEA0A7224902F9F00EEF3AD /* MVKCmdDraw.h in Headers */,
 				A9B3D73C29F9B3B100745CD4 /* mvk_deprecated_api.h in Headers */,
 				2FEA0A7324902F9F00EEF3AD /* MVKCommandBuffer.h in Headers */,
@@ -1221,6 +1252,8 @@
 				2FEA0A7624902F9F00EEF3AD /* MVKWatermarkTextureContent.h in Headers */,
 				2FEA0A7724902F9F00EEF3AD /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000016 /* MVKAddressMap.h in Headers */,
+				B7E580000000000000000004 /* MVKMetalFXWire.h in Headers */,
+				B7E580000000000000000008 /* MVKMetalFXManager.h in Headers */,
 				2FEA0A7824902F9F00EEF3AD /* MVKDeviceMemory.h in Headers */,
 				2FEA0A7924902F9F00EEF3AD /* MVKMTLResourceBindings.h in Headers */,
 				2FEA0A7A24902F9F00EEF3AD /* MVKExtensions.def in Headers */,
@@ -1303,12 +1336,15 @@
 				4553AEFD2251617100E8EBCD /* MVKBlockObserver.h in Headers */,
 				A94FB7B81C7DFB4800632CA3 /* MVKCmdTransfer.h in Headers */,
 				ACCE7157000000000000000D /* MVKCmdAccelerationStructure.h in Headers */,
+				B7E580000000000000000013 /* MVKCmdMetalFX.h in Headers */,
 				A94FB7C81C7DFB4800632CA3 /* MVKCmdDraw.h in Headers */,
 				A94FB7D01C7DFB4800632CA3 /* MVKCommandBuffer.h in Headers */,
 				A99C90EE229455B300A061DA /* MVKCmdDebug.h in Headers */,
 				A98149631FB6A3F7005F00B4 /* MVKWatermarkTextureContent.h in Headers */,
 				A98149531FB6A3F7005F00B4 /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000017 /* MVKAddressMap.h in Headers */,
+				B7E580000000000000000005 /* MVKMetalFXWire.h in Headers */,
+				B7E580000000000000000009 /* MVKMetalFXManager.h in Headers */,
 				A94FB7E81C7DFB4800632CA3 /* MVKDeviceMemory.h in Headers */,
 				A9E4B7891E1D8AF10046A4CE /* MVKMTLResourceBindings.h in Headers */,
 				45003E73214AD4E500E989CB /* MVKExtensions.def in Headers */,
@@ -1383,6 +1419,7 @@
 				4553AEFE2251617100E8EBCD /* MVKBlockObserver.h in Headers */,
 				A94FB7B91C7DFB4800632CA3 /* MVKCmdTransfer.h in Headers */,
 				ACCE7157000000000000000E /* MVKCmdAccelerationStructure.h in Headers */,
+				B7E580000000000000000014 /* MVKCmdMetalFX.h in Headers */,
 				A987B668289AFB6100F933C8 /* MVKDevice.h in Headers */,
 				A94FB7C91C7DFB4800632CA3 /* MVKCmdDraw.h in Headers */,
 				A94FB7D11C7DFB4800632CA3 /* MVKCommandBuffer.h in Headers */,
@@ -1390,6 +1427,8 @@
 				A98149641FB6A3F7005F00B4 /* MVKWatermarkTextureContent.h in Headers */,
 				A98149541FB6A3F7005F00B4 /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000018 /* MVKAddressMap.h in Headers */,
+				B7E580000000000000000006 /* MVKMetalFXWire.h in Headers */,
+				B7E58000000000000000000A /* MVKMetalFXManager.h in Headers */,
 				A94FB7E91C7DFB4800632CA3 /* MVKDeviceMemory.h in Headers */,
 				A9E4B78A1E1D8AF10046A4CE /* MVKMTLResourceBindings.h in Headers */,
 				45003E74214AD4E600E989CB /* MVKExtensions.def in Headers */,
@@ -1488,6 +1527,7 @@
 				DCFD7F132A45BC6E007BBBF7 /* MVKBlockObserver.h in Headers */,
 				DCFD7F142A45BC6E007BBBF7 /* MVKCmdTransfer.h in Headers */,
 				ACCE7157000000000000000F /* MVKCmdAccelerationStructure.h in Headers */,
+				B7E580000000000000000015 /* MVKCmdMetalFX.h in Headers */,
 				DCFD7F162A45BC6E007BBBF7 /* MVKCmdDraw.h in Headers */,
 				A9AB952E2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */,
 				AB12CD34EF5601000000A005 /* MVKPointerGenTable.h in Headers */,
@@ -1496,6 +1536,8 @@
 				DCFD7F1A2A45BC6E007BBBF7 /* MVKWatermarkTextureContent.h in Headers */,
 				DCFD7F1B2A45BC6E007BBBF7 /* MVKFoundation.h in Headers */,
 				ACCE71570000000000000019 /* MVKAddressMap.h in Headers */,
+				B7E580000000000000000007 /* MVKMetalFXWire.h in Headers */,
+				B7E58000000000000000000B /* MVKMetalFXManager.h in Headers */,
 				DCFD7F1C2A45BC6E007BBBF7 /* MVKDeviceMemory.h in Headers */,
 				DCFD7F1D2A45BC6E007BBBF7 /* MVKMTLResourceBindings.h in Headers */,
 				16089AFA2C924621003CF426 /* MVKStateTracking.h in Headers */,
@@ -2184,6 +2226,7 @@
 				2FEA0A9124902F9F00EEF3AD /* MVKInstance.mm in Sources */,
 				2FEA0A9224902F9F00EEF3AD /* MVKDeviceMemory.mm in Sources */,
 				2FEA0A9324902F9F00EEF3AD /* MVKImage.mm in Sources */,
+				B7E58000000000000000000C /* MVKMetalFXManager.mm in Sources */,
 				2FEA0A9424902F9F00EEF3AD /* MVKCommandPool.mm in Sources */,
 				2FEA0A9524902F9F00EEF3AD /* MVKCmdDraw.mm in Sources */,
 				2FEA0A9624902F9F00EEF3AD /* MVKCommandBuffer.mm in Sources */,
@@ -2203,6 +2246,7 @@
 				2FEA0AA324902F9F00EEF3AD /* MVKRenderPass.mm in Sources */,
 				2FEA0AA424902F9F00EEF3AD /* MVKCmdTransfer.mm in Sources */,
 				ACCE71570000000000000011 /* MVKCmdAccelerationStructure.mm in Sources */,
+				B7E580000000000000000016 /* MVKCmdMetalFX.mm in Sources */,
 				2FEA0AA524902F9F00EEF3AD /* MVKCmdQueries.mm in Sources */,
 				2FEA0AA624902F9F00EEF3AD /* mvk_api.mm in Sources */,
 				2FEA0AA724902F9F00EEF3AD /* MVKSwapchain.mm in Sources */,
@@ -2249,6 +2293,7 @@
 				A94FB7F61C7DFB4800632CA3 /* MVKInstance.mm in Sources */,
 				A94FB7EA1C7DFB4800632CA3 /* MVKDeviceMemory.mm in Sources */,
 				A94FB7F21C7DFB4800632CA3 /* MVKImage.mm in Sources */,
+				B7E58000000000000000000D /* MVKMetalFXManager.mm in Sources */,
 				A94FB7D61C7DFB4800632CA3 /* MVKCommandPool.mm in Sources */,
 				A94FB7CA1C7DFB4800632CA3 /* MVKCmdDraw.mm in Sources */,
 				A94FB7D21C7DFB4800632CA3 /* MVKCommandBuffer.mm in Sources */,
@@ -2268,6 +2313,7 @@
 				A94FB8061C7DFB4800632CA3 /* MVKRenderPass.mm in Sources */,
 				A94FB7BA1C7DFB4800632CA3 /* MVKCmdTransfer.mm in Sources */,
 				ACCE71570000000000000012 /* MVKCmdAccelerationStructure.mm in Sources */,
+				B7E580000000000000000017 /* MVKCmdMetalFX.mm in Sources */,
 				A94FB7C21C7DFB4800632CA3 /* MVKCmdQueries.mm in Sources */,
 				A94FB8301C7DFB4800632CA3 /* mvk_api.mm in Sources */,
 				A94FB8161C7DFB4800632CA3 /* MVKSwapchain.mm in Sources */,
@@ -2307,6 +2353,7 @@
 				A94FB7F71C7DFB4800632CA3 /* MVKInstance.mm in Sources */,
 				A94FB7EB1C7DFB4800632CA3 /* MVKDeviceMemory.mm in Sources */,
 				A94FB7F31C7DFB4800632CA3 /* MVKImage.mm in Sources */,
+				B7E58000000000000000000E /* MVKMetalFXManager.mm in Sources */,
 				A94FB7D71C7DFB4800632CA3 /* MVKCommandPool.mm in Sources */,
 				A94FB7CB1C7DFB4800632CA3 /* MVKCmdDraw.mm in Sources */,
 				A94FB7D31C7DFB4800632CA3 /* MVKCommandBuffer.mm in Sources */,
@@ -2326,6 +2373,7 @@
 				A94FB8071C7DFB4800632CA3 /* MVKRenderPass.mm in Sources */,
 				A94FB7BB1C7DFB4800632CA3 /* MVKCmdTransfer.mm in Sources */,
 				ACCE71570000000000000013 /* MVKCmdAccelerationStructure.mm in Sources */,
+				B7E580000000000000000018 /* MVKCmdMetalFX.mm in Sources */,
 				A94FB7C31C7DFB4800632CA3 /* MVKCmdQueries.mm in Sources */,
 				A94FB8311C7DFB4800632CA3 /* mvk_api.mm in Sources */,
 				A94FB8171C7DFB4800632CA3 /* MVKSwapchain.mm in Sources */,
@@ -2393,6 +2441,7 @@
 				DCFD7F372A45BC6E007BBBF7 /* MVKInstance.mm in Sources */,
 				DCFD7F382A45BC6E007BBBF7 /* MVKDeviceMemory.mm in Sources */,
 				DCFD7F392A45BC6E007BBBF7 /* MVKImage.mm in Sources */,
+				B7E58000000000000000000F /* MVKMetalFXManager.mm in Sources */,
 				DCFD7F3A2A45BC6E007BBBF7 /* MVKCommandPool.mm in Sources */,
 				DCFD7F3B2A45BC6E007BBBF7 /* MVKCmdDraw.mm in Sources */,
 				DCFD7F3C2A45BC6E007BBBF7 /* MVKCommandBuffer.mm in Sources */,
@@ -2412,6 +2461,7 @@
 				DCFD7F4A2A45BC6E007BBBF7 /* MVKRenderPass.mm in Sources */,
 				DCFD7F4B2A45BC6E007BBBF7 /* MVKCmdTransfer.mm in Sources */,
 				ACCE71570000000000000014 /* MVKCmdAccelerationStructure.mm in Sources */,
+				B7E580000000000000000019 /* MVKCmdMetalFX.mm in Sources */,
 				DCFD7F4C2A45BC6E007BBBF7 /* MVKCmdQueries.mm in Sources */,
 				DCFD7F4D2A45BC6E007BBBF7 /* mvk_api.mm in Sources */,
 				DCFD7F4E2A45BC6E007BBBF7 /* MVKSwapchain.mm in Sources */,
@@ -2504,6 +2554,8 @@
 				OTHER_LDFLAGS = (
 					"-all_load",
 					"-w",
+					"-weak_framework",
+					MetalFX,
 					"-sectcreate",
 					__TEXT,
 					__mvk_metallib,
@@ -2521,6 +2573,8 @@
 				OTHER_LDFLAGS = (
 					"-all_load",
 					"-w",
+					"-weak_framework",
+					MetalFX,
 					"-sectcreate",
 					__TEXT,
 					__mvk_metallib,
@@ -2567,6 +2621,11 @@
 					"-all_load",
 					"-w",
 				);
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"-weak_framework",
+					MetalFX,
+				);
 				SDKROOT = iphoneos;
 			};
 			name = Debug;
@@ -2579,6 +2638,11 @@
 				OTHER_LDFLAGS = (
 					"-all_load",
 					"-w",
+				);
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"-weak_framework",
+					MetalFX,
 				);
 				SDKROOT = iphoneos;
 			};
@@ -2654,6 +2718,8 @@
 				OTHER_LDFLAGS = (
 					"-all_load",
 					"-w",
+					"-weak_framework",
+					MetalFX,
 				);
 				SDKROOT = macosx;
 			};
@@ -2667,6 +2733,8 @@
 				OTHER_LDFLAGS = (
 					"-all_load",
 					"-w",
+					"-weak_framework",
+					MetalFX,
 				);
 				SDKROOT = macosx;
 			};

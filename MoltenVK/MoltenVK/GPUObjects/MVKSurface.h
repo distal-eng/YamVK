@@ -16,9 +16,11 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKVulkanAPIObject.h"
+#include "MVKFoundation.h"
 #include <mutex>
 
 #import <Metal/Metal.h>
@@ -48,6 +50,9 @@ public:
 
     /** Returns the CAMetalLayer underlying this surface. */
 	CAMetalLayer* getCAMetalLayer();
+
+	/** Atomically retains and returns the CAMetalLayer underlying this surface, or nil if headless or lost. */
+	CAMetalLayer* retainCAMetalLayer() MVK_EXCLUDES(_layerLock);
 
 	/** Returns the extent of this surface. */
 	VkExtent2D getExtent();

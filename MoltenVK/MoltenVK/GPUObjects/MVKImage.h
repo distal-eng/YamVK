@@ -483,6 +483,13 @@ public:
 
 	/** MoltenVK (MetalFX): Dekker seq_cst registration & teardown flags, monotonic backing epoch, and locked plane retain. */
 	inline void markHasMetalFXViewRegistrations() { _hasMetalFXViewRegistrations.store(true, std::memory_order_seq_cst); }
+	inline bool isMetalFXDestroyed() const { return _metalFXDestroyed.load(std::memory_order_seq_cst); }
+	inline uint64_t getMetalFXBackingEpoch() const { return _metalFXBackingEpoch.load(std::memory_order_acquire); }
+	id<MTLTexture> tryRetainPlaneMTLTexture(uint8_t planeIndex, uint64_t* outBackingEpoch = nullptr) MVK_EXCLUDES(_lock);
+	void invalidateMetalFXBacking();
+
+	/** MoltenVK (MetalFX): returns whether plane-0 storage textures should carry MTLTextureUsageRenderTarget for zero-copy MetalFX output. */
+	bool shouldPromoteForMetalFXOutput(MTLPixelFormat mtlPixFmt) const;
 
 	/** Returns the Metal pixel format of this image. */
 	inline MTLPixelFormat getMTLPixelFormat(uint8_t planeIndex = 0) { return _planes[planeIndex]->_mtlPixFmt; }
@@ -594,6 +601,7 @@ protected:
 	void initOpaqueSparseBacking();
 	void releaseOpaqueSparseBacking();
 	void unregisterSparseAliasedResource();
+	void unregisterMetalFXImage();
 	id<MTLBuffer> getOpaqueSparseBackingBuffer() const { return _sparseOpaqueBackingBuffer; }
 	void updateOpaqueSparseBoundPages(uint64_t startPage, uint64_t pageCount, bool mapped);
 	bool isOpaqueSparseFullyBound() const;
@@ -654,6 +662,8 @@ protected:
 	bool _opaqueSparseDirtyInTex = false;
 	bool _registeredSparseAliased = false;
 	std::atomic<bool> _hasMetalFXViewRegistrations{false};
+	std::atomic<bool> _metalFXDestroyed{false};
+	std::atomic<uint64_t> _metalFXBackingEpoch{0};
 	std::atomic<uint32_t> _activeSparseAliasOverlapTiles{0};
 	std::unordered_map<uint64_t, MVKSparsePhysTileKey> _sparseBoundPhysTiles MVK_GUARDED_BY(_device->getSparseAliasLock());
 	id<MTLBuffer> _sparseOpaqueBackingBuffer = nil;
@@ -671,6 +681,12 @@ class MVKSwapchainImage : public MVKImage {
 public:
 
 	VkResult bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset, uint8_t planeIndex) override;
+
+	/** MoltenVK (MetalFX): safely retains the live plane-0 texture while holding a swapchain reference. */
+	virtual id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr) MVK_EXCLUDES(_detachmentLock) {
+		if (outErr) { *outErr = VK_SUCCESS; }
+		return nil;
+	}
 
 
 #pragma mark Construction
@@ -745,8 +761,14 @@ public:
 
 	id<MTLTexture> getMTLTexture(uint8_t planeIndex) override;
 
+	/** MoltenVK (MetalFX): safely retains the live drawable/headless plane-0 texture while holding a swapchain reference across acquisition. */
+	id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr) override MVK_EXCLUDES(_drawableLock, _availabilityLock, _detachmentLock);
+
 	/** Presents the contained drawable to the OS. */
-	VkResult presentCAMetalDrawable(id<MTLCommandBuffer> mtlCmdBuff, MVKImagePresentInfo presentInfo);
+	VkResult presentCAMetalDrawable(id<MTLCommandBuffer> mtlCmdBuff, MVKImagePresentInfo& presentInfo);
+
+	/** Atomically extracts any already-vended CAMetalDrawable without vending a new one. */
+	id<CAMetalDrawable> takeExistingCAMetalDrawable() MVK_EXCLUDES(_drawableLock);
 
 	/** Called when the presentation begins. */
 	void beginPresentation(const MVKImagePresentInfo& presentInfo);
@@ -769,22 +791,24 @@ public:
 protected:
 	friend MVKSwapchain;
 
-	id<CAMetalDrawable> getCAMetalDrawable();
-	void addPresentedHandler(id<CAMetalDrawable> mtlDrawable, MVKImagePresentInfo presentInfo, MVKSwapchainSignaler signaler);
-	void releaseMetalDrawable();
+	MVKVendDrawableResult vendCAMetalDrawableUnlocked(MVKSwapchain* sc, CAMetalLayer* mtlLayer, uint32_t attemptCnt) MVK_EXCLUDES(_drawableLock, _availabilityLock, _detachmentLock);
+	id<CAMetalDrawable> getCAMetalDrawable() MVK_EXCLUDES(_drawableLock, _availabilityLock, _detachmentLock);
+	id<CAMetalDrawable> takeCAMetalDrawable() MVK_EXCLUDES(_drawableLock, _availabilityLock, _detachmentLock);
+	void addPresentedHandler(id<CAMetalDrawable> mtlDrawable, MVKImagePresentInfo presentInfo, MVKSwapchainSignaler signaler, uint64_t obsSerial, uint64_t holdSeq);
+	void releaseMetalDrawable() MVK_EXCLUDES(_drawableLock);
 	MVKSwapchainImageAvailability getAvailability();
 	void makeAvailable();
 	VkResult acquireAndSignalWhenAvailable(MVKSemaphore* semaphore, MVKFence* fence);
 	MVKSwapchainSignaler getPresentationSignaler();
 
-	id<CAMetalDrawable> _mtlDrawable = nil;
-
 	id<MTLTexture> _mtlTextureHeadless = nil;
 	MVKSwapchainImageAvailability _availability;
 	MVKSmallVector<MVKSwapchainSignaler, 1> _availabilitySignalers;
-	MVKSwapchainSignaler _preSignaler = {};
+	uint32_t _outstandingAcquires MVK_GUARDED_BY(_availabilityLock) = 0;
 	std::mutex _availabilityLock;
 	std::mutex _drawableLock MVK_ACQUIRED_AFTER(_availabilityLock);
+	id<CAMetalDrawable> _mtlDrawable MVK_GUARDED_BY(_drawableLock) = nil;
+	bool _isDetaching MVK_GUARDED_BY(_drawableLock) = false;
 	uint64_t _beginPresentTime = 0;
 	uint64_t _presentationStartTime = 0;
 	std::atomic<uint64_t> _vendHoldSeq{0};	// seq of this image's last present (0 = never / knob off)
@@ -800,6 +824,9 @@ class MVKPeerSwapchainImage : public MVKSwapchainImage {
 public:
 
 	id<MTLTexture> getMTLTexture(uint8_t planeIndex) override;
+
+	/** MoltenVK (MetalFX): safely retains the live peer swapchain image plane-0 texture without UAF/OOB. */
+	id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr) override MVK_EXCLUDES(_detachmentLock);
 
 	VkResult bindDeviceMemory2(const VkBindImageMemoryInfo* pBindInfo) override;
 
@@ -1030,10 +1057,30 @@ public:
 	/** Returns the base array layer of this image view. */
 	uint32_t getBaseArrayLayer() const { return _subresourceRange.baseArrayLayer; }
 
+	/** Returns the full Vulkan subresource range of this image view. */
+	const VkImageSubresourceRange& getSubresourceRange() const { return _subresourceRange; }
+
 	/** Returns whether planeIndex resolves through a heap-alias view (2D-view-of-3D or block-texel view). */
 	bool usesHeapAliasView(uint32_t planeIndex = 0) {
 		return planeIndex < _planes.size() && _planes[planeIndex]->usesHeapAliasView();
 	}
+
+	/** MoltenVK (MetalFX): immutable post-construction swizzle accessors and epoch-stable view retain. */
+	bool usesNativeSwizzle(uint8_t planeIndex = 0) const {
+		return planeIndex < _planes.size() && _planes[planeIndex] && _planes[planeIndex]->_useNativeSwizzle;
+	}
+	VkComponentMapping getComponentSwizzle(uint8_t planeIndex = 0) const {
+		if (planeIndex < _planes.size() && _planes[planeIndex]) {
+			return _planes[planeIndex]->_componentSwizzle;
+		}
+		return { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+		         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+	}
+	id<MTLTexture> tryRetainMetalFXMTLTexture(uint8_t planeIndex = 0, uint64_t* outBackingEpoch = nullptr) MVK_EXCLUDES(_lock);
+
+	/** MoltenVK (MetalFX): atomic fast-path registry slot hint owned by MVKMetalFXManager. */
+	uint32_t getMetalFXRegistrySlot() const { return _metalFXRegistrySlot.load(std::memory_order_acquire); }
+	void setMetalFXRegistrySlot(uint32_t slot) { _metalFXRegistrySlot.store(slot, std::memory_order_release); }
 
 	/** Returns the Metal texture type of this image view. */
 	MTLTextureType getMTLTextureType() { return _mtlTextureType; }
@@ -1078,6 +1125,7 @@ protected:
 	std::mutex _lock;
 	MTLTextureType _mtlTextureType;
 	float _minLod = 0.0f;
+	std::atomic<uint32_t> _metalFXRegistrySlot{~0u};
 };
 
 

@@ -449,6 +449,13 @@ void MVKBuffer::destroy() {
 	MVKResource::destroy();
 }
 
+void MVKBuffer::markMetalFXSentinel(MVKDevice* device) {
+	if (!_isMetalFXSentinel.exchange(true, std::memory_order_acq_rel)) {
+		MVKDevice* dev = device ? device : _device;
+		if (dev) { dev->noteConfirmedMetalFXSentinel(); }
+	}
+}
+
 // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
 void MVKBuffer::detachMemory() {
 	if (_isMetalFXSentinel.exchange(false, std::memory_order_acq_rel)) {

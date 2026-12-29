@@ -29,6 +29,7 @@
 #include "MVKCmdDispatch.h"
 #include "MVKCmdDraw.h"
 #include "MVKCmdTransfer.h"
+#include "MVKCmdMetalFX.h"
 #include "MVKCmdQueries.h"
 #include "MVKCmdDebug.h"
 #include "MVKMTLBufferAllocation.h"
