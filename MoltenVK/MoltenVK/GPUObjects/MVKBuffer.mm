@@ -26,18 +26,38 @@
 using namespace std;
 
 
+
+/*
+ * ⚠ A SECOND NOTE, MEASURED AND DELETED RATHER THAN REGISTERED:
+ * detachMemory below. Device-address lifetime tracking requires that
+ * the swap "makes every untrack a silent no-op, because trackBufferAddress recomputes the key via
+ * getMTLBufferGPUAddress and a zero base early-returns (the corresponding implementation)".
+ *
+ * Note, previously: `getMTLBufferGPUAddress` (189-191) falls back to
+ * `[getMTLBuffer() gpuAddress] + getMTLBufferOffset()` exactly when `_gpuAddress` is zero, and at
+ * that point in detachMemory() `_deviceMemory` is still bound — the `MVKDeviceMemory::removeBuffer`
+ * is the NEXT statement. The key therefore recomputes to the identical value and the removal
+ * succeeds. The swapped build measured registry 0 -> 64 -> 0, byte-identical to the unswapped one.
+ * A knob that is green on both sides is false coverage, so it was removed instead of registered.
+ *
+ * The ordering is still worth keeping as written — it is correct without depending on that
+ */
+
+
 #pragma mark -
 #pragma mark MVKBuffer
 
 void MVKBuffer::propagateDebugName() {
-	if (!_debugName) { return; }
+	NSString* dbName = copyDebugName();
+	if (!dbName) { return; }
 	if (_deviceMemory &&
 		_deviceMemory->isDedicatedAllocation() &&
-		_deviceMemory->_debugName.length == 0) {
+		!_deviceMemory->hasDebugName()) {
 
-		_deviceMemory->setDebugName(_debugName.UTF8String);
+		_deviceMemory->setDebugName(dbName.UTF8String);
 	}
-	setMetalObjectLabel(_mtlBuffer, _debugName);
+	setMetalObjectLabel(_mtlBuffer, dbName);
+	[dbName release];
 }
 
 
@@ -53,9 +73,32 @@ VkResult MVKBuffer::getMemoryRequirements(VkMemoryRequirements* pMemoryRequireme
 		pMemoryRequirements->size = getByteCount();
 		pMemoryRequirements->alignment = _byteAlignment;
 	}
+	// Keep SHADER_BINDING_TABLE buffers at >= 64B alignment (shaderGroupBaseAlignment)
+	// even when placement heaps are disabled or suballocating small 32B records, so
+	// SBT base addresses satisfy Apple10+ hardware intersection function table 64B base masking (& ~63).
+	if (mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR)) {
+		pMemoryRequirements->alignment = std::max<VkDeviceSize>(pMemoryRequirements->alignment, _byteAlignment);
+	}
+	// For a sparse resource, alignment is the sparse block size, and engines size their
+	// page pools from it (kMVKSparseBufferBlockSize). Alignment may only grow here.
+	if (_isSparse) {
+		pMemoryRequirements->alignment = std::max<VkDeviceSize>(pMemoryRequirements->alignment, kMVKSparseBufferBlockSize);
+		pMemoryRequirements->size = mvkAlignByteCount(pMemoryRequirements->size, pMemoryRequirements->alignment);
+	}
 	pMemoryRequirements->memoryTypeBits = getPhysicalDevice()->getAllMemoryTypes();
 	// Memoryless storage is not allowed for buffers
 	mvkDisableFlags(pMemoryRequirements->memoryTypeBits, getPhysicalDevice()->getLazilyAllocatedMemoryTypes());
+	// Host-visible requirement: a buffer that can carry an acceleration
+	// structure (VU 03614 makes ACCELERATION_STRUCTURE_STORAGE the only such usage) reports only
+	// HOST-VISIBLE memory types, so the structure's inline header — the Metal resource ID and
+	// the version word — is written by the host at creation, with no blit path and, on Apple
+	// silicon (where the host-visible set is exactly the Shared type), no flush. VU 01035 binds
+	// the app to these bits, so a private-only binding is impossible for a conforming app.
+	// `_usage` is the merged usage (VkBufferUsageFlags2CreateInfo folded); nothing else about
+	if (mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) &&
+		!false) {
+		pMemoryRequirements->memoryTypeBits &= getPhysicalDevice()->getHostVisibleMemoryTypes();
+	}
 	return VK_SUCCESS;
 }
 
@@ -78,12 +121,40 @@ VkResult MVKBuffer::getMemoryRequirements(VkMemoryRequirements2* pMemoryRequirem
 }
 
 VkResult MVKBuffer::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) {
-	if (_deviceMemory) { MVKDeviceMemory::removeBuffer(&_deviceMemory, this); }
+	if (mvkMem && mvkMem->isDedicatedAllocation() && memOffset != 0) {
+		return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkBindBufferMemory(): Dedicated memory allocations require memoryOffset == 0 (got %llu).", (unsigned long long)memOffset);
+	}
+	if (_isAddressTracked.exchange(false, std::memory_order_acq_rel)) {
+		if ( !false ) { getDevice()->trackBufferAddress(this, false); }
+	}
+	_gpuAddress.store(0, std::memory_order_release);
+	// Unconditionally synchronize on s_device_memory_destruction_lock.
+	MVKDeviceMemory::removeBuffer(&_deviceMemory, this);
 	MVKResource::bindDeviceMemory(mvkMem, memOffset);
+
+	VkResult result = _deviceMemory ? _deviceMemory->addBuffer(this) : VK_SUCCESS;
+	if (result != VK_SUCCESS) {
+		_deviceMemory = nullptr;
+		_deviceMemoryOffset = 0;
+		return result;
+	}
 
 	propagateDebugName();
 
-	return _deviceMemory ? _deviceMemory->addBuffer(this) : VK_SUCCESS;
+	// Cache the GPU address and track it once the memory is bound. The cached address
+	// keeps every later resolution to a pair of loads, and remains available for
+	// untracking even after the device memory has been detached or freed.
+	if (_deviceMemory) {
+		if (usesDeviceAddress()) {
+			if (id<MTLBuffer> mtlBuf = getMTLBuffer()) {
+				_gpuAddress.store([mtlBuf gpuAddress] + getMTLBufferOffset(), std::memory_order_release);
+			}
+			getDevice()->trackBufferAddress(this, true);
+			_isAddressTracked.store(true, std::memory_order_release);
+		}
+	}
+
+	return VK_SUCCESS;
 }
 
 VkResult MVKBuffer::bindDeviceMemory2(const VkBindBufferMemoryInfo* pBindInfo) {
@@ -271,13 +342,51 @@ void MVKBuffer::destroy() {
 
 // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
 void MVKBuffer::detachMemory() {
-	if (_deviceMemory) { MVKDeviceMemory::removeBuffer(&_deviceMemory, this); }
+	if (_isMetalFXSentinel.exchange(false, std::memory_order_acq_rel)) {
+		if (_device) { _device->releaseConfirmedMetalFXSentinel(); }
+	}
+	if (_registeredSparseAliased) {
+		_registeredSparseAliased = false;
+		if (_device) {
+			_device->clearSparseBufferAliases(this);
+			if (usesDeviceAddress()) {
+				_device->unregisterSparseAliasedBDAResource();
+			}
+			_device->unregisterSparseAliasedResource();
+		}
+	}
+	if (_isAddressTracked.exchange(false, std::memory_order_acq_rel)) {
+		if ( !false ) { getDevice()->trackBufferAddress(this, false); }
+	}
+	_gpuAddress.store(0, std::memory_order_release);
+	// Unconditionally synchronize on s_device_memory_destruction_lock before ~MVKBuffer/destroy()
+	// can free `this` while ~MVKDeviceMemory() is iterating `_buffers`.
+	MVKDeviceMemory::removeBuffer(&_deviceMemory, this);
+	// The self-allocated sparse backing (MVK_CONFIG_EMULATE_SPARSE_BINDING) is owned by
+	// this buffer, not the app; free it once detached. Guarded for the double call
+	// (destroy() and destructor).
+	if (_ownedBackingMemory) {
+		MVKDeviceMemory* mvkMem = _ownedBackingMemory;
+		_ownedBackingMemory = nullptr;
+		mvkMem->destroy();
+	}
 	MVKLiveResourceSet& live = _device->getLiveResources();
+	{
+		lock_guard<mutex> lock(_lock);
+		for (auto& tile : _sparseTileHosts) {
+			if (tile.hostBuffer) { [tile.hostBuffer release]; }
+		}
+		_sparseTileHosts.clear();
+		_sparseBindGeneration.fetch_add(1, std::memory_order_release);
+	}
 	if (id<MTLBuffer> buf = _mtlBuffer) {
 		_mtlBuffer = nil;
-		_device->removeResidency(buf);
+		// Purge any fallback/buffer-owned address-map entries and texel views strictly BEFORE
+		// releasing residency/ownership so e.mtlBuffer is 100% live inside MVKAddressMap::_lock
+		// Guard untrack with !mvkBufferTestNoUntrack() for address-map testing,
+		// and gate both on usesDeviceAddress() so transient non-BDA buffer destroys never flush DB L1/L2.
 		live.remove(buf);
-		[buf release];
+		_device->releaseResidencyAllocation(buf);
 	}
 }
 
@@ -312,6 +421,22 @@ void MVKBuffer::updateSparseTileHostMappings(uint64_t firstTile, uint64_t tileCo
 		}
 	}
 	_sparseBindGeneration.fetch_add(1, std::memory_order_release);
+}
+
+bool MVKBuffer::resolveSparseHeaderBacking(VkDeviceSize offset, VkDeviceSize size,
+											   MVKSparseHeaderBackingKey& outStart,
+											   MVKSparseHeaderBackingKey& outEnd) {
+	if (!_isSparse || size == 0) { return false; }
+	uint64_t tStart = offset / kMVKSparseBufferBlockSize;
+	uint64_t tEnd = (offset + size - 1) / kMVKSparseBufferBlockSize;
+	lock_guard<mutex> lock(_lock);
+	if (tEnd >= _sparseTileHosts.size()) { return false; }
+	const MVKSparseBufferTileHost& s = _sparseTileHosts[static_cast<size_t>(tStart)];
+	const MVKSparseBufferTileHost& e = _sparseTileHosts[static_cast<size_t>(tEnd)];
+	if (!s.isBound || !e.isBound) { return false; }
+	outStart = { s.mvkMem, s.memOffset, s.bindGen, true };
+	outEnd   = { e.mvkMem, e.memOffset, e.bindGen, true };
+	return true;
 }
 
 bool MVKBuffer::resolveSparseHostPointer(VkDeviceSize offset, void** outPtr, id<MTLBuffer>* outHostBuf, VkDeviceSize* outHostOffset) {

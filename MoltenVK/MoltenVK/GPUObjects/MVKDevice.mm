@@ -36,6 +36,7 @@
 #include "MVKMTLBufferAllocation.h"		// mvkCreate/DestroyDeviceEmergencyRegions
 #include "MVKFoundation.h"
 #include "MVKStrings.h"
+#include "MVKAccelerationStructure.h"
 #include "MVKDescriptorSet.h"
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 
@@ -4669,6 +4670,146 @@ VkExtent2D MVKDevice::getDynamicRenderAreaGranularity() {
 }
 
 
+void MVKDevice::trackBufferAddress(MVKBuffer* mvkBuff, bool track) {
+	if (!mvkBuff || !_gpuBufferAddressMap) { return; }
+
+	if (!track) {
+		// Read ONLY the cached atomic GPU address during untrack — NEVER call
+		// getMTLBufferGPUAddress(), getMTLBuffer(), or exportMTLBuffer() here, because a
+		// concurrent ~MVKDeviceMemory() may have already zeroed _gpuAddress and detached
+		// _deviceMemory.
+		const uint64_t baseAddr = mvkBuff->peekCachedGPUAddress();
+		if (baseAddr == 0) { return; }
+		MVKAddressMap::Entry entry;
+		entry.baseAddress = baseAddr;
+		entry.size = mvkBuff->getByteCount();
+		entry.value = mvkBuff;
+		_gpuBufferAddressMap->removeEntry(entry);
+		if (false) {
+			fprintf(stderr, "ADRMAP track=0 size=%zu\n", _gpuBufferAddressMap->size());
+			fflush(stderr);
+		}
+		return;
+	}
+
+	const uint64_t baseAddr = mvkBuff->getMTLBufferGPUAddress();
+	if (baseAddr == 0) { return; }
+
+	MVKAddressMap::Entry entry;
+	entry.baseAddress = baseAddr;
+	entry.size = mvkBuff->getByteCount();
+	entry.value = mvkBuff;
+
+	MVKDeviceMemory* mvkMem = mvkBuff->getDeviceMemory();
+	id<MTLHeap> mtlHeap = mvkMem ? mvkMem->getMTLHeap() : nil;
+
+	{
+		// Non-DB device — record only zero-Metal-call C++ pointers so
+		// ~MVKDeviceMemory() can purge stale address-map entries on concurrent free with zero
+		// whole-slab allocations and zero objc_msgSend.
+		entry.mtlHeap = (__bridge const void*)mtlHeap;
+		if (!mtlHeap && mvkMem) {
+			entry.mtlBuffer = (__bridge const void*)mvkMem->getMTLBuffer();
+		}
+	}
+
+	_gpuBufferAddressMap->addEntry(entry);
+
+	if (false) {
+		fprintf(stderr, "ADRMAP track=1 size=%zu\n", _gpuBufferAddressMap->size());
+		fflush(stderr);
+	}
+}
+
+MVKBuffer* MVKDevice::getBufferAtAddress(uint64_t address)
+{
+    void* value = nullptr;
+    _gpuBufferAddressMap->getValue(address, value);
+    return (MVKBuffer*)value;
+}
+
+MVKResolvedBufferRegion MVKDevice::resolveBufferDeviceAddress(uint64_t address) {
+	MVKResolvedBufferRegion region;
+	if ( !address ) { return region; }
+	MVKBuffer* mvkBuff = getBufferAtAddress(address);
+	if ( !mvkBuff ) {
+		reportError(VK_ERROR_UNKNOWN, "Could not resolve buffer device address 0x%llx to a VkBuffer.", address);
+		return region;
+	}
+	region.buffer = mvkBuff;
+	region.mtlBuffer = mvkBuff->getMTLBuffer();
+	uint64_t intraOffset = address - mvkBuff->getMTLBufferGPUAddress();	// getBufferAtAddress() found the buffer containing `address`
+	region.offset = intraOffset + mvkBuff->getMTLBufferOffset();
+	region.length = (intraOffset < mvkBuff->getByteCount()) ? (mvkBuff->getByteCount() - intraOffset) : 0;	//
+	return region;
+}
+
+// Answers whether a serialized acceleration structure can be deserialized on THIS device, by
+// comparing the two UUIDs the spec puts at the head of the serialized image against ours.
+//
+// ⚠ This used to ignore pVersionInfo entirely and answer COMPATIBLE whenever the feature was
+// enabled — so a structure serialized by ANY driver on ANY device was declared replayable here
+// . That was inert only while deserialization refused outright, and it is precisely the
+// deserialize support that removes the inertness: an application doing the conformant thing —
+// query, then deserialize if the answer is yes — would be told yes for foreign bytes and hand
+// the driver an image it cannot interpret.
+//
+// pVersionData is 2 * VK_UUID_SIZE bytes, driver UUID first, then the acceleration-structure
+// compatibility UUID (VkPhysicalDeviceIDProperties::driverUUID and
+// VkPhysicalDeviceProperties::pipelineCacheUUID). Both are DERIVED HERE FROM THEIR ONE SOURCE
+// rather than re-computed: populateDeviceIDProperties() is the SSOT for the driver UUID and
+// _properties.pipelineCacheUUID is written once at physical-device init, so this cannot drift
+// away from what vkGetPhysicalDeviceProperties2() reports to the application that wrote the
+// header. A second hand-rolled derivation of either UUID would be a drift hazard, not a saving.
+VkAccelerationStructureCompatibilityKHR MVKDevice::getAccelerationStructureCompatibility(const VkAccelerationStructureVersionInfoKHR* pVersionInfo) {
+    if ( !_enabledAccelerationStructureFeatures.accelerationStructure ) {
+        return VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+    }
+
+    // The spec requires pVersionInfo and its pVersionData to be valid pointers, so a null here
+    // is invalid usage; refuse rather than read it, because the alternative is a crash inside
+    // the driver on a query whose whole purpose is to let the application avoid one.
+    if ( !pVersionInfo || !pVersionInfo->pVersionData ) {
+        return VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+    }
+
+    VkPhysicalDeviceVulkan11Properties vk11Props;
+    vk11Props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+    vk11Props.pNext = nullptr;
+    _physicalDevice->populateDeviceIDProperties(&vk11Props);
+
+    const uint8_t* pSrcDriverUUID = pVersionInfo->pVersionData;
+    const uint8_t* pSrcCompatUUID = pVersionInfo->pVersionData + VK_UUID_SIZE;
+
+    if (memcmp(pSrcDriverUUID, vk11Props.driverUUID, VK_UUID_SIZE) != 0) {
+        return VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+    }
+    if (memcmp(pSrcCompatUUID, _physicalDevice->_properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+        return VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+    }
+
+    return VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR;
+}
+
+// The two UUIDs a serialized acceleration structure carries, in the spec's order: driver UUID
+// then acceleration-structure compatibility UUID. pUUIDs is
+// 2 * VK_UUID_SIZE bytes.
+//
+// ⚠ DERIVED FROM THE SAME ONE SOURCE EACH as getAccelerationStructureCompatibility() above, and
+// that is the point of it being a method rather than two memcpys at the serialize site: what the
+// serializer WRITES and what the compatibility query COMPARES must be the same bytes, or an
+// application doing the conformant thing (query, then deserialize if yes) is told no about its
+// own image. A second hand-rolled derivation of either UUID would be a drift hazard.
+void MVKDevice::getSerializedAccelerationStructureUUIDs(uint8_t* pUUIDs) {
+    VkPhysicalDeviceVulkan11Properties vk11Props;
+    vk11Props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+    vk11Props.pNext = nullptr;
+    _physicalDevice->populateDeviceIDProperties(&vk11Props);
+
+    memcpy(pUUIDs, vk11Props.driverUUID, VK_UUID_SIZE);
+    memcpy(pUUIDs + VK_UUID_SIZE, _physicalDevice->_properties.pipelineCacheUUID, VK_UUID_SIZE);
+}
+
 #pragma mark Object lifecycle
 
 uint32_t MVKDevice::getVulkanMemoryTypeIndex(MTLStorageMode mtlStorageMode) {
@@ -4875,6 +5016,17 @@ MVKQueryPool* MVKDevice::createQueryPool(const VkQueryPoolCreateInfo* pCreateInf
 				return new MVKTimestampQueryPool(this, pCreateInfo);
 			case VK_QUERY_TYPE_PIPELINE_STATISTICS:
 				return new MVKPipelineStatisticsQueryPool(this, pCreateInfo);
+			case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+			case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+			// SERIALIZATION_SIZE joined these on : it is the same 64-bit result in the same
+			// pool, written by a one-thread kernel rather than by Metal.
+			// ⚠ SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR deliberately does NOT: it belongs to
+			// VK_KHR_ray_tracing_maintenance1, which this driver disables, so it stays an
+			// unsupported pool (nothing unadvertised is answered).
+			case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+				return new MVKAccelerationStructureQueryPool(this, pCreateInfo);
+			case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+				return new MVKTransformFeedbackQueryPool(this, pCreateInfo);
 			default:
 				return new MVKUnsupportedQueryPool(this, pCreateInfo);
 		}
@@ -4914,6 +5066,16 @@ MVKPipelineLayout* MVKDevice::createPipelineLayout(const VkPipelineLayoutCreateI
 void MVKDevice::destroyPipelineLayout(MVKPipelineLayout* mvkPLL,
 									  const VkAllocationCallbacks* pAllocator) {
 	if (mvkPLL) { mvkPLL->destroy(); }
+}
+
+MVKAccelerationStructure* MVKDevice::createAccelerationStructure(const VkAccelerationStructureCreateInfoKHR* pCreateInfo,
+                                                                 const VkAllocationCallbacks*                pAllocator) {
+    return new MVKAccelerationStructure(this, pCreateInfo);
+}
+
+void MVKDevice::destroyAccelerationStructure(MVKAccelerationStructure*     mvkAccStruct,
+                                             const VkAllocationCallbacks*  pAllocator) {
+    if (mvkAccStruct) { mvkAccStruct->destroy(); }
 }
 
 template<typename PipelineType, typename PipelineInfoType>
@@ -4956,7 +5118,7 @@ VkResult MVKDevice::createPipelines(VkPipelineCache pipelineCache,
 				// code of this function, and if the VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT
 				// flag is set, don't build any further pipelines.
 				mvkPL->destroy();
-				if (rslt == VK_SUCCESS) { rslt = plRslt; }
+				if (rslt == VK_SUCCESS || (rslt > 0 && plRslt < 0)) { rslt = plRslt; }
 				ignoreFurtherPipelines = (_enabledPipelineCreationCacheControlFeatures.pipelineCreationCacheControl &&
 										  mvkIsAnyFlagEnabled(createFlags, VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT));
 			}
@@ -5542,6 +5704,105 @@ id<MTLBuffer> MVKDevice::getDummyBlitMTLBuffer() {
 		if (refused) { reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the 1-byte dummy blit buffer."); }
 	}
 	return _dummyBlitMTLBuffer;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructConvertMTLComputePipelineState ) {
+		_accStructConvertMTLComputePipelineState =
+			_commandResourceFactory->newCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructConvertMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdBuildAccelerationStructureConditionAABBsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructConditionAABBsMTLComputePipelineState ) {
+		_accStructConditionAABBsMTLComputePipelineState =
+			_commandResourceFactory->newCmdBuildAccelerationStructureConditionAABBsMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructConditionAABBsMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdBuildAccelerationStructureTransposeTransformMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructTransposeTransformMTLComputePipelineState ) {
+		_accStructTransposeTransformMTLComputePipelineState =
+			_commandResourceFactory->newCmdBuildAccelerationStructureTransposeTransformMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructTransposeTransformMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdBuildAccelerationStructureCopyVerticesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructCopyVerticesMTLComputePipelineState ) {
+		_accStructCopyVerticesMTLComputePipelineState =
+			_commandResourceFactory->newCmdBuildAccelerationStructureCopyVerticesMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructCopyVerticesMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdCopyAccelerationStructureHeaderMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructCopyHeaderMTLComputePipelineState ) {
+		_accStructCopyHeaderMTLComputePipelineState =
+			_commandResourceFactory->newCmdCopyAccelerationStructureHeaderMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructCopyHeaderMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdSerializeAccelerationStructureMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructSerializeMTLComputePipelineState ) {
+		_accStructSerializeMTLComputePipelineState =
+			_commandResourceFactory->newCmdSerializeAccelerationStructureMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructSerializeMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdDeserializeAccelerationStructureMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructDeserializeMTLComputePipelineState ) {
+		_accStructDeserializeMTLComputePipelineState =
+			_commandResourceFactory->newCmdDeserializeAccelerationStructureMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructDeserializeMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructSerializedSizeMTLComputePipelineState ) {
+		_accStructSerializedSizeMTLComputePipelineState =
+			_commandResourceFactory->newCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructSerializedSizeMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdFloorCompactedAccelerationStructureSizeMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_accStructFloorCompactedSizeMTLComputePipelineState ) {
+		_accStructFloorCompactedSizeMTLComputePipelineState =
+			_commandResourceFactory->newCmdFloorCompactedAccelerationStructureSizeMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _accStructFloorCompactedSizeMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
 }
 
 MTLCompileOptions* MVKDevice::getMTLCompileOptions(uint32_t fpFastMathFlags,
@@ -6246,7 +6507,7 @@ void MVKDevice::initQueues(const VkDeviceCreateInfo* pCreateInfo) {
 	// acceleration-structure feature (`_metalFeatures.accelerationStructures` above), so a device
 	// that enabled VK_KHR_acceleration_structure can always create one. Scoped to the LOGICAL
 	// device's enabled extension so an Off-mode device that never ray-traces pays nothing new.
-	bool needsSetForRayTracing = false;
+	bool needsSetForRayTracing = _enabledExtensions.vk_KHR_acceleration_structure.enabled;
 	bool needsSetForPlacementSparse = _physicalDevice->_metalFeatures.placementSparse;
 	bool needsSetForAtomic64 = (bool)_enabledShaderAtomicInt64Features.shaderBufferInt64Atomics;
 	if ((_physicalDevice->_isUsingMetalArgumentBuffers || needsSetForRayTracing || needsSetForPlacementSparse || needsSetForAtomic64) &&
@@ -6393,6 +6654,7 @@ MVKDevice::~MVKDevice() {
 
 	if (_commandResourceFactory) { _commandResourceFactory->destroy(); }
 
+    if (_gpuBufferAddressMap) { delete _gpuBufferAddressMap; }
 
 	[_encoderSerialFence release];
 
@@ -6400,6 +6662,10 @@ MVKDevice::~MVKDevice() {
 
 	// the null acceleration-structure range. Every descriptor set that holds
 	// its address is a child object and is gone by now (VUID-vkDestroyDevice-device-05137).
+	if (_nullASRangeMTLBuffer) {
+		removeResidency(_nullASRangeMTLBuffer);
+		[_nullASRangeMTLBuffer release];
+	}
 
 	// the emergency regions. ⚠ AFTER the command pools, which are destroyed by
 	// the application before vkDestroyDevice (VUID-vkDestroyDevice-device-05137 requires every
@@ -6981,6 +7247,12 @@ void MVKDevice::noteASConditionAllocation(bool pooled) {
 		_asConditionPooledCount.fetch_add(1, std::memory_order_relaxed);
 	} else {
 		_asConditionUnpooledCount.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void MVKDevice::noteASCopyVerticesMode(uint32_t mode) {
+	if (mode < 4u) {
+		_asCopyVerticesModeCount[mode].fetch_add(1, std::memory_order_relaxed);
 	}
 }
 

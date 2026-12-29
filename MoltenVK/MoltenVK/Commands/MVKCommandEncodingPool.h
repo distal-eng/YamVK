@@ -384,6 +384,27 @@ public:
 	id<MTLComputePipelineState> getCmdDrawIndexedIndirectGSConvertBuffersRestartMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/**
+	 * Returns a MTLComputePipelineState for converting Vulkan acceleration structure instances
+	 * to MTL instances. The PSO is stateless and cached on the device, not in this pool.
+	 */
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState();
+
+	/**
+	 * Returns a MTLComputePipelineState for conditioning Vulkan AABB arrays (stride compaction
+	 * + conservative inflation) ahead of a Metal bounding box acceleration structure build.
+	 * The PSO is stateless and cached on the device, not in this pool.
+	 */
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureConditionAABBsMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureTransposeTransformMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureCopyVerticesMTLComputePipelineState();
+	/** The inline-AS-header copy and compacted-size floor kernels; cached on the device. */
+	id<MTLComputePipelineState> getCmdCopyAccelerationStructureHeaderMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdFloorCompactedAccelerationStructureSizeMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdSerializeAccelerationStructureMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdDeserializeAccelerationStructureMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState();
+
+	/**
 	 * Deletes all the internal resources. Only for a moment when no command buffer allocated from
 	 * this pool can be pending or executable: destruction, and the diagnostic knob.
 	 */

@@ -18,6 +18,7 @@
 
 // Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKDescriptorSet.h"
+#include "MVKAccelerationStructure.h"
 #include "MVKBuffer.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCommandEncoderState.h"
@@ -910,6 +911,30 @@ union MVKGPUResource {
 static_assert(sizeof(MVKGPUResource) == sizeof(uint64_t));
 static_assert(sizeof(MVKGPUResource) == sizeof(MTLResourceID));
 
+template <MVKArgumentBufferMode Layout> struct MVKArgBufEncoder;
+
+/**
+ * Design note: THE value a GPU acceleration-structure
+ * slot holds — the structure's Vulkan device address, or `nullAS` (the device's null range,
+ * MVKDevice::getNullAccelerationStructureAddress()) when there is no structure or its address
+ * still reads 0. One function so that every writer — both argument-buffer encoders, the
+ * ArgEncoder copy path, the allocation pre-fill and the push-descriptor finalize — agrees on the
+ * one rule the shaders depend on: the slot is never 0.
+ */
+static inline uint64_t mvkAccelStructSlotAddress(MVKAccelerationStructure* as, uint64_t nullAS) {
+	uint64_t addr = as ? as->getDeviceAddress() : 0;
+	return addr ? addr : nullAS;
+}
+
+/**
+ * The null range's address for sets of `layout`. Read only on the acceleration-structure branch
+ * of a descriptor write, so no other descriptor type pays for it; two plain loads, no lock (the
+ * range is created eagerly at device creation and never moves).
+ */
+static inline uint64_t mvkNullAccelStructAddress(const MVKDescriptorSetLayout* layout) {
+	return layout->getDevice()->getNullAccelerationStructureAddress();
+}
+
 /** Resolved IOSurface-candidate plane texture captured during Metal 3 GPU buffer writes so
  * syncDescriptorSetIOSurfaceEntries reuses the exact texture without a second resolveMTLTexture. */
 struct MVKResolvedIOSurfTex {
@@ -949,7 +974,7 @@ template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> {
 template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::ArgEncoder> {
 	id<MTLArgumentEncoder> enc;
 	size_t base;
-	MVKArgBufEncoder(id<MTLArgumentEncoder> enc_, char* base): enc(enc_), base(0) {}
+	MVKArgBufEncoder(id<MTLArgumentEncoder> enc_, char* base, MVKResolvedIOSurfTexList* = nullptr): enc(enc_), base(0) {}
 	void advance(size_t stride) { base += stride; }
 	void* constantData(uint32_t index) { return [enc constantDataAtIndex:base + index]; }
 	void setTexture(id<MTLTexture> tex,       size_t index = 0) { [enc setTexture:tex atIndex:base + index]; }
@@ -957,11 +982,18 @@ template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::ArgEncoder> {
 	void setBuffer(id<MTLBuffer> buf, uint64_t offset, size_t index = 0) {
 		[enc setBuffer:buf offset:static_cast<NSUInteger>(offset) atIndex:base + index];
 	}
+	void setRawGPUAddress(uint64_t, size_t = 0) {}
 	void setNullTexture(size_t index = 0) { [enc setTexture:nil atIndex:base + index]; }
 	void setNullSampler(size_t index = 0) { [enc setSamplerState:nil atIndex:base + index]; }
 	void setNullBuffer (size_t index = 0) { [enc setBuffer:nil offset:0 atIndex:base + index]; }
-	void setTexture(MVKImageView* img, size_t index = 0) {
-		[enc setTexture:img ? img->getMTLTexture() : nil atIndex:base + index];
+	void setTexture(MVKImageView* img, uint8_t planeIndex = 0, size_t index = 0) {
+		[enc setTexture:img ? img->getMTLTexture(planeIndex) : nil atIndex:base + index];
+	}
+	void setTexture(MVKBufferView* bufView, size_t index = 0) {
+		[enc setTexture:bufView ? bufView->getMTLTexture() : nil atIndex:base + index];
+	}
+	void setBuffer(MVKBuffer* buf, uint64_t offset, size_t index = 0) {
+		[enc setBuffer:(buf ? buf->getMTLBuffer() : nil) offset:(buf ? (buf->getMTLBufferOffset() + offset) : 0) atIndex:base + index];
 	}
 	void setBuffer(const VkDescriptorBufferInfo* info, size_t index = 0) {
 		id<MTLBuffer> mtlbuf = nil;
@@ -974,6 +1006,14 @@ template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::ArgEncoder> {
 	}
 	void setSampler(MVKSampler* samp, size_t index = 0) {
 		[enc setSamplerState:samp ? samp->getMTLSamplerState() : nil atIndex:base + index];
+	}
+	// inline-header layout: the argument is a `ulong` (MTLDataTypeULong), written through
+	// constantDataAtIndex: — the address of the structure's range, and the device's null range
+	// for a null descriptor, never 0 (see the Metal 3 writer above).
+	// ⚠ VERIFIED BY READING ONLY: needsArgumentBufferEncoders is false from macOS 13 and no test
+	// knob forces this mode, so nothing on the measured machine executes this writer.
+	void setAccelStruct(MVKAccelerationStructure* as, uint64_t nullAS, size_t index = 0) {
+		*reinterpret_cast<uint64_t*>([enc constantDataAtIndex:base + index]) = mvkAccelStructSlotAddress(as, nullAS);
 	}
 };
 
@@ -1535,6 +1575,16 @@ static void copyArgBuf(MVKDevice* device, id<MTLArgumentEncoder> enc,
 			} else {
 				[enc setBuffer:nil offset:0 atIndex:start + i];
 			}
+		} else if constexpr (Layout == MVKDescriptorGPULayout::AccelStruct) {
+			auto* as = *reinterpret_cast<MVKAccelerationStructure* const*>(src);
+			*reinterpret_cast<uint64_t*>([enc constantDataAtIndex:start + i]) = mvkAccelStructSlotAddress(as, device->getNullAccelerationStructureAddress());
+			//  : never 0 — a null CPU slot copies as the device's null range. ArgEncoder
+			// mode only, so VERIFIED BY READING (no machine here runs MTLArgumentEncoder sets).
+			// inline-header layout: the CPU slot holds the MVKAccelerationStructure*; the ArgEncoder
+			// slot is a ulong written through constantDataAtIndex:. Vulkan lets a copied
+			// descriptor name a destroyed structure as long as it is never used, so the
+			// address is read without touching the object beyond the one virtual-free call
+			// every other path makes (the same unretained-pointer class as before).
 		} else {
 			static_assert(Layout != Layout, "Other layouts are unsupported");
 		}
@@ -2028,6 +2078,46 @@ static uint32_t maxGPUSize(MVKDescriptorGPULayout layout, const MVKPhysicalDevic
 			// Should be handled separately
 			assert(0);
 			return 0;
+	}
+}
+
+
+
+static void mvkASPrefillObsLog(const char* kind, const MVKDescriptorSetLayout* layout, const char* base,
+                               uint32_t variableCount, uint64_t nullAS) {
+	for (const auto& binding : layout->bindings()) {
+		if (binding.gpuLayout != MVKDescriptorGPULayout::AccelStruct || !binding.descriptorCount) { continue; }
+		uint32_t count = binding.isVariable() ? variableCount : binding.descriptorCount;
+		uint64_t first = 0, last = 0;
+		if (count) {
+			memcpy(&first, base + binding.gpuOffset, sizeof(first));
+			memcpy(&last, base + binding.gpuOffset + (count - 1) * sizeof(uint64_t), sizeof(last));
+		}
+		fprintf(stderr, "ASPREFILL kind=%s binding=%u count=%u first=0x%llx last=0x%llx null=0x%llx\n", kind,
+		        binding.binding, count, (unsigned long long)first, (unsigned long long)last, (unsigned long long)nullAS);
+	}
+}
+
+/**
+ * Design note: stores the device's null range in the
+ * acceleration-structure slots of a Metal 3 argument buffer, so that a slot no descriptor write
+ * ever reaches — an unwritten binding, the unbound tail of a partially-bound array — holds a range
+ * that MISSES when traced instead of address 0, which the shaders would load through.
+ *
+ * `variableCount` is the set's own count for a variable-count binding. With `onlyZero` a slot that
+ * already holds an address is left alone: that is the push-descriptor form, where the staged
+ * bytes carry the pushes and only what was never pushed is still zero (a written slot is never
+ * zero, see mvkAccelStructSlotAddress).
+ */
+static void writeArgBufMetal3NullAccelStructs(const MVKDescriptorSetLayout* layout, char* base,
+                                              uint32_t variableCount, uint64_t nullAS, bool onlyZero) {
+	for (const auto& binding : layout->bindings()) {
+		if (binding.gpuLayout != MVKDescriptorGPULayout::AccelStruct || !binding.descriptorCount) { continue; }
+		uint32_t count = binding.isVariable() ? variableCount : binding.descriptorCount;
+		uint64_t* slot = reinterpret_cast<uint64_t*>(base + binding.gpuOffset);
+		for (uint32_t i = 0; i < count; i++) {
+			if (!onlyZero || !slot[i]) { slot[i] = nullAS; }
+		}
 	}
 }
 

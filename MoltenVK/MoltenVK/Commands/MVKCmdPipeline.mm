@@ -23,6 +23,7 @@
 #include "MVKCommandPool.h"
 #include "MVKImage.h"
 #include "MVKBuffer.h"
+#include "MVKAccelerationStructure.h"
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
 #include "mvk_datatypes.hpp"
@@ -878,6 +879,63 @@ VkResult MVKCmdPushDescriptorSet::setContent(MVKCommandBuffer* cmdBuff,
 }
 
 void MVKCmdPushDescriptorSet::encode(MVKCommandEncoder* cmdEncoder) {
+	if (cmdEncoder->getDevice()->hasSparseAliasedResources()) {
+		bool touchedSA = false;
+		for (const auto& w : _descriptorWrites) {
+			switch (w.descriptorType) {
+				case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+				case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+				case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+				case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+					if (w.pBufferInfo) {
+						for (uint32_t i = 0; i < w.descriptorCount && !touchedSA; ++i) {
+							auto* buf = reinterpret_cast<MVKBuffer*>(w.pBufferInfo[i].buffer);
+							if (buf && buf->isSparseAliased()) { touchedSA = true; }
+						}
+					}
+					break;
+				case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+				case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+					if (w.pTexelBufferView) {
+						for (uint32_t i = 0; i < w.descriptorCount && !touchedSA; ++i) {
+							auto* bv = reinterpret_cast<MVKBufferView*>(w.pTexelBufferView[i]);
+							if (bv && bv->getBuffer() && bv->getBuffer()->isSparseAliased()) { touchedSA = true; }
+						}
+					}
+					break;
+				case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+				case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+				case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+				case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+					if (w.pImageInfo) {
+						for (uint32_t i = 0; i < w.descriptorCount && !touchedSA; ++i) {
+							auto* iv = reinterpret_cast<MVKImageView*>(w.pImageInfo[i].imageView);
+							if (iv && iv->getImage() && iv->getImage()->isSparseAliased()) { touchedSA = true; }
+						}
+					}
+					break;
+				case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+					if (auto* next = reinterpret_cast<const VkBaseInStructure*>(w.pNext)) {
+						if (next->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
+							const auto* pAS = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(next);
+							if (pAS->pAccelerationStructures) {
+								for (uint32_t i = 0; i < pAS->accelerationStructureCount && !touchedSA; ++i) {
+									auto* as = reinterpret_cast<MVKAccelerationStructure*>(pAS->pAccelerationStructures[i]);
+									if (as && as->getBuffer() && as->getBuffer()->isSparseAliased()) { touchedSA = true; }
+								}
+							}
+						}
+					}
+					break;
+				case VK_DESCRIPTOR_TYPE_SAMPLER:
+				case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+				default:
+					break;
+			}
+			if (touchedSA) { break; }
+		}
+		cmdEncoder->noteBoundPushDescriptorSparseAlias(_pipelineBindPoint, _set, touchedSA);
+	}
 	cmdEncoder->getState().pushDescriptorSet(_pipelineBindPoint, _pipelineLayout, _set, static_cast<uint32_t>(_descriptorWrites.size()), _descriptorWrites.data());
 }
 
@@ -976,6 +1034,53 @@ VkResult MVKCmdPushDescriptorSetWithTemplate::setContent(MVKCommandBuffer* cmdBu
 }
 
 void MVKCmdPushDescriptorSetWithTemplate::encode(MVKCommandEncoder* cmdEncoder) {
+	if (cmdEncoder->getDevice()->hasSparseAliasedResources() && _descUpdateTemplate && _pData) {
+		bool touchedSA = false;
+		for (uint32_t i = 0; i < _descUpdateTemplate->getNumberOfEntries() && !touchedSA; ++i) {
+			const VkDescriptorUpdateTemplateEntry* e = _descUpdateTemplate->getEntry(i);
+			const char* base = static_cast<const char*>(_pData) + e->offset;
+			switch (e->descriptorType) {
+				case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+				case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+				case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+				case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+					for (uint32_t j = 0; j < e->descriptorCount && !touchedSA; ++j) {
+						const auto* info = reinterpret_cast<const VkDescriptorBufferInfo*>(base + j * e->stride);
+						auto* buf = reinterpret_cast<MVKBuffer*>(info->buffer);
+						if (buf && buf->isSparseAliased()) { touchedSA = true; }
+					}
+					break;
+				case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+				case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+					for (uint32_t j = 0; j < e->descriptorCount && !touchedSA; ++j) {
+						VkBufferView bvh = *reinterpret_cast<const VkBufferView*>(base + j * e->stride);
+						auto* bv = reinterpret_cast<MVKBufferView*>(bvh);
+						if (bv && bv->getBuffer() && bv->getBuffer()->isSparseAliased()) { touchedSA = true; }
+					}
+					break;
+				case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+				case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+				case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+				case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+					for (uint32_t j = 0; j < e->descriptorCount && !touchedSA; ++j) {
+						const auto* info = reinterpret_cast<const VkDescriptorImageInfo*>(base + j * e->stride);
+						auto* iv = reinterpret_cast<MVKImageView*>(info->imageView);
+						if (iv && iv->getImage() && iv->getImage()->isSparseAliased()) { touchedSA = true; }
+					}
+					break;
+				case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+					for (uint32_t j = 0; j < e->descriptorCount && !touchedSA; ++j) {
+						VkAccelerationStructureKHR asHandle = *reinterpret_cast<const VkAccelerationStructureKHR*>(base + j * e->stride);
+						auto* as = reinterpret_cast<MVKAccelerationStructure*>(asHandle);
+						if (as && as->getBuffer() && as->getBuffer()->isSparseAliased()) { touchedSA = true; }
+					}
+					break;
+				default:
+					break;
+			}
+		}
+		cmdEncoder->noteBoundPushDescriptorSparseAlias(_descUpdateTemplate->getBindPoint(), _set, touchedSA);
+	}
 	cmdEncoder->getState().pushDescriptorSet(_descUpdateTemplate, _pipelineLayout, _set, _pData);
 }
 

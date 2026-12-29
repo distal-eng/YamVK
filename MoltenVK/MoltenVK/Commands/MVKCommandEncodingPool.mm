@@ -707,6 +707,44 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndexedIndirectGSC
 	});
 }
 
+// The convert-kernel PSOs are stateless, so they are cached per device rather than
+// per command pool: an app with N pools would otherwise compile them N times.
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdBuildAccelerationStructureConditionAABBsMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdBuildAccelerationStructureConditionAABBsMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdBuildAccelerationStructureTransposeTransformMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdBuildAccelerationStructureTransposeTransformMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdBuildAccelerationStructureCopyVerticesMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdBuildAccelerationStructureCopyVerticesMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdCopyAccelerationStructureHeaderMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdCopyAccelerationStructureHeaderMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdFloorCompactedAccelerationStructureSizeMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdFloorCompactedAccelerationStructureSizeMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdSerializeAccelerationStructureMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdSerializeAccelerationStructureMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDeserializeAccelerationStructureMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdDeserializeAccelerationStructureMTLComputePipelineState(_commandPool);
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState(_commandPool);
+}
+
 void MVKCommandEncodingPool::clear() {
 	MVKDetachedEncodingPoolResources detached;
 	{

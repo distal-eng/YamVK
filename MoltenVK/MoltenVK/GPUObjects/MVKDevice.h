@@ -27,6 +27,7 @@
 #include "MVKSmallVector.h"
 #include "MVKPixelFormats.h"
 #include "MVKOSExtensions.h"
+#include "MVKAddressMap.h"
 #include "mvk_datatypes.hpp"
 #include <array>
 #include <string>
@@ -83,6 +84,7 @@ class MVKPrivateDataSlot;
 class MVKVulkanAPIDeviceObject;
 struct MVKUseResourceHelper;
 enum class MVKResourceUsageStages : uint8_t;
+class MVKAccelerationStructure;
 
 
 /** The buffer index to use for vertex content. */
@@ -646,6 +648,22 @@ typedef struct MVKMTLBlitEncoder {
 	id<MTLCommandBuffer> mtlCmdBuffer = nil;
 } MVKMTLBlitEncoder;
 
+/** A buffer device address resolved to its containing Metal buffer and offset. */
+typedef struct MVKResolvedBufferRegion {
+	MVKBuffer* buffer = nullptr;
+	id<MTLBuffer> mtlBuffer = nil;
+	NSUInteger offset = 0;
+	/**
+	 * the bytes from the resolved address to the END of the VkBuffer it resolved into — what a
+	 * consumer may read or write through this address without leaving the app's own buffer. Metal
+	 * bounds nothing here (tests: a TLAS build against a 1-byte instance buffer
+	 * completes with no error), so a consumer that walks N records from the address must clamp N
+	 * against this itself. 0 when the address did not resolve.
+	 */
+	VkDeviceSize length = 0;
+	explicit operator bool() const { return buffer != nullptr; }
+} MVKResolvedBufferRegion;
+
 // Arbitrary, after that many barriers with a given source pipeline stage we will wrap around
 // and potentially introduce extra synchronization on previous invocations of the same stage.
 static const uint32_t kMVKBarrierFenceCount = 64;
@@ -979,6 +997,9 @@ public:
 								 uint64_t* pTimestamps,
 								 uint64_t* pMaxDeviation);
 
+    /** Returns whether or not the device supports acceleration structures*/
+    VkAccelerationStructureCompatibilityKHR getAccelerationStructureCompatibility(const VkAccelerationStructureVersionInfoKHR* pVersionInfo);
+
     /** Returns the granularity of the dynamic rendering optimal render area.  */
     VkExtent2D getDynamicRenderAreaGranularity();
 
@@ -1053,6 +1074,11 @@ public:
 	                                           const VkAllocationCallbacks* pAllocator);
 	void destroyPipelineLayout(MVKPipelineLayout* mvkPLL,
 							   const VkAllocationCallbacks* pAllocator);
+    
+    MVKAccelerationStructure* createAccelerationStructure(const VkAccelerationStructureCreateInfoKHR* pCreateInfo,
+                                                          const VkAllocationCallbacks*                pAllocator);
+    void destroyAccelerationStructure(MVKAccelerationStructure*     mvkAccStruct,
+                                      const VkAllocationCallbacks*  pAllocator);
 
     /**
      * Template function that creates count number of pipelines of type PipelineType,
@@ -1134,6 +1160,7 @@ public:
 	void encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage);
 
 	void noteASConditionAllocation(bool pooled);
+	void noteASCopyVerticesMode(uint32_t mode);
 
 	void beginAsyncCompletion(uint64_t count = 1) {
 		if (count > 0) {
@@ -1221,6 +1248,26 @@ public:
 	/** Log all performance statistics. */
 	void logPerformanceSummary();
 
+	/** Tracks or untracks a buffer address in the registry to be visible to getBufferAtAddress. */
+	void trackBufferAddress(MVKBuffer* mvkBuff, bool track);
+
+	/** Returns the buffer containing the provided device address, or nullptr if there is none. */
+	MVKBuffer* getBufferAtAddress(uint64_t address);
+
+	/**
+	 * Resolves a buffer device address to its containing Metal buffer and the
+	 * corresponding offset within it. The result is falsey if unresolvable.
+	 */
+	MVKResolvedBufferRegion resolveBufferDeviceAddress(uint64_t address);
+
+	/**
+	 * Writes the two UUIDs a serialized acceleration structure carries — driver UUID then
+	 * acceleration-structure compatibility UUID — into pUUIDs, which is 2 * VK_UUID_SIZE bytes.
+	 * The same one source each as getAccelerationStructureCompatibility(), so what the serializer
+	 * writes is what that query compares.
+	 */
+	void getSerializedAccelerationStructureUUIDs(uint8_t* pUUIDs);
+
 
 #pragma mark Metal
 
@@ -1231,6 +1278,20 @@ public:
 	 * requires the position output invariance across invocations (typically for the position output).
 	 */
 	MTLCompileOptions* getMTLCompileOptions(uint32_t fpFastMathFlags = ~0, bool preserveInvariance = false);
+
+	/** As above, for the acceleration-structure instance-buffer convert kernel PSO. */
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/** As above, for the acceleration-structure AABB conditioning (compact + inflate) kernel PSO. */
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureConditionAABBsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureTransposeTransformMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> getCmdBuildAccelerationStructureCopyVerticesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	/** As above, for the inline-AS-header copy and compacted-size floor kernels. */
+	id<MTLComputePipelineState> getCmdCopyAccelerationStructureHeaderMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> getCmdFloorCompactedAccelerationStructureSizeMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> getCmdSerializeAccelerationStructureMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> getCmdDeserializeAccelerationStructureMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> getCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
 	/** Returns the Metal vertex buffer index to use for the specified vertex attribute binding number.  */
 	uint32_t getMetalBufferIndexForVertexAttributeBinding(uint32_t binding);
@@ -1311,6 +1372,27 @@ public:
 	 * RobustZero implicit buffer slot for branchless device SSBO robustBufferAccess loads <= 128B.
 	 */
 	id<MTLBuffer> getRobustZeroMTLBuffer() const { return _robustZeroMTLBuffer; }
+
+	/**
+	 * MoltenVK (internal architecture): the device's NULL ACCELERATION-STRUCTURE
+	 * RANGE — the GPU address every null acceleration-structure descriptor holds, and the buffer
+	 * the argument-buffers-off bind op binds in its place.
+	 *
+	 * A descriptor slot holds the structure's Vulkan device address, and every trace and ray
+	 * query derives the Metal structure with ONE UNCONDITIONAL load of the header word behind it:
+	 * no shader handles null, because any null handling in front of a hardware trace measured
+	 * ~1.75x slower. So a VK_NULL_HANDLE descriptor — and
+	 * an unwritten slot, which is pre-filled at set allocation — holds THIS address instead of
+	 * 0: a zero-filled, header-shaped range whose resource-ID word is 0, i.e. Metal's null
+	 * structure, which every intersector and ray query reports as a miss.
+	 *
+	 * Created EAGERLY at device creation when VK_KHR_acceleration_structure is enabled, resident
+	 * for the device's life, and never moved — so the descriptor-write path reads two plain
+	 * members, with no lock and no lazy allocation behind them. Both are 0 / nil on a device that
+	 * did not enable the extension (it has no acceleration-structure descriptors to write).
+	 */
+	uint64_t getNullAccelerationStructureAddress() const { return _nullASRangeAddress; }
+	id<MTLBuffer> getNullAccelerationStructureMTLBuffer() const { return _nullASRangeMTLBuffer; }
 
 
 	/**
@@ -1948,6 +2030,7 @@ protected:
 	MVKSmallVector<MVKSmallVector<MVKQueue*, kMVKQueueCountPerQueueFamily>, kMVKQueueFamilyCount> _queuesByQueueFamilyIndex;
 	MVKSmallVector<MVKResource*> _resources;
 	MVKSmallVector<MVKBuffer*> _gpuAddressableBuffers;
+	MVKAddressMap* _gpuBufferAddressMap;
 	MVKSmallVector<MVKPrivateDataSlot*> _privateDataSlots;
 	MVKSmallVector<bool> _privateDataSlotsAvailability;
 	MVKSmallVector<MVKSemaphoreImpl*> _awaitingSemaphores MVK_GUARDED_BY(_sem4Lock);
@@ -1995,6 +2078,7 @@ protected:
 	 * and read lock-free on every descriptor write afterwards. See getNullAccelerationStructureAddress().
 	 */
 	id<MTLBuffer> _nullASRangeMTLBuffer = nil;
+	uint64_t _nullASRangeAddress = 0;
 	/** MoltenVK : one emergency temp-buffer region per allocator role, device-lifetime. Any entry may be nil. */
 	id<MTLBuffer> _emergencyMTLBuffers[kMVKEmergencyRegionRoleCount] = { nil, nil, nil };
 	NSUInteger _emergencyRegionLength = 0;
@@ -2122,16 +2206,16 @@ public:
 	id<MTLDevice> getMTLDevice() const { return _device->_physicalDevice->_mtlDevice; }
 
 	/** Returns whether the GPU is a unified memory device. */
-	bool isUnifiedMemoryGPU() const { return _device->_physicalDevice->_hasUnifiedMemory; }
+	bool isUnifiedMemoryGPU() const { return MVK_APPLE_SILICON_ONLY || _device->_physicalDevice->_hasUnifiedMemory; }
 
 	/** Returns whether the GPU is Apple Silicon. */
-	bool isAppleGPU() const { return _device->_physicalDevice->_gpuCapabilities.isAppleGPU; }
+	bool isAppleGPU() const { return MVK_APPLE_SILICON_ONLY || _device->_physicalDevice->_gpuCapabilities.isAppleGPU; }
 
 	/** Returns whether this device is using one Metal argument buffer for each descriptor set, on multiple pipeline and pipeline stages. */
 	virtual bool isUsingMetalArgumentBuffers() const { return _device->_physicalDevice->_isUsingMetalArgumentBuffers; };
 
 	/** Returns whether this device needs Metal argument buffer encoders to populate argument buffer content. */
-	bool needsMetalArgumentBufferEncoders() const { return _device->_physicalDevice->_metalFeatures.needsArgumentBufferEncoders; };
+	bool needsMetalArgumentBufferEncoders() const { return !MVK_APPLE_SILICON_ONLY && _device->_physicalDevice->_metalFeatures.needsArgumentBufferEncoders; };
 
 	/** Returns info about the pixel format supported by the physical device. */
 	MVKPixelFormats* getPixelFormats() { return &_device->_physicalDevice->_pixelFormats; }

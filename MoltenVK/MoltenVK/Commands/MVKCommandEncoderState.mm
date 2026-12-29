@@ -24,6 +24,7 @@
 #include "MVKRenderPass.h"
 #include "MVKPipeline.h"
 #include "MVKQueryPool.h"
+#include "MVKAccelerationStructure.h"
 #include "mvk_datatypes.hpp"
 
 using namespace std;

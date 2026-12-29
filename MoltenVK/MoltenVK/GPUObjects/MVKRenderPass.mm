@@ -668,33 +668,388 @@ struct MVKResolveColorImageParams {
 void MVKRenderSubpass::resolveUnresolvableAttachments(MVKCommandEncoder* cmdEncoder, MVKArrayRef<MVKImageView*const> attachments) {
 	MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
 	size_t raCnt = _resolveAttachments.size();
-	for (uint32_t raIdx = 0; raIdx < raCnt; raIdx++) {
-		auto& ra = _resolveAttachments[raIdx];
-		auto& ca = _colorAttachments[raIdx];
-		if (ra.attachment != VK_ATTACHMENT_UNUSED && ca.attachment != VK_ATTACHMENT_UNUSED) {
-			MVKImageView* raImgView = attachments[ra.attachment];
-			MVKImageView* caImgView = attachments[ca.attachment];
+	bool didResolveBarrier = false;
+	VkExtent2D colorFbExtent = cmdEncoder->getFramebufferExtent();
+	VkRect2D colorRA = cmdEncoder->getRenderArea();
+	VkRect2D colorRect = (colorRA.extent.width > 0 && colorRA.extent.height > 0 && colorFbExtent.width > 0 && colorFbExtent.height > 0)
+		? cmdEncoder->clipToRenderArea({ {0, 0}, colorFbExtent })
+		: VkRect2D{ {0, 0}, {0, 0} };
+	if (!mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT) && colorRect.extent.width > 0 && colorRect.extent.height > 0) {
+		const uint32_t cPassIdx = cmdEncoder->getMultiviewPassIndex();
+		const uint32_t cFbLayers = cmdEncoder->getFramebufferLayerCount();
+		const uint32_t cStartView = isMultiview() ? getFirstViewIndexInMetalPass(cPassIdx) : 0u;
+		uint32_t cTotalLayers = isMultiview() ? getViewCountInMetalPass(cPassIdx) : cFbLayers;
+		if (cTotalLayers == 0) { cTotalLayers = 1; }
+		for (uint32_t raIdx = 0; raIdx < raCnt; raIdx++) {
+			auto& ra = _resolveAttachments[raIdx];
+			auto& ca = _colorAttachments[raIdx];
+			if (ra.attachment != VK_ATTACHMENT_UNUSED && ca.attachment != VK_ATTACHMENT_UNUSED) {
+				MVKImageView* raImgView = attachments[ra.attachment];
+				MVKImageView* caImgView = attachments[ca.attachment];
 
-			if ( !mvkAreAllFlagsEnabled(pixFmts->getCapabilities(raImgView->getMTLPixelFormat()), kMVKMTLFmtCapsResolve) ) {
-				MVKFormatType mvkFmtType = _renderPass->getPixelFormats()->getFormatType(raImgView->getMTLPixelFormat());
-				const bool isTextureArray = raImgView->getImage()->getLayerCount() != 1u;
-				id<MTLComputePipelineState> mtlRslvState = cmdEncoder->getCommandEncodingPool()->getCmdResolveColorImageMTLComputePipelineState(mvkFmtType, isTextureArray);
-				id<MTLComputeCommandEncoder> mtlComputeEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseResolveSubpassAttachment);
-				MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
-				state.bindPipeline(mtlComputeEnc, mtlRslvState);
-				state.bindTexture(mtlComputeEnc, raImgView->getMTLTexture(), 0);
-				state.bindTexture(mtlComputeEnc, caImgView->getMTLTexture(), 1);
-				MTLSize gridSize = mvkMTLSizeFromVkExtent3D(raImgView->getExtent3D());
-				MTLSize tgSize = MTLSizeMake(mtlRslvState.threadExecutionWidth, 1, 1);
-				if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
-					[mtlComputeEnc dispatchThreads: gridSize threadsPerThreadgroup: tgSize];
-				} else {
-					MTLSize tgCount = MTLSizeMake(gridSize.width / tgSize.width, gridSize.height, gridSize.depth);
-					if (gridSize.width % tgSize.width) { tgCount.width += 1; }
-					[mtlComputeEnc dispatchThreadgroups: tgCount threadsPerThreadgroup: tgSize];
+				if ( !mvkAreAllFlagsEnabled(pixFmts->getCapabilities(raImgView->getMTLPixelFormat()), kMVKMTLFmtCapsResolve) ) {
+					if (!didResolveBarrier) {
+						didResolveBarrier = true;
+						const bool noResolveBarrier = false;
+						mvkLogOccupancyObs("resolve_compute_barrier=%d\n", noResolveBarrier ? 0 : 1);
+						if (!noResolveBarrier && cmdEncoder->getDevice()->barriersUseFences()) {
+							cmdEncoder->endCurrentMetalEncoding();
+							cmdEncoder->setBarrier(1ull << kMVKBarrierStageFragment, 1ull << kMVKBarrierStageFragment);
+						}
+					}
+					MVKFormatType mvkFmtType = _renderPass->getPixelFormats()->getFormatType(raImgView->getMTLPixelFormat());
+					id<MTLTexture> raTex = raImgView->getMTLTexture();
+					id<MTLTexture> caTex = caImgView->getMTLTexture();
+					if (!raTex || !caTex) { continue; }
+					if (raTex.storageMode == MTLStorageModeMemoryless || caTex.storageMode == MTLStorageModeMemoryless) { continue; }
+					const bool isRaCube = (raTex.textureType == MTLTextureTypeCube || raTex.textureType == MTLTextureTypeCubeArray);
+					const bool isRaArray = (raTex.textureType == MTLTextureType2DArray);
+					const bool isCaArray = (caTex.textureType == MTLTextureType2DMultisampleArray);
+					const bool isTextureArray = isRaArray || isCaArray || isRaCube;
+					if (isTextureArray && !isRaArray) {
+						if (raTex.textureType != MTLTextureType2D && !isRaCube) { continue; }
+						const NSUInteger raSliceCount = isRaCube ? (raTex.arrayLength * 6u) : 1u;
+						id<MTLTexture> tmp = [raTex newTextureViewWithPixelFormat: raTex.pixelFormat
+																	  textureType: MTLTextureType2DArray
+																		   levels: NSMakeRange(0, 1)
+																		   slices: NSMakeRange(0, raSliceCount)];
+						if (!tmp) { continue; }
+						if (cmdEncoder->_mtlCmdBuffer) {
+							[cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) { (void)tmp; }];
+							[tmp release];
+						} else {
+							[tmp release];
+							continue;
+						}
+						raTex = tmp;
+					}
+					if (isTextureArray && !isCaArray) {
+						if (caTex.textureType != MTLTextureType2DMultisample || !cmdEncoder->getMetalFeatures().multisampleArrayTextures) { continue; }
+						id<MTLTexture> tmp = [caTex newTextureViewWithPixelFormat: caTex.pixelFormat
+																	  textureType: MTLTextureType2DMultisampleArray
+																		   levels: NSMakeRange(0, 1)
+																		   slices: NSMakeRange(0, 1)];
+						if (!tmp) { continue; }
+						if (cmdEncoder->_mtlCmdBuffer) {
+							[cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) { (void)tmp; }];
+							[tmp release];
+						} else {
+							[tmp release];
+							continue;
+						}
+						caTex = tmp;
+					}
+					id<MTLComputePipelineState> mtlRslvState = cmdEncoder->getCommandEncodingPool()->getCmdResolveColorImageMTLComputePipelineState(mvkFmtType, isTextureArray);
+					if (!mtlRslvState) { continue; }
+					id<MTLComputeCommandEncoder> mtlComputeEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseResolveSubpassAttachment);
+					MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+					state.bindPipeline(mtlComputeEnc, mtlRslvState);
+					state.bindTexture(mtlComputeEnc, raTex, 0);
+					state.bindTexture(mtlComputeEnc, caTex, 1);
+					MVKResolveColorImageParams rslvParams = {
+						(uint32_t)colorRect.offset.x,
+						(uint32_t)colorRect.offset.y,
+						colorRect.extent.width,
+						colorRect.extent.height,
+						cStartView,
+						cTotalLayers
+					};
+					state.bindStructBytes(mtlComputeEnc, &rslvParams, 0);
+					MTLSize gridSize = MTLSizeMake(colorRect.extent.width, colorRect.extent.height, 1);
+					MTLSize tgSize = MTLSizeMake(mtlRslvState.threadExecutionWidth, 1, 1);
+					if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
+						[mtlComputeEnc dispatchThreads: gridSize threadsPerThreadgroup: tgSize];
+					} else {
+						MTLSize tgCount = MTLSizeMake(gridSize.width / tgSize.width, gridSize.height, gridSize.depth);
+						if (gridSize.width % tgSize.width) { tgCount.width += 1; }
+						[mtlComputeEnc dispatchThreadgroups: tgCount threadsPerThreadgroup: tgSize];
+					}
 				}
 			}
 		}
+	}
+
+	const bool deferredDS = cmdEncoder->hasDeferredUntrackedDSResolve();
+	const bool isEntire = cmdEncoder->isRenderingEntireAttachment();
+	const uint32_t passIdx = cmdEncoder->getMultiviewPassIndex();
+	const uint32_t fbLayerCount = cmdEncoder->getFramebufferLayerCount();
+	const bool doDepth = needsShaderDepthResolve(isEntire, attachments, passIdx, fbLayerCount, deferredDS, cmdEncoder);
+	const bool doStencil = needsShaderStencilResolve(isEntire, attachments, passIdx, fbLayerCount, deferredDS, cmdEncoder);
+	cmdEncoder->clearDeferredUntrackedDSResolve();
+	if (!doDepth && !doStencil) { return; }
+
+	VkExtent2D fbExtent = cmdEncoder->getFramebufferExtent();
+	VkRect2D renderArea = cmdEncoder->getRenderArea();
+	if (renderArea.extent.width == 0 || renderArea.extent.height == 0 || fbExtent.width == 0 || fbExtent.height == 0) { return; }
+	VkRect2D rect = cmdEncoder->clipToRenderArea({ {0, 0}, fbExtent });
+	if (rect.extent.width == 0 || rect.extent.height == 0) { return; }
+
+	const bool noResolveBarrier = false;
+	mvkLogOccupancyObs("resolve_ds_barrier=%d\n", noResolveBarrier ? 0 : 1);
+	cmdEncoder->endCurrentMetalEncoding();
+	if (!noResolveBarrier && cmdEncoder->getDevice()->barriersUseFences()) {
+		cmdEncoder->setBarrier(1ull << kMVKBarrierStageFragment, 1ull << kMVKBarrierStageFragment);
+	}
+
+	uint32_t startView = isMultiview() ? getFirstViewIndexInMetalPass(passIdx) : 0u;
+	uint32_t totalLayers = isMultiview() ? getViewCountInMetalPass(passIdx) : fbLayerCount;
+	if (totalLayers == 0) { totalLayers = 1; }
+	const auto& mtlFeats = cmdEncoder->getMetalFeatures();
+	const bool canLayered = (totalLayers > 1) && mtlFeats.layeredRendering;
+	const uint32_t passLayerLoop = canLayered ? 1u : totalLayers;
+	const uint32_t instCnt = canLayered ? totalLayers : 1u;
+
+	auto encodeDSPass = [&](bool passDepth, bool passStencil, bool emitPreBarrier) -> bool {
+		MVKImageView* msaaDepthView = passDepth ? attachments[_depthAttachment.attachment] : nullptr;
+		MVKImageView* rslvDepthView = passDepth ? attachments[_depthResolveAttachment.attachment] : nullptr;
+		MVKImageView* msaaStencilView = passStencil ? attachments[_stencilAttachment.attachment] : nullptr;
+		MVKImageView* rslvStencilView = passStencil ? attachments[_stencilResolveAttachment.attachment] : nullptr;
+
+		id<MTLTexture> srcDepthTex = passDepth ? msaaDepthView->getImage()->getMTLTexture(0) : nil;
+		id<MTLTexture> srcStencilTex = nil;
+		if (passStencil) {
+			MTLPixelFormat msaaStencilBaseFmt = msaaStencilView->getImage()->getMTLPixelFormat(0);
+			MTLPixelFormat stencilViewFmt = msaaStencilBaseFmt;
+			if (pixFmts->isDepthFormat(msaaStencilBaseFmt) && pixFmts->isStencilFormat(msaaStencilBaseFmt)) {
+				if (msaaStencilBaseFmt == MTLPixelFormatDepth32Float_Stencil8) {
+					stencilViewFmt = MTLPixelFormatX32_Stencil8;
+#if MVK_MACOS
+				} else if (msaaStencilBaseFmt == MTLPixelFormatDepth24Unorm_Stencil8) {
+					stencilViewFmt = MTLPixelFormatX24_Stencil8;
+#endif
+				}
+			}
+			srcStencilTex = msaaStencilView->getImage()->getMTLTexture(0, stencilViewFmt);
+		}
+		if ((passDepth && !srcDepthTex) || (passStencil && !srcStencilTex)) { return true; }
+
+		uint32_t msaaDepthBaseLayer = msaaDepthView ? msaaDepthView->getBaseArrayLayer() : 0u;
+		uint32_t msaaStencilBaseLayer = msaaStencilView ? msaaStencilView->getBaseArrayLayer() : 0u;
+		bool isSrcDepthArray = passDepth && (srcDepthTex.textureType == MTLTextureType2DMultisampleArray);
+		bool isSrcStencilArray = passStencil && (srcStencilTex.textureType == MTLTextureType2DMultisampleArray);
+
+		MTLRenderPassDescriptor* mtlRPDesc = [MTLRenderPassDescriptor renderPassDescriptor];
+		MTLRenderPassDepthAttachmentDescriptor* mtlDepthAttDesc = nil;
+		MTLRenderPassStencilAttachmentDescriptor* mtlStencilAttDesc = nil;
+		NSUInteger baseDepthSlice = 0;
+		NSUInteger baseStencilSlice = 0;
+
+		if (passDepth) {
+			mtlDepthAttDesc = mtlRPDesc.depthAttachment;
+			rslvDepthView->populateMTLRenderPassAttachmentDescriptor(mtlDepthAttDesc);
+			baseDepthSlice = mtlDepthAttDesc.slice;
+		}
+		if (passStencil) {
+			mtlStencilAttDesc = mtlRPDesc.stencilAttachment;
+			rslvStencilView->populateMTLRenderPassAttachmentDescriptor(mtlStencilAttDesc);
+			if (mtlStencilAttDesc.texture.pixelFormat == MTLPixelFormatX32_Stencil8
+#if MVK_MACOS
+				|| mtlStencilAttDesc.texture.pixelFormat == MTLPixelFormatX24_Stencil8
+#endif
+				) {
+				id<MTLTexture> baseTex = rslvStencilView->getImage()->getMTLTexture(0);
+				if (baseTex) {
+					mtlStencilAttDesc.level += mtlStencilAttDesc.texture.parentRelativeLevel;
+					mtlStencilAttDesc.slice += mtlStencilAttDesc.texture.parentRelativeSlice;
+					mtlStencilAttDesc.texture = baseTex;
+				}
+			}
+			baseStencilSlice = mtlStencilAttDesc.slice;
+		}
+		if (passDepth && passStencil &&
+			rslvDepthView->getImage() == rslvStencilView->getImage() &&
+			mtlDepthAttDesc.texture != mtlStencilAttDesc.texture) {
+			id<MTLTexture> baseTex = rslvDepthView->getImage()->getMTLTexture(0);
+			if (baseTex) {
+				if (mtlDepthAttDesc.texture && mtlDepthAttDesc.texture != baseTex) {
+					mtlDepthAttDesc.level += mtlDepthAttDesc.texture.parentRelativeLevel;
+					mtlDepthAttDesc.slice += mtlDepthAttDesc.texture.parentRelativeSlice;
+					mtlDepthAttDesc.texture = baseTex;
+					baseDepthSlice = mtlDepthAttDesc.slice;
+				}
+				if (mtlStencilAttDesc.texture && mtlStencilAttDesc.texture != baseTex) {
+					mtlStencilAttDesc.level += mtlStencilAttDesc.texture.parentRelativeLevel;
+					mtlStencilAttDesc.slice += mtlStencilAttDesc.texture.parentRelativeSlice;
+					mtlStencilAttDesc.texture = baseTex;
+					baseStencilSlice = mtlStencilAttDesc.slice;
+				}
+			}
+		}
+
+		if ((passDepth && !mtlDepthAttDesc.texture) || (passStencil && !mtlStencilAttDesc.texture)) { return true; }
+		id<MTLTexture> refTex = passDepth ? mtlDepthAttDesc.texture : mtlStencilAttDesc.texture;
+		NSUInteger refLvl = passDepth ? mtlDepthAttDesc.level : mtlStencilAttDesc.level;
+		uint32_t attW = std::max<uint32_t>((uint32_t)(refTex.width >> refLvl), 1u);
+		uint32_t attH = std::max<uint32_t>((uint32_t)(refTex.height >> refLvl), 1u);
+		if (rect.offset.x >= (int32_t)attW || rect.offset.y >= (int32_t)attH) { return true; }
+		VkRect2D passRect = rect;
+		passRect.extent.width = std::min<uint32_t>(passRect.extent.width, attW - (uint32_t)passRect.offset.x);
+		passRect.extent.height = std::min<uint32_t>(passRect.extent.height, attH - (uint32_t)passRect.offset.y);
+		if (passRect.extent.width == 0 || passRect.extent.height == 0) { return true; }
+
+		const bool passCoversEntireAtt = isEntire &&
+			passRect.offset.x == 0 && passRect.offset.y == 0 &&
+			passRect.extent.width == attW && passRect.extent.height == attH;
+		const MTLLoadAction rslvLoadAction = passCoversEntireAtt ? MTLLoadActionDontCare : MTLLoadActionLoad;
+		if (passDepth) {
+			mtlDepthAttDesc.loadAction = rslvLoadAction;
+			mtlDepthAttDesc.storeAction = MTLStoreActionStore;
+		}
+		if (passStencil) {
+			mtlStencilAttDesc.loadAction = rslvLoadAction;
+			mtlStencilAttDesc.storeAction = MTLStoreActionStore;
+		}
+
+		if (canLayered) {
+			mtlRPDesc.renderTargetArrayLength = totalLayers;
+		}
+
+		MVKRPSKeyResolveDSAtt rpsKey;
+		rpsKey.depthMTLPixelFormat = passDepth ? (uint16_t)mtlDepthAttDesc.texture.pixelFormat : 0;
+		rpsKey.stencilMTLPixelFormat = passStencil ? (uint16_t)mtlStencilAttDesc.texture.pixelFormat : 0;
+		rpsKey.sampleCount = (uint8_t)mvkSampleCountFromVkSampleCountFlagBits(
+			passDepth ? msaaDepthView->getSampleCount() : msaaStencilView->getSampleCount());
+		if (passDepth) {
+			switch (mvkMTLMultisampleDepthResolveFilterFromVkResolveModeFlagBits(_depthResolveMode)) {
+				case MTLMultisampleDepthResolveFilterMin:
+					rpsKey.depthResolveMode = (uint8_t)VK_RESOLVE_MODE_MIN_BIT;
+					break;
+				case MTLMultisampleDepthResolveFilterMax:
+					rpsKey.depthResolveMode = (uint8_t)VK_RESOLVE_MODE_MAX_BIT;
+					break;
+				case MTLMultisampleDepthResolveFilterSample0:
+				default:
+					rpsKey.depthResolveMode = (uint8_t)VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+					break;
+			}
+		} else {
+			rpsKey.depthResolveMode = 0;
+		}
+		if (passStencil) {
+			(void)mvkMTLMultisampleStencilResolveFilterFromVkResolveModeFlagBits(_stencilResolveMode);
+			rpsKey.stencilResolveMode = (uint8_t)VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+		} else {
+			rpsKey.stencilResolveMode = 0;
+		}
+		rpsKey.flags = (isSrcDepthArray ? kMVKResolveDSKeyFlagSrcDepthArray : 0u) |
+		               (isSrcStencilArray ? kMVKResolveDSKeyFlagSrcStencilArray : 0u) |
+		               (canLayered ? kMVKResolveDSKeyFlagLayered : 0u);
+		id<MTLRenderPipelineState> mtlRPS = cmdEncoder->getCommandEncodingPool()->getCmdResolveDSAttachmentMTLRenderPipelineState(rpsKey);
+		if (!mtlRPS) { return true; }
+		id<MTLDepthStencilState> mtlDSS = cmdEncoder->getCommandEncodingPool()->getMTLDepthStencilState(passDepth, passStencil);
+
+		for (uint32_t layOffset = 0; layOffset < passLayerLoop; ++layOffset) {
+			if ((emitPreBarrier || layOffset > 0) && !noResolveBarrier && cmdEncoder->getDevice()->barriersUseFences()) {
+				cmdEncoder->setBarrier(1ull << kMVKBarrierStageFragment, 1ull << kMVKBarrierStageFragment);
+			}
+			emitPreBarrier = false;
+			if (passDepth) { mtlDepthAttDesc.slice = baseDepthSlice + startView + layOffset; }
+			if (passStencil) { mtlStencilAttDesc.slice = baseStencilSlice + startView + layOffset; }
+
+			MVKResolveDSParams params;
+			params.rectOffsetX = (uint32_t)passRect.offset.x;
+			params.rectOffsetY = (uint32_t)passRect.offset.y;
+			params.rectWidth = passRect.extent.width;
+			params.rectHeight = passRect.extent.height;
+			params.attachmentWidth = attW;
+			params.attachmentHeight = attH;
+			params.srcDepthBaseLayer = passDepth ? (msaaDepthBaseLayer + startView + layOffset) : 0u;
+			params.srcStencilBaseLayer = passStencil ? (msaaStencilBaseLayer + startView + layOffset) : 0u;
+
+			const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();
+			cmdEncoder->attachStageTimestampsToRenderPassDescriptor(mtlRPDesc, false);
+			id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
+			if (!mtlRendEnc) { cmdEncoder->rollbackConsumedLookAheadTimestamps(prevConsumedTS); cmdEncoder->handleFailedAuxRenderPass(kMVKCommandUseResolveSubpassAttachment, "nil DS resolve render encoder"); return false; }
+			cmdEncoder->noteMTLEncoderOpened(kMVKEncoderCountRender);
+			cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mvkMTLRenderCommandEncoderLabel(kMVKCommandUseResolveSubpassAttachment));
+			cmdEncoder->beginRawRenderPassBarriers(mtlRendEnc, kMVKBarrierStageFragment);
+
+			[mtlRendEnc pushDebugGroup: @"ResolveDepthStencilAttachments"];
+			[mtlRendEnc setRenderPipelineState: mtlRPS];
+			[mtlRendEnc setDepthStencilState: mtlDSS];
+			if (passStencil) { [mtlRendEnc setStencilReferenceValue: 0]; }
+			[mtlRendEnc setViewport: { 0.0, 0.0, (double)attW, (double)attH, 0.0, 1.0 }];
+			[mtlRendEnc setScissorRect: { (NSUInteger)passRect.offset.x, (NSUInteger)passRect.offset.y, (NSUInteger)passRect.extent.width, (NSUInteger)passRect.extent.height }];
+			if (passDepth) { [mtlRendEnc setFragmentTexture: srcDepthTex atIndex: 0]; }
+			if (passStencil) { [mtlRendEnc setFragmentTexture: srcStencilTex atIndex: 1]; }
+			cmdEncoder->setVertexBytes(mtlRendEnc, &params, sizeof(params), 0);
+			cmdEncoder->setFragmentBytes(mtlRendEnc, &params, sizeof(params), 0);
+			[mtlRendEnc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 6 instanceCount: instCnt];
+			[mtlRendEnc popDebugGroup];
+
+			cmdEncoder->endRawRenderPassBarriers(mtlRendEnc, mtlRPDesc, kMVKBarrierStageFragment);
+			[mtlRendEnc endEncoding];
+		}
+		return true;
+	};
+
+	bool canCombine = false;
+	if (doDepth && doStencil) {
+		MVKImageView* rslvD = attachments[_depthResolveAttachment.attachment];
+		MVKImageView* rslvS = attachments[_stencilResolveAttachment.attachment];
+		if (rslvD == rslvS) {
+			canCombine = true;
+		} else {
+			MVKImage* imgD = rslvD->getImage();
+			MVKImage* imgS = rslvS->getImage();
+			MTLPixelFormat fmtD = imgD->getMTLPixelFormat(0);
+			MTLPixelFormat fmtS = imgS->getMTLPixelFormat(0);
+			bool combinedD = pixFmts->isDepthFormat(fmtD) && pixFmts->isStencilFormat(fmtD);
+			bool combinedS = pixFmts->isDepthFormat(fmtS) && pixFmts->isStencilFormat(fmtS);
+			if (imgD == imgS || (!combinedD && !combinedS)) {
+				MTLRenderPassDepthAttachmentDescriptor* tmpD = [MTLRenderPassDepthAttachmentDescriptor new];
+				MTLRenderPassStencilAttachmentDescriptor* tmpS = [MTLRenderPassStencilAttachmentDescriptor new];
+				rslvD->populateMTLRenderPassAttachmentDescriptor(tmpD);
+				rslvS->populateMTLRenderPassAttachmentDescriptor(tmpS);
+				if (tmpS.texture.pixelFormat == MTLPixelFormatX32_Stencil8
+#if MVK_MACOS
+					|| tmpS.texture.pixelFormat == MTLPixelFormatX24_Stencil8
+#endif
+					) {
+					id<MTLTexture> baseTex = imgS->getMTLTexture(0);
+					if (baseTex) {
+						tmpS.level += tmpS.texture.parentRelativeLevel;
+						tmpS.slice += tmpS.texture.parentRelativeSlice;
+						tmpS.texture = baseTex;
+					}
+				}
+				if (imgD == imgS && tmpD.texture != tmpS.texture) {
+					id<MTLTexture> baseTex = imgD->getMTLTexture(0);
+					if (baseTex) {
+						if (tmpD.texture && tmpD.texture != baseTex) {
+							tmpD.level += tmpD.texture.parentRelativeLevel;
+							tmpD.slice += tmpD.texture.parentRelativeSlice;
+							tmpD.texture = baseTex;
+						}
+						if (tmpS.texture && tmpS.texture != baseTex) {
+							tmpS.level += tmpS.texture.parentRelativeLevel;
+							tmpS.slice += tmpS.texture.parentRelativeSlice;
+							tmpS.texture = baseTex;
+						}
+					}
+				}
+				uint32_t dW = tmpD.texture ? std::max<uint32_t>((uint32_t)(tmpD.texture.width >> tmpD.level), 1u) : 0u;
+				uint32_t dH = tmpD.texture ? std::max<uint32_t>((uint32_t)(tmpD.texture.height >> tmpD.level), 1u) : 0u;
+				uint32_t sW = tmpS.texture ? std::max<uint32_t>((uint32_t)(tmpS.texture.width >> tmpS.level), 1u) : 0u;
+				uint32_t sH = tmpS.texture ? std::max<uint32_t>((uint32_t)(tmpS.texture.height >> tmpS.level), 1u) : 0u;
+				bool sameTargetOk = (imgD != imgS) ||
+				                    (tmpD.texture == tmpS.texture && tmpD.level == tmpS.level && tmpD.slice == tmpS.slice);
+				canCombine = sameTargetOk &&
+				             (dW != 0 && dW == sW && dH == sH) &&
+				             (!canLayered || (mvkGetTextureSliceCount(tmpD.texture) >= tmpD.slice + startView + totalLayers &&
+				                              mvkGetTextureSliceCount(tmpS.texture) >= tmpS.slice + startView + totalLayers));
+				[tmpD release];
+				[tmpS release];
+			}
+		}
+	}
+
+	if (canCombine) {
+		encodeDSPass(true, true, false);
+	} else {
+		bool ok = true;
+		if (doDepth) { ok = encodeDSPass(true, false, false); }
+		if (ok && doStencil) { encodeDSPass(false, true, doDepth); }
 	}
 }
 

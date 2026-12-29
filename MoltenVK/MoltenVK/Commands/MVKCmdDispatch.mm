@@ -20,6 +20,7 @@
 #include "MVKCmdDispatch.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCommandPool.h"
+#include "MVKAccelerationStructure.h"
 #include "MVKBuffer.h"
 #include "MVKDescriptorSet.h"
 #include "MVKPipeline.h"

@@ -258,7 +258,26 @@ class MVKAccelerationStructureQueryPool : public MVKQueryPool {
 
 public:
 
+	/** Returns the MTLBuffer that receives acceleration structure property values. */
+	id<MTLBuffer> getResultsMTLBuffer() const { return _resultsMTLBuffer; }
+
+	/** Returns the offset of the specified query in the results MTLBuffer. */
+	static NSUInteger getResultOffset(uint32_t query) { return query * kMVKQuerySlotSizeInBytes; }
+
+	void resetResults(uint32_t firstQuery, uint32_t queryCount, MVKCommandEncoder* cmdEncoder) override;
+
+
+#pragma mark Construction
+
+	MVKAccelerationStructureQueryPool(MVKDevice* device, const VkQueryPoolCreateInfo* pCreateInfo);
+
+	~MVKAccelerationStructureQueryPool() override;
+
 protected:
+	void propagateDebugName() override;
+	NSData* getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) override;
+	id<MTLBuffer> getResultBuffer(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, NSUInteger& offset) override;
+	id<MTLComputeCommandEncoder> encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) override;
 
 	id<MTLBuffer> _resultsMTLBuffer;
 };

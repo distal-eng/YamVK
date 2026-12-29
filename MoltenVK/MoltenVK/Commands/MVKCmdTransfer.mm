@@ -517,6 +517,9 @@ void MVKCmdBlitImage<N>::populateVertices(MVKVertexPosTex* vertices, const VkIma
 
 template <size_t N>
 void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse commandUse) {
+	if ((_srcImage && _srcImage->isSparseAliased()) || (_dstImage && _dstImage->isSparseAliased())) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
 
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
 	size_t vkIBCnt = _vkImageBlits.size();
@@ -560,6 +563,8 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
 	}
 
 	// Perform those BLITs that require rendering to destination texture.
+	bool didCopyToBlitBarrier = false;
+	bool didRawBlitPass = false;
     for (uint32_t blitIdx = 0; blitIdx < blitCnt; blitIdx++) {
         auto& mvkIBR = mvkBlitRenders[blitIdx];
 
@@ -583,7 +588,13 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
                     srcSwizzle = mvkPackSwizzle(_srcImage->getPixelFormats()->getVkComponentMapping(_srcImage->getVkFormat()));
                 }
             }
-            cmdEncoder->endCurrentMetalEncoding();
+            if (copyCnt > 0 && !didCopyToBlitBarrier) {
+                mvkEmitIntraTransferCopyBarrier(cmdEncoder);
+                didCopyToBlitBarrier = true;
+            } else {
+                cmdEncoder->endCurrentMetalEncoding();
+            }
+            cmdEncoder->flushPendingStageTimestamps();
 
             MTLRenderPassDescriptor* mtlRPD = [MTLRenderPassDescriptor renderPassDescriptor];
             MTLRenderPassColorAttachmentDescriptor* mtlColorAttDesc = mtlRPD.colorAttachments[0];
@@ -686,10 +697,17 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
                     mtlDepthAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
                     mtlStencilAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
                 }
+                if (didRawBlitPass && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+                    cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
+                }
+                const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();
+                cmdEncoder->attachStageTimestampsToRenderPassDescriptor(mtlRPD, false);
                 id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPD];
+				if (!mtlRendEnc) { cmdEncoder->rollbackConsumedLookAheadTimestamps(prevConsumedTS); cmdEncoder->handleFailedAuxRenderPass(commandUse, "nil blit render encoder"); return; }
+				cmdEncoder->noteMTLEncoderOpened(kMVKEncoderCountRender);
 				cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mvkMTLRenderCommandEncoderLabel(commandUse));
 
-				cmdEncoder->barrierWait(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
+				cmdEncoder->beginRawRenderPassBarriers(mtlRendEnc);
 
                 float zIncr;
                 if (blitKey.srcMTLTextureType == MTLTextureType3D) {
@@ -758,10 +776,11 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
                 NSUInteger instanceCount = isLayeredBlit ? mtlRPD.renderTargetArrayLength : 1;
                 [mtlRendEnc drawPrimitives: MTLPrimitiveTypeTriangleStrip vertexStart: 0 vertexCount: kMVKBlitVertexCount instanceCount: instanceCount];
 
-				cmdEncoder->barrierUpdate(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
+				cmdEncoder->endRawRenderPassBarriers(mtlRendEnc, mtlRPD);
 
 				[mtlRendEnc popDebugGroup];
                 [mtlRendEnc endEncoding];
+                didRawBlitPass = true;
             }
         }
     }
@@ -843,6 +862,9 @@ inline VkResult MVKCmdResolveImage<N>::validate(MVKCommandBuffer* cmdBuff, const
 
 template <size_t N>
 void MVKCmdResolveImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
+	if ((_srcImage && _srcImage->isSparseAliased()) || (_dstImage && _dstImage->isSparseAliased())) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
 
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
 	size_t vkIRCnt = _vkImageResolves.size();
@@ -947,6 +969,7 @@ void MVKCmdResolveImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
 							  (VkImage)_dstImage, _dstLayout, (VkImage)xfrImage, _dstLayout,
 							  expCnt, expansionRegions, VK_FILTER_LINEAR);
 			expCmd.encode(cmdEncoder, kMVKCommandUseResolveExpandImage);
+			mvkEmitIntraTransferCopyBarrier(cmdEncoder);
 		}
 
 		// Copy the resolve regions of the source image to the temporary transfer image.
@@ -958,7 +981,12 @@ void MVKCmdResolveImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
 		copyCmd.encode(cmdEncoder, kMVKCommandUseResolveCopyImage);
 	}
 
-	cmdEncoder->endCurrentMetalEncoding();
+	if ((expCnt > 0 || copyCnt > 0) && sliceCnt > 0) {
+		mvkEmitIntraTransferCopyBarrier(cmdEncoder);
+	} else {
+		cmdEncoder->endCurrentMetalEncoding();
+	}
+	cmdEncoder->flushPendingStageTimestamps();
 
 	MTLRenderPassDescriptor* mtlRPD = [MTLRenderPassDescriptor renderPassDescriptor];
     MTLRenderPassColorAttachmentDescriptor* mtlColorAttDesc = mtlRPD.colorAttachments[0];
@@ -968,6 +996,9 @@ void MVKCmdResolveImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	// For each resolve slice, update the render pass descriptor for
 	// the texture level and slice and create a render encoder.
 	for (uint32_t sIdx = 0; sIdx < sliceCnt; sIdx++) {
+		if (sIdx > 0 && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+			cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
+		}
 		MVKMetalResolveSlice& rslvSlice = mtlResolveSlices[sIdx];
         uint8_t srcPlaneIndex = MVKImage::getPlaneFromVkImageAspectFlags(rslvSlice.srcSubresource.aspectMask);
         uint8_t dstPlaneIndex = MVKImage::getPlaneFromVkImageAspectFlags(rslvSlice.dstSubresource.aspectMask);
@@ -983,14 +1014,18 @@ void MVKCmdResolveImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				_dstImage->getLayerCount() - rslvSlice.dstSubresource.baseArrayLayer :
 				rslvSlice.dstSubresource.layerCount;
 		}
+		const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();
+		cmdEncoder->attachStageTimestampsToRenderPassDescriptor(mtlRPD, false);
 		id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPD];
+		if (!mtlRendEnc) { cmdEncoder->rollbackConsumedLookAheadTimestamps(prevConsumedTS); cmdEncoder->handleFailedAuxRenderPass(kMVKCommandUseResolveImage, "nil resolve render encoder"); return; }
+		cmdEncoder->noteMTLEncoderOpened(kMVKEncoderCountRender);
 		cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mvkMTLRenderCommandEncoderLabel(kMVKCommandUseResolveImage));
 
 		[mtlRendEnc pushDebugGroup: @"vkCmdResolveImage"];
 		[mtlRendEnc popDebugGroup];
 
-		cmdEncoder->barrierWait(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
-		cmdEncoder->barrierUpdate(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
+		cmdEncoder->beginRawRenderPassBarriers(mtlRendEnc);
+		cmdEncoder->endRawRenderPassBarriers(mtlRendEnc, mtlRPD);
 
 		[mtlRendEnc endEncoding];
 	}
@@ -1867,6 +1902,9 @@ VkResult MVKCmdClearImage<N>::setContent(MVKCommandBuffer* cmdBuff,
 
 template <size_t N>
 void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_image && _image->isSparseAliased()) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
 	bool isDS = isDepthStencilClear();
 	NSString* mtlRendEncName = (isDS
 								? mvkMTLRenderCommandEncoderLabel(kMVKCommandUseClearDepthStencilImage)
@@ -1875,7 +1913,10 @@ void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->endCurrentMetalEncoding();
 
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
+	const bool isLinearCompute = !mtlFeats.renderLinearTextures && _image->getIsLinear();
+	if (!isLinearCompute) { cmdEncoder->flushPendingStageTimestamps(); }
 	MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
+	bool didRawClearPass = false;
 	for (auto& srRange : _subresourceRanges) {
 		uint8_t planeIndex = MVKImage::getPlaneFromVkImageAspectFlags(srRange.aspectMask);
         id<MTLTexture> imgMTLTex = _image->getMTLTexture(planeIndex);
@@ -1981,13 +2022,21 @@ void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
                                                      ? (_image->getLayerCount() - layerStart)
                                                      : layerCnt);
 
+                if (didRawClearPass && _image->getMTLHazardTrackingMode(planeIndex) == MTLHazardTrackingModeUntracked && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+                    cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
+                }
+                const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();
+                cmdEncoder->attachStageTimestampsToRenderPassDescriptor(mtlRPDesc, false);
                 id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
+				if (!mtlRendEnc) { cmdEncoder->rollbackConsumedLookAheadTimestamps(prevConsumedTS); cmdEncoder->handleFailedAuxRenderPass(isDS ? kMVKCommandUseClearDepthStencilImage : kMVKCommandUseClearColorImage, "nil clear render encoder"); return; }
+				cmdEncoder->noteMTLEncoderOpened(kMVKEncoderCountRender);
 				cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mtlRendEncName);
 
-				cmdEncoder->barrierWait(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
-				cmdEncoder->barrierUpdate(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
+				cmdEncoder->beginRawRenderPassBarriers(mtlRendEnc);
+				cmdEncoder->endRawRenderPassBarriers(mtlRendEnc, mtlRPDesc);
 
                 [mtlRendEnc endEncoding];
+                didRawClearPass = true;
             } else {
                 for (uint32_t layer = layerStart; layer < layerEnd; layer++) {
                     if (is3D) {
@@ -2000,13 +2049,21 @@ void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
                         mtlRPSADesc.slice = layer;
                     }
 
+                    if (didRawClearPass && _image->getMTLHazardTrackingMode(planeIndex) == MTLHazardTrackingModeUntracked && !false && cmdEncoder->getDevice()->barriersUseFences()) {
+                        cmdEncoder->setBarrier(1ull << kMVKBarrierStageCopy, 1ull << kMVKBarrierStageCopy);
+                    }
+                    const size_t prevConsumedTS = cmdEncoder->getConsumedLookAheadTimestampCount();
+                    cmdEncoder->attachStageTimestampsToRenderPassDescriptor(mtlRPDesc, false);
                     id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
+					if (!mtlRendEnc) { cmdEncoder->rollbackConsumedLookAheadTimestamps(prevConsumedTS); cmdEncoder->handleFailedAuxRenderPass(isDS ? kMVKCommandUseClearDepthStencilImage : kMVKCommandUseClearColorImage, "nil clear render encoder"); return; }
+					cmdEncoder->noteMTLEncoderOpened(kMVKEncoderCountRender);
 					cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mtlRendEncName);
 
-					cmdEncoder->barrierWait(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
-					cmdEncoder->barrierUpdate(kMVKBarrierStageCopy, mtlRendEnc, MTLRenderStageFragment);
+					cmdEncoder->beginRawRenderPassBarriers(mtlRendEnc);
+					cmdEncoder->endRawRenderPassBarriers(mtlRendEnc, mtlRPDesc);
 
 					[mtlRendEnc endEncoding];
+					didRawClearPass = true;
                 }
             }
         }

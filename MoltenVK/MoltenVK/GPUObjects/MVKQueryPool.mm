@@ -526,6 +526,70 @@ MVKOcclusionQueryPool::~MVKOcclusionQueryPool() {
 
 
 #pragma mark -
+#pragma mark MVKAccelerationStructureQueryPool
+
+void MVKAccelerationStructureQueryPool::propagateDebugName() { setMetalObjectDebugLabel(_resultsMTLBuffer); }
+
+void MVKAccelerationStructureQueryPool::resetResults(uint32_t firstQuery, uint32_t queryCount, MVKCommandEncoder* cmdEncoder) {
+	// Clamp BEFORE the base call and before any offset arithmetic — see the occlusion pool's
+	// override for why clamping only the high end underflows the host-reset byte count.
+	clampQueryRange(firstQuery, queryCount);
+	MVKQueryPool::resetResults(firstQuery, queryCount, cmdEncoder);
+	if ( !_resultsMTLBuffer ) { return; }
+
+	NSUInteger firstOffset = getResultOffset(firstQuery);
+	NSUInteger lastOffset = getResultOffset(firstQuery + queryCount);
+	NSUInteger buffLen = _resultsMTLBuffer.length;
+	NSUInteger loOffset = std::min(firstOffset, buffLen);
+	size_t byteCount = std::min(lastOffset, buffLen) - loOffset;
+	if (byteCount == 0) { return; }
+	if (cmdEncoder) {
+		encodeResetBufferRange(cmdEncoder, _resultsMTLBuffer, loOffset, byteCount);
+	} else {  // Host-side reset
+		mvkClear((char*)[_resultsMTLBuffer contents] + loOffset, byteCount);
+	}
+}
+
+NSData* MVKAccelerationStructureQueryPool::getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) {
+	if ( !_resultsMTLBuffer ) { return nil; }	// nil-safe: getResult() reports unavailable
+	return [NSData dataWithBytesNoCopy: (void*)((uintptr_t)_resultsMTLBuffer.contents + getResultOffset(firstQuery))
+								length: queryCount * kMVKQuerySlotSizeInBytes
+						  freeWhenDone: false];
+}
+
+id<MTLBuffer> MVKAccelerationStructureQueryPool::getResultBuffer(MVKCommandEncoder*, uint32_t firstQuery, uint32_t, NSUInteger& offset) {
+	offset = getResultOffset(firstQuery);
+	return _resultsMTLBuffer;
+}
+
+id<MTLComputeCommandEncoder> MVKAccelerationStructureQueryPool::encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t, uint32_t index) {
+	id<MTLComputeCommandEncoder> mtlCmdEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseCopyQueryPoolResults);
+	cmdEncoder->getMtlCompute().bindBuffer(mtlCmdEnc, _resultsMTLBuffer, getResultOffset(firstQuery), index);
+	return mtlCmdEnc;
+}
+
+
+#pragma mark Construction
+
+MVKAccelerationStructureQueryPool::MVKAccelerationStructureQueryPool(MVKDevice* device,
+																	 const VkQueryPoolCreateInfo* pCreateInfo) : MVKQueryPool(device, pCreateInfo, 1) {
+	VkDeviceSize reqBuffLen = (VkDeviceSize)pCreateInfo->queryCount * kMVKQuerySlotSizeInBytes;
+
+	MTLResourceOptions mtlBuffOpts = MTLResourceStorageModeShared | MTLResourceCPUCacheModeDefaultCache;
+	_resultsMTLBuffer = [getMTLDevice() newBufferWithLength: reqBuffLen options: mtlBuffOpts];     // retained
+	if ( !_resultsMTLBuffer ) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateQueryPool: Could not allocate %llu bytes for acceleration-structure query results.", reqBuffLen));
+		return;
+	}
+	[_resultsMTLBuffer setLabel: @"Acceleration Structure Query Result Buffer"];
+}
+
+MVKAccelerationStructureQueryPool::~MVKAccelerationStructureQueryPool() {
+	[_resultsMTLBuffer release];
+}
+
+
+#pragma mark -
 #pragma mark MVKTransformFeedbackQueryPool
 
 void MVKTransformFeedbackQueryPool::propagateDebugName() { setMetalObjectDebugLabel(_resultsMTLBuffer); }

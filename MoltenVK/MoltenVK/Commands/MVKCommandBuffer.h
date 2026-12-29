@@ -1147,8 +1147,20 @@ public:
 	 */
 	id<MTLComputeCommandEncoder> getMTLComputeEncoder(MVKCommandUse cmdUse, bool allowConcurrentPrep = true);
 
+	/** Returns a fence to bridge acceleration structure conversion dispatches to builds, lazily created per encoding. */
+	id<MTLFence> getAccelConvertMTLFence();
+
 	/** Clears the cached acceleration-structure convert fence pointer so the next conversion gets a fresh fence. */
 	void resetAccelConvertMTLFence() { _accelConvertMTLFence = nil; }
+
+	/**
+	 * Returns a fence bridging the acceleration-structure encoder and the compute encoder in
+	 * BOTH directions of serialization, lazily created per encoding. A staging
+	 * structure and the buffer aliased over its placement heap are two Metal resources over one
+	 * range, which automatic hazard tracking does not relate, and a placement heap is untracked
+	 * by default besides — so the ordering is explicit or it does not exist.
+	 */
+	id<MTLFence> getAccelSerializeMTLFence();
 
 	/** Clears the cached acceleration-structure serialize fence pointer so the next serialization gets a fresh fence. */
 	void resetAccelSerializeMTLFence() { _accelSerializeMTLFence = nil; }
@@ -1161,6 +1173,41 @@ public:
      * the current encoder before beginning BLIT encoding.
 	 */
 	id<MTLBlitCommandEncoder> getMTLBlitEncoder(MVKCommandUse cmdUse);
+    
+    id<MTLAccelerationStructureCommandEncoder> getMTLAccelerationStructureEncoder(MVKCommandUse cmdUse); // Write proper comment above
+
+	/**
+	 * Defer one acceleration-structure inline-header copy (the one-threadgroup kernel that
+	 * MVKCmdCopyAccelerationStructure would otherwise dispatch inline) to the next flush.
+	 *
+	 * WHY: the header kernel needs a COMPUTE encoder while the copy itself needs an
+	 * ACCELERATION-STRUCTURE encoder, and Metal allows only one open encoder per command
+	 * buffer — so dispatching it inline made getMTLComputeEncoder() call
+	 * endCurrentMetalEncoding(), closing the AS encoder the very next copy has to reopen.
+	 * N consecutive copies therefore cost 2N encoders, alternating A,C,A,C,...
+	 * MEASURED in the earlier workload path-tracing capture: 21 compaction copies produced
+	 * **42 encoders**, every one carrying an identical wait mask and update slot — i.e. the
+	 * driver's own barrier tracker already said they were mutually independent. Each encoder
+	 * boundary is a GPU pipeline flush.
+	 *
+	 * SAFETY: the header ranges live in rangeMTLBuffer(), which the AS copies never touch, so
+	 * the deferred kernels are independent of the copies AND of each other. Both ranges stay
+	 * bound through the accessor pair, so Metal still orders the flush against the builds that
+	 * wrote the source table and against every later reader of the destination.
+	 * The buffers and the instance capacity are resolved HERE, at record order, so the flush
+	 * needs no MVKAccelerationStructure and can never observe a later host-side change.
+	 */
+	void deferASHeaderCopy(id<MTLBuffer> srcRangeBuff, NSUInteger srcRangeOfst,
+						   id<MTLBuffer> dstRangeBuff, NSUInteger dstRangeOfst,
+						   uint32_t dstInstanceCapacity);
+
+	/** Emit every deferred inline-header copy into ONE compute encoder. Safe to call when none
+	 *  are pending (it returns immediately), and re-entrant-safe: the compute encoder it opens
+	 *  calls endCurrentMetalEncoding(), which calls back here. */
+	void flushPendingASHeaderCopies();
+
+	/** Whether deferred header kernels may share one compute encoder; see the definition. */
+	bool asHeaderBatchingIsSound();
 
 	/**
 	 * Returns the current Metal encoder, which may be any of the Metal render,
@@ -1604,11 +1651,13 @@ public:
 	void barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages beforeStages);
 	void barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder);
 	void barrierWait(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder);
+	void barrierWait(MVKBarrierStage stage, id<MTLAccelerationStructureCommandEncoder> mtlEncoder);
 
 	/** Encode update for a specific stage in given encoder. */
 	void barrierUpdate(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages afterStages);
 	void barrierUpdate(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder);
 	void barrierUpdate(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder);
+	void barrierUpdate(MVKBarrierStage stage, id<MTLAccelerationStructureCommandEncoder> mtlEncoder);
 
 #pragma mark Transform feedback (VK_EXT_transform_feedback)
 
@@ -1877,7 +1926,11 @@ public:
 												   MVKCommand* coalescedEndCmd = nullptr,
 												   uint32_t inGroupNextSubpassRemaining = 0u);
     void encodeSparseResourceStateBarrier(id<MTLCommandEncoder> mtlEnc, uint32_t kindIdx);
+    void beginRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MVKBarrierStage stage = kMVKBarrierStageCopy);
     void endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc = nil, MVKBarrierStage stage = kMVKBarrierStageCopy);
+
+    /** Marks a range of acceleration structure property queries as activated. */
+    void markAccelerationStructureQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);
 
     /** Reset a range of queries. */
     void resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);
@@ -2299,6 +2352,7 @@ public:
 	id<MTLComputeCommandEncoder> prepareInlineComputeCopyBuffer();
 	bool canConsolidateInlinedCopyBarrier(uint64_t totalSrcStages) const;
 	bool canCoalesceASConvertIntoLiveCompute() const;
+	id<MTLComputeCommandEncoder> getCoalescedOrNewASConvertEncoder();
 };
 static_assert(std::is_trivially_destructible_v<MVKCommandEncoder::MVKHoistedCountDraw>,
               "MVKHoistedCountDraw must stay trivially destructible");

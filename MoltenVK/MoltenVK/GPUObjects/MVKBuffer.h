@@ -38,6 +38,20 @@ struct MVKSparseBufferTileHost {
 	bool isBound = false;
 };
 
+struct MVKSparseHeaderBackingKey {
+	MVKDeviceMemory* mvkMem = nullptr;
+	VkDeviceSize memOffset = 0;
+	uint64_t bindGen = 0;
+	bool isBound = false;
+
+	bool operator==(const MVKSparseHeaderBackingKey& rhs) const {
+		return isBound == rhs.isBound &&
+			   mvkMem == rhs.mvkMem &&
+			   memOffset == rhs.memOffset &&
+			   bindGen == rhs.bindGen;
+	}
+};
+
 /**
  * The sparse block size reported for buffers created with sparse binding/residency flags.
  * For a sparse resource, VkMemoryRequirements::alignment IS the sparse block size — engines
@@ -128,6 +142,10 @@ public:
 
 	/** Returns the monotonic sparse binding generation counter for this buffer. */
 	uint32_t getSparseBindGeneration() const { return _sparseBindGeneration.load(std::memory_order_acquire); }
+
+	bool resolveSparseHeaderBacking(VkDeviceSize offset, VkDeviceSize size,
+									MVKSparseHeaderBackingKey& outStart,
+									MVKSparseHeaderBackingKey& outEnd);
 
 
 #pragma mark Metal

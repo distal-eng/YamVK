@@ -114,6 +114,7 @@ enum class MVKDescriptorGPULayout : uint8_t {
 	Sampler,       /**< A single Metal sampler descriptor. */
 	Buffer,        /**< A single Metal buffer pointer. */
 	BufferAuxSize, /**< A single Metal buffer pointer, plus its size in an auxiliary buffer. */
+	AccelStruct,   /**< A single acceleration-structure device address (a 64-bit ulong: the address of the structure's own range, internal architecture). */
 	InlineData,    /**< An inline uniform buffer stored inline, with 4-byte alignment. */
 	TexBufSoA,     /**< A texture pointer and a buffer pointer.  When arrayed, this is an array of textures followed by an array of pointers. */
 	TexSampSoA,    /**< A texture pointer and a sampler pointer.  When arrayed, this is an array of textures followed by an array of samplers. */
@@ -366,6 +367,17 @@ public:
 
 	/** Returns whether this layout was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
 	bool isPushDescriptorSetLayout() const { return _flags.has(Flag::IsPushDescriptorSetLayout); }
+
+	/**
+	 * Returns whether any binding of this layout is an acceleration structure.
+	 *
+	 * MoltenVK (internal architecture): a GPU acceleration-structure slot must
+	 * never hold 0 — shaders load the structure's header through it unconditionally — so every such
+	 * slot is pre-filled with the device's null range when a set is allocated, and again when a
+	 * ray-tracing push descriptor set is finalized. This flag is what lets every other layout
+	 * skip that walk.
+	 */
+	bool hasAccelStructBindings() const { return _flags.has(Flag::HasAccelStruct); }
 
 	/** Returns the argument encoder.  Returns null if you should be using direct writes. */
 	MVKMTLArgumentEncoder* mtlArgumentEncoder() { return _mtlArgumentEncoder.get(); }

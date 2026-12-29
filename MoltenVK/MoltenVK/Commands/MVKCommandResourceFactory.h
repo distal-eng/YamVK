@@ -546,6 +546,41 @@ public:
 
 	id<MTLComputePipelineState> newCmdXfbRestartEmitIndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
+	/** Returns a new MTLComputePipelineState for converting Vulkan acceleration structure instances to MTL instances. */
+	id<MTLComputePipelineState> newCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for conditioning Vulkan AABB arrays for a Metal
+	 * bounding box build: stride compaction plus the 1-ULP conservative inflation that works
+	 * around Metal's boundary-exclusive AABB candidate test.
+	 */
+	id<MTLComputePipelineState> newCmdBuildAccelerationStructureConditionAABBsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdBuildAccelerationStructureTransposeTransformMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for the parallel vertex-range conditioning
+	 * copy (misaligned vertexBufferOffset; tests).
+	 */
+	id<MTLComputePipelineState> newCmdBuildAccelerationStructureCopyVerticesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Inline acceleration-structure header: the kernel that
+	 * copies [8, 16 + 4N) of the source range into the destination range after a clone/compact
+	 * (N read from the source header on the GPU), and the kernel that floors a GPU-written
+	 * compacted-size query result at 16 + 4N.
+	 */
+	id<MTLComputePipelineState> newCmdCopyAccelerationStructureHeaderMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdFloorCompactedAccelerationStructureSizeMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState for serializing an acceleration structure. */
+	id<MTLComputePipelineState> newCmdSerializeAccelerationStructureMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState for deserializing an acceleration structure. */
+	id<MTLComputePipelineState> newCmdDeserializeAccelerationStructureMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState writing a serialization-size query result. */
+	id<MTLComputePipelineState> newCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
 	/**
 	 * Returns the retained named function from the build-time internal-shader metallib
 	 * embedded in the dylib, or nil if this build carries no embedded metallib (the

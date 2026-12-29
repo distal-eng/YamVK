@@ -1852,31 +1852,261 @@ static bool mvkOccupancyObsArmed() {
 }
 
 
-
 void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages beforeStages) {
-	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
-	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+	if (!getDevice()->barriersUseFences()) return;
+	MVKQueue* mvkQueue = _pEncodingContext->mvkQueue;
+	if ( !mvkQueue ) return;
+	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder && !_mtlAccelerationStructureEncoder) {
+		_encoderWaitedStagesMask = 0; _encoderVertexWaitedStagesMask = 0; _encoderObjectMeshWaitedStagesMask = 0;
+		waitPendingStageCountersFence(mtlEncoder);
+	}
+	auto& fs = _pEncodingContext->fenceSlots;
+	const int origSelfWait = fs.wait[stage][stage];
+	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
+	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	uint32_t elidedMask = 0u, waitedMask = 0u;
+	for (int i = 0; i < kMVKBarrierStageCount; i++) {
 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
-		auto fence = _device->getFence((MVKBarrierStage)i, fenceIndex);
-		[mtlEncoder waitForFence:fence beforeStages:beforeStages];
+		uint64_t extra = _pEncodingContext->fenceSlots.waitExtra[stage][i];
+		const uint64_t slotMask = ((fenceIndex >= 0) ? (1ull << fenceIndex) : 0ull) | extra;
+		const bool pruned = (fenceIndex >= 0) && (fenceIndex == fs.update[i]) && (extra == 0ull) &&
+		                    (((coveredByMid >> i) & 1u) != 0u);
+		if (pruned) {
+			if (!(i == (int)stage && (stage == kMVKBarrierStageVertex || stage == kMVKBarrierStageObjectMesh))) {
+				_pEncodingContext->fenceSlots.wait[stage][i] = -1;
+			}
+			elidedMask |= (1u << i);
+		} else {
+			if (fenceIndex >= 0) {
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, fenceIndex) beforeStages:beforeStages];
+				waitedMask |= (1u << i);
+			}
+			uint64_t remExtra = extra;
+			while (remExtra) {
+				int slot = __builtin_ctzll(remExtra);
+				remExtra &= (remExtra - 1);
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, slot) beforeStages:beforeStages];
+				waitedMask |= (1u << i);
+			}
+			if (stage != kMVKBarrierStageCompute && i == kMVKBarrierStageCompute && slotMask != 0ull) {
+				_pEncodingContext->crossStageWaitedComputeSlots |= slotMask;
+			}
+		}
+		if (fenceIndex >= 0 || extra != 0) {
+			fs.waitedInCurrentEncoder[stage] |= (1u << i);
+		}
+		const bool hasLive = (fs.update[i] > 0) || (fs.update[i] == 0 && (fs.unwaitedStages & (1u << i)));
+		const bool coversLive = hasLive && (fenceIndex == fs.update[i] || ((extra >> fs.update[i]) & 1ull));
+		if (slotMask != 0ull) {
+			_pEncodingContext->noteEncoderWait(stage, i, slotMask, coversLive);
+		}
+		if (coversLive) {
+			uint32_t wbit = (1u << i) | fs.transitiveWaitedBy[i];
+			if (beforeStages & MTLRenderStageFragment) { _encoderWaitedStagesMask |= wbit; }
+			if (beforeStages & MTLRenderStageVertex) { _encoderVertexWaitedStagesMask |= wbit; }
+			if (beforeStages & (MTLRenderStageObject | MTLRenderStageMesh)) { _encoderObjectMeshWaitedStagesMask |= wbit; }
+		}
+	}
+	if (mvkOccupancyObsArmed() && (elidedMask || waitedMask)) {
+		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
+	}
+	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
+	if (fs.needsSlotRotation(stage, false)) {
+		bool needsPreWait = false;
+		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
+		if (needsPreWait) {
+			[mtlEncoder waitForFence:mvkQueue->getFence(stage, nextReuse) beforeStages:beforeStages];
+			fs.noteSelfWait(stage, nextReuse);
+		}
 	}
 }
-
-void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder) {
-	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
-	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
-		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
-		auto fence = _device->getFence((MVKBarrierStage)i, fenceIndex);
-		[mtlEncoder waitForFence:fence];
-	}
-}
-
 void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder) {
-	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
-	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+	if (!getDevice()->barriersUseFences()) return;
+	MVKQueue* mvkQueue = _pEncodingContext->mvkQueue;
+	if ( !mvkQueue ) return;
+	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder && !_mtlAccelerationStructureEncoder) {
+		_encoderWaitedStagesMask = 0; _encoderVertexWaitedStagesMask = 0; _encoderObjectMeshWaitedStagesMask = 0;
+	}
+	auto& fs = _pEncodingContext->fenceSlots;
+	const int origSelfWait = fs.wait[stage][stage];
+	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
+	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	uint32_t elidedMask = 0u, waitedMask = 0u;
+	for (int i = 0; i < kMVKBarrierStageCount; i++) {
 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
-		auto fence = _device->getFence((MVKBarrierStage)i, fenceIndex);
-		[mtlEncoder waitForFence:fence];
+		uint64_t extra = _pEncodingContext->fenceSlots.waitExtra[stage][i];
+		const uint64_t slotMask = ((fenceIndex >= 0) ? (1ull << fenceIndex) : 0ull) | extra;
+		const bool pruned = (fenceIndex >= 0) && (fenceIndex == fs.update[i]) && (extra == 0ull) &&
+		                    (((coveredByMid >> i) & 1u) != 0u);
+		if (pruned) {
+			_pEncodingContext->fenceSlots.wait[stage][i] = -1;
+			elidedMask |= (1u << i);
+		} else {
+			if (fenceIndex >= 0) {
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, fenceIndex)];
+				waitedMask |= (1u << i);
+			}
+			uint64_t remExtra = extra;
+			while (remExtra) {
+				int slot = __builtin_ctzll(remExtra);
+				remExtra &= (remExtra - 1);
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, slot)];
+				waitedMask |= (1u << i);
+			}
+			if (stage != kMVKBarrierStageCompute && i == kMVKBarrierStageCompute && slotMask != 0ull) {
+				_pEncodingContext->crossStageWaitedComputeSlots |= slotMask;
+			}
+		}
+		if (fenceIndex >= 0 || extra != 0) {
+			fs.waitedInCurrentEncoder[stage] |= (1u << i);
+		}
+		const bool hasLive = (fs.update[i] > 0) || (fs.update[i] == 0 && (fs.unwaitedStages & (1u << i)));
+		const bool coversLive = hasLive && (fenceIndex == fs.update[i] || ((extra >> fs.update[i]) & 1ull));
+		if (slotMask != 0ull) {
+			_pEncodingContext->noteEncoderWait(stage, i, slotMask, coversLive);
+		}
+		if (coversLive) {
+			uint32_t wbit = (1u << i) | fs.transitiveWaitedBy[i];
+			_encoderWaitedStagesMask |= wbit; _encoderVertexWaitedStagesMask |= wbit; _encoderObjectMeshWaitedStagesMask |= wbit;
+		}
+	}
+	if (mvkOccupancyObsArmed() && (elidedMask || waitedMask)) {
+		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
+	}
+	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
+	if (fs.needsSlotRotation(stage, false)) {
+		bool needsPreWait = false;
+		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
+		if (needsPreWait) {
+			[mtlEncoder waitForFence:mvkQueue->getFence(stage, nextReuse)];
+			fs.noteSelfWait(stage, nextReuse);
+		}
+	}
+}
+void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder) {
+	if (!getDevice()->barriersUseFences()) return;
+	MVKQueue* mvkQueue = _pEncodingContext->mvkQueue;
+	if ( !mvkQueue ) return;
+	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder && !_mtlAccelerationStructureEncoder) {
+		_encoderWaitedStagesMask = 0; _encoderVertexWaitedStagesMask = 0; _encoderObjectMeshWaitedStagesMask = 0;
+	}
+	auto& fs = _pEncodingContext->fenceSlots;
+	const int origSelfWait = fs.wait[stage][stage];
+	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
+	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	uint32_t elidedMask = 0u, waitedMask = 0u;
+	for (int i = 0; i < kMVKBarrierStageCount; i++) {
+		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+		uint64_t extra = _pEncodingContext->fenceSlots.waitExtra[stage][i];
+		const uint64_t slotMask = ((fenceIndex >= 0) ? (1ull << fenceIndex) : 0ull) | extra;
+		const bool pruned = (fenceIndex >= 0) && (fenceIndex == fs.update[i]) && (extra == 0ull) &&
+		                    (((coveredByMid >> i) & 1u) != 0u);
+		if (pruned) {
+			_pEncodingContext->fenceSlots.wait[stage][i] = -1;
+			elidedMask |= (1u << i);
+		} else {
+			if (fenceIndex >= 0) {
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, fenceIndex)];
+				waitedMask |= (1u << i);
+			}
+			uint64_t remExtra = extra;
+			while (remExtra) {
+				int slot = __builtin_ctzll(remExtra);
+				remExtra &= (remExtra - 1);
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, slot)];
+				waitedMask |= (1u << i);
+			}
+			if (stage != kMVKBarrierStageCompute && i == kMVKBarrierStageCompute && slotMask != 0ull) {
+				_pEncodingContext->crossStageWaitedComputeSlots |= slotMask;
+			}
+		}
+		if (fenceIndex >= 0 || extra != 0) {
+			fs.waitedInCurrentEncoder[stage] |= (1u << i);
+		}
+		const bool hasLive = (fs.update[i] > 0) || (fs.update[i] == 0 && (fs.unwaitedStages & (1u << i)));
+		const bool coversLive = hasLive && (fenceIndex == fs.update[i] || ((extra >> fs.update[i]) & 1ull));
+		if (slotMask != 0ull) {
+			_pEncodingContext->noteEncoderWait(stage, i, slotMask, coversLive);
+		}
+		if (coversLive) {
+			uint32_t wbit = (1u << i) | fs.transitiveWaitedBy[i];
+			_encoderWaitedStagesMask |= wbit; _encoderVertexWaitedStagesMask |= wbit; _encoderObjectMeshWaitedStagesMask |= wbit;
+		}
+	}
+	if (mvkOccupancyObsArmed() && (elidedMask || waitedMask)) {
+		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
+	}
+	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
+	if (fs.needsSlotRotation(stage, false)) {
+		bool needsPreWait = false;
+		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
+		if (needsPreWait) {
+			[mtlEncoder waitForFence:mvkQueue->getFence(stage, nextReuse)];
+			fs.noteSelfWait(stage, nextReuse);
+		}
+	}
+}
+void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLAccelerationStructureCommandEncoder> mtlEncoder) {
+	if (!getDevice()->barriersUseFences()) return;
+	MVKQueue* mvkQueue = _pEncodingContext->mvkQueue;
+	if ( !mvkQueue ) return;
+	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder && !_mtlAccelerationStructureEncoder) {
+		_encoderWaitedStagesMask = 0; _encoderVertexWaitedStagesMask = 0; _encoderObjectMeshWaitedStagesMask = 0;
+	}
+	auto& fs = _pEncodingContext->fenceSlots;
+	const int origSelfWait = fs.wait[stage][stage];
+	const uint64_t origSelfExtra = fs.waitExtra[stage][stage];
+	const uint32_t coveredByMid = false ? 0u : fs.computeTransitiveCoveredMask(stage);
+	uint32_t elidedMask = 0u, waitedMask = 0u;
+	for (int i = 0; i < kMVKBarrierStageCount; i++) {
+		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+		uint64_t extra = _pEncodingContext->fenceSlots.waitExtra[stage][i];
+		const uint64_t slotMask = ((fenceIndex >= 0) ? (1ull << fenceIndex) : 0ull) | extra;
+		const bool pruned = (fenceIndex >= 0) && (fenceIndex == fs.update[i]) && (extra == 0ull) &&
+		                    (((coveredByMid >> i) & 1u) != 0u);
+		if (pruned) {
+			_pEncodingContext->fenceSlots.wait[stage][i] = -1;
+			elidedMask |= (1u << i);
+		} else {
+			if (fenceIndex >= 0) {
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, fenceIndex)];
+				waitedMask |= (1u << i);
+			}
+			uint64_t remExtra = extra;
+			while (remExtra) {
+				int slot = __builtin_ctzll(remExtra);
+				remExtra &= (remExtra - 1);
+				[mtlEncoder waitForFence:mvkQueue->getFence((MVKBarrierStage)i, slot)];
+				waitedMask |= (1u << i);
+			}
+			if (stage != kMVKBarrierStageCompute && i == kMVKBarrierStageCompute && slotMask != 0ull) {
+				_pEncodingContext->crossStageWaitedComputeSlots |= slotMask;
+			}
+		}
+		if (fenceIndex >= 0 || extra != 0) {
+			fs.waitedInCurrentEncoder[stage] |= (1u << i);
+		}
+		const bool hasLive = (fs.update[i] > 0) || (fs.update[i] == 0 && (fs.unwaitedStages & (1u << i)));
+		const bool coversLive = hasLive && (fenceIndex == fs.update[i] || ((extra >> fs.update[i]) & 1ull));
+		if (slotMask != 0ull) {
+			_pEncodingContext->noteEncoderWait(stage, i, slotMask, coversLive);
+		}
+		if (coversLive) {
+			uint32_t wbit = (1u << i) | fs.transitiveWaitedBy[i];
+			_encoderWaitedStagesMask |= wbit; _encoderVertexWaitedStagesMask |= wbit; _encoderObjectMeshWaitedStagesMask |= wbit;
+		}
+	}
+	if (mvkOccupancyObsArmed() && (elidedMask || waitedMask)) {
+		mvkLogOccupancyObs("FENCEPRUNE stage=%d elided=0x%x waited=0x%x\n", (int)stage, elidedMask, waitedMask);
+	}
+	fs.noteSelfWait(stage, origSelfWait, origSelfExtra);
+	if (fs.needsSlotRotation(stage, false)) {
+		bool needsPreWait = false;
+		int nextReuse = fs.chooseNextUpdateSlot(stage, &needsPreWait);
+		if (needsPreWait) {
+			[mtlEncoder waitForFence:mvkQueue->getFence(stage, nextReuse)];
+			fs.noteSelfWait(stage, nextReuse);
+		}
 	}
 }
 void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages afterStages) {
@@ -1896,7 +2126,7 @@ void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLRenderCommand
 	fs.subsumedByUpdate[stage] |= fs.waitedInCurrentEncoder[stage];
 	fs.waitedInCurrentEncoder[stage] = 0;
 	fs.selfWaitedInCurrentEncoder[stage] = 0;
-	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder) {
+	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder && !_mtlAccelerationStructureEncoder) {
 		_encoderWaitedStagesMask = 0; _encoderVertexWaitedStagesMask = 0; _encoderObjectMeshWaitedStagesMask = 0;
 	}
 }
@@ -1914,6 +2144,19 @@ void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLComputeComman
 	fs.selfWaitedInCurrentEncoder[stage] = 0;
 }
 void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder) {
+	if (!getDevice()->barriersUseFences()) return;
+	auto fence = getBarrierStageFence(stage);
+	if (fence) { [mtlEncoder updateFence:fence]; }
+	auto& fs = _pEncodingContext->fenceSlots;
+	uint32_t waited = _encoderWaitedStagesMask & ~(1u << stage);
+	fs.transitiveWaitedBy[stage] = waited;
+	_pEncodingContext->commitEncoderUpdate(stage);
+	fs.unwaitedStages = (fs.unwaitedStages & ~waited) | (1u << stage);
+	fs.subsumedByUpdate[stage] |= fs.waitedInCurrentEncoder[stage];
+	fs.waitedInCurrentEncoder[stage] = 0;
+	fs.selfWaitedInCurrentEncoder[stage] = 0;
+}
+void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLAccelerationStructureCommandEncoder> mtlEncoder) {
 	if (!getDevice()->barriersUseFences()) return;
 	auto fence = getBarrierStageFence(stage);
 	if (fence) { [mtlEncoder updateFence:fence]; }
@@ -2222,6 +2465,18 @@ void MVKCommandEncoder::encodeSparseResourceStateBarrier(id<MTLCommandEncoder> a
 #endif
 }
 
+void MVKCommandEncoder::beginRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MVKBarrierStage stage) {
+	if (!mtlRendEnc) { return; }
+	const bool noRaw = false;
+	mvkLogOccupancyObs("raw_render_barrier=%d\n", noRaw ? 0 : 1);
+	if (noRaw) { return; }
+	encodeSparseResourceStateBarrier(mtlRendEnc, 0);
+	if (id<MTLFence> serialFence = _device->getEncoderSerialFence()) {
+		[mtlRendEnc waitForFence:serialFence beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+	}
+	barrierWait(stage, mtlRendEnc, MTLRenderStageFragment);
+}
+
 void MVKCommandEncoder::endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc, MVKBarrierStage stage) {
 	if (mtlRPDesc) {
 		for (NSUInteger i = 0; i < 4; ++i) {
@@ -2246,11 +2501,39 @@ void MVKCommandEncoder::endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtl
 	barrierUpdate(stage, mtlRendEnc, MTLRenderStageFragment);
 }
 
-
 void MVKCommandEncoder::encodeBarrierWaits(MVKCommandUse use) {
+	{
+		id<MTLCommandEncoder> activeEnc = nil;
+		uint32_t kindIdx = 0;
+		if (_mtlRenderEncoder) { activeEnc = _mtlRenderEncoder; kindIdx = 0; }
+		else if (_mtlComputeEncoder) { activeEnc = _mtlComputeEncoder; kindIdx = 1; }
+		else if (_mtlBlitEncoder) { activeEnc = _mtlBlitEncoder; kindIdx = 2; }
+		else if (_mtlAccelerationStructureEncoder) { activeEnc = _mtlAccelerationStructureEncoder; kindIdx = 3; }
+		encodeSparseResourceStateBarrier(activeEnc, kindIdx);
+	}
+
+	// MVK_CONFIG_FORCE_ENCODER_SERIALIZATION: chain every encoder through one fence
+	// (wait here, update in encodeBarrierUpdates). The fence exists only when the knob
+	// was on at device creation. Additive to the matrix waits below, never a replacement.
+	_encoderWaitedStagesMask = 0;
+	_encoderVertexWaitedStagesMask = 0;
+	_encoderObjectMeshWaitedStagesMask = 0;
+	if (id<MTLFence> serialFence = _device->getEncoderSerialFence()) {
+		if (_mtlRenderEncoder)                 [_mtlRenderEncoder waitForFence:serialFence beforeStages:getPreFragmentMTLRenderStages()];
+		if (_mtlComputeEncoder)                [_mtlComputeEncoder waitForFence:serialFence];
+		if (_mtlBlitEncoder)                   [_mtlBlitEncoder waitForFence:serialFence];
+		if (_mtlAccelerationStructureEncoder)  [_mtlAccelerationStructureEncoder waitForFence:serialFence];
+		uint32_t unwaited = _pEncodingContext->fenceSlots.unwaitedStages;
+		_encoderWaitedStagesMask |= unwaited;
+		_encoderVertexWaitedStagesMask |= unwaited;
+		_encoderObjectMeshWaitedStagesMask |= unwaited;
+	}
 	if (_mtlRenderEncoder) {
 		[_mtlRenderEncoder insertDebugSignpost:@"Encoding waits"];
 		barrierWait(kMVKBarrierStageVertex, _mtlRenderEncoder, MTLRenderStageVertex);
+		if (_subpassMayHaveObjectMeshWork) {
+			barrierWait(kMVKBarrierStageObjectMesh, _mtlRenderEncoder, MTLRenderStageObject | MTLRenderStageMesh);
+		}
 		barrierWait(kMVKBarrierStageFragment, _mtlRenderEncoder, MTLRenderStageFragment);
 	}
 	if (_mtlComputeEncoder) {
@@ -2265,27 +2548,77 @@ void MVKCommandEncoder::encodeBarrierWaits(MVKCommandUse use) {
 			barrierWait(stage, _mtlBlitEncoder);
 		}
 	}
+	if (_mtlAccelerationStructureEncoder) {
+		auto stage = commandUseToBarrierStage(use);
+		if (stage != kMVKBarrierStageNone) {
+			barrierWait(stage, _mtlAccelerationStructureEncoder);
+		}
+	}
 }
 
 void MVKCommandEncoder::encodeBarrierUpdates() {
+	// MVK_CONFIG_FORCE_ENCODER_SERIALIZATION: the update side of the serialization chain.
+	// Fragment afterStages = "all rendering work completed", strictly after every render stage.
+	if (id<MTLFence> serialFence = _device->getEncoderSerialFence()) {
+		if (_mtlRenderEncoder)                 [_mtlRenderEncoder updateFence:serialFence afterStages:MTLRenderStageFragment];
+		if (_mtlComputeEncoder)                [_mtlComputeEncoder updateFence:serialFence];
+		if (_mtlBlitEncoder)                   [_mtlBlitEncoder updateFence:serialFence];
+		if (_mtlAccelerationStructureEncoder)  [_mtlAccelerationStructureEncoder updateFence:serialFence];
+	}
+	// Keep `barrierUpdate(..., _mtlRenderEncoder, ...)` directly inside encodeBarrierUpdates for AS/render barrier coverage.
 	if (_mtlRenderEncoder) {
-		barrierUpdate(kMVKBarrierStageVertex, _mtlRenderEncoder, MTLRenderStageVertex);
+		if (_mtlRenderEncoderHasVertexWork) {
+			barrierUpdate(kMVKBarrierStageVertex, _mtlRenderEncoder, MTLRenderStageVertex);
+		} else {
+			_pEncodingContext->clearEncoderStageState(kMVKBarrierStageVertex);
+		}
+		if (_mtlRenderEncoderHasObjectMeshWork) {
+			barrierUpdate(kMVKBarrierStageObjectMesh, _mtlRenderEncoder, MTLRenderStageObject | MTLRenderStageMesh);
+		} else {
+			_pEncodingContext->clearEncoderStageState(kMVKBarrierStageObjectMesh);
+		}
+		if (_mtlRenderEncoderHasVertexWork) {
+			_encoderWaitedStagesMask |= (1u << kMVKBarrierStageVertex) | _pEncodingContext->fenceSlots.transitiveWaitedBy[kMVKBarrierStageVertex];
+		}
+		if (_mtlRenderEncoderHasObjectMeshWork) {
+			_encoderWaitedStagesMask |= (1u << kMVKBarrierStageObjectMesh) | _pEncodingContext->fenceSlots.transitiveWaitedBy[kMVKBarrierStageObjectMesh];
+		}
 		barrierUpdate(kMVKBarrierStageFragment, _mtlRenderEncoder, MTLRenderStageFragment);
 	}
 
+	// a reused encoder updates the fence of EVERY stage it served, not only its last use's; a barrier
+	// from an earlier use's stage otherwise waits a slot nothing updates. REUSE_LAST_STAGE restores.
 	if (_mtlComputeEncoder) {
-		MVKBarrierStage stage = commandUseToBarrierStage(_mtlComputeEncoderUse);
-		if (stage != kMVKBarrierStageNone) {
-			barrierUpdate(stage, _mtlComputeEncoder);
+		uint32_t m = false ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask;
+		_encoderWaitedStagesMask &= ~m;
+		for (int s = 0; s < kMVKBarrierStageCount; s++) {
+			if ((m >> s) & 1u) {
+				barrierUpdate((MVKBarrierStage)s, _mtlComputeEncoder);
+			}
 		}
 	}
 
 	if (_mtlBlitEncoder) {
-		MVKBarrierStage stage = commandUseToBarrierStage(_mtlBlitEncoderUse);
-		if (stage != kMVKBarrierStageNone) {
-			barrierUpdate(stage, _mtlBlitEncoder);
+		uint32_t m = false ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask;
+		_encoderWaitedStagesMask &= ~m;
+		for (int s = 0; s < kMVKBarrierStageCount; s++) {
+			if ((m >> s) & 1u) {
+				barrierUpdate((MVKBarrierStage)s, _mtlBlitEncoder);
+			}
 		}
 	}
+
+	if (_mtlAccelerationStructureEncoder) {
+		MVKBarrierStage stage = commandUseToBarrierStage(_mtlAccelerationStructureEncoderUse);
+		if (stage != kMVKBarrierStageNone) {
+			barrierUpdate(stage, _mtlAccelerationStructureEncoder);
+		}
+	}
+	_encoderWaitedStagesMask = 0;
+	_encoderVertexWaitedStagesMask = 0;
+	_encoderObjectMeshWaitedStagesMask = 0;
+	_pEncodingContext->clearAllEncoderSubsumedSlots();
+	journalEncoderClose();	// after the rotation above, so the journal names the slot actually updated
 }
 
 
@@ -3146,6 +3479,7 @@ void MVKCommandEncoder::endCurrentMetalEncoding() {
 	// Deferred acceleration-structure inline-header copies have to reach the command buffer
 	// before every encoder is closed. flushPendingASHeaderCopies() opens a compute encoder,
 	// which calls back into here; it carries its own re-entrancy guard, so that is a no-op.
+	flushPendingASHeaderCopies();
 
 	endMetalRenderEncoding();
 	encodeBarrierUpdates();
@@ -3459,6 +3793,57 @@ bool MVKCommandEncoder::canCoalesceASConvertIntoLiveCompute() const {
 	return _mtlComputeEncoderIsConcurrent == (wantType == MTLDispatchTypeConcurrent);
 }
 
+id<MTLComputeCommandEncoder> MVKCommandEncoder::getCoalescedOrNewASConvertEncoder() {
+	if (canCoalesceASConvertIntoLiveCompute()) {
+		if (!(_mtlComputeEncoderStageMask & (1u << kMVKBarrierStageAccelerationStructure))) {
+			barrierWait(kMVKBarrierStageAccelerationStructure, _mtlComputeEncoder);
+			_mtlComputeEncoderStageMask |= (1u << kMVKBarrierStageAccelerationStructure);
+		}
+		_mtlComputeEncoderUse = kMVKCommandUseBuildAccelerationStructureConvertBuffers;
+		_computeEncoderRelabeledForInlineReset = false;
+		_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(kMVKCommandUseBuildAccelerationStructureConvertBuffers));
+		journalEncoder('C', kMVKCommandUseBuildAccelerationStructureConvertBuffers);
+		const bool hasPendingASTarget = hasPendingBarrierDstStage(kMVKBarrierStageAccelerationStructure);
+		const bool emitMemBar = (_mtlComputeEncoderIsConcurrent || hasPendingASTarget) && !false;
+		if (emitMemBar) {
+			const MTLBarrierScope scope = hasPendingASTarget
+				? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+				: MTLBarrierScopeBuffers;
+			[_mtlComputeEncoder memoryBarrierWithScope: scope];
+			_pendingInEncoderCopyBarrierScope &= ~static_cast<uint8_t>(scope);
+		}
+		auto& mtlComputeState = getMtlCompute();
+		mtlComputeState._exists.buffers.clear(0);
+		mtlComputeState._exists.buffers.clear(1);
+		mtlComputeState._exists.buffers.clear(2);
+		mtlComputeState._exists.buffers.clear(3);
+		static const bool occObsArmed = [] {
+			const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
+			return path && *path;
+		}();
+		if (occObsArmed) {
+			mvkLogOccupancyObs("ASCONVCOALESCE conc=%u membar=%u\n",
+							   _mtlComputeEncoderIsConcurrent ? 1u : 0u,
+							   emitMemBar ? 1u : 0u);
+		}
+		return _mtlComputeEncoder;
+	}
+	return getMTLComputeEncoder(kMVKCommandUseBuildAccelerationStructureConvertBuffers);
+}
+
+// Batching the deferred acceleration-structure header kernels into ONE compute encoder is sound
+// only because this command use dispatches SERIALLY: dispatches inside a single MTLComputeEncoder
+// then run in order with an implicit barrier between them, so a CHAINED compaction (A->B recorded,
+// then B->C) and a repeated destination both stay correct with no dependency tracking at all.
+// An earlier draft carried an O(N) collision scan per defer for that job; it was pure cost, and
+// its fault-injection knob could never fire, because getDispatchType() below already guaranteed the ordering.
+// If this use is ever moved to MTLDispatchTypeConcurrent, batching becomes unsound — so the batch
+// turns itself OFF rather than silently corrupting a chain.
+bool MVKCommandEncoder::asHeaderBatchingIsSound() {
+	MVKDevice* dvc = getDevice();
+	return getDispatchType(kMVKCommandUseCopyAccelerationStructure, dvc->concurrentAppCompute(), dvc->concurrentInternalCompute()) == MTLDispatchTypeSerial;
+}
+
 // Diagnostic test knobs of MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH, default off, each read once per process.
 // NO_INTERNAL_BARRIERS drops the explicit barriers the driver's own producer->consumer pairs take in a concurrent
 // encoder (the indirect ray-tracing launch-size conversion, the MVK_PRODUCER_OBS_FILE sampler); NO_SCOPE_WIDENING
@@ -3615,6 +4000,48 @@ id<MTLBlitCommandEncoder> MVKCommandEncoder::getMTLBlitEncoder(MVKCommandUse cmd
 		encodeBarrierWaits(cmdUse);
 	}
 	return _mtlBlitEncoder;
+}
+
+id<MTLAccelerationStructureCommandEncoder> MVKCommandEncoder::getMTLAccelerationStructureEncoder(MVKCommandUse cmdUse) {
+	// An AS-encoder command that is NOT another copy may read a destination header range, and
+	// REUSING an already-open AS encoder never passes through endCurrentMetalEncoding(), so the
+	// deferred kernels would otherwise be emitted after their reader. Flush first. A run of
+	// copies keeps batching, because that is the one use this does not flush on.
+	if (cmdUse != kMVKCommandUseCopyAccelerationStructure) { flushPendingASHeaderCopies(); }
+
+	bool needWaits = false;
+  if ( !_mtlAccelerationStructureEncoder ) {
+    needWaits = true;
+    endCurrentMetalEncoding();
+    MVKBarrierStage passStage = commandUseToBarrierStage(cmdUse);
+    if (passStage == kMVKBarrierStageNone) { passStage = kMVKBarrierStageAccelerationStructure; }
+    if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+      MTLAccelerationStructurePassDescriptor* mtlASDesc = [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+      attachStageTimestampsToPassDescriptor(mtlASDesc, passStage, 'A', MTLDispatchTypeSerial, cmdUse);
+      _mtlAccelerationStructureEncoder = [_mtlCmdBuffer accelerationStructureCommandEncoderWithDescriptor: mtlASDesc];
+      noteMTLEncoderOpened(kMVKEncoderCountAccel);
+    } else {
+      flushPendingStageTimestamps();
+      _mtlAccelerationStructureEncoder = [_mtlCmdBuffer accelerationStructureCommandEncoder];
+      noteMTLEncoderOpened(kMVKEncoderCountAccel);
+    }
+    waitPendingStageCountersFence(_mtlAccelerationStructureEncoder);
+    retainIfImmediatelyEncoding(_mtlAccelerationStructureEncoder);
+  }
+  if (_mtlAccelerationStructureEncoderUse != cmdUse) {
+    needWaits = true;
+    _mtlAccelerationStructureEncoderUse = cmdUse;
+		_cmdBuffer->setMetalObjectLabel(_mtlAccelerationStructureEncoder, mvkMTLAccelerationStructureCommandEncoderLabel(cmdUse));
+  }
+	if (needWaits) {
+		journalEncoder('A', cmdUse);
+		encodeBarrierWaits(cmdUse);
+	}
+	if (_device->hasActiveSparsePhysicalAliases() ||
+		(_pEncodingContext && _pEncodingContext->submissionHasPendingWait && _device->hasSparseAliasedResources())) {
+		noteSparseAliasResourceTouched();
+	}
+  return _mtlAccelerationStructureEncoder;
 }
 
 // Long-CB attribution: one journal entry per encoder opened (or re-purposed) into the active
@@ -5673,7 +6100,7 @@ void MVKCommandEncoder::flushPendingStageTimestamps() {
 		_timestampStageCounterQueries.push_back(q);
 	}
 	_pendingStartTimestamps.clear();
-	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder) {
+	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder && !_mtlAccelerationStructureEncoder) {
 		encodeTimestampStageCounterSamples();
 	}
 }
@@ -6415,6 +6842,44 @@ void MVKCommandEncoder::encodeTimestampStageCounterSamples() {
 	_timestampStageCounterQueries.clear();
 }
 
+id<MTLFence> MVKCommandEncoder::getAccelSerializeMTLFence() {
+	if ( !_accelSerializeMTLFence && _mtlCmdBuffer ) {
+		// Created as a local ref and released by the command buffer's completion handler, the
+		// same lifetime the convert fence below uses.
+		id<MTLFence> mtlFence = [getMTLDevice() newFence];
+		if (mtlFence) {
+			MVKDevice* mvkDev = getDevice();
+			beginAsyncCompletion();
+			[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+				[mtlFence release];
+				mvkDev->endAsyncCompletion();
+			}];
+
+			_accelSerializeMTLFence = mtlFence;		// retained
+		}
+	}
+	return _accelSerializeMTLFence;
+}
+
+id<MTLFence> MVKCommandEncoder::getAccelConvertMTLFence() {
+	if ( !_accelConvertMTLFence && _mtlCmdBuffer ) {
+		// Create MTLFence as local ref and pass to completion handler
+		// block to release once MTLCommandBuffer no longer needs it.
+		id<MTLFence> mtlFence = [getMTLDevice() newFence];
+		if (mtlFence) {
+			MVKDevice* mvkDev = getDevice();
+			beginAsyncCompletion();
+			[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+				[mtlFence release];
+				mvkDev->endAsyncCompletion();
+			}];
+
+			_accelConvertMTLFence = mtlFence;		// retained
+		}
+	}
+	return _accelConvertMTLFence;
+}
+
 id<MTLFence> MVKCommandEncoder::getStageCountersMTLFence() {
 	if ( !_stageCountersMTLFence && _mtlCmdBuffer ) {
 		// Create MTLFence as local ref and pass to completion handler
@@ -6432,6 +6897,10 @@ id<MTLFence> MVKCommandEncoder::getStageCountersMTLFence() {
 		}
 	}
 	return _stageCountersMTLFence;
+}
+
+void MVKCommandEncoder::markAccelerationStructureQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount) {
+    addActivatedQueries(pQueryPool, firstQuery, queryCount);
 }
 
 void MVKCommandEncoder::resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount) {
@@ -6527,14 +6996,25 @@ MVKCommandEncoder::MVKCommandEncoder(MVKCommandBuffer* cmdBuffer, MVKPrefillMeta
 	, _cmdBuffer(cmdBuffer)
 	, _prefillStyle(prefillStyle) {
 	_pActivatedQueries = nullptr;
+	_pDeferredEncodeState = nullptr;
+	_pPendingASHeaderCopies = nullptr;
 	_mtlCmdBuffer = nil;
 	_mtlRenderEncoder = nil;
 	_mtlComputeEncoder = nil;
 	_mtlComputeEncoderUse = kMVKCommandUseNone;
+	_mtlComputeEncoderIsConcurrent = false;
+	_computeEncoderHasInlinedQueryReset = false;
+	_computeEncoderHasInlinedCopy = false;
+	_computeEncoderRelabeledForInlineReset = false;
+	_pendingInEncoderCopyBarrierScope = 0;
 	_mtlBlitEncoder = nil;
 	_mtlBlitEncoderUse = kMVKCommandUseNone;
+    _mtlAccelerationStructureEncoder = nil;
+    _mtlAccelerationStructureEncoderUse = kMVKCommandUseNone;
 	_pEncodingContext = nullptr;
 	_stageCountersMTLFence = nil;
+	_accelConvertMTLFence = nil;
+	_accelSerializeMTLFence = nil;
 	_flushCount = 0;
 }
 
@@ -6629,9 +7109,23 @@ NSString* mvkMTLComputeCommandEncoderLabel(MVKCommandUse cmdUse) {
         case kMVKCommandUseResolveSubpassAttachment:        return @"Resolve Subpass Attachment ComputeEncoder";
         case kMVKCommandUseTessellationVertexTessCtl:       return @"vkCmdDraw (vertex and tess control stages) ComputeEncoder";
         case kMVKCommandUseDrawIndirectConvertBuffers:      return @"vkCmdDraw (convert indirect buffers) ComputeEncoder";
+		case kMVKCommandUseIndirectCountPrep:               return @"vkCmdDrawIndirectCount (prep hoisted to pass start) ComputeEncoder";
+        case kMVKCommandUseResetQueryPool:                  return @"vkCmdResetQueryPool ComputeEncoder";
         case kMVKCommandUseCopyQueryPoolResults:            return @"vkCmdCopyQueryPoolResults ComputeEncoder";
         case kMVKCommandUseAccumOcclusionQuery:             return @"Post-render-pass occlusion query accumulation ComputeEncoder";
         case kMVKCommandConvertUint8Indices:                return @"Convert Uint8 indices to Uint16 ComputeEncoder";
-        default:                                            return @"Unknown Use ComputeEncoder";
+        case kMVKCommandUseBuildAccelerationStructureConvertBuffers:  return @"vkCmdBuildAccelerationStructures (convert instance buffers) ComputeEncoder";
+        default:                                                      return @"Unknown Use ComputeEncoder";
+    }
+}
+
+NSString* mvkMTLAccelerationStructureCommandEncoderLabel(MVKCommandUse cmdUse) {
+    switch (cmdUse) {
+        case kMVKCommandUseBuildAccelerationStructure:            return @"vkCmdBuildAccelerationStructures AccelerationStructureEncoder";
+        case kMVKCommandUseCopyAccelerationStructure:             return @"vkCmdCopyAccelerationStructure AccelerationStructureEncoder";
+        case kMVKCommandUseCopyAccelerationStructureToMemory:     return @"vkCmdCopyAccelerationStructureToMemory AccelerationStructureEncoder";
+        case kMVKCommandUseCopyMemoryToAccelerationStructure:     return @"vkCmdCopyMemoryToAccelerationStructure AccelerationStructureEncoder";
+        case kMVKCommandUseWriteAccelerationStructuresProperties: return @"vkCmdWriteAccelerationStructureProperties AccelerationStructureEncoder";
+        default:                                                  return @"Unknown Use AccelerationStructureEncoder";
     }
 }
