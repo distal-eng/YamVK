@@ -23,9 +23,40 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <os/lock.h>
 #include <unordered_set>
 
 class MVKFenceSitter;
+
+
+#pragma mark -
+#pragma mark Long-CB attribution: Metal event waits and signals
+
+/**
+ * Describes the Metal-level wait a VkSemaphore or VkEvent encodes, for the long-CB attribution
+ * record's X.w lines (long command-buffer stall tracking).
+ *
+ * Must be read BEFORE the wait is encoded: MVKSemaphoreMTLEvent's binary waits consume their
+ * value in encodeWait(), so asking afterwards reports the NEXT wait's value, not this one's.
+ */
+struct MVKSemaphoreJournalInfo {
+	const void* mtlEvent = nullptr;	/**< The MTLEvent/MTLSharedEvent waited on; nullptr when this wait encodes nothing. */
+	uint64_t value = 0;				/**< The value handed to encodeWaitForEvent:. */
+	uint64_t signaledValue = 0;		/**< The event's signaledValue at the moment of this read — valid only when sharedEvent. Already >= value means the wait is satisfied before it is even encoded, decided without the signal ring. */
+	char kind = 'Q';				/**< 'Q' none (Metal-implicit single queue), 'B' binary MTLEvent, 'T' timeline MTLSharedEvent, 'M' host-blocking emulated, 'E' VkEvent. */
+	bool sharedEvent = false;		/**< Whether mtlEvent is a MTLSharedEvent, i.e. its signaledValue is readable. */
+	bool encodesWait = false;		/**< Whether a Metal wait is actually encoded (a set VkEvent encodes none). */
+};
+
+/**
+ * Process-wide ring of the most recent Metal event signals, written only while
+ * MVK_PRESENT_OBS_FILE is armed. The X record joins each journaled wait to the signal that
+ * satisfies it, which is what separates "the GPU is idle waiting for a late host signal" from
+ * "the GPU is idle waiting on something below Metal" — the open question the earlier profile
+ * left. `src` is 'H' for a host-side signal (vkSignalSemaphore, vkSetEvent, an
+ * emulated release) and 'G' for one encoded onto a command buffer, whose pointer is then kept.
+ */
+void mvkJournalRecordSignal(const void* mtlEvent, uint64_t value, char src, const void* mtlCmdBuff);
 
 /**
  * The EARLIEST surviving ring entry signalling mtlEvent to at least `value` — the signal the
@@ -599,8 +630,11 @@ public:
 	bool isSet() override;
 	void signal(bool status) override;
 	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, bool status) override;
-	void encodeWait(id<MTLCommandBuffer> mtlCmdBuff) override;
-	id<MTLSharedEvent> getMTLSharedEvent() override { return _mtlEvent; };
+	void encodeWait(id<MTLCommandBuffer> mtlCmdBuff) override MVK_EXCLUDES(_lock);
+	id<MTLSharedEvent> getMTLSharedEvent() override {
+		_isExternallyShared.store(true, std::memory_order_release);
+		return _mtlEvent;
+	};
 
 	MVKEventNative(MVKDevice* device,
 				   const VkEventCreateInfo* pCreateInfo,
@@ -610,7 +644,13 @@ public:
 	~MVKEventNative() override;
 
 protected:
-	id<MTLSharedEvent> _mtlEvent;
+	id<MTLSharedEvent> _mtlEvent = nil;
+	MVKUnfairLock _lock;
+	uint64_t _targetValue MVK_GUARDED_BY(_lock) = 0;
+	uint64_t _knownSignaledValue MVK_GUARDED_BY(_lock) = 0;
+	std::atomic<bool> _isExternallyShared{false};
+	bool _legacyEventEncode = false;
+	bool _skipHostSignalFlush = false;
 };
 
 

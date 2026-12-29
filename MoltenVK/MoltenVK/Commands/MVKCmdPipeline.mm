@@ -1,4 +1,3 @@
-// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKCmdPipeline.mm
  *
@@ -17,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKCmdPipeline.h"
 #include "MVKCmdRendering.h"
 #include "MVKCommandBuffer.h"
@@ -419,21 +419,83 @@ VkResult MVKCmdPushDescriptorSet::setContent(MVKCommandBuffer* cmdBuff,
 			std::copy_n(descWrite.pTexelBufferView, descWrite.descriptorCount, pNewTexelBufferView);
 			descWrite.pTexelBufferView = pNewTexelBufferView;
 		}
-		const VkWriteDescriptorSetInlineUniformBlock* pInlineUniformBlock = nullptr;
-		for (const auto* next = (VkBaseInStructure*)descWrite.pNext; next; next = next->pNext) {
+		// ⚠ THE APPLICATION'S pNext CHAIN MUST NOT SURVIVE THIS CALL, AND COPYING THE NODE IS NOT
+		// ENOUGH -- ITS PAYLOAD IS APPLICATION MEMORY TOO.
+		//
+		// This command is POOLED (MVK_CMD_TYPE_POOL(PushDescriptorSet), MVKCommandTypePools.def) and
+		// its encode() runs at vkQueueSubmit, not here: MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS
+		// defaults to NO_PREFILL, so addCommand only links the command into the buffer. Vulkan
+		// requires pDescriptorWrites and everything it points at to be live only for the duration of
+		// THIS call, so any application pointer kept here is read after free. The three sibling
+		// arrays above are deep-copied for exactly that reason; pNext was not.
+		//
+		// Both structures MoltenVK actually consumes off a VkWriteDescriptorSet are read at ENCODE
+		// time, through mvkFindStructInChain in getDescriptorWriteSource (MVKDescriptorSet.mm):
+		//   - VkWriteDescriptorSetInlineUniformBlock -> pData, memcpy'd into the CPU buffer;
+		//   - VkWriteDescriptorSetAccelerationStructureKHR -> pAccelerationStructures, dereferenced
+		//     and then used to call getMTLAccelerationStructure() on the object it names.
+		// Each needs BOTH the node and its payload copied. The old code copied neither for the
+		// acceleration-structure case (it left the application's whole chain in place) and, for the
+		// inline-uniform case, copied the node while leaving pData pointing at application memory.
+		//
+		// An ARBITRARY chain cannot be deep-copied -- an unknown sType has an unknown size -- so the
+		// chain is REPLACED by at most one driver-owned node. Dropping structures this driver does
+		// not consume is what "ignore unrecognised pNext" already licenses, and it is what makes
+		// clearDescriptorWrites total: past this point descWrite.pNext is either null or exactly one
+		// node THIS class allocated, whose own pNext is null. That invariant is why the teardown
+		// below can free by sType without ever walking, reading, or deleting application memory.
+		const void* pAppNext = descWrite.pNext;
+		descWrite.pNext = nullptr;					// the application's chain never survives this line
+
+		// Find both candidates, then choose by the type the write DECLARES -- not by which appears
+		// first in the chain.
+		//
+		// ⚠ CHAIN ORDER MUST NOT DECIDE THIS. Taking the first consumable structure would let a
+		// chain carrying both drop the one the write actually needs, and that is not a symmetric
+		// loss: getDescriptorWriteSource null-tests its acceleration-structure lookup but
+		// dereferences the inline-uniform one directly (MVKDescriptorSet.mm, `...->pData`), so
+		// dropping the inline-uniform node would convert this use-after-free into a null
+		// dereference. Dispatching on descriptorType mirrors what the consumer itself does in
+		// getDescriptorUpdateSourceType and removes the ordering dependence entirely.
+		const VkWriteDescriptorSetInlineUniformBlock* pIUBSrc = nullptr;
+		const VkWriteDescriptorSetAccelerationStructureKHR* pASSrc = nullptr;
+		for (const auto* next = (const VkBaseInStructure*)pAppNext; next; next = next->pNext) {
 			switch (next->sType) {
-				case VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK: {
-					pInlineUniformBlock = (VkWriteDescriptorSetInlineUniformBlock*)next;
+				case VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK:
+					if ( !pIUBSrc ) { pIUBSrc = (const VkWriteDescriptorSetInlineUniformBlock*)next; }
 					break;
-				}
+				case VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR:
+					if ( !pASSrc ) { pASSrc = (const VkWriteDescriptorSetAccelerationStructureKHR*)next; }
+					break;
 				default:
 					break;
 			}
 		}
-		if (pInlineUniformBlock) {
-			auto *pNewInlineUniformBlock = new VkWriteDescriptorSetInlineUniformBlock(*pInlineUniformBlock);
-			pNewInlineUniformBlock->pNext = nullptr; // clear pNext just in case, no other extensions are supported at this time
-			descWrite.pNext = pNewInlineUniformBlock;
+		const bool wantAS = (descWrite.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+		if (pASSrc && (wantAS || !pIUBSrc)) {
+			auto* pAS = new VkWriteDescriptorSetAccelerationStructureKHR(*pASSrc);
+			pAS->pNext = nullptr;
+			if (pAS->pAccelerationStructures && pAS->accelerationStructureCount) {
+				auto* pNewASes = new VkAccelerationStructureKHR[pAS->accelerationStructureCount];
+				std::copy_n(pAS->pAccelerationStructures, pAS->accelerationStructureCount, pNewASes);
+				pAS->pAccelerationStructures = pNewASes;
+			} else {
+				pAS->pAccelerationStructures = nullptr;
+				pAS->accelerationStructureCount = 0;
+			}
+			descWrite.pNext = pAS;
+		} else if (pIUBSrc) {
+			auto* pIUB = new VkWriteDescriptorSetInlineUniformBlock(*pIUBSrc);
+			pIUB->pNext = nullptr;
+			if (pIUB->pData && pIUB->dataSize) {
+				auto* pNewData = new uint8_t[pIUB->dataSize];
+				memcpy(pNewData, pIUB->pData, pIUB->dataSize);
+				pIUB->pData = pNewData;
+			} else {
+				pIUB->pData = nullptr;
+				pIUB->dataSize = 0;
+			}
+			descWrite.pNext = pIUB;
 		}
 	}
 
@@ -455,18 +517,34 @@ void MVKCmdPushDescriptorSet::clearDescriptorWrites() {
 		if (descWrite.pBufferInfo) { delete[] descWrite.pBufferInfo; }
 		if (descWrite.pTexelBufferView) { delete[] descWrite.pTexelBufferView; }
 
-		const VkWriteDescriptorSetInlineUniformBlock* pInlineUniformBlock = nullptr;
-		for (const auto* next = (VkBaseInStructure*)descWrite.pNext; next; next = next->pNext) {
+		// pNext is DRIVER-OWNED by construction (see setContent): either null, or exactly one node
+		// allocated there whose own pNext is null. So this frees by sType with no walk at all.
+		//
+		// The walk this replaced was the second half of the same defect. It iterated whatever chain
+		// the VkWriteDescriptorSet still carried -- application memory, in every non-inline-uniform
+		// case -- which is a use-after-free read on its own; and because it then deleted anything
+		// whose sType happened to read as an inline-uniform block, freed bytes that happened to
+		// contain that value turned it into a `delete` of an application pointer. It also ran on
+		// REUSE (setContent calls this at the top), not only in the destructor.
+		if (auto* next = (const VkBaseInStructure*)descWrite.pNext) {
 			switch (next->sType) {
 				case VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK: {
-					pInlineUniformBlock = (VkWriteDescriptorSetInlineUniformBlock*)next;
+					auto* pIUB = (VkWriteDescriptorSetInlineUniformBlock*)next;
+					delete[] (const uint8_t*)pIUB->pData;
+					delete pIUB;
+					break;
+				}
+				case VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: {
+					auto* pAS = (VkWriteDescriptorSetAccelerationStructureKHR*)next;
+					delete[] pAS->pAccelerationStructures;
+					delete pAS;
 					break;
 				}
 				default:
 					break;
 			}
+			descWrite.pNext = nullptr;
 		}
-		if (pInlineUniformBlock) { delete pInlineUniformBlock; }
 	}
 	_descriptorWrites.clear();
 }
@@ -484,7 +562,18 @@ VkResult MVKCmdPushDescriptorSetWithTemplate::setContent(MVKCommandBuffer* cmdBu
 	_pipelineLayout = (MVKPipelineLayout*)layout;
 	_pipelineLayout->retain();
 	_set = set;
+
+	// Retain the template exactly as the pipeline layout beside it is retained. This command is
+	// pooled and its encode() runs at vkQueueSubmit, not here, and neither VkDescriptorUpdateTemplate
+	// nor VkPipelineLayout carries a "all submitted commands that refer to it must have completed
+	// execution" valid-usage statement at its vkDestroy entry point -- unlike VkBuffer, VkImage,
+	// VkEvent, VkQueryPool, VkRenderPass, VkFramebuffer, VkPipeline, VkSampler and VkDescriptorSet,
+	// every one of which does. So an application may legally destroy the template between the
+	// vkCmdPushDescriptorSetWithTemplate call and the submit that encodes it, and without this
+	// retain that submit dereferences freed memory.
+	if (_descUpdateTemplate) { _descUpdateTemplate->release(); }
 	_descUpdateTemplate = (MVKDescriptorUpdateTemplate*)descUpdateTemplate;
+	_descUpdateTemplate->retain();
 
 	size_t oldSize = _dataSize;
 	_dataSize = _descUpdateTemplate->getSize();

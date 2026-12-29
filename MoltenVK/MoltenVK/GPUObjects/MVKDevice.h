@@ -442,6 +442,9 @@ public:
 	/** Returns whether argument buffers are in use. */
 	bool isUsingMetalArgumentBuffers() const { return _isUsingMetalArgumentBuffers; }
 
+	/** Returns whether Metal mesh/object shaders (VK_EXT_mesh_shader & GS->Mesh) are supported on this physical device. */
+	bool supportsMeshShaders() const { return _supportsMeshShaders; }
+
 	/** Returns whether or not vertex instancing can be used to implement multiview. */
 	bool canUseInstancingForMultiview() { return _metalFeatures.layeredRendering; }
 
@@ -1227,6 +1230,12 @@ public:
 	/** Allocates a monotonically increasing ID for pipeline layouts with sampler-record bindings. */
 	uint64_t nextPipelineLayoutSamplerID() { return _nextPipelineLayoutSamplerID.fetch_add(1, std::memory_order_relaxed); }
 
+	/** Returns whether descriptor pools and sets may allocate cold side records (sampler emulation, Metal 3 residency-set IOSurface tracking, or GS copy-taint fallback). */
+	bool usesDescriptorSetColdRecords() const {
+		return _usesSamplerRecords ||
+		       (_physicalDevice->isUsingMetalArgumentBuffers() && (hasResidencySet() || _enabledFeatures.geometryShader));
+	}
+
 	struct MVKGPUCBInterval {
 		uint64_t gpuStartNs = 0;
 		uint64_t gpuEndNs = 0;
@@ -1235,6 +1244,9 @@ public:
 	};
 
 	uint64_t nextSparseMemoryID() { return _nextSparseMemoryID.fetch_add(1, std::memory_order_relaxed); }
+	bool hasSparseAliasedDescriptorSets() const {
+		return _sparseAliasedDescriptorSetCount.load(std::memory_order_acquire) > 0u;
+	}
 	bool hasObjectMeshPipelines() const { return _objectMeshPipelineCount.load(std::memory_order_acquire) > 0u; }
 	bool exchangeWarnedLargeTBDRRenderPass() { return _warnedLargeTBDRRenderPass.exchange(true, std::memory_order_relaxed); }
 
@@ -1328,6 +1340,7 @@ protected:
 	int _capturePipeFileDesc = -1;
 	bool _isPerformanceTracking = false;
 	bool _isCurrentlyAutoGPUCapturing = false;
+	bool _usesSamplerRecords = false;
 	std::atomic<uint8_t> _createdSamplerLoweringMask{0};
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
@@ -1345,6 +1358,7 @@ protected:
 	uint64_t _asyncDrainTargetEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	uint64_t _asyncDrainedEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	std::atomic<uint64_t> _nextSparseMemoryID{1};
+	std::atomic<uint32_t> _sparseAliasedDescriptorSetCount{0};
 
 	// Active Object/Mesh/GS pipeline refcount & test knobs.
 	std::atomic<uint32_t> _objectMeshPipelineCount{0};

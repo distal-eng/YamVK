@@ -25,6 +25,8 @@
 #include "MVKInlineArray.h"
 #include <atomic>
 #include <cstdlib>
+#include <os/lock.h>
+#include <type_traits>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -278,7 +280,25 @@ struct MVKDescriptorSetIOSurfaceEntry {
 };
 static_assert(sizeof(MVKDescriptorSetIOSurfaceEntry) == 24, "MVKDescriptorSetIOSurfaceEntry is 24 bytes.");
 static_assert(alignof(MVKDescriptorSetIOSurfaceEntry) == 8, "MVKDescriptorSetIOSurfaceEntry is 8-byte aligned.");
+
+/** ISO C++17 [class.protected] accessor for MVKDevice::_atomic64LockTableBuffer without modifying MVKDevice.h. */
+struct MVKDeviceAtomic64BufferAccess : public MVKDevice {
+	static inline id<MTLBuffer> getLockTableMTLBuffer(MVKDevice* dev) {
+		return dev ? (dev->*&MVKDeviceAtomic64BufferAccess::_atomic64LockTableBuffer) : nil;
+	}
+};
+
+void mvkRecordIOSurfReaderLockAcquired();
 void mvkRecordIOSurfWriterLockAcquired();
+
+/**
+ * Bit 31 of MVKDescriptorSetSamplerRecords::ioSurfaceStageMask, kept disjoint from every
+ * VkShaderStageFlagBits (VK_SHADER_STAGE_ALL == 0x7FFFFFFF). Armed only on cold record
+ * paths inspect only the cached atomic mask without cross-TU knob calls.
+ */
+static constexpr VkShaderStageFlags kMVKIOSurfForceReaderLockBit = 0x80000000u;
+static_assert((VK_SHADER_STAGE_ALL & kMVKIOSurfForceReaderLockBit) == 0u,
+              "kMVKIOSurfForceReaderLockBit must remain disjoint from real VkShaderStageFlagBits.");
 
 #pragma mark - MVKDescriptorSetLayout
 
@@ -355,10 +375,32 @@ public:
 	uint32_t gpuAlignment() const { return _gpuAlignment; }
 	/** Returns the required CPU buffer size. */
 	uint32_t cpuSize(uint32_t numVariable = 0) const { return _cpuSize + numVariable * _cpuVariableElementSize; }
+	/**
+	 * The bytes a variable binding claims for `numVariable` descriptors.
+	 *
+	 * ⚠ : an SoA layout's sub-arrays are addressed at the binding's MAXIMUM descriptor count,
+	 * not at the set's actual one, by BOTH the shader and this driver. SPIRV-Cross is told
+	 * `descriptorCount` (`populateShaderConversionConfig`) and emits
+	 * `array<texture2d<T>, MAX> tex; array<sampler, MAX> texSmplr;`, and the GPU writer places a
+	 * sampler at `binding.gpuOffset + descriptorTextureCount(layout) * binding.descriptorCount`
+	 * (`MVKDescriptorSet.mm`, the TexSampSoA case and `writeArgBufMetal3Fixups`). So sub-array `k`
+	 * of a variable binding starts `k * MAX * stride` into it and holds `numVariable` entries, and
+	 * the area is `(bindingCount - 1) * MAX * stride + numVariable * stride` — NOT
+	 * `numVariable * bindingCount * stride`, which is what `descriptorGPUSizeMetal3` returns and
+	 * what this used to reserve. MEASURED before the fix, one COMBINED_IMAGE_SAMPLER binding with
+	 * MAX 8 allocated at 3: the sampler sub-array landed at +80..+104 and the metadata array at
+	 * +88..+128, so two sampler handles overwrote two `spvDescMeta` records — including a DIFFERENT
+	 * binding's — and every guarded store in the shader was skipped
+	 * (ensuring variable-count descriptor allocations reserve per-binding stride).
+	 * For a one-resource layout (`bindingCount == 1`) the extra term is 0 and this is unchanged.
+	 */
+	uint32_t gpuVariableBytes(uint32_t numVariable) const {
+		return _gpuVariableFixedExtra + numVariable * _gpuVariableElementSize;
+	}
 	/** Returns the required GPU buffer size.  For variable descriptor sets with argument encoders, returns zero; you must get the actual value from the encoder in that case. */
-	uint32_t gpuSize(uint32_t numVariable = 0) const { return _gpuSize + numVariable * _gpuVariableElementSize; }
+	uint32_t gpuSize(uint32_t numVariable = 0) const { return _gpuSize + gpuVariableBytes(numVariable); }
 	/** Returns the offset of the aux buffers in the GPU buffer.  For variable descriptor sets with argument encoders, returns zero; you must get the actual value from the encoder in that case. */
-	uint32_t gpuAuxBase(uint32_t numVariable = 0) const { return _gpuAuxBase + (isMainGPUBufferVariable() ? numVariable * _gpuVariableElementSize : 0); }
+	uint32_t gpuAuxBase(uint32_t numVariable = 0) const { return _gpuAuxBase + (isMainGPUBufferVariable() ? gpuVariableBytes(numVariable) : 0); }
 	uint32_t dynamicOffsetCount(uint32_t numVariable) const { return _dynamicOffsetCount + (_flags.has(Flag::IsDynamicOffsetCountVariable) ? numVariable : 0); }
 	/** Returns the argument buffer mode. */
 	MVKArgumentBufferMode argBufMode() const { return _argBufMode; }
@@ -408,6 +450,9 @@ public:
 	/** Returns whether this layout has image bindings that can hold IOSurface-backed textures . */
 	bool hasIOSurfaceCandidateBindings() const { return _flags.has(Flag::HasIOSurfaceCandidateBindings); }
 
+	/** Returns whether this Metal 3 layout retains host-side CPU descriptors for stage-scoped GS direct binding . */
+	bool hasGeometryDirectBindBindings() const { return _flags.has(Flag::HasGeometryDirectBindBindings); }
+
 	enum class Flag {
 		IsPushDescriptorSetLayout,         /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
 		IsVariable,                        /**< Whether the descriptor set is variable length. */
@@ -450,6 +495,14 @@ public:
 	uint32_t _gpuSize = 0;
 	/** If using variable descriptors, the size of each variable element in the gpu buffer. */
 	uint32_t _gpuVariableElementSize = 0;
+	/**
+	 * the bytes a variable binding claims REGARDLESS of the set's descriptor count —
+	 * `(descriptorGPUBindingCount(layout) - 1) * descriptorCount * descriptorGPUStrideMetal3(layout)`,
+	 * the gap the SoA sub-arrays after the first leave because both the shader and the GPU writer
+	 * index them at the binding's MAXIMUM count. Zero for every one-resource layout. See
+	 * `gpuVariableBytes`.
+	 */
+	uint32_t _gpuVariableFixedExtra = 0;
 	/** The total number of buffers using dynamic offsets, minus any variable descriptors. */
 	uint32_t _dynamicOffsetCount = 0;
 	/** The length of the argument buffer portion of the GPU buffer only. */

@@ -32,6 +32,19 @@ static constexpr uint32_t alignDescriptorOffset(uint32_t offset, uint32_t align)
 	return (offset + align - 1) & ~(align - 1);
 }
 
+
+static inline uint32_t mvkClampByteSizeToUInt32(uint64_t bytes) {
+	if (false) {
+		return static_cast<uint32_t>(bytes);
+	}
+	return (bytes > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(bytes);
+}
+
+static inline uint32_t mvkClampDescriptorBufferByteSize(VkDeviceSize bufByteCount, VkDeviceSize offset, VkDeviceSize range) {
+	VkDeviceSize effectiveRange = (range == VK_WHOLE_SIZE) ? ((offset < bufByteCount) ? (bufByteCount - offset) : 0) : range;
+	return mvkClampByteSizeToUInt32(effectiveRange);
+}
+
 static constexpr uint32_t descriptorCPUAlign(MVKDescriptorCPULayout layout) {
 	switch (layout) {
 		case MVKDescriptorCPULayout::None:
@@ -897,6 +910,15 @@ union MVKGPUResource {
 static_assert(sizeof(MVKGPUResource) == sizeof(uint64_t));
 static_assert(sizeof(MVKGPUResource) == sizeof(MTLResourceID));
 
+/** Resolved IOSurface-candidate plane texture captured during Metal 3 GPU buffer writes so
+ * syncDescriptorSetIOSurfaceEntries reuses the exact texture without a second resolveMTLTexture. */
+struct MVKResolvedIOSurfTex {
+	MVKImageView* view;
+	uint8_t plane;
+	id<MTLTexture> tex;
+};
+using MVKResolvedIOSurfTexList = MVKSmallVector<MVKResolvedIOSurfTex, 4>;
+
 template <MVKArgumentBufferMode Layout> struct MVKArgBufEncoder;
 
 /** Argument buffer encoder for Metal 3 encoding */
@@ -1394,6 +1416,21 @@ static inline void mvkUpdateSamplerLoweringBit(
 }
 
 static std::atomic<uint64_t> sIOSurfReaderLocks{0};
+static std::atomic<uint64_t> sIOSurfWriterLocks{0};
+
+
+
+void mvkRecordIOSurfReaderLockAcquired() {
+	if (__builtin_expect(false, 0)) {
+		sIOSurfReaderLocks.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void mvkRecordIOSurfWriterLockAcquired() {
+	if (__builtin_expect(false, 0)) {
+		sIOSurfWriterLocks.fetch_add(1, std::memory_order_relaxed);
+	}
+}
 
 static inline id<MTLTexture> mvkGetRootIOSurfaceMTLTexture(id<MTLTexture> tex) {
 	while (tex) {
@@ -2386,6 +2423,15 @@ MVKVulkanAPIDeviceObject(device), _pipelineBindPoint(pCreateInfo->pipelineBindPo
 				case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
 				case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
 					entryEnd += sizeof(VkBufferView);
+					break;
+
+				case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+					entryEnd += sizeof(VkAccelerationStructureKHR);
+					break;
+
+				// For inline uniform blocks, descriptorCount is the byte count and stride is ignored.
+				case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+					entryEnd += entry.descriptorCount;
 					break;
 
 				default:

@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommand.h"
@@ -44,6 +45,8 @@ public:
 						const VkSubpassBeginInfo* pSubpassBeginInfo);
 
 	inline MVKRenderPass* getRenderPass() { return _renderPass; }
+	bool hasHoistCandidate() const override { return _hasHoistCandidate; }
+	void setHasHoistCandidate(bool has) override { _hasHoistCandidate = has; }
 
 protected:
 
@@ -51,6 +54,7 @@ protected:
 	MVKFramebuffer* _framebuffer;
 	VkRect2D _renderArea;
 	VkSubpassContents _contents;
+	bool _hasHoistCandidate = false;
 };
 
 
@@ -110,11 +114,14 @@ public:
 						const VkSubpassEndInfo* pSubpassEndInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool hasHoistCandidate() const override { return _hasHoistCandidate; }
+	void setHasHoistCandidate(bool has) override { _hasHoistCandidate = has; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
 	VkSubpassContents _contents;
+	bool _hasHoistCandidate = false;
 };
 
 
@@ -157,6 +164,7 @@ protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
 	VkRenderingInfo _renderingInfo;
+
 	MVKSmallVector<VkRenderingAttachmentInfo, N> _colorAttachments;
 	VkRenderingAttachmentInfo _depthAttachment;
 	VkRenderingAttachmentInfo _stencilAttachment;

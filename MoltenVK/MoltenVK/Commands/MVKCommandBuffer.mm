@@ -800,6 +800,12 @@ void MVKCommandEncoder::setBarrier(uint64_t sourceStageMask, uint64_t destStageM
 	}
 }
 
+// Lightweight non-TEST observation flag logging consolidated barrier stage masks and scope emission.
+static bool mvkBarConsObsScope() {
+	static const bool on = mvkTestKnobOn(getenv("MVK_BARCONS_OBS_SCOPE"));
+	return on;
+}
+
 
 void MVKCommandEncoder::encodeBarrierWaits(MVKCommandUse use) {
 	if (_mtlRenderEncoder) {

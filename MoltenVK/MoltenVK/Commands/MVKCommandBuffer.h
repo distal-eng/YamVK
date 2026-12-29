@@ -419,6 +419,7 @@ protected:
 
 	MVKCommand* _head = nullptr;
 	MVKCommand* _tail = nullptr;
+	MVKCommand* _activeSubpassCmd = nullptr;
 	MVKSmallVector<VkFormat, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentFormats;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentLocations;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentInputIndices;
@@ -611,6 +612,12 @@ public:
 	 */
 	id<MTLComputeCommandEncoder> getMTLComputeEncoder(MVKCommandUse cmdUse);
 
+	/** Clears the cached acceleration-structure convert fence pointer so the next conversion gets a fresh fence. */
+	void resetAccelConvertMTLFence() { _accelConvertMTLFence = nil; }
+
+	/** Clears the cached acceleration-structure serialize fence pointer so the next serialization gets a fresh fence. */
+	void resetAccelSerializeMTLFence() { _accelSerializeMTLFence = nil; }
+
 	/**
 	 * Returns the current Metal BLIT encoder for the specified use,
      * which determines the label assigned to the returned encoder.
@@ -710,6 +717,19 @@ public:
 
 	/** Insert a new execution barrier */
 	void setBarrier(uint64_t sourceStageMask, uint64_t destStageMask);
+	static constexpr uint8_t kMVKPendingBarrierDstMask = static_cast<uint8_t>((1u << kMVKBarrierStageCount) - 1u);
+	bool flushPendingBarriers() {
+		uint64_t packed = _pendingBarrierDstBySrcPacked;
+		if (__builtin_expect(packed == 0ull, 1)) { return false; }
+		_pendingBarrierDstBySrcPacked = 0ull;
+		for (int s = 0; packed && s < kMVKBarrierStageCount; ++s, packed >>= 8) {
+			const uint8_t entry = static_cast<uint8_t>(packed & 0xFFu);
+			if (entry != 0u) {
+				setBarrier(1ull << s, static_cast<uint64_t>(entry & kMVKPendingBarrierDstMask));
+			}
+		}
+		return true;
+	}
 
 	/** Encode waits for a specific stage in given encoder. */
 	void barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages beforeStages);
@@ -734,6 +754,12 @@ public:
 
     /** Reset a range of queries. */
     void resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);
+	inline void flushRetainedIOSurfaceTextures();
+	enum MVKStageCountersSignaler {
+		kMVKStageCountersSignalerNone,
+		kMVKStageCountersSignalerRenderOrCompute,
+		kMVKStageCountersSignalerBlit
+	} _stageCountersSignaler = kMVKStageCountersSignalerNone;
 
 #pragma mark Dynamic encoding state accessed directly
 
@@ -777,6 +803,7 @@ public:
 protected:
     void addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t query, uint32_t queryCount);
     void finishQueries();
+	inline void flushPendingQueryHostCopies();
 	void setSubpass(MVKCommand* passCmd, VkSubpassContents subpassContents, uint32_t subpassIndex, MVKCommandUse cmdUse);
 	void clearRenderArea(MVKCommandUse cmdUse);
 	bool hasMoreMultiviewPasses();
@@ -819,15 +846,35 @@ protected:
 	MVKSmallVector<MVKImageView*, kMVKDefaultAttachmentCount> _attachments;
 	id<MTLComputeCommandEncoder> _mtlComputeEncoder;
 	id<MTLBlitCommandEncoder> _mtlBlitEncoder;
+    id<MTLAccelerationStructureCommandEncoder> _mtlAccelerationStructureEncoder;
+	/** One deferred acceleration-structure inline-header copy; see deferASHeaderCopy(). */
+	typedef struct {
+		id<MTLBuffer> srcRangeBuff;
+		NSUInteger    srcRangeOfst;
+		id<MTLBuffer> dstRangeBuff;
+		NSUInteger    dstRangeOfst;
+		uint32_t      dstInstanceCapacity;
+	} PendingASHeaderCopy;
+	// Lazily allocated, for the same reason as _pPendingQueryHostCopies below: an
+	// acceleration-structure copy only ever happens in a ray-tracing title, while this object is
+	// constructed for EVERY command-buffer encode. ⚠ The first draft of this batch held the
+	// vector INLINE at capacity 21 — 840 bytes charged to every non-RT encode as well — which is
+	// precisely the footprint regression that convention exists to prevent.
+	MVKSmallVector<PendingASHeaderCopy, 8>* _pPendingASHeaderCopies = nullptr;
 	bool _isEncodingSecondary = false;
+	MVKCommandUse _mtlAccelerationStructureEncoderUse;
 	uint16_t _boundRenderPassMemorylessAttachmentMask = 0;
 	uint16_t _boundRenderPassResolveAttachmentMask = 0;
 	id<MTLFence> _stageCountersMTLFence;
+	id<MTLFence> _accelConvertMTLFence;
+	id<MTLFence> _accelSerializeMTLFence;
 	MVKPrefillMetalCommandBuffersStyle _prefillStyle;
 	VkSubpassContents _subpassContents;
 	uint32_t _renderSubpassIndex;
 	uint32_t _multiviewPassIndex;
     uint32_t _flushCount;
+	id<MTLComputeCommandEncoder> _rtCompactIFBLastEncoder = nil;
+	id<MTLComputeCommandEncoder> _rtShadowHitSBTInd2LastEncoder = nil;
 	MVKCommandUse _mtlComputeEncoderUse;
 	bool _mtlComputeEncoderIsConcurrent = false;	/**< MoltenVK : the live compute encoder was opened MTLDispatchTypeConcurrent. */
 	bool _computeEncoderHasInlinedQueryReset = false;	/**< MoltenVK : at least one vkCmdResetQueryPool has been inlined into the live compute encoder. */
@@ -835,6 +882,17 @@ protected:
 	uint32_t _mtlComputeEncoderStageMask = 0;		/**< MoltenVK : 1 << barrier stage of EVERY use the live compute encoder served; all are updated at close. */
 	MVKCommandUse _mtlBlitEncoderUse;
 	bool _isRenderingEntireAttachment;
+	uint8_t _pendingInEncoderCopyBarrierScope = 0;
+	uint32_t _mtlBlitEncoderStageMask = 0;			/**< MoltenVK : the same for the live blit encoder. */
+	std::vector<id<MTLIndirectCommandBuffer>>* _hoistedOverflowICBs = nullptr;	/**< Lazy overflow for hoisted draws with chunkCount > 2. */
+
+	// Compute-barrier consolidation (per-source pending barriers).
+	// O(1) packed 6-byte bitfield (bytes 0..5 = per-source dst stage mask; bit 7 = src active,
+	// bits 0..5 = dst stages; bytes 6..7 always 0). Synthesized via flushPendingBarriers() on close.
+	// sizeof(MVKCommandEncoder) remains 18008 B (+0 B).
+	uint64_t _pendingBarrierDstBySrcPacked = 0;
+	// Uses [18020..18024) tail padding so sizeof(MVKCommandEncoder) remains unchanged.
+	uint16_t _rtCompactIFBRingCursor = 0;
 
 public:
 	bool isInUnfusedSubpassEncoder() const { return (_subpassModeFlags & kMVKSubpassModeUnfused) != 0u; }

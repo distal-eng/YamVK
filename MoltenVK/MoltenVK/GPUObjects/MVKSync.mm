@@ -307,6 +307,8 @@ MVKSemaphoreEmulated::MVKSemaphoreEmulated(MVKDevice* device,
 #pragma mark -
 #pragma mark MVKTimelineSemaphoreMTLEvent
 
+
+
 // Nil mtlCmdBuff will do nothing.
 void MVKTimelineSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
 	[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: value];
@@ -433,7 +435,7 @@ MTLSharedEventListener* MVKFenceSitter::getMTLSharedEventListener() {
 #pragma mark MVKEventNative
 
 // Odd == set / Even == reset.
-bool MVKEventNative::isSet() { return _mtlEvent.signaledValue & 1; }
+bool MVKEventNative::isSet() { return (_mtlEvent.signaledValue & 1ull) != 0; }
 
 void MVKEventNative::signal(bool status) {
 	if (isSet() != status) {
@@ -448,8 +450,39 @@ void MVKEventNative::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, bool status) 
 }
 
 void MVKEventNative::encodeWait(id<MTLCommandBuffer> mtlCmdBuff) {
-	if ( !isSet() ) {
-		[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: _mtlEvent.signaledValue + 1];
+	if (!mtlCmdBuff) { return; }
+	if (_legacyEventEncode) {
+		if ( !isSet() ) {
+			[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: _mtlEvent.signaledValue + 1];
+		}
+		return;
+	}
+	uint64_t waitVal = 0;
+	{
+		lock_guard<MVKUnfairLock> lock(_lock);
+		const bool extShared = _isExternallyShared.load(std::memory_order_acquire);
+		if (extShared) {
+			uint64_t sv = _mtlEvent.signaledValue;
+			if (sv > _targetValue) { _targetValue = sv; }
+			if (sv > _knownSignaledValue) { _knownSignaledValue = sv; }
+			uint64_t candidate = (_targetValue & 1ull) ? _targetValue : (_targetValue + 1ull);
+			if (sv < candidate) {
+				waitVal = candidate;
+			}
+		} else if ((_targetValue & 1ull) == 0) {
+			waitVal = _targetValue + 1ull;
+		} else if (_knownSignaledValue < _targetValue) {
+			uint64_t sv = _mtlEvent.signaledValue;
+			if (sv > _knownSignaledValue) { _knownSignaledValue = sv; }
+			if (sv > _targetValue) { _targetValue = sv; }
+			uint64_t candidate = (_targetValue & 1ull) ? _targetValue : (_targetValue + 1ull);
+			if (sv < candidate) {
+				waitVal = candidate;
+			}
+		}
+	}
+	if (waitVal) {
+		[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: waitVal];
 	}
 }
 
@@ -459,10 +492,22 @@ MVKEventNative::MVKEventNative(MVKDevice* device,
 							   const VkImportMetalSharedEventInfoEXT* pImportInfo) :
 	MVKEvent(device, pCreateInfo, pExportInfo, pImportInfo) {
 
+	_legacyEventEncode = false;
+	_skipHostSignalFlush = false;
+	const bool hasImport = (pImportInfo && pImportInfo->mtlSharedEvent);
+	const bool hasExport = (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT);
+	_isExternallyShared.store(hasImport || hasExport, std::memory_order_relaxed);
+
 	// Import or create a Metal event
-	_mtlEvent = (pImportInfo
+	_mtlEvent = (hasImport
 				 ? [pImportInfo->mtlSharedEvent retain]
 				 : [getMTLDevice() newSharedEvent]);	//retained
+	const uint64_t initSv = (hasImport && _mtlEvent) ? _mtlEvent.signaledValue : 0;
+	{
+		lock_guard<MVKUnfairLock> lock(_lock);
+		_targetValue = initSv;
+		_knownSignaledValue = initSv;
+	}
 }
 
 MVKEventNative::~MVKEventNative() {

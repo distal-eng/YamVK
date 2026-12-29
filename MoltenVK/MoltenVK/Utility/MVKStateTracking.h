@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKBitArray.h"
@@ -198,6 +199,14 @@ enum class MVKImplicitBuffer : uint32_t {
 
 typedef MVKFlagList<MVKImplicitBuffer> MVKImplicitBufferList;
 static constexpr MVKImplicitBufferList MVKNonVolatileImplicitBuffers = MVKImplicitBufferList::fromBits(MVKFlagList<MVKNonVolatileImplicitBuffer>::all().bits);
+
+/**
+ * Stored in MVKImplicitBufferBindings::ids when a buffer's slot lands past the end of the Metal
+ * per-stage buffer range, leaving it with no index. Metal allows at most 31 buffers per stage, so
+ * this can never collide with a real index. verifyImplicitBuffers() turns it into a structured
+ * reject for any buffer the shader actually needs.
+ */
+static constexpr uint8_t kMVKImplicitBufferIndexInvalid = 0xFF;
 
 struct MVKImplicitBufferBindings {
 	MVKImplicitBufferList needed;

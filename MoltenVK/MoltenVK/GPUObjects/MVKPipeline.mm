@@ -2177,7 +2177,15 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 }
 
 uint32_t MVKGraphicsPipeline::getImplicitBufferIndex(MVKShaderStage stage, uint32_t bufferIndexOffset) {
-	return getMetalBufferIndexForVertexAttributeBinding(_reservedVertexAttributeBufferCount.stages[stage] + bufferIndexOffset);
+	// getMetalBufferIndexForVertexAttributeBinding() counts down from the top of the Metal buffer
+	// range and is unsigned, so a binding at or past maxPerStageBufferCount wraps to a huge value.
+	// Truncated into ids it reads as a high index, which is indistinguishable from a real one to
+	// verifyImplicitBuffers()' "is it above the descriptor buffers" test — so the buffer passes as
+	// placed and the bogus index goes on to be baked into the MSL or bound. Detect the exhaustion
+	// here instead, and leave a sentinel for verifyImplicitBuffers() to reject.
+	uint64_t binding = (uint64_t)_reservedVertexAttributeBufferCount.stages[stage] + bufferIndexOffset;
+	if (binding >= getMetalFeatures().maxPerStageBufferCount) { return kMVKImplicitBufferIndexInvalid; }
+	return getMetalBufferIndexForVertexAttributeBinding((uint32_t)binding);
 }
 
 // Set the number of vertex attribute buffers consumed by this pipeline at each stage.

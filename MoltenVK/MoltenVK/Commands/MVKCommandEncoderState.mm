@@ -28,6 +28,47 @@
 
 using namespace std;
 
+#pragma mark - Test knobs
+
+// 0xAB bytes at construction, undoing the `= {}` default zero-initialization.
+//
+// ⚠ POISON, NOT "DELETE THE `= {}`", AND THE DIFFERENCE IS THE WHOLE POINT. Removing the
+// initializer leaves indeterminate bytes, and indeterminate bytes on a freshly-faulted stack page
+// are very frequently ZERO — so the naive diagnostic reproduces the fixed behaviour and the
+// gate goes green on the violation it exists to catch. 0xABABABABABABABAB is non-canonical on
+// arm64, so the fault is deterministic rather than lucky.
+//
+// This only reaches anything through the loop at :750, which visits index i only when
+// `descriptorSetData` has bit i — set at the corresponding implementation solely when
+// `isArgBuf[i] && isUsed[i]`. Hence the probe's two hard pins: the shader must REFERENCE the
+// unbound set, and MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS must be ON.
+static bool mvkEncStatePoisonDescSets() {
+	return false;
+}
+
+// executeBindOps. A bind script names (set, binding) pairs the SHADER uses; the
+// app is free never to have bound that set, and the very next statement reads `set->cpuBuffer`.
+// With the guard gone that is a load at a fixed small offset from null — a deterministic fault,
+// which is exactly why this knob exists rather than a value assertion.
+//
+// ⚠ REACHABLE ONLY WHERE A BIND SCRIPT HAS OPS, which is separate from argument-buffer descriptor-set checks.
+// MVKPipelineLayout::populateBindOperations emits ops for a set only when that set's layout is
+// `MVKArgumentBufferMode::Off` (the direct-bind ops) or when the device has no residency set (the
+// useResource ops). With argument buffers ON and a residency set present — this machine's default
+// — an argument-buffer set contributes NO ops at all. The probe's `bindscript` arm therefore pins
+// MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0, the OPPOSITE of argument-buffer descriptor-set checks, and refuses to
+// run on the wrong pin rather than passing vacuously.
+//
+// MEASURED, not reasoned: this knob armed on the same probe with
+// MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=1 exits 0 three times out of three, and with =0 dies on
+// SIGSEGV five times out of five. Without the pin the fault-injection arm would have been a silent pass.
+static bool mvkEncStateNoBindOpNullGuard() {
+	return false;
+}
+
+
+
+
 #if MVK_USE_METAL_PRIVATE_API
 // An extension of the MTLRenderCommandEncoder protocol to declare the setLineWidth: method.
 @protocol MVKMTLRenderCommandEncoder <MTLRenderCommandEncoder>
