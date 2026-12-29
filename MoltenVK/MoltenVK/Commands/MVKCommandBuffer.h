@@ -1247,6 +1247,12 @@ public:
 	/** Returns the compute pipeline. */
 	MVKComputePipeline* getComputePipeline() { return getVkCompute()._pipeline; }
 
+	/** Returns the Vulkan ray tracing encoder state. */
+	const MVKVulkanRayTracingCommandEncoderState& getVkRayTracing() const { return _state.vkRayTracing(); }
+
+	/** Returns the ray tracing pipeline. */
+	MVKRayTracingPipeline* getRayTracingPipeline() { return getVkRayTracing()._pipeline; }
+
     /**
 	 * Copy bytes into the Metal encoder at a Metal vertex buffer index, and optionally indicate
 	 * that this binding might override a desriptor binding. If so, the descriptor binding will
@@ -1401,6 +1407,8 @@ public:
 	 */
 	/** Record one compute dispatch against the journal entry of the encoder it was just encoded into. No-op unless MVK_PRESENT_OBS_FILE is armed. `groups` is ignored when `indirect` (the launch size is GPU-side). */
 	void journalDispatch(uint64_t shaderHash, MTLSize groups, MTLSize threadsPerGroup, bool indirect);
+	/** Record one ray-tracing pipeline launch against the journal entry of the encoder it was just encoded into (the X.r line). No-op unless MVK_PRESENT_OBS_FILE is armed. The size is ignored when `indirect`; the threadgroup shape never is. */
+	void journalRTLaunch(MVKRayTracingPipeline* pipeline, uint32_t width, uint32_t height, uint32_t depth, MTLSize threadsPerGroup, bool indirect);
 	/** Long-CB attribution: counts a Metal encoder opened into the active MTLCommandBuffer. See MVKCommandEncodingContext::noteMTLEncoderOpened. */
 	void noteMTLEncoderOpened(MVKEncoderCountKind kind = kMVKEncoderCountOther) {
 		if (_pEncodingContext) { _pEncodingContext->noteMTLEncoderOpened(kind); }

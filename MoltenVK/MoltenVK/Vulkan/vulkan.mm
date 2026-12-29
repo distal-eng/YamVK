@@ -1461,6 +1461,10 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkCmdBindPipeline(
 			MVKAddCmd(BindComputePipeline, commandBuffer, pipeline);
 			break;
 		}
+		case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: {
+			MVKAddCmd(BindRayTracingPipeline, commandBuffer, pipeline);
+			break;
+		}
 		default:
 			break;
 	}
@@ -2993,7 +2997,7 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkCmdBindDescriptorSets2(
 	// If stageFlags specifies a subset of all stages corresponding to one or more pipeline bind points,
 	// the binding operation still affects all stages corresponding to the given pipeline bind point(s)
 	// as if the equivalent original version of this command had been called with the same parameters.
-	if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+	if (pBindDescriptorSetsInfo->stageFlags & kMVKShaderStageAllGraphicsMask) {
 		if (pBindDescriptorSetsInfo->dynamicOffsetCount) {
 			MVKAddCmdFromThreshold(BindDescriptorSetsDynamic, pBindDescriptorSetsInfo->descriptorSetCount, 4, commandBuffer,
 					VK_PIPELINE_BIND_POINT_GRAPHICS, pBindDescriptorSetsInfo->layout, pBindDescriptorSetsInfo->firstSet,
@@ -3014,6 +3018,18 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkCmdBindDescriptorSets2(
 		} else {
 			MVKAddCmdFrom2Thresholds(BindDescriptorSetsStatic, pBindDescriptorSetsInfo->descriptorSetCount, 1, 4, commandBuffer,
 					VK_PIPELINE_BIND_POINT_COMPUTE, pBindDescriptorSetsInfo->layout, pBindDescriptorSetsInfo->firstSet,
+					pBindDescriptorSetsInfo->descriptorSetCount, pBindDescriptorSetsInfo->pDescriptorSets);
+		}
+	}
+	if (pBindDescriptorSetsInfo->stageFlags & kMVKShaderStageRayTracingMask) {
+		if (pBindDescriptorSetsInfo->dynamicOffsetCount) {
+			MVKAddCmdFromThreshold(BindDescriptorSetsDynamic, pBindDescriptorSetsInfo->descriptorSetCount, 4, commandBuffer,
+					VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pBindDescriptorSetsInfo->layout, pBindDescriptorSetsInfo->firstSet,
+					pBindDescriptorSetsInfo->descriptorSetCount, pBindDescriptorSetsInfo->pDescriptorSets, pBindDescriptorSetsInfo->dynamicOffsetCount,
+					pBindDescriptorSetsInfo->pDynamicOffsets);
+		} else {
+			MVKAddCmdFrom2Thresholds(BindDescriptorSetsStatic, pBindDescriptorSetsInfo->descriptorSetCount, 1, 4, commandBuffer,
+					VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pBindDescriptorSetsInfo->layout, pBindDescriptorSetsInfo->firstSet,
 					pBindDescriptorSetsInfo->descriptorSetCount, pBindDescriptorSetsInfo->pDescriptorSets);
 		}
 	}
@@ -3038,12 +3054,16 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkCmdPushDescriptorSet2(
 	// If stageFlags specifies a subset of all stages corresponding to one or more pipeline bind points,
 	// the binding operation still affects all stages corresponding to the given pipeline bind point(s)
 	// as if the equivalent original version of this command had been called with the same parameters.
-	if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+	if (pPushDescriptorSetInfo->stageFlags & kMVKShaderStageAllGraphicsMask) {
 		MVKAddCmd(PushDescriptorSet, commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pPushDescriptorSetInfo->layout,
 				pPushDescriptorSetInfo->set, pPushDescriptorSetInfo->descriptorWriteCount, pPushDescriptorSetInfo->pDescriptorWrites);
 	}
 	if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
 		MVKAddCmd(PushDescriptorSet, commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pPushDescriptorSetInfo->layout,
+				pPushDescriptorSetInfo->set, pPushDescriptorSetInfo->descriptorWriteCount, pPushDescriptorSetInfo->pDescriptorWrites);
+	}
+	if (pPushDescriptorSetInfo->stageFlags & kMVKShaderStageRayTracingMask) {
+		MVKAddCmd(PushDescriptorSet, commandBuffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pPushDescriptorSetInfo->layout,
 				pPushDescriptorSetInfo->set, pPushDescriptorSetInfo->descriptorWriteCount, pPushDescriptorSetInfo->pDescriptorWrites);
 	}
 	MVKTraceVulkanCallEnd();
@@ -3391,6 +3411,139 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkCmdWriteAccelerationStructuresPropertiesKHR(
     
     MVKTraceVulkanCallStart();
     MVKAddCmd(WriteAccelerationStructuresProperties, commandBuffer, accelerationStructureCount, pAccelerationStructures, queryType, queryPool, firstQuery);
+    MVKTraceVulkanCallEnd();
+}
+
+
+#pragma mark -
+#pragma mark VK_KHR_ray_tracing_maintenance1 extension
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdTraceRaysIndirect2KHR(
+    VkCommandBuffer                             commandBuffer,
+    VkDeviceAddress                             indirectDeviceAddress) {
+
+    MVKTraceVulkanCallStart();
+    MVKAddCmd(TraceRaysIndirect2, commandBuffer, indirectDeviceAddress);
+    MVKTraceVulkanCallEnd();
+}
+
+
+#pragma mark -
+#pragma mark VK_KHR_ray_tracing_pipeline extension
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateRayTracingPipelinesKHR(
+    VkDevice                                    device,
+    VkDeferredOperationKHR                      deferredOperation,
+    VkPipelineCache                             pipelineCache,
+    uint32_t                                    createInfoCount,
+    const VkRayTracingPipelineCreateInfoKHR*    pCreateInfos,
+    const VkAllocationCallbacks*                pAllocator,
+    VkPipeline*                                 pPipelines) {
+
+    MVKTraceVulkanCallStart();
+	MVKApiScope _mvkApiScope(kMVKApiPipeline);
+    MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+    VkResult rslt = mvkDev->createPipelines<MVKRayTracingPipeline, VkRayTracingPipelineCreateInfoKHR>(pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+    // Deferring is optional; creation completed inline above.
+    if (deferredOperation != VK_NULL_HANDLE && rslt == VK_SUCCESS) { rslt = VK_OPERATION_NOT_DEFERRED_KHR; }
+    MVKTraceVulkanCallEnd();
+    return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetRayTracingShaderGroupHandlesKHR(
+    VkDevice                                    device,
+    VkPipeline                                  pipeline,
+    uint32_t                                    firstGroup,
+    uint32_t                                    groupCount,
+    size_t                                      dataSize,
+    void*                                       pData) {
+
+    MVKTraceVulkanCallStart();
+    // Calling this on VK_NULL_HANDLE is invalid usage, but it is what engines that skip
+    // checking vkCreateRayTracingPipelinesKHR results do with the failed entry,
+    // and under Wine the resulting fault kills the process. Zero deterministic handles plus
+    // an error beats a crash.
+    VkResult rslt;
+    MVKRayTracingPipeline* mvkPL = (MVKRayTracingPipeline*)pipeline;
+    if ( !mvkPL ) {
+        if (pData && dataSize) { memset(pData, 0, dataSize); }
+        rslt = MVKDevice::getMVKDevice(device)->reportError(VK_ERROR_INITIALIZATION_FAILED, "vkGetRayTracingShaderGroupHandlesKHR(): Called on a VK_NULL_HANDLE pipeline (was its creation refused?).");
+    } else {
+        rslt = mvkPL->getShaderGroupHandles(firstGroup, groupCount, dataSize, pData);
+    }
+    MVKTraceVulkanCallEnd();
+    return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(
+    VkDevice                                    device,
+    VkPipeline                                  pipeline,
+    uint32_t                                    firstGroup,
+    uint32_t                                    groupCount,
+    size_t                                      dataSize,
+    void*                                       pData) {
+
+    MVKTraceVulkanCallStart();
+    MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+    VkResult rslt = mvkDev->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(): Capture-replay group handles are not supported (rayTracingPipelineShaderGroupHandleCaptureReplay is VK_FALSE).");
+    MVKTraceVulkanCallEnd();
+    return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdTraceRaysKHR(
+    VkCommandBuffer                             commandBuffer,
+    const VkStridedDeviceAddressRegionKHR*      pRaygenShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR*      pMissShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR*      pHitShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR*      pCallableShaderBindingTable,
+    uint32_t                                    width,
+    uint32_t                                    height,
+    uint32_t                                    depth) {
+
+    MVKTraceVulkanCallStart();
+    MVKAddCmd(TraceRays, commandBuffer,
+              pRaygenShaderBindingTable, pMissShaderBindingTable,
+              pHitShaderBindingTable, pCallableShaderBindingTable,
+              width, height, depth);
+    MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdTraceRaysIndirectKHR(
+    VkCommandBuffer                             commandBuffer,
+    const VkStridedDeviceAddressRegionKHR*      pRaygenShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR*      pMissShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR*      pHitShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR*      pCallableShaderBindingTable,
+    VkDeviceAddress                             indirectDeviceAddress) {
+
+    MVKTraceVulkanCallStart();
+    MVKAddCmd(TraceRaysIndirect, commandBuffer,
+              pRaygenShaderBindingTable, pMissShaderBindingTable,
+              pHitShaderBindingTable, pCallableShaderBindingTable,
+              indirectDeviceAddress);
+    MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkDeviceSize vkGetRayTracingShaderGroupStackSizeKHR(
+    VkDevice                                    device,
+    VkPipeline                                  pipeline,
+    uint32_t                                    group,
+    VkShaderGroupShaderKHR                      groupShader) {
+
+    MVKTraceVulkanCallStart();
+    // Null-guarded like vkGetRayTracingShaderGroupHandlesKHR above.
+    MVKRayTracingPipeline* mvkPL = (MVKRayTracingPipeline*)pipeline;
+    VkDeviceSize stackSize = mvkPL ? mvkPL->getShaderGroupStackSize(group, groupShader) : 0;
+    MVKTraceVulkanCallEnd();
+    return stackSize;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdSetRayTracingPipelineStackSizeKHR(
+    VkCommandBuffer                             commandBuffer,
+    uint32_t                                    pipelineStackSize) {
+
+    // The scheduler kernel sizes its own stack; the app's hint is not needed.
+    MVKTraceVulkanCallStart();
     MVKTraceVulkanCallEnd();
 }
 

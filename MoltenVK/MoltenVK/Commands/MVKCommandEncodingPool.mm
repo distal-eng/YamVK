@@ -745,6 +745,10 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdWriteSerializedAcceler
 	return _commandPool->getDevice()->getCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState(_commandPool);
 }
 
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdTraceRaysConvertDispatchMTLComputePipelineState() {
+	return _commandPool->getDevice()->getCmdTraceRaysConvertDispatchMTLComputePipelineState(_commandPool);
+}
+
 void MVKCommandEncodingPool::clear() {
 	MVKDetachedEncodingPoolResources detached;
 	{

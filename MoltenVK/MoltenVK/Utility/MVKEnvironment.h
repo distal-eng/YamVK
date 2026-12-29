@@ -376,6 +376,16 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * Advertise and enable VK_KHR_ray_tracing_pipeline on devices that support acceleration
+ * structures. Enabled by default: all RP0-RP5 milestones
+ * are green (recursion depth 4, callable/any-hit/intersection stages, direct + both
+ * indirect trace paths). Disable to hide the extension.
+ */
+#ifndef MVK_CONFIG_ENABLE_RAY_TRACING_PIPELINE
+#   define MVK_CONFIG_ENABLE_RAY_TRACING_PIPELINE 1
+#endif
+
+/**
  * Disables the pipeline cache's MTLBinaryArchive use (both the general and the RT
  * scheduler archive). PSOs then compile without archive attach/serialize.
  *
@@ -593,6 +603,19 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
  */
 #ifndef MVK_CONFIG_CB_ERROR_ATTRIBUTION
 #   define MVK_CONFIG_CB_ERROR_ATTRIBUTION 0
+#endif
+
+/**
+ * attribution-only measurement mode. Each vkCmdTraceRays
+ * takes its OWN compute encoder, labeled "vkCmdTraceRays", so Instruments-level
+ * GPU timelines (which bucket by encoder label and do NOT record compute debug
+ * groups) can split the dispatch bucket between RT traversal and ordinary compute.
+ * Costs extra encoder begin/end pairs per trace, so numbers taken with it carry
+ * that overhead; attribution SHARES remain valid.
+ * Disabled by default.
+ */
+#ifndef MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT
+#   define MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT 0
 #endif
 
 /**

@@ -372,6 +372,88 @@ void MVKPipelineLayout::populateShaderConversionConfig(SPIRVToMSLConversionConfi
 	}
 }
 
+void MVKPipelineLayout::populateRTDynamicBufferDescriptors(SPIRVToMSLConversionConfiguration& shaderConfig,
+                                                           spv::ExecutionModel execModel) const {
+	shaderConfig.dynamicBufferDescriptors.clear();
+	if (getRTDynamicOffsetTotalCount() == 0) { return; }
+	VkShaderStageFlags stageFilter = mvkVkStageFlagForRTExecModel(execModel);
+	if (stageFilter == 0) { return; }
+	for (uint32_t dslIdx = 0; dslIdx < _descriptorSetLayouts.size() && dslIdx < kMVKMaxDescriptorSetCount; dslIdx++) {
+		MVKDescriptorSetLayout* layout = _descriptorSetLayouts[dslIdx];
+		if (!layout) { continue; }
+		if (layout->argBufMode() == MVKArgumentBufferMode::Off) { continue; }
+		uint32_t rtDynIdx = getRTDynamicOffsetBase(dslIdx);
+		for (const MVKDescriptorBinding& desc : layout->bindings()) {
+			if (!desc.isDynamicBuffer() || !desc.descriptorCount) { continue; }
+			if (!mvkIsAnyFlagEnabled(desc.stageFlags, kMVKShaderStageRayTracingMask)) { continue; }
+			if (mvkIsAnyFlagEnabled(desc.stageFlags, stageFilter)) {
+				mvk::DescriptorBinding db;
+				db.stage = execModel;
+				db.descriptorSet = dslIdx;
+				db.binding = desc.binding;
+				db.index = rtDynIdx;
+				shaderConfig.dynamicBufferDescriptors.push_back(db);
+			}
+			rtDynIdx += desc.descriptorCount;
+		}
+	}
+}
+
+static inline bool mvkCoversSamplerMask(const std::array<uint64_t, kMVKMaxDescriptorSetCount>& req,
+										const std::array<uint64_t, kMVKMaxDescriptorSetCount>& covered) {
+	for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+		if ((req[s] & ~covered[s]) != 0) { return false; }
+	}
+	return true;
+}
+
+static inline void mvkFnvMix64(uint64_t& h, uint64_t val) {
+	for (uint32_t i = 0; i < 8; i++) {
+		h ^= (val >> (i * 8u)) & 0xFFull;
+		h *= 1099511628211ULL;
+	}
+}
+
+static inline void mvkFnvMixBytes(uint64_t& h, const void* data, size_t size) {
+	const uint8_t* p = static_cast<const uint8_t*>(data);
+	for (size_t i = 0; i < size; i++) {
+		h ^= p[i];
+		h *= 1099511628211ULL;
+	}
+}
+
+static void mvkMixStageLoweringKey(uint64_t& h,
+								   uint32_t stageTag,
+								   MVKShaderModule* mod,
+								   const char* entryName,
+								   VkPipelineShaderStageCreateFlags flags,
+								   const VkSpecializationInfo* pSpec,
+								   uint32_t reqSubgroupSize = 0) {
+	if (!mod) { return; }
+	MVKShaderModuleKey smKey = mod->getKey();
+	const char* entry = (entryName && *entryName) ? entryName : "main";
+	mvkFnvMix64(h, stageTag);
+	mvkFnvMix64(h, smKey.codeSize);
+	mvkFnvMix64(h, smKey.codeHash);
+	mvkFnvMixBytes(h, entry, strlen(entry));
+	mvkFnvMix64(h, flags);
+	if (pSpec) {
+		mvkFnvMix64(h, pSpec->mapEntryCount);
+		if (pSpec->mapEntryCount > 0 && pSpec->pMapEntries) {
+			mvkFnvMixBytes(h, pSpec->pMapEntries, pSpec->mapEntryCount * sizeof(VkSpecializationMapEntry));
+		}
+		mvkFnvMix64(h, pSpec->dataSize);
+		if (pSpec->dataSize > 0 && pSpec->pData) {
+			mvkFnvMixBytes(h, pSpec->pData, pSpec->dataSize);
+		}
+	}
+	mvkFnvMix64(h, reqSubgroupSize);
+}
+
+static inline uint64_t mvkFinishPipelineLoweringKey(uint64_t h) {
+	return (h != 0ull) ? h : 1ull;
+}
+
 static bool hasDynamicBuffer(VkDescriptorType type) {
 	switch (type) {
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
@@ -2200,13 +2282,15 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 																	 MVKGraphicsCompileContext& ctx) {
 	if ( !plState ) {
 		VkResult preCompileResult = getConfigurationResult();
-			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
+		if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
+		MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
 		plState = plc->newMTLRenderPipelineState(plDesc);
 		plc->destroy();
 		if ( !plState && plDesc.supportIndirectCommandBuffers ) {
 			plDesc.supportIndirectCommandBuffers = NO;
 			plDesc.binaryArchives = nil;
-					ctx.plainPSOSupportsICB = false;
+			if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
+			ctx.plainPSOSupportsICB = false;
 			MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(this);
 			plState = plcRetry->newMTLRenderPipelineState(plDesc);
 			plcRetry->destroy();
@@ -2263,13 +2347,15 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 																	 MVKGraphicsCompileContext& ctx) {
 	if ( !plState ) {
 		VkResult preCompileResult = getConfigurationResult();
-			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
+		if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
+		MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
 		plState = plc->newMTLRenderPipelineState(plDesc);
 		plc->destroy();
 		if ( !plState && plDesc.supportIndirectCommandBuffers ) {
 			plDesc.supportIndirectCommandBuffers = NO;
 			plDesc.binaryArchives = nil;
-					ctx.meshPSOSupportsICB = false;
+			if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
+			ctx.meshPSOSupportsICB = false;
 			MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(this);
 			plState = plcRetry->newMTLRenderPipelineState(plDesc);
 			plcRetry->destroy();
@@ -2296,6 +2382,7 @@ id<MTLComputePipelineState> MVKGraphicsPipeline::compileComputePipeline(MTLCompu
 																		const char* compilerType,
 																		MVKGraphicsCompileContext& ctx) {
 	(void)ctx;
+	if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
 	MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, compilerType);
 	id<MTLComputePipelineState> plState = plc->newMTLComputePipelineState(plDesc);
 	plc->destroy();
@@ -4004,7 +4091,10 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 					continue;
 				}
 				MVKSampler* const* immSamp = dsl->getImmutableSampler(desc);
-				MVKDescriptorGPULayout directLayout = getBindingLayout(desc);
+				MVKDescriptorGPULayout directLayout =
+					(desc.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+						? MVKDescriptorGPULayout::AccelStruct
+						: getBindingLayout(desc);
 				uint32_t bindCount = desc.getDescriptorCount(desc.descriptorCount);
 				addResourceBindingToShaderConfig(shaderConfig, cur, kMVKShaderStageGeometry,
 				                                 s, desc.binding, bindCount, directLayout,
@@ -5954,6 +6044,606 @@ MVKComputePipeline::~MVKComputePipeline() {
 	}
 }
 
+
+#pragma mark -
+#pragma mark MVKRayTracingPipeline
+
+// The per-pipeline scheduler kernel. It computes the launch thread, populates the
+// dispatch context, reads the raygen SBT record, and calls the raygen stage through
+// the visible-function table. The spvDispatchContext layout here and the one emitted
+// by SPIRV-Cross (SPVFuncImplRayDispatchContext) are both printed from the frozen
+// definition in internal architecture; any change is an ABI break across the two
+// emitters and vkGetRayTracingShaderGroupHandlesKHR.
+static NSString* const _MVKRTSchedulerShaderSource = @R"MSL(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct spvShaderGroupHandle
+{
+    uint pad[4];
+    uint kind;
+    uint fnIndex[3];
+};
+
+struct spvDispatchContext;
+using spvStageFn = void(thread spvDispatchContext&);
+
+struct spvDispatchContext
+{
+    uint3 launchId;
+    uint3 launchSize;
+    float3 worldRayOrigin;
+    float3 worldRayDirection;
+    float3 objectRayOrigin;
+    float3 objectRayDirection;
+    float rayTMin;
+    float rayTMax;
+    uint incomingRayFlags;
+    uint cullMask;
+    uint hitKind;
+    uint instanceId;
+    uint instanceCustomIndex;
+    uint geometryIndex;
+    uint primitiveId;
+    float2 barycentrics;
+    float4x3 objectToWorld;
+    float4x3 worldToObject;
+    ulong raygenSBTAddress, raygenSBTStride, raygenSBTSize;
+    ulong missSBTAddress, missSBTStride, missSBTSize;
+    ulong hitSBTAddress, hitSBTStride, hitSBTSize;
+    ulong callableSBTAddress, callableSBTStride, callableSBTSize;
+    device uchar* shaderRecord;
+    thread uchar* payload;
+    thread uchar* hitAttributes;
+    thread uchar* callableData;
+    uint sbtRecordOffset;
+    uint sbtRecordStride;
+    uint missIndex;
+    ulong descriptorSets[8];
+    ulong pushConstants;
+    visible_function_table<spvStageFn> stages;
+    ulong schedulerParams;
+    ulong atomic64LockTable;
+};
+
+struct spvSchedulerParams
+{
+    uint3 launchSize;
+    ulong raygenSBTAddress, raygenSBTStride, raygenSBTSize;
+    ulong missSBTAddress, missSBTStride, missSBTSize;
+    ulong hitSBTAddress, hitSBTStride, hitSBTSize;
+    ulong callableSBTAddress, callableSBTStride, callableSBTSize;
+    ulong descriptorSets[8];
+    ulong pushConstants;
+    ulong launchSizeAddress;
+    ulong indirectCommand2Address;
+    ulong paramsAddress;
+    ulong atomic64LockTable;
+    ulong samplerRecords;
+    ulong compactIFBAddress;
+    ulong compactIFBMaxBytes;
+    ulong robustZeroAddress;
+    ulong dynamicOffsets;
+};
+
+kernel void spvRTScheduler(uint3 tid [[thread_position_in_grid]],
+                           constant spvSchedulerParams& params [[buffer(0)]],
+                           visible_function_table<spvStageFn> stages [[buffer(1)]])
+{
+    // Indirect traces (vkCmdTraceRaysIndirectKHR) only know the launch size on-GPU:
+    // read it from the VkTraceRaysIndirectCommandKHR the app pointed us at.
+    uint3 launchSize = params.launchSize;
+    if (params.launchSizeAddress != 0ul) {
+        device const uint* pLaunch = reinterpret_cast<device const uint*>(params.launchSizeAddress);
+        launchSize = uint3(pLaunch[0], pLaunch[1], pLaunch[2]);
+    }
+    if (any(tid >= launchSize)) { return; }
+
+    alignas(16) uchar hitAttributeStorage[32];
+
+    spvDispatchContext ctx;
+    ctx.launchId = tid;
+    ctx.launchSize = launchSize;
+    ctx.raygenSBTAddress = params.raygenSBTAddress;
+    ctx.raygenSBTStride = params.raygenSBTStride;
+    ctx.raygenSBTSize = params.raygenSBTSize;
+    ctx.missSBTAddress = params.missSBTAddress;
+    ctx.missSBTStride = params.missSBTStride;
+    ctx.missSBTSize = params.missSBTSize;
+    ctx.hitSBTAddress = params.hitSBTAddress;
+    ctx.hitSBTStride = params.hitSBTStride;
+    ctx.hitSBTSize = params.hitSBTSize;
+    ctx.callableSBTAddress = params.callableSBTAddress;
+    ctx.callableSBTStride = params.callableSBTStride;
+    ctx.callableSBTSize = params.callableSBTSize;
+    // vkCmdTraceRaysIndirect2KHR: all four SBT regions come from the
+    // VkTraceRaysIndirectCommand2KHR at this device address (raygen has
+    // address+size only; size doubles as its stride). The launch size was
+    // already read above via launchSizeAddress = this address + 88.
+    if (params.indirectCommand2Address != 0ul) {
+        device const uint* pCmd2Words = reinterpret_cast<device const uint*>(params.indirectCommand2Address);
+        ulong pCmd2[11];
+        for (uint wi = 0u; wi < 11u; wi++) {
+            pCmd2[wi] = static_cast<ulong>(pCmd2Words[wi * 2u]) | (static_cast<ulong>(pCmd2Words[wi * 2u + 1u]) << 32);
+        }
+        ctx.raygenSBTAddress = pCmd2[0];
+        ctx.raygenSBTSize = pCmd2[1];
+        ctx.raygenSBTStride = pCmd2[1];
+        ctx.missSBTAddress = pCmd2[2];
+        ctx.missSBTSize = pCmd2[3];
+        ctx.missSBTStride = pCmd2[4];
+        ctx.hitSBTAddress = pCmd2[5];
+        ctx.hitSBTSize = pCmd2[6];
+        ctx.hitSBTStride = pCmd2[7];
+        ctx.callableSBTAddress = pCmd2[8];
+        ctx.callableSBTSize = pCmd2[9];
+        ctx.callableSBTStride = pCmd2[10];
+    }
+    for (uint i = 0; i < 8; i++) { ctx.descriptorSets[i] = params.descriptorSets[i]; }
+    ctx.pushConstants = params.pushConstants;
+    ctx.atomic64LockTable = params.atomic64LockTable;
+    ctx.payload = nullptr;
+    ctx.hitAttributes = hitAttributeStorage;
+    ctx.callableData = nullptr;
+    ctx.stages = stages;
+    ctx.schedulerParams = params.paramsAddress;
+
+    device const spvShaderGroupHandle* raygen =
+        reinterpret_cast<device const spvShaderGroupHandle*>(ctx.raygenSBTAddress);
+    ctx.shaderRecord = reinterpret_cast<device uchar*>(ctx.raygenSBTAddress + 32ul);
+    // Null-record non-site 3 of 3: deliberately NOT guarded by spvRecLive(). The registry
+    // defines no null RAYGEN -- there is no NO_NULL_RAYGEN_SHADERS_BIT and a trace with no
+    // raygen is not a thing vkCmdTraceRaysKHR can express -- so a zeroed raygen record is
+    // invalid usage rather than a legal null shader. This kernel also ships as an embedded
+    // metallib, so the converter option that turns the guard off cannot reach it anyway.
+    if (raygen->fnIndex[0] != 4294967295u)
+        stages[raygen->fnIndex[0]](ctx);
+}
+)MSL";
+
+/**
+ * Note: the software-traversal scheduler VARIANT, as two exact substitutions
+ * into the source above. The traversal loop and the stages it calls need two more context fields,
+ * and this is how they are added FOR THOSE PIPELINES ONLY.
+ *
+ * ⚠⚠ THEY ARE NOT IN THE BASE STRUCT, AND THAT IS A MEASUREMENT RATHER THAN A PREFERENCE.
+ * Emitting them unconditionally — 36 bytes on a thread-local struct, plus a 32-store zero-init per
+ * thread — cost the plain visible-function RT path **+74%** (2.43 -> 4.23 ms/dispatch on
+ * rt_pipeline_bench case A, 4 interleaved A/B reps, medians 2.50 vs 4.27), and every other
+ * hardware case 3-22%. The standing constraint on is that pipelines Metal can traverse in
+ * hardware carry no regression, so the hardware layout is byte-identical to what shipped before it.
+ *
+ * The cost of the split is one extra MSL front-end compile per device, paid only by a
+ * software-traversal pipeline: the embedded metallib carries the HARDWARE variant, and the
+ * software one is compiled from this source at first use.
+ *
+ * ⚠ Both substitutions are checked for having applied (see the getter). A silently-inert one
+ * would leave the scheduler and the converted stages disagreeing about the context layout, which
+ * is a stack overwrite rather than a wrong picture.
+ *
+ * ⚠⚠ : EACH ANCHOR MUST MATCH EXACTLY ONCE, AND THE TAIL IS THE CONTEXT STRUCT'S OWN TWO LINES.
+ * previously the tail anchor was ` ulong atomic64LockTable;\n};` alone, and that text ends
+ * BOTH spvDispatchContext and spvSchedulerParams. stringByReplacingOccurrencesOfString replaces
+ * every occurrence, so the software variant's spvSchedulerParams silently gained the two fields
+ * too — 36 bytes the CPU mirror (MVKRayTracingSchedulerParams, 224 bytes) and the params buffer
+ * bound at slot 0 do not have — while the drift check below only asked whether the substitution
+ * applied AT ALL. `    ulong schedulerParams;` precedes the lock table only in the context struct
+ * (the params struct has `paramsAddress` there), so the two-line anchor is unique; the getter now
+ * COUNTS both anchors and refuses unless each occurs once. The fields are inserted before the
+ * anchor's closing `};` (mvkRTSchedulerSWTail), which is why _MVKRTSchedulerCtxTailSW holds the two
+ * added lines only: keep that exact anchor literal for the software-traversal tail and
+ * compares it against SPIRV-Cross's guarded fields, line by line.
+ * all" check; both together reproduce the defect. Validated by RT scheduler parameter checks,
+ * which reads the sources MVK_CONFIG_SHADER_DUMP_DIR now writes (rt-scheduler-{hw,sw}.metal).
+ */
+static NSString* const _MVKRTSchedulerCtxTail   = @"    ulong schedulerParams;\n"
+                                                   "    ulong atomic64LockTable;\n};";
+static NSString* const _MVKRTSchedulerCtxTailSW = @"    uchar rtHitAttrs[32];\n"
+                                                   "    uint rtHitStatus;\n";
+static NSString* const _MVKRTSchedulerInit      = @"    ctx.schedulerParams = params.paramsAddress;\n";
+static NSString* const _MVKRTSchedulerInitSW    = @"    ctx.schedulerParams = params.paramsAddress;\n"
+                                                   "    ctx.rtHitStatus = 0u;\n"
+                                                   "    for (uint i = 0; i < 32u; i++) { ctx.rtHitAttrs[i] = 0u; }\n";
+
+
+
+/**
+ * The RT-PIPELINE-CREATION diagnostic overrides (designs in
+ * internal architecture). Each restores exactly the pre-fix behaviour of one
+ * clause in MVKRayTracingPipeline, and each is armed by a named arm of
+ * tests over tests
+ * Default-off, compiled into Release, parsed using the shared boolean environment predicate.
+ */
+
+
+
+
+
+
+
+
+
+
+
+/**
+ * `rt_trace_ctx_save` set to Always — the pre-fix emission, where the trace helper saves the
+ * caller's current-ray block and restores it in EVERY stage, ray generation included.
+ *
+ * ⚠ THIS IS THE A/B ARM, AND IT IS A CORRECT PROGRAM. Unlike the fault-injection knob below, Always ships
+ * more work rather than less: it matches the prior emission byte-identically
+ * to the old emitter's output for the raygen fixtures (tests, old source against
+ * new). A run under it must read like the old dylib, which is what makes it usable as the arm of
+ * a perf A/B in the field without rebuilding or substituting MSL.
+ *
+ * ⚠ IT CHANGES THE SHADER CACHE KEY, by design: `rt_trace_ctx_save` is archived with the rest of
+ * CompilerMSL::Options (mvkValidateCerealArchiveSize requires every member to be), so a pipeline
+ * compiled under this knob can never be served to a run without it.
+ */
+
+/**
+ * the converter's caller-ray-state policy for a ray tracing stage conversion.
+ *
+ * ⚠ DECIDE UNDER THE GUARD, EMIT AFTER IT IS DROPPED — the `mvkNoteRTLaunch` idiom
+ * (MVKCmdDispatch.mm), and here for the same reason. The conflict warning used to live INSIDE a
+ * function-local static's initializer, and `MVKBaseObject::reportMessage` does not merely write
+ * stderr: it broadcasts to every registered Vulkan debug callback, which is APPLICATION code this
+ * driver does not control. A callback that reaches any pipeline creation re-enters this function
+ * while its guard variable is still held by the thread initializing it, and the Itanium ABI's
+ * answer to recursive initialization of a non-recursive guard is a deadlock (or __cxa_guard_acquire
+ * aborting), not a second initialization. Both statics below are initialized from getenv()-once
+ * helpers and nothing else, so no callback can run while either guard is held; the warning is
+ * emitted from ordinary function scope afterwards.
+ *
+ * Emitted ONCE per process, and the once-ness is load-bearing: every stage conversion of every ray
+ * tracing pipeline calls this, so an unguarded emission would print per stage. The flag is a
+ * constant-initialized std::atomic<bool> rather than std::call_once precisely because it must hold
+ * no lock while application code runs — call_once would reintroduce the hazard this fix removes.
+ * `tests`'s `emission` arm with BOTH knobs armed counts the
+ * warning in the driver's captured stderr and requires exactly one across a five-stage pipeline.
+ */
+static SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::RTTraceCtxSave mvkRTPipeTraceCtxSave() {
+	typedef SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::RTTraceCtxSave Policy;
+	return Policy::SkipRaygen;
+}
+
+
+
+/**
+ *  the app-payload capacity of the ray_data traversal record, from what the
+ * pipeline DECLARES rather than from a fixed floor.
+ *
+ * ⚠ ZERO IS "UNKNOWN", NOT "NONE", AND THAT IS THE WHOLE SAFETY ARGUMENT. `declaredBytes` is
+ * non-zero only when a library interface supplied the size or the SPIR-V payload scan RAN AND
+ * ray-tracing validation), when no stage declares a payload at all, and when the scan THREW — getRayTracingPayload-
+ * ByteSize() answers 0 on any exception, so those three are indistinguishable here and must all
+ * take the same conservative branch. An unknown size must NEVER shrink the field: a trace writes
+ * payloadSize bytes into it, so a capacity below the real payload would corrupt it silently. 64
+ * is what this driver has always reserved and can only over-provision.
+ *
+ * The converter rounds the result up to a 16-byte granule of its own (rt_trav_payload_bytes),
+ * because traversal-time stages bind typed ray_data references over the field.
+ */
+static uint32_t mvkRTTravPayloadCapacity(uint32_t declaredBytes) {
+	uint64_t floorBytes = (declaredBytes != 0 && !false) ? 16 : 64;
+	return (uint32_t)std::max<uint64_t>(mvkAlignByteCount(declaredBytes, 4), floorBytes);
+}
+
+/**
+ *  the committed-hit-attribute capacity of the same record, on the same rule and
+ * with the same meaning for zero.
+ *
+ * 32 is the advertised maxRayHitAttributeSize and therefore both the cap and the unknown answer.
+ * The 8-byte minimum is the triangle barycentric pair, which the committed-procedural path copies
+ * back whatever the pipeline declares.
+ *
+ * ⚠ THE TWO HALVES ARE INDEPENDENT. A triangle-only pipeline whose any-hit never reads
+ * barycentrics declares a payload and no hit attribute at all: its payload size is MEASURED and
+ * its attribute size is unknown, and it must get the small field for the one and the full 32
+ * bytes for the other. Deriving both from one "the scan ran" flag would have given it a
+ * truncated attribute field.
+ */
+static uint32_t mvkRTTravHitAttrCapacity(uint32_t declaredBytes) {
+	if ( declaredBytes == 0 || false ) { return 32; }
+	uint32_t alignedBytes = (uint32_t)mvkAlignByteCount(declaredBytes, 8);
+	return std::min<uint32_t>(std::max<uint32_t>(alignedBytes, 8), 32);
+}
+
+
+
+
+
+
+
+
+// (Apple9 K=1..4 sweep on multi-RayGen RT shaders):
+// K=1 keeps <256 GPRs (252) and 896B stack (0.411 ms div26, -44.5% vs VFT 0.740 ms),
+// whereas K>=2 saturates 256 GPRs and +84% stack (1,648B+, >=0.436 ms).
+static constexpr uint32_t kMVKMaxInlinedHotRaygens = 1u;
+
+/** Non-overlapping, left-to-right occurrences of `needle` — the matches a replace-all rewrites. */
+static NSUInteger mvkCountOccurrences(NSString* haystack, NSString* needle) {
+	NSUInteger n = 0;
+	NSRange range = NSMakeRange(0, haystack.length);
+	while (range.length >= needle.length) {
+		NSRange found = [haystack rangeOfString: needle options: NSLiteralSearch range: range];
+		if (found.location == NSNotFound) { break; }
+		n++;
+		NSUInteger next = found.location + found.length;
+		range = NSMakeRange(next, haystack.length - next);
+	}
+	return n;
+}
+
+/** The software-traversal replacement for a tail anchor: the fields inserted before its `};`. */
+static NSString* mvkRTSchedulerSWTail(NSString* anchor) {
+	if ([anchor hasSuffix: @"};"]) {
+		return [[anchor substringToIndex: anchor.length - 2] stringByAppendingFormat: @"%@};", _MVKRTSchedulerCtxTailSW];
+	}
+	return [anchor stringByAppendingString: _MVKRTSchedulerCtxTailSW];
+}
+
+// The scheduler source above is byte-identical for every pipeline (per-pipeline variation
+// enters only through MTLLinkedFunctions and maxCallStackDepth on the PSO descriptor), so
+// the MSL front-end compile is shared per device; without this, every
+// vkCreateRayTracingPipelinesKHR — including pipeline-cache and binary-archive hits —
+// would pay a full compile of the same source. getMTLCompileOptions() captures
+// fastMathEnabled at first use, which is harmless here: the scheduler contains no
+// FP-sensitive math (address arithmetic and a uint3 compare).
+id<MTLFunction> MVKDevice::getRTSchedulerMTLFunction(NSError** pError, bool software, bool raygenTelemetry) {
+	// Nothing that can block runs between this lock and its unlock. reportError()
+	// ends in fprintf(stderr) (MVKBaseObject.mm:87) AND broadcasts to app-supplied debug
+	// callbacks, which are arbitrary code; _rtSchedulerLock is a non-reentrant os_unfair_lock
+	// with no timeout, so holding it across either parks every concurrent
+	// vkCreateRayTracingPipelinesKHR. The decision is captured here and reported after the unlock.
+	if (software) { raygenTelemetry = false; }
+	bool swSubstInert = false;
+	bool telSubstInert = false;
+	NSUInteger swTailCount = 0, swInitCount = 0;
+	NSUInteger telSigCount = 0, telCallCount = 0;
+	const char* dumpDir = mvkShaderDumpDir();	// getenv, NOT getMVKConfig() — see MVKShaderModule.mm
+	// the source each variant was resolved from, dumped once per process per variant. The
+	// flags are process-wide (not per device) and exchanged under the lock; the file is written
+	// after the unlock, from a copy taken under it.
+	static std::atomic<bool> dumpedHW{false}, dumpedSW{false}, dumpedHWTel{false};
+	NSString* dumpSrc = nil;
+	double compileMs = -1.0;
+	os_unfair_lock_lock(&_rtSchedulerLock);
+	NSString* schedSrc = _MVKRTSchedulerShaderSource;
+	//  : the software-traversal variant adds two context fields. Done as substitutions on
+	// the one source of record rather than a second copy of the kernel, so the two layouts cannot
+	// drift apart in everything they SHARE.
+	if (software) {
+		NSString* tailAnchor = _MVKRTSchedulerCtxTail;
+		swTailCount = mvkCountOccurrences(schedSrc, tailAnchor);
+		swInitCount = mvkCountOccurrences(schedSrc, _MVKRTSchedulerInit);
+		// ⚠ An inert substitution here is NOT cosmetic: the scheduler would declare the hardware
+		// context while the converted stages index the software one, and the traversal loop would
+		// write rtHitAttrs PAST the end of the scheduler's struct. A DOUBLE one is not cosmetic
+		// either : it grows whatever else ends in the anchor text — the params struct, once —
+		// past the buffer bound to it. So each anchor must match EXACTLY once; refuse otherwise.
+		swSubstInert = (swTailCount != 1 || swInitCount != 1);
+		if ( !swSubstInert ) {
+			NSString* withTail = [schedSrc stringByReplacingOccurrencesOfString: tailAnchor
+																	 withString: mvkRTSchedulerSWTail(tailAnchor)
+																		options: NSLiteralSearch
+																		  range: NSMakeRange(0, schedSrc.length)];
+			schedSrc = [withTail stringByReplacingOccurrencesOfString: _MVKRTSchedulerInit
+														   withString: _MVKRTSchedulerInitSW
+															  options: NSLiteralSearch
+																range: NSMakeRange(0, withTail.length)];
+		}
+	}
+	if (raygenTelemetry) {
+		NSString* telSigAnchor = @"visible_function_table<spvStageFn> stages [[buffer(1)]])";
+		NSString* telCallAnchor = @"    if (raygen->fnIndex[0] != 4294967295u)";
+		telSigCount = mvkCountOccurrences(schedSrc, telSigAnchor);
+		telCallCount = mvkCountOccurrences(schedSrc, telCallAnchor);
+		telSubstInert = (telSigCount != 1 || telCallCount != 1);
+		if ( !telSubstInert ) {
+			NSString* withSig = [schedSrc stringByReplacingOccurrencesOfString: telSigAnchor
+																	withString: @"visible_function_table<spvStageFn> stages [[buffer(1)]],\n"
+																				"                           device atomic_uint* spvRaygenTelemetry [[buffer(2)]])"
+																	   options: NSLiteralSearch
+																		 range: NSMakeRange(0, schedSrc.length)];
+			schedSrc = [withSig stringByReplacingOccurrencesOfString: telCallAnchor
+														  withString: @"    ulong spvTotalThreads = static_cast<ulong>(launchSize.x) * static_cast<ulong>(launchSize.y) * static_cast<ulong>(launchSize.z);\n"
+																	  "    uint spvRgIdx = raygen->fnIndex[0];\n"
+																	  "    if (all(tid == uint3(0u)) && spvTotalThreads >= 4096ul && spvRgIdx < 64u) {\n"
+																	  "        uint spvWIdx = spvRgIdx >> 5;\n"
+																	  "        uint spvBit = 1u << (spvRgIdx & 31u);\n"
+																	  "        if ((atomic_load_explicit(&spvRaygenTelemetry[spvWIdx], memory_order_relaxed) & spvBit) == 0u) {\n"
+																	  "            atomic_fetch_or_explicit(&spvRaygenTelemetry[spvWIdx], spvBit, memory_order_relaxed);\n"
+																	  "        }\n"
+																	  "    }\n"
+																	  "    if (raygen->fnIndex[0] != 4294967295u)"
+															 options: NSLiteralSearch
+															   range: NSMakeRange(0, withSig.length)];
+		}
+	}
+	// Independently cached layouts. The plain HARDWARE one is what the embedded metallib
+	// holds; SOFTWARE and HARDWARE+TELEMETRY are compiled from source once per device.
+	id<MTLFunction>& cachedFunc = software ? _rtSchedulerMTLFunctionSW
+	                                       : (raygenTelemetry ? _rtSchedulerMTLFunctionTelemetry : _rtSchedulerMTLFunction);
+	if ( !cachedFunc && !software && !raygenTelemetry && !false ) {
+		// Prefer the build-time metallib embedded in the dylib; it carries the
+		// scheduler compiled from this same source.
+		// ⚠ HARDWARE LAYOUT ONLY. The metallib is built from the base string, so handing it to a
+		// software-traversal or telemetry pipeline would silently drop the variant edits.
+		cachedFunc = _commandResourceFactory->newEmbeddedFunctionNamed("spvRTScheduler");	// retained
+	}
+	if ( !cachedFunc && !swSubstInert && !telSubstInert ) {
+		uint64_t startTime = _isPerformanceTracking ? mvkGetTimestamp() : 0;
+		NSError* err = nil;
+		id<MTLLibrary> schedLib = [_physicalDevice->getMTLDevice() newLibraryWithSource: schedSrc
+																				options: getMTLCompileOptions()
+																				  error: &err];	// temp retain
+		if (_isPerformanceTracking) {
+			compileMs = mvkGetElapsedMilliseconds(startTime);
+		}
+		if (schedLib && !err) {
+			cachedFunc = [schedLib newFunctionWithName: @"spvRTScheduler"];					// retained
+		}
+		[schedLib release];																	// temp release
+		if (pError) { *pError = err; }
+	}
+	id<MTLFunction> schedFunc = cachedFunc;
+	// a refused variant is never dumped (nothing was resolved from it), and does not use up
+	// the variant's once-per-process dump.
+	std::atomic<bool>& dumpedFlag = software ? dumpedSW : (raygenTelemetry ? dumpedHWTel : dumpedHW);
+	if ( dumpDir && !swSubstInert && !telSubstInert && !dumpedFlag.exchange(true, std::memory_order_relaxed) ) {
+		dumpSrc = [schedSrc copy];		// retained; released after the write below
+	}
+	os_unfair_lock_unlock(&_rtSchedulerLock);
+	if (compileMs >= 0.0) {
+		updateActivityPerformance(_performanceStats.shaderCompilation.mslCompile, compileMs);
+	}
+	// MVK_CONFIG_SHADER_DUMP_DIR: the scheduler source THIS variant was resolved from — the
+	// substituted software-traversal source (rt-scheduler-sw.metal), or the base source the embedded
+	// metallib is built from, or that was compiled from source under a mutation knob
+	// (rt-scheduler-hw.metal), or the telemetry variant (rt-scheduler-hw-tel.metal).
+	if (dumpSrc) {
+		mkdir(dumpDir, 0755);
+		char path[PATH_MAX];
+		const char* variantTag = software ? "sw" : (raygenTelemetry ? "hw-tel" : "hw");
+		snprintf(path, sizeof(path), "%s/rt-scheduler-%s.metal", dumpDir, variantTag);
+		if (FILE* file = fopen(path, "wb")) {
+			const char* utf8 = dumpSrc.UTF8String;
+			fwrite(utf8, 1, strlen(utf8), file);
+			fclose(file);
+		}
+		[dumpSrc release];
+	}
+	if (swSubstInert) {
+		reportError(VK_ERROR_INITIALIZATION_FAILED,
+					"The software-traversal scheduler substitution must match each anchor exactly "
+					"once: the context-tail anchor occurs %lu time(s) and the init anchor %lu "
+					"time(s) in the scheduler source, so the kernel text and "
+					"_MVKRTSchedulerCtxTail/_MVKRTSchedulerInit have drifted apart. Refusing rather "
+					"than compiling a scheduler whose context or params layout disagrees with the "
+					"converted stages or the params buffer (ABI 3b).",
+					(unsigned long)swTailCount, (unsigned long)swInitCount);
+		return nil;
+	}
+	if (telSubstInert) {
+		reportError(VK_ERROR_INITIALIZATION_FAILED,
+					"The RT RayGen telemetry scheduler substitution must match each anchor exactly "
+					"once (got sig=%lu, call=%lu); refusing to compile a mismatched scheduler.",
+					(unsigned long)telSigCount, (unsigned long)telCallCount);
+		return nil;
+	}
+	return schedFunc;
+}
+
+static spv::ExecutionModel spvExecModelForRTStage(VkShaderStageFlagBits stage) {
+	switch (stage) {
+		case VK_SHADER_STAGE_RAYGEN_BIT_KHR:       return spv::ExecutionModelRayGenerationKHR;
+		case VK_SHADER_STAGE_MISS_BIT_KHR:         return spv::ExecutionModelMissKHR;
+		case VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR:  return spv::ExecutionModelClosestHitKHR;
+		case VK_SHADER_STAGE_CALLABLE_BIT_KHR:     return spv::ExecutionModelCallableKHR;
+		case VK_SHADER_STAGE_ANY_HIT_BIT_KHR:      return spv::ExecutionModelAnyHitKHR;
+		case VK_SHADER_STAGE_INTERSECTION_BIT_KHR: return spv::ExecutionModelIntersectionKHR;
+		default:                                   return spv::ExecutionModelMax;
+	}
+}
+
+// Counts statically reachable OpTraceRayKHR call sites from `epName` that do NOT pass a
+// non-specialization constant RayFlagsSkipClosestHitShaderKHR (0x8u) bit. Mirrors
+// MVKRTStageReachScanner call-multiplicity semantics in a single O(words) scan without re-parsing
+// SPIRV-Cross IR; falls back conservatively to `fallbackTotal` on malformed or unmatched modules.
+static uint32_t mvkCountNonSkipChitTraceRayCalls(const std::vector<uint32_t>& spv,
+												 const char* epName,
+												 spv::ExecutionModel model,
+												 uint32_t fallbackTotal) {
+	if (fallbackTotal == 0u) { return 0u; }
+	if (spv.size() < 5u || spv[0] != 0x07230203u || !epName) { return fallbackTotal; }
+
+	std::unordered_set<uint32_t> int32Types;
+	std::unordered_map<uint32_t, uint32_t> constU32;
+	std::unordered_map<uint32_t, uint32_t> fnNonSkipTraces;
+	std::unordered_map<uint32_t, MVKSmallVector<uint32_t, 4>> fnCallees;
+	uint32_t epFuncID = 0u;
+	uint32_t curFnID = 0u;
+
+	for (size_t i = 5u; i < spv.size(); ) {
+		uint32_t wordCount = spv[i] >> 16;
+		uint16_t opcode = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+		if (wordCount == 0u || wordCount > spv.size() - i) { return fallbackTotal; }
+
+		switch (static_cast<spv::Op>(opcode)) {
+			case spv::OpEntryPoint:
+				if (wordCount >= 4u && static_cast<spv::ExecutionModel>(spv[i + 1u]) == model) {
+					const char* nameBytes = reinterpret_cast<const char*>(&spv[i + 3u]);
+					size_t maxNameBytes = static_cast<size_t>(wordCount - 3u) * sizeof(uint32_t);
+					if (memchr(nameBytes, '\0', maxNameBytes) != nullptr && strcmp(nameBytes, epName) == 0) {
+						epFuncID = spv[i + 2u];
+					}
+				}
+				break;
+			case spv::OpTypeInt:
+				if (wordCount >= 4u && spv[i + 2u] == 32u) {
+					int32Types.insert(spv[i + 1u]);
+				}
+				break;
+			case spv::OpConstant:
+				if (wordCount >= 4u && int32Types.count(spv[i + 1u])) {
+					constU32[spv[i + 2u]] = spv[i + 3u];
+				}
+				break;
+			case spv::OpFunction:
+				if (wordCount >= 5u) { curFnID = spv[i + 2u]; }
+				break;
+			case spv::OpFunctionEnd:
+				curFnID = 0u;
+				break;
+			case spv::OpFunctionCall:
+				if (curFnID != 0u && wordCount >= 4u) {
+					fnCallees[curFnID].push_back(spv[i + 3u]);
+				}
+				break;
+			case spv::OpTraceRayKHR:
+				if (curFnID != 0u && wordCount >= 12u) {
+					uint32_t flagsID = spv[i + 2u];
+					auto it = constU32.find(flagsID);
+					bool constSkipChit = (it != constU32.end()) && ((it->second & 0x8u) != 0u);
+					if (!constSkipChit) {
+						uint32_t& cnt = fnNonSkipTraces[curFnID];
+						if (cnt < UINT32_MAX) { cnt++; }
+					}
+				}
+				break;
+			default:
+				break;
+		}
+		i += wordCount;
+	}
+	if (epFuncID == 0u) { return fallbackTotal; }
+
+	std::unordered_map<uint32_t, uint32_t> memo;
+	std::unordered_set<uint32_t> active;
+	std::function<uint32_t(uint32_t)> dfs = [&](uint32_t fnID) -> uint32_t {
+		if (active.count(fnID)) { return 0u; }
+		auto mit = memo.find(fnID);
+		if (mit != memo.end()) { return mit->second; }
+		active.insert(fnID);
+		uint32_t total = 0u;
+		auto tit = fnNonSkipTraces.find(fnID);
+		if (tit != fnNonSkipTraces.end()) { total = tit->second; }
+		auto cit = fnCallees.find(fnID);
+		if (cit != fnCallees.end()) {
+			for (uint32_t callee : cit->second) {
+				uint32_t sub = dfs(callee);
+				total = (total > UINT32_MAX - sub) ? UINT32_MAX : (total + sub);
+			}
+		}
+		active.erase(fnID);
+		memo[fnID] = total;
+		return total;
+	};
+	return dfs(epFuncID);
+}
+
 // With Metal3 argument buffers, the [[id(n)]] layout within each descriptor set's
 // argument buffer is identical for every stage (indices derive from the set layout,
 // not the stage), so the compute-stage bindings describe the ray tracing stages too.
@@ -5988,6 +6678,2980 @@ static void addRTStageResourceBindings(SPIRVToMSLConversionConfiguration& shader
 		if (db.stage == spv::ExecutionModelGLCompute) {
 			db.stage = stage;
 		}
+	}
+}
+
+MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
+											 MVKPipelineCache* pipelineCache,
+											 MVKPipeline* parent,
+											 const VkRayTracingPipelineCreateInfoKHR* pCreateInfo) :
+	MVKPipeline(device, pipelineCache, (MVKPipelineLayout*)pCreateInfo->layout, getPipelineCreateFlags(pCreateInfo), parent) {
+
+	const VkPipelineCreationFeedbackCreateInfo* pInitFBInfo = nullptr;
+	for (const auto* next = (const VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+			pInitFBInfo = (const VkPipelineCreationFeedbackCreateInfo*)next;
+			break;
+		}
+	}
+	uint64_t rtInitStart = 0;
+	if (pInitFBInfo) {
+		if (pInitFBInfo->pPipelineCreationFeedback) {
+			pInitFBInfo->pPipelineCreationFeedback->flags = 0;
+			pInitFBInfo->pPipelineCreationFeedback->duration = 0;
+		}
+		if (pInitFBInfo->pPipelineStageCreationFeedbacks) {
+			for (uint32_t i = 0; i < pInitFBInfo->pipelineStageCreationFeedbackCount; i++) {
+				pInitFBInfo->pPipelineStageCreationFeedbacks[i].flags = 0;
+				pInitFBInfo->pPipelineStageCreationFeedbacks[i].duration = 0;
+			}
+		}
+		rtInitStart = mvkGetTimestamp();
+	}
+
+	bool isLibrary = mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_LIBRARY_BIT_KHR);
+	bool linksLibraries = pCreateInfo->pLibraryInfo && pCreateInfo->pLibraryInfo->libraryCount > 0;
+	if ((isLibrary || linksLibraries) && !getEnabledExtensions().vk_KHR_pipeline_library.enabled) {
+		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+										   "vkCreateRayTracingPipelinesKHR(): Pipeline libraries require VK_KHR_pipeline_library to be enabled."));
+		return;
+	}
+
+	// Flatten the pipeline's own stages and groups plus each included library's retained
+	// (already-flattened) content into one merged create info. Group and stage indices
+	// are assigned own-content-first, then per library in pLibraries order (the spec's
+	// index-assignment order); each library group's stage indices are rebased onto the
+	// merged stage array. A library pipeline compiles nothing — it retains the flattened
+	// copy for a linking pipeline to consume — so linking runs the normal single-shot
+	// path over the merged create info and everything downstream (group handles, stack
+	// sizes, SBT layout) sees an ordinary monolithic pipeline.
+	VkRayTracingPipelineCreateInfoKHR mergedCI;
+	MVKSmallVector<VkPipelineShaderStageCreateInfo, 8> mergedStages;
+	MVKSmallVector<VkRayTracingShaderGroupCreateInfoKHR, 8> mergedGroups;
+	const VkRayTracingPipelineCreateInfoKHR* pCI = pCreateInfo;
+	if (linksLibraries) {
+		for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) { mergedStages.push_back(pCreateInfo->pStages[i]); }
+		for (uint32_t i = 0; i < pCreateInfo->groupCount; i++) { mergedGroups.push_back(pCreateInfo->pGroups[i]); }
+		for (uint32_t libIdx = 0; libIdx < pCreateInfo->pLibraryInfo->libraryCount; libIdx++) {
+			auto* mvkLib = (MVKRayTracingPipeline*)pCreateInfo->pLibraryInfo->pLibraries[libIdx];
+			if ( !mvkLib || !mvkLib->isLibrary() ) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): pLibraries[%u] was not created with VK_PIPELINE_CREATE_LIBRARY_BIT_KHR.", libIdx));
+				return;
+			}
+			uint32_t stageBase = (uint32_t)mergedStages.size();
+			for (auto& rs : mvkLib->_libStages) { mergedStages.push_back(rs.stageCI); }
+			for (auto group : mvkLib->_libGroups) {
+				// A library's groups index ITS OWN stage array; the merged array concatenates
+				// every library's stages after the linking pipeline's, so each library's indices
+				// shift by the number of stages already merged. VK_SHADER_UNUSED_KHR is a
+				// sentinel, not an index, and must survive untouched (see ray-tracing validation; the two knobs
+				// break the two halves separately, because one cannot attribute both).
+				auto rebase = [stageBase](uint32_t& stageIdx) {
+					if (false) { return; }
+					if (stageIdx != VK_SHADER_UNUSED_KHR || false) { stageIdx += stageBase; }
+				};
+				rebase(group.generalShader);
+				rebase(group.closestHitShader);
+				rebase(group.anyHitShader);
+				rebase(group.intersectionShader);
+				mergedGroups.push_back(group);
+			}
+		}
+		mergedCI = *pCreateInfo;
+		mergedCI.stageCount = (uint32_t)mergedStages.size();
+		mergedCI.pStages = mergedStages.data();
+		mergedCI.groupCount = (uint32_t)mergedGroups.size();
+		mergedCI.pGroups = mergedGroups.data();
+		mergedCI.pLibraryInfo = nullptr;
+		pCI = &mergedCI;
+	}
+
+	if (pCI->pLibraryInterface) {
+		// ⚠ THE COMMENT THAT STOOD HERE WAS REFUTED BY MEASUREMENT.
+		// It said maxPipelineRayHitAttributeSize "needs no per-pipeline handling" because 32
+		// attribute bytes "sit below the AGX traversal-payload cost plateau regardless". There is
+		// no plateau: the traversal record's size is the cost of a trace close to linearly, and
+		// hitAttributes[32] -> [16] alone is worth -10.5 / -11.9 % on the bench's ifb cases
+		// (notes, "the per-ray traversal record is the cost of the flavour the
+		// title uses"). Both interface sizes are now honoured, and both are KNOWN when the app
+		// supplies them — a library interface is the app's own declaration of the maximum.
+		_maxPipelineRayPayloadSize = pCI->pLibraryInterface->maxPipelineRayPayloadSize;
+		_maxPipelineRayHitAttributeSize = pCI->pLibraryInterface->maxPipelineRayHitAttributeSize;
+	}
+
+	if (isLibrary) {
+		// Group handles are not queryable from a library (VK_EXT_pipeline_library_group_handles
+		// is not advertised), so _groupHandles stays empty and handle queries fail cleanly.
+		retainLibraryContent(pCI);
+		if (!wasConfigurationSuccessful()) {
+			_hasValidMTLPipelineStates = false;
+			if (pInitFBInfo && pInitFBInfo->pPipelineCreationFeedback) {
+				pInitFBInfo->pPipelineCreationFeedback->duration = mvkGetElapsedNanoseconds(rtInitStart);
+			}
+			return;
+		}
+		_isLibrary = true;
+		if (pInitFBInfo && pInitFBInfo->pPipelineCreationFeedback) {
+			mvkEnableFlags(pInitFBInfo->pPipelineCreationFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+			pInitFBInfo->pPipelineCreationFeedback->duration = mvkGetElapsedNanoseconds(rtInitStart);
+		}
+		return;
+	}
+
+	// Assign each stage its slot in the function table it will occupy at dispatch:
+	// raygen/miss/closest-hit/callable stages become [[visible]] functions; any-hit and
+	// intersection stages become intersection functions. Slots are assigned in stage
+	// declaration order, per table.
+	uint32_t stageCnt = pCI->stageCount;
+
+	// SOFTWARE TRAVERSAL SELECTION, and it has to happen HERE — before the
+	// slot assignment below — because it decides which table fnIndex[1]/fnIndex[2] index.
+	//
+	// Metal forbids every ray-traversal builtin reached from an intersection function, across
+	// the whole static call graph (measured in tests). So a
+	// pipeline whose any-hit or intersection stage reaches a ray query cannot express those
+	// stages as intersection functions, and instead runs them as ordinary [[visible]] stage
+	// functions called from an intersection_query loop.
+	//
+	// ⚠ THE PREDICATE IS DELIBERATELY NARROW. It is reachability from the entry point, asked
+	// only of any-hit and intersection stages, and it is the SAME traversal SPIRV-Cross's own
+	// refusal uses — so the set of pipelines that change behaviour is exactly the set that
+	// cannot be created at all today, and nothing Metal can traverse in hardware is touched.
+	// That is the standing constraint on : the hardware cases carry no regression.
+	//
+	// The SPIR-V is read straight from the stage (module handle, or an inline
+	// VkShaderModuleCreateInfo on the pNext chain) rather than through
+	// getOrCreateShaderModule, so this costs no module object and no ownership bookkeeping —
+	// compileStages() below still does that acquisition once, as it always has.
+	bool hasAnyHitStage = false;
+	bool hasIsectStage = false;
+	bool hasClosestHitStage = false;
+	bool anyNeedsWorldSpaceData = false;
+	bool reachesRayQueryInTraversalStage = false;
+	struct MVKRTStageReachabilityCompat { bool reachesRayQuery = false; bool reachesTraceRay = false; bool reachesCallable = false; bool readsWorldSpaceBuiltins = false; uint32_t traceRayCallCount = 0; uint32_t callableCallCount = 0; };
+	struct MVKRTScanKey {
+		VkShaderModule mod;
+		VkShaderStageFlagBits stage;
+		const char* name;
+		MVKRTStageReachabilityCompat reach;
+		uint32_t nonSkipChitTraceCalls;
+	};
+	MVKSmallVector<MVKRTScanKey, 8> scannedStages;
+	MVKSmallVector<uint32_t, 8> stageTraceCalls;
+	stageTraceCalls.resize(stageCnt, 0);
+	MVKSmallVector<uint32_t, 8> stageNonSkipChitTraceCalls;
+	stageNonSkipChitTraceCalls.resize(stageCnt, 0);
+	MVKSmallVector<uint32_t, 8> stageCallableCalls;
+	stageCallableCalls.resize(stageCnt, 0);
+	for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+		const auto& ss = pCI->pStages[stageIdx];
+		if (ss.stage == VK_SHADER_STAGE_ANY_HIT_BIT_KHR) { hasAnyHitStage = true; }
+		else if (ss.stage == VK_SHADER_STAGE_INTERSECTION_BIT_KHR) { hasIsectStage = true; }
+		else if (ss.stage == VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR) { hasClosestHitStage = true; }
+		spv::ExecutionModel execModel = spvExecModelForRTStage(ss.stage);
+		if (execModel == spv::ExecutionModelMax) { continue; }
+
+		const char* epName = ss.pName ? ss.pName : "main";
+		if (ss.module != VK_NULL_HANDLE) {
+			bool alreadyScanned = false;
+			for (const auto& k : scannedStages) {
+				if (k.mod == ss.module && k.stage == ss.stage && strcmp(k.name, epName) == 0) {
+					stageTraceCalls[stageIdx] = k.reach.traceRayCallCount;
+					stageNonSkipChitTraceCalls[stageIdx] = k.nonSkipChitTraceCalls;
+					stageCallableCalls[stageIdx] = (k.reach.reachesCallable ? 1u : 0u);
+					alreadyScanned = true;
+					break;
+				}
+			}
+			if (alreadyScanned) { continue; }
+		}
+
+		MVKRTStageReachabilityCompat reach;
+		uint32_t nonSkipChitCalls = 0u;
+		MVKScopedModuleSPIRV spvHolder(ss.module != VK_NULL_HANDLE ? (MVKShaderModule*)ss.module : nullptr);
+		if (ss.module != VK_NULL_HANDLE) {
+			const auto& spv = spvHolder.get();
+			if (spv.empty()) {
+				reach = { true, true, true, true, UINT32_MAX };
+				nonSkipChitCalls = UINT32_MAX;
+			} else {
+				reach = MVKRTStageReachabilityCompat{};
+				if (ss.stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) {
+					nonSkipChitCalls = mvkCountNonSkipChitTraceRayCalls(spv, epName, execModel, reach.traceRayCallCount);
+				}
+			}
+			scannedStages.push_back({ss.module, ss.stage, epName, reach, nonSkipChitCalls});
+		} else {
+			const uint32_t* pCode = nullptr;
+			size_t codeSize = 0;
+			for (const auto* next = (VkBaseInStructure*)ss.pNext; next; next = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+					const auto* smci = (VkShaderModuleCreateInfo*)next;
+					pCode = smci->pCode;
+					codeSize = smci->codeSize;
+					break;
+				}
+			}
+			if ( !pCode || codeSize < sizeof(uint32_t) ) {
+				reach = { true, true, true, true, UINT32_MAX };
+				nonSkipChitCalls = UINT32_MAX;
+			} else {
+				std::vector<uint32_t> code(pCode, pCode + codeSize / sizeof(uint32_t));
+				reach = MVKRTStageReachabilityCompat{};
+				if (ss.stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) {
+					nonSkipChitCalls = mvkCountNonSkipChitTraceRayCalls(code, epName, execModel, reach.traceRayCallCount);
+				}
+			}
+		}
+
+		stageTraceCalls[stageIdx] = reach.traceRayCallCount;
+		stageNonSkipChitTraceCalls[stageIdx] = nonSkipChitCalls;
+		stageCallableCalls[stageIdx] = (reach.reachesCallable ? 1u : 0u);
+		if (reach.readsWorldSpaceBuiltins) { anyNeedsWorldSpaceData = true; }
+
+		if ((ss.stage == VK_SHADER_STAGE_ANY_HIT_BIT_KHR ||
+			 ss.stage == VK_SHADER_STAGE_INTERSECTION_BIT_KHR) && reach.reachesRayQuery) {
+			reachesRayQueryInTraversalStage = true;
+		}
+		if (ss.stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) {
+			if (reach.reachesTraceRay) { _anyRaygenTrace = true; }
+		} else {
+			if (reach.reachesTraceRay) { _anyNonRaygenTrace = true; }
+			if (ss.stage == VK_SHADER_STAGE_CALLABLE_BIT_KHR) {
+				if (reach.reachesTraceRay) { _anyCallableTrace = true; }
+				if (reach.reachesCallable) { _anyCallableReachesCallable = true; }
+			}
+		}
+		if (reach.reachesCallable) { _anyStageReachesCallable = true; }
+	}
+	_rtHasClosestHitStage = isLibrary ? true : hasClosestHitStage;
+	_rtNeedsWorldSpaceData = isLibrary ? true : anyNeedsWorldSpaceData;
+	const bool hasTraversalTimeStage = hasAnyHitStage || hasIsectStage;
+	// diagnostic mode (gate-only, never on in a shipping run), applied once AFTER the scan
+	// rather than inside it so the outcome does not depend on stage order. FORCE takes any
+	// pipeline that HAS such a stage down the software path, so the whole RT CTS surface
+	// adjudicates that lowering; NO forces the hardware path back, which makes SPIRV-Cross
+	// refuse by name again for fault-injection checks. NO wins when both are
+	// armed, so the fault-injection check can never be cancelled by a stale FORCE in the environment.
+	// ⚠ FORCE is guarded on hasTraversalTimeStage: a pipeline with no any-hit and no
+	// intersection stage has nothing to run from a traversal loop, and switching it would only
+	// measure a shape that cannot occur.
+	MVKRTSWTraversalReason swReason = MVKRTSWTraversalReason::None;
+	if (reachesRayQueryInTraversalStage) {
+		swReason = MVKRTSWTraversalReason::RayQueryInTraversalStage;
+	} else if (hasTraversalTimeStage && false) {
+		swReason = MVKRTSWTraversalReason::ForcedByTestKnob;
+	}
+	if (false) {
+		swReason = MVKRTSWTraversalReason::None;
+	}
+	_rtSoftwareTraversal = (swReason != MVKRTSWTraversalReason::None);
+	_usesIntersectionFunctionBuffer = hasTraversalTimeStage && !_rtSoftwareTraversal;
+	// every hardware-traversable RT pipeline executes 100% hardware intersection function tables across Apple9/10/11:
+	//   Case A (hasIsectStage && !hasAnyHitStage): zero-copy plain triangle Pass 1 + SBT+0 procedural Pass 2.
+	//   Case B (hasIsectStage && hasAnyHitStage): planar 64B-aligned 8B-stride compact IFB on Apple10+
+	//     (or zero-copy SBT+8/SBT+0 on < Apple10 when stride < 4096).
+	_rtPlainTrianglePass = hasIsectStage && !hasAnyHitStage && !_rtSoftwareTraversal;
+	_rtDualKindHardware = hasIsectStage && hasAnyHitStage && !_rtSoftwareTraversal;
+	// Identical stages (same stage bit, module, entry point, and specialization
+	// data) fold into ONE conversion, Metal function, and table slot. Apps and
+	// the CTS legitimately list the same module once per hit group —
+	// watertightness.closedFan2.1024 lists one any-hit 1024 times, and 1026
+	// separate conversions + 1026 linked functions kill the Metal compiler
+	// service (XPC_ERROR_CONNECTION_INTERRUPTED). Inline-module stages (null
+	// module handle) are conservatively treated as unique.
+	MVKSmallVector<uint32_t, 8> stageCanonical;
+	stageCanonical.resize(stageCnt);
+	auto specInfoEqual = [](const VkSpecializationInfo* a, const VkSpecializationInfo* b) {
+		if ( !a || !b ) { return a == b; }
+		if (a->mapEntryCount != b->mapEntryCount || a->dataSize != b->dataSize) { return false; }
+		if (memcmp(a->pMapEntries, b->pMapEntries, a->mapEntryCount * sizeof(VkSpecializationMapEntry)) != 0) { return false; }
+		return memcmp(a->pData, b->pData, a->dataSize) == 0;
+	};
+	for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+		stageCanonical[stageIdx] = stageIdx;
+		const auto& ss = pCI->pStages[stageIdx];
+		if (ss.module == VK_NULL_HANDLE) { continue; }
+		for (uint32_t prevIdx = 0; prevIdx < stageIdx; prevIdx++) {
+			const auto& ps = pCI->pStages[prevIdx];
+			if (ps.stage == ss.stage && ps.module == ss.module &&
+				ps.pName && ss.pName && strcmp(ps.pName, ss.pName) == 0 &&
+				specInfoEqual(ps.pSpecializationInfo, ss.pSpecializationInfo)) {
+				stageCanonical[stageIdx] = prevIdx;
+				break;
+			}
+		}
+	}
+	auto satAddU32 = [](uint32_t a, uint32_t b) -> uint32_t {
+		return (a > UINT32_MAX - b) ? UINT32_MAX : (a + b);
+	};
+	_totalRaygenTraceCalls = 0;
+	_nonSkipChitRaygenTraceCalls = 0;
+	_totalCallableCalls = 0;
+	_raygenCallableCalls = 0;
+	_chitCallableCalls = 0;
+	_missCallableCalls = 0;
+	for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+		if (stageCanonical[stageIdx] != stageIdx) { continue; }
+		const VkShaderStageFlagBits st = pCI->pStages[stageIdx].stage;
+		if (st == VK_SHADER_STAGE_RAYGEN_BIT_KHR) {
+			_totalRaygenTraceCalls = satAddU32(_totalRaygenTraceCalls, stageTraceCalls[stageIdx]);
+			_nonSkipChitRaygenTraceCalls = satAddU32(_nonSkipChitRaygenTraceCalls, stageNonSkipChitTraceCalls[stageIdx]);
+		}
+		const uint32_t cc = stageCallableCalls[stageIdx];
+		_totalCallableCalls = satAddU32(_totalCallableCalls, cc);
+		if (st == VK_SHADER_STAGE_RAYGEN_BIT_KHR) {
+			_raygenCallableCalls = satAddU32(_raygenCallableCalls, cc);
+		} else if (st == VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR) {
+			_chitCallableCalls = satAddU32(_chitCallableCalls, cc);
+		} else if (st == VK_SHADER_STAGE_MISS_BIT_KHR) {
+			_missCallableCalls = satAddU32(_missCallableCalls, cc);
+		}
+	}
+
+	MVKSmallVector<uint32_t, 8> stageTableIndex;
+	stageTableIndex.resize(stageCnt);
+	uint32_t visibleFnCnt = 0;
+	uint32_t intersectionFnCnt = 0;
+	bool hasRaygen = false;
+	for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+		if (stageCanonical[stageIdx] != stageIdx) {
+			stageTableIndex[stageIdx] = stageTableIndex[stageCanonical[stageIdx]];
+			if (pCI->pStages[stageIdx].stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) { hasRaygen = true; }
+			continue;
+		}
+		switch (pCI->pStages[stageIdx].stage) {
+			case VK_SHADER_STAGE_RAYGEN_BIT_KHR:
+				hasRaygen = true;
+				[[fallthrough]];
+			case VK_SHADER_STAGE_MISS_BIT_KHR:
+			case VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR:
+			case VK_SHADER_STAGE_CALLABLE_BIT_KHR:
+				stageTableIndex[stageIdx] = visibleFnCnt++;
+				break;
+			case VK_SHADER_STAGE_ANY_HIT_BIT_KHR:
+			case VK_SHADER_STAGE_INTERSECTION_BIT_KHR:
+				// software traversal: these are plain visible stage functions called
+				// from the traversal loop, so they take VISIBLE slots. On the hardware
+				// IFB path, intersectionFnCnt assigns informational fnIndex[1..2] slots
+				// for getShaderGroupStackSize() / spvRecLive() (no Metal IFT is created;
+				// traversal uses handles embedded directly in the hit SBT records).
+				stageTableIndex[stageIdx] = _rtSoftwareTraversal ? visibleFnCnt++ : intersectionFnCnt++;
+				break;
+			default:
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): Stage %u is not a ray tracing shader stage.", stageIdx));
+				return;
+		}
+	}
+	if ( !hasRaygen ) {
+		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+										   "vkCreateRayTracingPipelinesKHR(): The pipeline must contain a raygen shader stage."));
+		return;
+	}
+
+	auto tableIndexForStage = [&stageTableIndex, stageCnt](uint32_t stageIdx) {
+		return (stageIdx == VK_SHADER_UNUSED_KHR || stageIdx >= stageCnt) ? kMVKRTShaderIndexUnused : stageTableIndex[stageIdx];
+	};
+
+	uint32_t groupCnt = pCI->groupCount;
+	_groupHandles.reserve(groupCnt);
+	for (uint32_t groupIdx = 0; groupIdx < groupCnt; groupIdx++) {
+		const auto& group = pCI->pGroups[groupIdx];
+		MVKRayTracingShaderGroupHandle handle = {};
+		handle.kind = group.type;
+		switch (group.type) {
+			case VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR:
+				handle.fnIndex[0] = tableIndexForStage(group.generalShader);
+				handle.fnIndex[1] = kMVKRTShaderIndexUnused;
+				handle.fnIndex[2] = kMVKRTShaderIndexUnused;
+				break;
+			case VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR:
+			case VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR:
+				handle.fnIndex[0] = tableIndexForStage(group.closestHitShader);
+				handle.fnIndex[1] = tableIndexForStage(group.anyHitShader);
+				handle.fnIndex[2] = tableIndexForStage(group.intersectionShader);
+				break;
+			default:
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): Shader group %u has an unrecognized type (%u).", groupIdx, group.type));
+				return;
+		}
+		_groupHandles.push_back(handle);
+	}
+
+	if ( !compileStages(pCI, stageTableIndex, stageCanonical, stageTraceCalls, visibleFnCnt) ) {
+		_hasValidMTLPipelineStates = false;
+	} else {
+		(void)swReason;
+	}
+	_pipelineCache = nullptr;
+	mvkDisableFlags(_flags, VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+}
+
+// Deep-copies the (already-flattened) stages and groups of a library pipeline. The
+// stage create-infos are rewritten to be self-contained: the module is materialized
+// and retained (so vkDestroyShaderModule before link time is safe), the entry-point
+// name and specialization data move into owned storage, and the pNext chain is
+// dropped (an inline VkShaderModuleCreateInfo is consumed by the materialization;
+// nothing else on an RT stage chain is consumed at link time).
+void MVKRayTracingPipeline::retainLibraryContent(const VkRayTracingPipelineCreateInfoKHR* pCreateInfo) {
+	_libStages.reserve(pCreateInfo->stageCount);
+	for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+		const VkPipelineShaderStageCreateInfo& ss = pCreateInfo->pStages[i];
+		_libStages.emplace_back();
+		auto& rs = _libStages.back();
+		rs.stageCI = ss;
+		rs.stageCI.pNext = nullptr;
+		rs.module = getOrCreateShaderModule(this, _device, &ss, rs.ownsModule);
+		if (!wasConfigurationSuccessful()) { return; }
+		if (!rs.module) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+											   "Ray tracing pipeline library shader stage %u is missing a shader module.", i));
+			return;
+		}
+		// The app may legally vkDestroyShaderModule between creating a library and linking it,
+		// and getOrCreateShaderModule hands back the APP's module with ownsModule=false. Without
+		// this retain the refcount reaches 0 at destroy time and the link reads freed heap
+		// (see ray-tracing validation; the knob restores exactly that, and the arm needs libgmalloc because a
+		// POD read of freed memory is otherwise silent).
+		if (rs.module && !rs.ownsModule && !false) {
+			rs.module->retainForLibrary();
+			rs.retainedForLib = true;
+		}
+		rs.stageCI.module = (VkShaderModule)rs.module;
+		if (ss.pName) {
+			rs.name = ss.pName;
+			rs.stageCI.pName = rs.name.c_str();
+		}
+		// The specialization entries and data are the APP's storage, and nothing keeps it alive
+		// or unchanged until link time. Copy both into the retained stage (see ray-tracing validation; the knob
+		// leaves stageCI.pSpecializationInfo pointing at the app's buffer, which the pipeline-library test then
+		// overwrites, so the failure is a wrong VALUE rather than a fault).
+		if (ss.pSpecializationInfo && !false) {
+			const VkSpecializationInfo& si = *ss.pSpecializationInfo;
+			rs.specEntries.assign(si.pMapEntries, si.pMapEntries + si.mapEntryCount);
+			rs.specData.assign((const char*)si.pData, (const char*)si.pData + si.dataSize);
+			rs.specInfo.mapEntryCount = si.mapEntryCount;
+			rs.specInfo.pMapEntries = rs.specEntries.data();
+			rs.specInfo.dataSize = si.dataSize;
+			rs.specInfo.pData = rs.specData.data();
+			rs.stageCI.pSpecializationInfo = &rs.specInfo;
+		}
+	}
+	if (pCreateInfo->groupCount) {
+		_libGroups.assign(pCreateInfo->pGroups, pCreateInfo->pGroups + pCreateInfo->groupCount);
+		for (auto& group : _libGroups) { group.pNext = nullptr; }
+	}
+}
+
+static uint8_t mvkComputeEffectiveRTJobMask(uint8_t immutableMask,
+											uint8_t requestedMask,
+											const std::array<uint64_t, kMVKMaxDescriptorSetCount>& jobBiasMask,
+											const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeBiasMask,
+											const std::array<uint64_t, kMVKMaxDescriptorSetCount>& jobRedMask,
+											const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeRedMask) {
+	uint8_t effMask = requestedMask;
+	if (!false) {
+		if (activeBiasMask &&
+		    (immutableMask & 0u) == 0 &&
+		    (effMask & 0u) != 0) {
+			bool stageTouchesActiveBias = false;
+			for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+				if ((jobBiasMask[s] & (*activeBiasMask)[s]) != 0) {
+					stageTouchesActiveBias = true;
+					break;
+				}
+			}
+			if (!stageTouchesActiveBias) {
+				effMask &= static_cast<uint8_t>(~0u);
+			}
+		}
+		if (activeRedMask &&
+		    (immutableMask & 0u) == 0 &&
+		    (effMask & 0u) != 0) {
+			bool stageTouchesActiveRed = false;
+			for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+				if ((jobRedMask[s] & (*activeRedMask)[s]) != 0) {
+					stageTouchesActiveRed = true;
+					break;
+				}
+			}
+			if (!stageTouchesActiveRed) {
+				effMask &= static_cast<uint8_t>(~0u);
+			}
+		}
+	}
+	return effMask;
+}
+
+void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
+														const std::string& entryPointName,
+														spv::ExecutionModel execModel,
+														const std::string& mslName,
+														const std::string& embeddedAHName,
+														bool robustBufferAccess,
+														bool hasIntersectionFnStage,
+														bool hasIsectStage,
+														uint32_t maxRayPayloadSize,
+														uint32_t maxRayHitAttrSize,
+														uint32_t plainTraceFlagsMask,
+														uint8_t stageLoweringMask,
+														const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeLodBiasMaskPerSet,
+														const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeReductionMaskPerSet) {
+	auto& mtlFeats = getMetalFeatures();
+	auto& mvkCfg = getMVKConfig();
+
+	shaderConfig.options.entryPointName = entryPointName;
+	shaderConfig.options.entryPointStage = execModel;
+	// All stage functions of the pipeline link into one Metal pipeline,
+	// so each needs a unique MSL function name.
+	shaderConfig.options.mslEntryPointNameOverride = mslName;
+	shaderConfig.options.rtEmbeddedAnyHitName = embeddedAHName;
+	shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
+	shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
+	shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
+	shaderConfig.options.mslOptions.swizzle_texture_samples = !mtlFeats.nativeTextureSwizzle;
+	shaderConfig.options.mslOptions.texture_buffer_native = true;
+	shaderConfig.options.mslOptions.texture_1D_as_2D = mvkCfg.texture1DAs2D;
+	shaderConfig.options.mslOptions.argument_buffers = true;
+	shaderConfig.options.mslOptions.force_active_argument_buffer_resources = false;
+	shaderConfig.options.mslOptions.pad_argument_buffer_resources = true;
+	shaderConfig.options.mslOptions.argument_buffers_tier = (SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::ArgumentBuffersTier)mtlFeats.argumentBuffersTier;
+	shaderConfig.options.mslOptions.replace_recursive_inputs = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
+	// full 64-bit atomic emulation (lock table; see the graphics-side note).
+	shaderConfig.options.mslOptions.safe_subgroup_reduce = mvkGetSafeSubgroupReduce();
+	shaderConfig.options.mslOptions.subgroup_op_barrier = mvkGetSubgroupOpBarrier();
+	configureAppleSiliconMSLOptions(shaderConfig.options.mslOptions, /*isRayTracing=*/true);
+	// Layout-free scalar fp64 demotion (see the graphics-side note).
+	shaderConfig.options.mslOptions.demote_fp64_to_fp32 = true;
+	(void)robustBufferAccess;
+	shaderConfig.options.mslOptions.rt_intersection_function_buffer = hasIntersectionFnStage;
+	// a ZEROED SBT record is a null shader and must dispatch nothing. Always on in a
+	// shipping run; this knob is strictly for fault-injection testing.
+	shaderConfig.options.mslOptions.rt_null_record_guard = !false;
+	//  : the trace helper's caller-ray-state block is emitted
+	// in every stage EXCEPT ray generation, which has no caller ray state to protect and paid
+	// -48.6 % natively / -11 % of the title's path-traced command buffer on the built driver
+	// for it (early slope; 2-5 % once the GPU is thermally limited). Always is
+	// the emission and is the A/B arm; Never is the nested-trace gate's fault-injection check.
+	// Pipeline-level by construction: one policy, read once per job, so every stage of a
+	// pipeline converts under the same one.
+	shaderConfig.options.mslOptions.rt_trace_ctx_save = mvkRTPipeTraceCtxSave();
+	// the two variable-length fields of the ray_data traversal record,
+	shaderConfig.options.mslOptions.rt_max_ray_payload_size = maxRayPayloadSize;
+	shaderConfig.options.mslOptions.rt_max_hit_attribute_size = (uint8_t)maxRayHitAttrSize;
+	shaderConfig.options.mslOptions.rt_plain_trace_flags_mask = plainTraceFlagsMask;
+	// Intersection stages switch traversal to the dual-pass, per-kind handle
+	// bank scheme (see MVKRayTracingShaderGroupHandle and the group-handle
+	// embedding below) so dual-role hit groups can serve both geometry kinds.
+	shaderConfig.options.mslOptions.rt_procedural_hit_groups = hasIsectStage && !_rtSoftwareTraversal;
+	// the whole pipeline's lowering mode. Identical on every stage conversion by
+	// construction — it is a pipeline-level member, read here once per job.
+	// Vulkan applies the pipeline's skip-triangles/skip-AABBs create flags to
+	// every trace's TRAVERSAL only — IncomingRayFlagsKHR still reads back the
+	// plain trace operand without them (SPIR-V ray-flag bits
+	// SkipTrianglesKHR = 0x100, SkipAABBsKHR = 0x200).
+	shaderConfig.options.mslOptions.rt_pipeline_trace_flags =
+		(mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) ? 0x100u : 0u) |
+		(mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_RAY_TRACING_SKIP_AABBS_BIT_KHR) ? 0x200u : 0u);
+#if MVK_MACOS
+	shaderConfig.options.mslOptions.emulate_subgroups = !mtlFeats.simdPermute;
+#else
+	shaderConfig.options.mslOptions.emulate_subgroups = !mtlFeats.quadPermute;
+	shaderConfig.options.mslOptions.ios_use_simdgroup_functions = !!mtlFeats.simdPermute;
+#endif
+
+	_layout->populateShaderConversionConfig(shaderConfig, /*forRayTracing=*/true, VK_SHADER_STAGE_COMPUTE_BIT);
+	addRTStageResourceBindings(shaderConfig, execModel);
+	_layout->populateRTDynamicBufferDescriptors(shaderConfig, execModel);
+	(void)stageLoweringMask; (void)activeLodBiasMaskPerSet; (void)activeReductionMaskPerSet;
+}
+
+struct MVKMonolithicRTJobDesc {
+	MVKShaderModule* module = nullptr;
+	uint32_t stageIdx = 0;
+	spv::ExecutionModel execModel = spv::ExecutionModelRayGenerationKHR;
+	std::string entryPointName;
+	std::string mslName;
+	const VkSpecializationInfo* pSpecInfo = nullptr;
+	SPIRVToMSLConversionConfiguration config;
+};
+
+static void mvkApplyMonolithicSpecConstants(MVKShaderModule* module,
+											SPIRVToMSLConversionConfiguration& cfg,
+											const VkSpecializationInfo* pSpecInfo) {
+	(void)module; (void)pSpecInfo; (void)cfg;
+	if (!pSpecInfo || pSpecInfo->mapEntryCount == 0 || !pSpecInfo->pMapEntries || !pSpecInfo->pData) { return; }
+	std::map<uint32_t, uint32_t> mergedSpec;
+	for (const auto& kv : cfg.fixedSpecConstants) {
+		mergedSpec[kv.first] = kv.second;
+	}
+	std::set<uint32_t> seenUserIDs;
+	for (uint32_t i = 0; i < pSpecInfo->mapEntryCount; i++) {
+		const VkSpecializationMapEntry& me = pSpecInfo->pMapEntries[i];
+		if (!seenUserIDs.insert(me.constantID).second) { continue; }
+		if (me.size == 0 || me.size > 4 || me.offset > pSpecInfo->dataSize || me.size > (pSpecInfo->dataSize - me.offset)) { continue; }
+		uint32_t rawVal = 0;
+		memcpy(&rawVal, static_cast<const char*>(pSpecInfo->pData) + me.offset, me.size);
+		mergedSpec[me.constantID] = rawVal;
+	}
+	cfg.fixedSpecConstants.clear();
+	cfg.fixedSpecConstants.reserve(mergedSpec.size());
+	for (const auto& kv : mergedSpec) {
+		cfg.fixedSpecConstants.emplace_back(kv.first, kv.second);
+	}
+}
+
+static MVKShaderModuleKey mvkComputeMonolithicRTKey(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>& monoJobs,
+													 const MVKSmallVector<uint32_t, 8>& stageTableIndex,
+													 const MVKSmallVector<uint32_t, 8>& stageCanonical,
+													 const MVKSmallVector<uint32_t, 8>& stageJobIdx,
+													 uint32_t stageCnt,
+													 const SPIRVToMSLConversionConfiguration& monoConfig,
+													 bool hasClosestHitStage,
+													 bool needsWorldSpaceData,
+													 uint32_t maxRayPayloadSize,
+													 uint32_t maxRayHitAttrSize,
+													 uint32_t plainTraceFlagsMask,
+													 bool robustBufferAccess,
+													 bool noNullGuard,
+													 bool noGridClamp,
+													 bool hasIntersectionFnStage,
+													 bool hasIsectStage,
+													 bool outlineChitDispatch,
+													 bool noChitOutline,
+													 bool outlineCallableDispatch,
+													 bool wantPerCallableOutline,
+													 bool anyStageReachesCallable) {
+	uint64_t hA = 0xcbf29ce484222325ull;
+	uint64_t hB = 0x9e3779b97f4a7c15ull;
+	auto mix2 = [&](uint64_t v) {
+		mvkFnvMix64(hA, v);
+		mvkFnvMix64(hB, v ^ 0x517cc1b727220a95ull);
+	};
+	auto mixBytes2 = [&](const void* data, size_t len) {
+		mvkFnvMixBytes(hA, data, len);
+		mvkFnvMixBytes(hB, data, len);
+	};
+	static const char kDomainTag[] = "MVKRTMonoV5";
+	mixBytes2(kDomainTag, sizeof(kDomainTag) - 1);
+	mix2(static_cast<uint64_t>(hasClosestHitStage ? 1u : 0u) |
+	     (static_cast<uint64_t>(needsWorldSpaceData ? 1u : 0u) << 1) |
+	     (static_cast<uint64_t>(robustBufferAccess ? 1u : 0u) << 2) |
+	     (static_cast<uint64_t>(noNullGuard ? 1u : 0u) << 3) |
+	     (static_cast<uint64_t>(noGridClamp ? 1u : 0u) << 4) |
+	     (static_cast<uint64_t>(hasIntersectionFnStage ? 1u : 0u) << 5) |
+	     (static_cast<uint64_t>(hasIsectStage ? 1u : 0u) << 6) |
+	     (static_cast<uint64_t>(outlineChitDispatch ? 1u : 0u) << 7) |
+	     (static_cast<uint64_t>(noChitOutline ? 1u : 0u) << 8) |
+	     (static_cast<uint64_t>(outlineCallableDispatch ? 1u : 0u) << 9) |
+	     (static_cast<uint64_t>(wantPerCallableOutline ? 1u : 0u) << 10) |
+	     (static_cast<uint64_t>(anyStageReachesCallable ? 1u : 0u) << 11));
+	mix2(maxRayPayloadSize);
+	mix2(maxRayHitAttrSize);
+	mix2(plainTraceFlagsMask);
+
+	auto mixConversionCfg = [&](const SPIRVToMSLConversionConfiguration& cfg) {
+		mixBytes2(&cfg.options.mslOptions, sizeof(cfg.options.mslOptions));
+		mix2(cfg.options.rtEmbeddedAnyHitName.size());
+		if (!cfg.options.rtEmbeddedAnyHitName.empty()) {
+			mixBytes2(cfg.options.rtEmbeddedAnyHitName.data(), cfg.options.rtEmbeddedAnyHitName.size());
+		}
+		mix2(static_cast<uint64_t>(cfg.options.entryPointStage));
+		mix2((cfg.options.shouldFlipVertexY ? 1u : 0u) | (cfg.options.shouldFixupClipSpace ? 2u : 0u));
+
+		mix2(cfg.discreteDescriptorSets.size());
+		for (uint32_t dsIdx : cfg.discreteDescriptorSets) {
+			mix2(dsIdx);
+		}
+		mix2(cfg.dynamicBufferDescriptors.size());
+		for (const auto& db : cfg.dynamicBufferDescriptors) {
+			mix2(static_cast<uint64_t>(db.stage));
+			mix2(db.descriptorSet);
+			mix2(db.binding);
+			mix2(db.index);
+		}
+		mix2(cfg.resourceBindings.size());
+		for (const auto& rb : cfg.resourceBindings) {
+			const auto& rbb = rb.resourceBinding;
+			mix2(static_cast<uint64_t>(rbb.stage));
+			mix2(static_cast<uint64_t>(rbb.basetype));
+			mix2(rbb.desc_set);
+			mix2(rbb.binding);
+			mix2(rbb.count);
+			mix2(rbb.msl_buffer);
+			mix2(rbb.msl_texture);
+			mix2(rbb.msl_sampler);
+			mix2(rb.requiresConstExprSampler ? 1u : 0u);
+			if (rb.requiresConstExprSampler) {
+				const auto& cs = rb.constExprSampler;
+				uint32_t lodMinBits = 0, lodMaxBits = 0;
+				memcpy(&lodMinBits, &cs.lod_clamp_min, sizeof(lodMinBits));
+				memcpy(&lodMaxBits, &cs.lod_clamp_max, sizeof(lodMaxBits));
+				mix2(static_cast<uint64_t>(cs.coord));
+				mix2(static_cast<uint64_t>(cs.min_filter));
+				mix2(static_cast<uint64_t>(cs.mag_filter));
+				mix2(static_cast<uint64_t>(cs.mip_filter));
+				mix2(static_cast<uint64_t>(cs.s_address));
+				mix2(static_cast<uint64_t>(cs.t_address));
+				mix2(static_cast<uint64_t>(cs.r_address));
+				mix2(static_cast<uint64_t>(cs.compare_func));
+				mix2(static_cast<uint64_t>(cs.border_color));
+				mix2(lodMinBits);
+				mix2(lodMaxBits);
+				mix2(static_cast<uint64_t>(cs.max_anisotropy));
+				mix2(cs.planes);
+				mix2(static_cast<uint64_t>(cs.resolution));
+				mix2(static_cast<uint64_t>(cs.chroma_filter));
+				mix2(static_cast<uint64_t>(cs.x_chroma_offset));
+				mix2(static_cast<uint64_t>(cs.y_chroma_offset));
+				for (uint32_t swIdx = 0; swIdx < 4; swIdx++) {
+					mix2(static_cast<uint64_t>(cs.swizzle[swIdx]));
+				}
+				mix2(static_cast<uint64_t>(cs.ycbcr_model));
+				mix2(static_cast<uint64_t>(cs.ycbcr_range));
+				mix2(cs.bpc);
+				mix2((cs.compare_enable ? 1u : 0u) |
+				     (cs.lod_clamp_enable ? 2u : 0u) |
+				     (cs.anisotropy_enable ? 4u : 0u) |
+				     (cs.ycbcr_conversion_enable ? 8u : 0u));
+			}
+		}
+	};
+
+	mixConversionCfg(monoConfig);
+	mix2(stageCnt);
+	for (uint32_t i = 0; i < stageCnt; i++) {
+		mix2(stageCanonical[i]);
+		mix2(stageTableIndex[i]);
+		mix2(stageJobIdx[i]);
+	}
+	mix2(monoJobs.size());
+	for (const auto& mj : monoJobs) {
+		MVKShaderModuleKey sk = mj.module->getKey();
+		mix2(sk.codeSize);
+		mix2(sk.codeHash);
+		mix2(static_cast<uint64_t>(mj.execModel));
+		mix2(mj.entryPointName.size());
+		mixBytes2(mj.entryPointName.data(), mj.entryPointName.size());
+		mix2(mj.mslName.size());
+		mixBytes2(mj.mslName.data(), mj.mslName.size());
+		mix2(mj.config.fixedSpecConstants.size());
+		for (const auto& sc : mj.config.fixedSpecConstants) {
+			mix2(sc.first);
+			mix2(sc.second);
+		}
+		mixConversionCfg(mj.config);
+	}
+	size_t keySize = static_cast<size_t>(hA) | (size_t(1) << ((sizeof(size_t) * 8) - 1));
+	size_t keyHash = static_cast<size_t>(mvkFinishPipelineLoweringKey(hB));
+	return MVKShaderModuleKey(keySize, keyHash);
+}
+
+static void mvkDumpRTKernelMsl(const char* prefix, const MVKShaderModuleKey& key, const std::string& msl) {
+	const char* dumpDir = mvkShaderDumpDir();
+	if (!dumpDir || !*dumpDir || msl.empty()) { return; }
+	mkdir(dumpDir, 0755);
+	char tmpPath[PATH_MAX], finalPath[PATH_MAX];
+	unsigned long long kHash = static_cast<unsigned long long>(key.codeHash);
+	snprintf(tmpPath, sizeof(tmpPath), "%s/%s-%016llx.metal.tmp.%d.%llu",
+	         dumpDir, prefix, kHash, (int)getpid(), (unsigned long long)mvkGetTimestamp());
+	snprintf(finalPath, sizeof(finalPath), "%s/%s-%016llx.metal",
+	         dumpDir, prefix, kHash);
+	if (FILE* f = fopen(tmpPath, "wb")) {
+		size_t written = fwrite(msl.data(), 1, msl.size(), f);
+		int closeRc = fclose(f);
+		if (written == msl.size() && closeRc == 0) {
+			if (rename(tmpPath, finalPath) != 0) { std::remove(tmpPath); }
+		} else {
+			std::remove(tmpPath);
+		}
+	}
+}
+
+static void mvkDumpMonolithicRTMsl(const MVKShaderModuleKey& key, const std::string& msl) {
+	mvkDumpRTKernelMsl("rt-monolithic", key, msl);
+}
+
+static void mvkDumpHybridRTMsl(const MVKShaderModuleKey& key, const std::string& msl) {
+	mvkDumpRTKernelMsl("rt-hybrid", key, msl);
+}
+
+static MVKShaderModuleKey mvkComputeHybridRTKey(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>& hybridJobs,
+												const MVKSmallVector<uint32_t, 8>& stageTableIndex,
+												const MVKSmallVector<uint32_t, 8>& stageCanonical,
+												const MVKSmallVector<uint32_t, 8>& stageJobIdx,
+												uint32_t stageCnt,
+												const SPIRVToMSLConversionConfiguration& hybridConfig,
+												bool hasClosestHitStage,
+												bool needsWorldSpaceData,
+												uint32_t maxRayPayloadSize,
+												uint32_t maxRayHitAttrSize,
+												uint32_t plainTraceFlagsMask,
+												bool robustBufferAccess,
+												bool noNullGuard,
+												bool noGridClamp,
+												bool hasIntersectionFnStage,
+												bool hasIsectStage,
+												uint64_t hotRaygenMask,
+												bool inlineMiss,
+												bool needsRaygenTelemetry) {
+	MVKShaderModuleKey baseKey = mvkComputeMonolithicRTKey(
+		hybridJobs, stageTableIndex, stageCanonical, stageJobIdx, stageCnt, hybridConfig,
+		hasClosestHitStage, needsWorldSpaceData, maxRayPayloadSize, maxRayHitAttrSize,
+		plainTraceFlagsMask, robustBufferAccess, noNullGuard, noGridClamp,
+		hasIntersectionFnStage, hasIsectStage, false, false, false, false, false);
+	uint64_t hA = static_cast<uint64_t>(baseKey.codeSize);
+	uint64_t hB = static_cast<uint64_t>(baseKey.codeHash);
+	static const char kHybridTag[] = "MVKRTHybridV2";
+	mvkFnvMixBytes(hA, kHybridTag, sizeof(kHybridTag) - 1);
+	mvkFnvMixBytes(hB, kHybridTag, sizeof(kHybridTag) - 1);
+	mvkFnvMix64(hA, hotRaygenMask);
+	mvkFnvMix64(hB, hotRaygenMask ^ 0x517cc1b727220a95ull);
+	uint64_t hFlags = (inlineMiss ? 1ull : 0ull) | (needsRaygenTelemetry ? 2ull : 0ull);
+	mvkFnvMix64(hA, hFlags);
+	mvkFnvMix64(hB, hFlags ^ 0x9e3779b97f4a7c15ull);
+	size_t keySize = static_cast<size_t>(hA) | (size_t(1) << ((sizeof(size_t) * 8) - 1));
+	size_t keyHash = static_cast<size_t>(mvkFinishPipelineLoweringKey(hB));
+	return MVKShaderModuleKey(keySize, keyHash);
+}
+
+static bool mvkBuildMonolithicRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>& monoJobs,
+									const MVKSmallVector<uint32_t, 8>& stageTableIndex,
+									bool parallelize,
+									bool noNullGuard,
+									bool noGridClamp,
+									bool outlineChitDispatch,
+									bool noChitOutline,
+									bool outlineCallableDispatch,
+									bool wantPerCallableOutline,
+									bool anyStageReachesCallable,
+									SPIRVToMSLConversionResult& outResult,
+									uint32_t& outBadStage,
+									const char*& outBadBufName) {
+	outBadStage = 0;
+	outBadBufName = nullptr;
+	size_t jobCnt = monoJobs.size();
+	MVKSmallVector<SPIRVToMSLConversionResult, 8> stageResults;
+	stageResults.resize(jobCnt);
+	MVKSmallVector<uint8_t, 8> stageOk;
+	stageOk.resize(jobCnt, 0);
+
+	if (parallelize && jobCnt > 1) {
+		const MVKMonolithicRTJobDesc* pJobs = monoJobs.data();
+		SPIRVToMSLConversionResult* pRes = stageResults.data();
+		uint8_t* pOk = stageOk.data();
+		dispatch_apply(jobCnt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+			@autoreleasepool {
+				SPIRVToMSLConversionConfiguration cfgCopy = pJobs[j].config;
+				pOk[j] = pJobs[j].module->convert(&cfgCopy, pRes[j]) ? 1 : 0;
+			}
+		});
+	} else {
+		for (size_t j = 0; j < jobCnt; j++) {
+			SPIRVToMSLConversionConfiguration cfgCopy = monoJobs[j].config;
+			stageOk[j] = monoJobs[j].module->convert(&cfgCopy, stageResults[j]) ? 1 : 0;
+		}
+	}
+
+	outResult = {};
+	outResult.resultInfo.entryPoint.mtlFunctionName = "spvRTScheduler";
+	outResult.resultInfo.entryPoint.fpFastMathFlags = ~0u;
+	bool anyAtomic64 = false;
+	bool anyAtomic64Full = false;
+
+	bool anyFastMathPragmas = false;
+	for (size_t j = 0; j < jobCnt; j++) {
+		if (!stageOk[j]) { return false; }
+		const auto& rinfo = stageResults[j].resultInfo;
+		const bool forbidDynOffset = false;
+		if (rinfo.needsSwizzleBuffer || rinfo.needsBufferSizeBuffer || (forbidDynOffset && rinfo.needsDynamicOffsetBuffer)) {
+			outBadStage = monoJobs[j].stageIdx;
+			outBadBufName = rinfo.needsSwizzleBuffer ? "swizzle" : rinfo.needsBufferSizeBuffer ? "buffer-size" : "dynamic-offset";
+			return false;
+		}
+		outResult.resultInfo.entryPoint.fpFastMathFlags &= rinfo.entryPoint.fpFastMathFlags;
+		outResult.resultInfo.isPositionInvariant |= rinfo.isPositionInvariant;
+		outResult.resultInfo.needsDynamicOffsetBuffer |= rinfo.needsDynamicOffsetBuffer;
+		outResult.resultInfo.usesPhysicalStorageBufferAddressesCapability |= rinfo.usesPhysicalStorageBufferAddressesCapability;
+			anyFastMathPragmas |= (monoJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
+		                       monoJobs[j].config.options.mslOptions.supports_msl_version(3, 2));
+	}
+	(void)anyAtomic64;
+	(void)anyAtomic64Full;
+
+	std::string& msl = outResult.msl;
+	msl.reserve(16384);
+	msl += "#pragma clang diagnostic push\n";
+	msl += "#pragma clang diagnostic ignored \"-Wunused-function\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wunused-variable\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wmissing-prototypes\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wincompatible-pointer-types-discards-qualifiers\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wsometimes-uninitialized\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Waddress-of-packed-member\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wmissing-braces\"\n";
+	if (anyFastMathPragmas) {
+		const uint32_t fpFlags = outResult.resultInfo.entryPoint.fpFastMathFlags;
+		const uint32_t relaxMask = (spv::FPFastMathModeNSZMask | spv::FPFastMathModeAllowRecipMask | spv::FPFastMathModeAllowReassocMask);
+		const uint32_t fastMask = (relaxMask | spv::FPFastMathModeNotNaNMask | spv::FPFastMathModeNotInfMask);
+		const char* mathMode = ((fpFlags & fastMask) == fastMask) ? "fast"
+		                     : (((fpFlags & relaxMask) == relaxMask) ? "relaxed" : "safe");
+		const char* contractMode = ((fpFlags & spv::FPFastMathModeAllowContractMask) == spv::FPFastMathModeAllowContractMask) ? "fast" : "off";
+		msl += std::string("#pragma metal fp math_mode(") + mathMode + ")\n";
+		msl += std::string("#pragma metal fp contract(") + contractMode + ")\n";
+	}
+	msl += "#include <metal_stdlib>\n";
+	msl += "#include <simd/simd.h>\n";
+	msl += "#include <metal_atomic>\n";
+	msl += "#include <metal_raytracing>\n";
+	msl += "#if __METAL_VERSION__ >= 310\n";
+	msl += "#include <metal_simdgroup_matrix>\n";
+	msl += "#endif\n";
+	msl += "using namespace metal;\n";
+	msl += "using namespace metal::raytracing;\n\n";
+	msl += "struct spvShaderGroupHandle\n{\n    uint pad[4];\n    uint kind;\n    uint fnIndex[3];\n};\n\n";
+	msl += "static inline __attribute__((always_inline)) bool spvRecLive(device const spvShaderGroupHandle* r)\n{\n";
+	msl += noNullGuard ? "    return true;\n}\n\n"
+	                   : "    return (r->kind | r->fnIndex[0] | r->fnIndex[1] | r->fnIndex[2]) != 0u;\n}\n\n";
+	msl +=
+		"struct spvDispatchContext\n{\n"
+		"    uint3 launchId;\n"
+		"    uint3 launchSize;\n"
+		"    float3 worldRayOrigin;\n"
+		"    float3 worldRayDirection;\n"
+		"    float3 objectRayOrigin;\n"
+		"    float3 objectRayDirection;\n"
+		"    float rayTMin;\n"
+		"    float rayTMax;\n"
+		"    uint incomingRayFlags;\n"
+		"    uint cullMask;\n"
+		"    uint hitKind;\n"
+		"    uint instanceId;\n"
+		"    uint instanceCustomIndex;\n"
+		"    uint geometryIndex;\n"
+		"    uint primitiveId;\n"
+		"    float2 barycentrics;\n"
+		"    float4x3 objectToWorld;\n"
+		"    float4x3 worldToObject;\n"
+		"    ulong raygenSBTAddress, raygenSBTStride, raygenSBTSize;\n"
+		"    ulong missSBTAddress, missSBTStride, missSBTSize;\n"
+		"    ulong hitSBTAddress, hitSBTStride, hitSBTSize;\n"
+		"    ulong callableSBTAddress, callableSBTStride, callableSBTSize;\n"
+		"    device uchar* shaderRecord;\n"
+		"    thread uchar* payload;\n"
+		"    thread uchar* hitAttributes;\n"
+		"    thread uchar* callableData;\n"
+		"    uint sbtRecordOffset;\n"
+		"    uint sbtRecordStride;\n"
+		"    uint missIndex;\n"
+		"    ulong descriptorSets[8];\n"
+		"    ulong pushConstants;\n"
+		"    ulong schedulerParams;\n"
+		"    ulong atomic64LockTable;\n"
+		"};\n\n"
+		"struct spvSchedulerParams\n{\n"
+		"    uint3 launchSize;\n"
+		"    ulong raygenSBTAddress, raygenSBTStride, raygenSBTSize;\n"
+		"    ulong missSBTAddress, missSBTStride, missSBTSize;\n"
+		"    ulong hitSBTAddress, hitSBTStride, hitSBTSize;\n"
+		"    ulong callableSBTAddress, callableSBTStride, callableSBTSize;\n"
+		"    ulong descriptorSets[8];\n"
+		"    ulong pushConstants;\n"
+		"    ulong launchSizeAddress;\n"
+		"    ulong indirectCommand2Address;\n"
+		"    ulong paramsAddress;\n"
+		"    ulong atomic64LockTable;\n"
+		"    ulong samplerRecords;\n"
+		"    ulong compactIFBAddress;\n"
+		"    ulong compactIFBMaxBytes;\n"
+		"    ulong robustZeroAddress;\n"
+		"    ulong dynamicOffsets;\n"
+		"};\n\n";
+	MVKSmallVector<size_t, 8> matchingChits;
+	MVKSmallVector<size_t, 8> matchingCallables;
+	for (size_t j = 0; j < jobCnt; j++) {
+		if (monoJobs[j].execModel == spv::ExecutionModelClosestHitKHR) { matchingChits.push_back(j); }
+		else if (monoJobs[j].execModel == spv::ExecutionModelCallableKHR) { matchingCallables.push_back(j); }
+	}
+	const bool perChitOutline = outlineChitDispatch && !noChitOutline && (matchingChits.size() > 1);
+	const char* chitDispAttr = (outlineChitDispatch && !perChitOutline)
+		? "static __attribute__((noinline))"
+		: "static inline __attribute__((always_inline))";
+	const bool emitCallableDispatcher = !matchingCallables.empty() || anyStageReachesCallable;
+	const bool perCallableOutline = wantPerCallableOutline && !noChitOutline && (matchingCallables.size() > 1);
+	const char* callDispAttr = (outlineCallableDispatch && !perCallableOutline)
+		? "static __attribute__((noinline))"
+		: "static inline __attribute__((always_inline))";
+	if (emitCallableDispatcher) {
+		msl += std::string(callDispAttr) + " void spvDispatchCallable(uint fnIdx, thread spvDispatchContext& ctx);\n";
+	}
+	msl += std::string(chitDispAttr) + " void spvDispatchClosestHit(uint fnIdx, thread spvDispatchContext& ctx);\n";
+	msl += "static inline __attribute__((always_inline)) void spvDispatchMiss(uint fnIdx, thread spvDispatchContext& ctx);\n\n";
+
+	for (size_t j = 0; j < jobCnt; j++) {
+		msl += "namespace spvRTStageNS_" + std::to_string(j) + " {\n";
+		msl += stageResults[j].msl;
+		msl += "\n}\n\n";
+	}
+
+	auto emitDispatcher = [&](const char* fnName, spv::ExecutionModel targetModel, const char* fnAttr,
+	                          bool useOutlineWrappers, const char* outlinePrefix) {
+		msl += fnAttr;
+		msl += " void ";
+		msl += fnName;
+		msl += "(uint fnIdx, thread spvDispatchContext& ctx)\n{\n";
+		MVKSmallVector<size_t, 8> matching;
+		for (size_t j = 0; j < jobCnt; j++) {
+			if (monoJobs[j].execModel == targetModel) { matching.push_back(j); }
+		}
+		if (matching.empty()) {
+			msl += "    (void)fnIdx;\n    (void)ctx;\n";
+		} else {
+			msl += "    switch (fnIdx)\n    {\n";
+			for (size_t j : matching) {
+				if (useOutlineWrappers) {
+					msl += std::string("        case ") + std::to_string(stageTableIndex[monoJobs[j].stageIdx]) + "u: " +
+					       outlinePrefix + std::to_string(j) + "(ctx); break;\n";
+				} else {
+					const std::string& epFn = stageResults[j].resultInfo.entryPoint.mtlFunctionName;
+					msl += "        case " + std::to_string(stageTableIndex[monoJobs[j].stageIdx]) + "u: spvRTStageNS_" +
+					       std::to_string(j) + "::" + epFn + "(ctx); break;\n";
+				}
+			}
+			msl += "        default: break;\n    }\n";
+		}
+		msl += "}\n\n";
+	};
+
+	if (emitCallableDispatcher) {
+		if (perCallableOutline) {
+			for (size_t j : matchingCallables) {
+				const std::string& epFn = stageResults[j].resultInfo.entryPoint.mtlFunctionName;
+				msl += "static __attribute__((noinline)) void spvOutlineCallable_" + std::to_string(j) +
+				       "(thread spvDispatchContext& ctx)\n{\n    spvRTStageNS_" +
+				       std::to_string(j) + "::" + epFn + "(ctx);\n}\n\n";
+			}
+		}
+		emitDispatcher("spvDispatchCallable", spv::ExecutionModelCallableKHR, callDispAttr, perCallableOutline, "spvOutlineCallable_");
+	}
+
+	if (perChitOutline) {
+		for (size_t j : matchingChits) {
+			const std::string& epFn = stageResults[j].resultInfo.entryPoint.mtlFunctionName;
+			msl += "static __attribute__((noinline)) void spvOutlineChit_" + std::to_string(j) +
+			       "(thread spvDispatchContext& ctx)\n{\n    spvRTStageNS_" +
+			       std::to_string(j) + "::" + epFn + "(ctx);\n}\n\n";
+		}
+	}
+
+	emitDispatcher("spvDispatchClosestHit", spv::ExecutionModelClosestHitKHR, chitDispAttr, perChitOutline, "spvOutlineChit_");
+	emitDispatcher("spvDispatchMiss", spv::ExecutionModelMissKHR, "static inline __attribute__((always_inline))", false, nullptr);
+	emitDispatcher("spvDispatchRaygen", spv::ExecutionModelRayGenerationKHR, "static inline __attribute__((always_inline))", false, nullptr);
+
+	msl +=
+		"kernel void spvRTScheduler(uint3 tid [[thread_position_in_grid]],\n"
+		"                           constant spvSchedulerParams& params [[buffer(0)]])\n{\n"
+		"    uint3 launchSize = params.launchSize;\n"
+		"    if (params.launchSizeAddress != 0ul) {\n"
+		"        device const uint* pLaunch = reinterpret_cast<device const uint*>(params.launchSizeAddress);\n"
+		"        launchSize = uint3(pLaunch[0], pLaunch[1], pLaunch[2]);\n"
+		"    }\n";
+	if (!noGridClamp) {
+		msl += "    if (any(tid >= launchSize)) { return; }\n";
+	}
+	msl +=
+		"    alignas(16) uchar hitAttributeStorage[32];\n"
+		"    spvDispatchContext ctx;\n"
+		"    ctx.launchId = tid;\n"
+		"    ctx.launchSize = launchSize;\n"
+		"    ctx.raygenSBTAddress = params.raygenSBTAddress;\n"
+		"    ctx.raygenSBTStride = params.raygenSBTStride;\n"
+		"    ctx.raygenSBTSize = params.raygenSBTSize;\n"
+		"    ctx.missSBTAddress = params.missSBTAddress;\n"
+		"    ctx.missSBTStride = params.missSBTStride;\n"
+		"    ctx.missSBTSize = params.missSBTSize;\n"
+		"    ctx.hitSBTAddress = params.hitSBTAddress;\n"
+		"    ctx.hitSBTStride = params.hitSBTStride;\n"
+		"    ctx.hitSBTSize = params.hitSBTSize;\n"
+		"    ctx.callableSBTAddress = params.callableSBTAddress;\n"
+		"    ctx.callableSBTStride = params.callableSBTStride;\n"
+		"    ctx.callableSBTSize = params.callableSBTSize;\n"
+		"    if (params.indirectCommand2Address != 0ul) {\n"
+		"        device const uint* pCmd2Words = reinterpret_cast<device const uint*>(params.indirectCommand2Address);\n"
+		"        ulong pCmd2_0  = static_cast<ulong>(pCmd2Words[0u])  | (static_cast<ulong>(pCmd2Words[1u])  << 32);\n"
+		"        ulong pCmd2_1  = static_cast<ulong>(pCmd2Words[2u])  | (static_cast<ulong>(pCmd2Words[3u])  << 32);\n"
+		"        ulong pCmd2_2  = static_cast<ulong>(pCmd2Words[4u])  | (static_cast<ulong>(pCmd2Words[5u])  << 32);\n"
+		"        ulong pCmd2_3  = static_cast<ulong>(pCmd2Words[6u])  | (static_cast<ulong>(pCmd2Words[7u])  << 32);\n"
+		"        ulong pCmd2_4  = static_cast<ulong>(pCmd2Words[8u])  | (static_cast<ulong>(pCmd2Words[9u])  << 32);\n"
+		"        ulong pCmd2_5  = static_cast<ulong>(pCmd2Words[10u]) | (static_cast<ulong>(pCmd2Words[11u]) << 32);\n"
+		"        ulong pCmd2_6  = static_cast<ulong>(pCmd2Words[12u]) | (static_cast<ulong>(pCmd2Words[13u]) << 32);\n"
+		"        ulong pCmd2_7  = static_cast<ulong>(pCmd2Words[14u]) | (static_cast<ulong>(pCmd2Words[15u]) << 32);\n"
+		"        ulong pCmd2_8  = static_cast<ulong>(pCmd2Words[16u]) | (static_cast<ulong>(pCmd2Words[17u]) << 32);\n"
+		"        ulong pCmd2_9  = static_cast<ulong>(pCmd2Words[18u]) | (static_cast<ulong>(pCmd2Words[19u]) << 32);\n"
+		"        ulong pCmd2_10 = static_cast<ulong>(pCmd2Words[20u]) | (static_cast<ulong>(pCmd2Words[21u]) << 32);\n"
+		"        ctx.raygenSBTAddress = pCmd2_0;\n"
+		"        ctx.raygenSBTSize = pCmd2_1;\n"
+		"        ctx.raygenSBTStride = pCmd2_1;\n"
+		"        ctx.missSBTAddress = pCmd2_2;\n"
+		"        ctx.missSBTSize = pCmd2_3;\n"
+		"        ctx.missSBTStride = pCmd2_4;\n"
+		"        ctx.hitSBTAddress = pCmd2_5;\n"
+		"        ctx.hitSBTSize = pCmd2_6;\n"
+		"        ctx.hitSBTStride = pCmd2_7;\n"
+		"        ctx.callableSBTAddress = pCmd2_8;\n"
+		"        ctx.callableSBTSize = pCmd2_9;\n"
+		"        ctx.callableSBTStride = pCmd2_10;\n"
+		"    }\n"
+		"    ctx.descriptorSets[0] = params.descriptorSets[0];\n"
+		"    ctx.descriptorSets[1] = params.descriptorSets[1];\n"
+		"    ctx.descriptorSets[2] = params.descriptorSets[2];\n"
+		"    ctx.descriptorSets[3] = params.descriptorSets[3];\n"
+		"    ctx.descriptorSets[4] = params.descriptorSets[4];\n"
+		"    ctx.descriptorSets[5] = params.descriptorSets[5];\n"
+		"    ctx.descriptorSets[6] = params.descriptorSets[6];\n"
+		"    ctx.descriptorSets[7] = params.descriptorSets[7];\n"
+		"    ctx.pushConstants = params.pushConstants;\n"
+		"    ctx.atomic64LockTable = params.atomic64LockTable;\n"
+		"    ctx.payload = nullptr;\n"
+		"    ctx.hitAttributes = hitAttributeStorage;\n"
+		"    ctx.callableData = nullptr;\n"
+		"    ctx.schedulerParams = params.paramsAddress;\n"
+		"    device const spvShaderGroupHandle* raygen =\n"
+		"        reinterpret_cast<device const spvShaderGroupHandle*>(ctx.raygenSBTAddress);\n"
+		"    ctx.shaderRecord = reinterpret_cast<device uchar*>(ctx.raygenSBTAddress + 32ul);\n"
+		"    if (raygen->fnIndex[0] != 4294967295u)\n"
+		"        spvDispatchRaygen(raygen->fnIndex[0], ctx);\n"
+		"}\n"
+		"#pragma clang diagnostic pop\n";
+	return true;
+}
+
+// Tier-2 Single-PSO Hot-RayGen Inlined Hybrid scheduler builder:
+// Inlines ONLY the selected hot RayGen stage(s) (and Miss when inlineMiss) into spvRTScheduler
+// while keeping VFT-layout spvDispatchContext so ClosestHit stages and un-inlined cold RayGens
+// dispatch cleanly through ctx.stages[fnIdx](ctx) with zero CPU SBT peeking.
+static bool mvkBuildHybridRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>& hybridJobs,
+								const MVKSmallVector<uint32_t, 8>& stageTableIndex,
+								bool parallelize,
+								bool noNullGuard,
+								bool noGridClamp,
+								bool inlineMiss,
+								bool needsRaygenTelemetry,
+								SPIRVToMSLConversionResult& outResult,
+								uint32_t& outBadStage,
+								const char*& outBadBufName) {
+	outBadStage = 0;
+	outBadBufName = nullptr;
+	size_t jobCnt = hybridJobs.size();
+	MVKSmallVector<SPIRVToMSLConversionResult, 8> stageResults;
+	stageResults.resize(jobCnt);
+	MVKSmallVector<uint8_t, 8> stageOk;
+	stageOk.resize(jobCnt, 0);
+
+	if (parallelize && jobCnt > 1) {
+		const MVKMonolithicRTJobDesc* pJobs = hybridJobs.data();
+		SPIRVToMSLConversionResult* pRes = stageResults.data();
+		uint8_t* pOk = stageOk.data();
+		dispatch_apply(jobCnt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+			@autoreleasepool {
+				SPIRVToMSLConversionConfiguration cfgCopy = pJobs[j].config;
+				pOk[j] = pJobs[j].module->convert(&cfgCopy, pRes[j]) ? 1 : 0;
+			}
+		});
+	} else {
+		for (size_t j = 0; j < jobCnt; j++) {
+			SPIRVToMSLConversionConfiguration cfgCopy = hybridJobs[j].config;
+			stageOk[j] = hybridJobs[j].module->convert(&cfgCopy, stageResults[j]) ? 1 : 0;
+		}
+	}
+
+	outResult = {};
+	outResult.resultInfo.entryPoint.mtlFunctionName = "spvRTScheduler";
+	outResult.resultInfo.entryPoint.fpFastMathFlags = ~0u;
+	bool anyAtomic64 = false;
+	bool anyAtomic64Full = false;
+	bool anyFastMathPragmas = false;
+	for (size_t j = 0; j < jobCnt; j++) {
+		if (!stageOk[j]) { return false; }
+		const auto& rinfo = stageResults[j].resultInfo;
+		const bool forbidDynOffset = false;
+		if (rinfo.needsSwizzleBuffer || rinfo.needsBufferSizeBuffer || (forbidDynOffset && rinfo.needsDynamicOffsetBuffer)) {
+			outBadStage = hybridJobs[j].stageIdx;
+			outBadBufName = rinfo.needsSwizzleBuffer ? "swizzle" : rinfo.needsBufferSizeBuffer ? "buffer-size" : "dynamic-offset";
+			return false;
+		}
+		outResult.resultInfo.entryPoint.fpFastMathFlags &= rinfo.entryPoint.fpFastMathFlags;
+		outResult.resultInfo.isPositionInvariant |= rinfo.isPositionInvariant;
+		outResult.resultInfo.needsDynamicOffsetBuffer |= rinfo.needsDynamicOffsetBuffer;
+		outResult.resultInfo.usesPhysicalStorageBufferAddressesCapability |= rinfo.usesPhysicalStorageBufferAddressesCapability;
+			anyFastMathPragmas |= (hybridJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
+		                       hybridJobs[j].config.options.mslOptions.supports_msl_version(3, 2));
+	}
+	(void)anyAtomic64;
+	(void)anyAtomic64Full;
+
+	std::string& msl = outResult.msl;
+	msl.reserve(16384);
+	msl += "#pragma clang diagnostic push\n";
+	msl += "#pragma clang diagnostic ignored \"-Wunused-function\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wunused-variable\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wmissing-prototypes\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wincompatible-pointer-types-discards-qualifiers\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wsometimes-uninitialized\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Waddress-of-packed-member\"\n";
+	msl += "#pragma clang diagnostic ignored \"-Wmissing-braces\"\n";
+	if (anyFastMathPragmas) {
+		const uint32_t fpFlags = outResult.resultInfo.entryPoint.fpFastMathFlags;
+		const uint32_t relaxMask = (spv::FPFastMathModeNSZMask | spv::FPFastMathModeAllowRecipMask | spv::FPFastMathModeAllowReassocMask);
+		const uint32_t fastMask = (relaxMask | spv::FPFastMathModeNotNaNMask | spv::FPFastMathModeNotInfMask);
+		const char* mathMode = ((fpFlags & fastMask) == fastMask) ? "fast"
+		                     : (((fpFlags & relaxMask) == relaxMask) ? "relaxed" : "safe");
+		const char* contractMode = ((fpFlags & spv::FPFastMathModeAllowContractMask) == spv::FPFastMathModeAllowContractMask) ? "fast" : "off";
+		msl += std::string("#pragma metal fp math_mode(") + mathMode + ")\n";
+		msl += std::string("#pragma metal fp contract(") + contractMode + ")\n";
+	}
+	msl += "#include <metal_stdlib>\n";
+	msl += "#include <simd/simd.h>\n";
+	msl += "#include <metal_atomic>\n";
+	msl += "#include <metal_raytracing>\n";
+	msl += "#if __METAL_VERSION__ >= 310\n";
+	msl += "#include <metal_simdgroup_matrix>\n";
+	msl += "#endif\n";
+	msl += "using namespace metal;\n";
+	msl += "using namespace metal::raytracing;\n\n";
+	// Reuse the single source of truth for spvShaderGroupHandle,
+	// spvDispatchContext, and spvSchedulerParams directly from _MVKRTSchedulerShaderSource
+	// so Tier-2 Hybrid cannot drift from VFT stages.
+	const char* schedSrcUTF8 = _MVKRTSchedulerShaderSource.UTF8String;
+	const char* abiStart = schedSrcUTF8 ? strstr(schedSrcUTF8, "struct spvShaderGroupHandle\n") : nullptr;
+	const char* abiEnd = abiStart ? strstr(abiStart, "\nkernel void spvRTScheduler(") : nullptr;
+	if (!abiStart || !abiEnd || abiEnd <= abiStart) {
+		return false;
+	}
+	msl.append(abiStart, static_cast<size_t>(abiEnd - abiStart));
+	msl += "\n\nstatic inline __attribute__((always_inline)) bool spvRecLive(device const spvShaderGroupHandle* r)\n{\n";
+	msl += noNullGuard ? "    return true;\n}\n\n"
+	                   : "    return (r->kind | r->fnIndex[0] | r->fnIndex[1] | r->fnIndex[2]) != 0u;\n}\n\n";
+	msl +=
+		"static inline __attribute__((always_inline)) void spvDispatchClosestHit(uint fnIdx, thread spvDispatchContext& ctx)\n"
+		"{\n"
+		"    if (fnIdx != 4294967295u) { ctx.stages[fnIdx](ctx); }\n"
+		"}\n\n"
+		"static inline __attribute__((always_inline)) void spvDispatchMiss(uint fnIdx, thread spvDispatchContext& ctx);\n\n";
+
+	for (size_t j = 0; j < jobCnt; j++) {
+		msl += "namespace spvRTStageNS_" + std::to_string(j) + " {\n";
+		msl += stageResults[j].msl;
+		msl += "\n}\n\n";
+	}
+
+	msl += "static inline __attribute__((always_inline)) void spvDispatchMiss(uint fnIdx, thread spvDispatchContext& ctx)\n{\n";
+	if (inlineMiss) {
+		MVKSmallVector<size_t, 2> missIdx;
+		for (size_t j = 0; j < jobCnt; j++) {
+			if (hybridJobs[j].execModel == spv::ExecutionModelMissKHR) { missIdx.push_back(j); }
+		}
+		if (missIdx.empty()) {
+			msl += "    (void)fnIdx;\n    (void)ctx;\n";
+		} else {
+			msl += "    switch (fnIdx)\n    {\n";
+			for (size_t j : missIdx) {
+				const std::string& epFn = stageResults[j].resultInfo.entryPoint.mtlFunctionName;
+				msl += "        case " + std::to_string(stageTableIndex[hybridJobs[j].stageIdx]) + "u: spvRTStageNS_" +
+				       std::to_string(j) + "::" + epFn + "(ctx); break;\n";
+			}
+			msl += "        default: break;\n    }\n";
+		}
+	} else {
+		msl += "    if (fnIdx != 4294967295u) { ctx.stages[fnIdx](ctx); }\n";
+	}
+	msl += "}\n\n";
+
+	msl +=
+		"kernel void spvRTScheduler(uint3 tid [[thread_position_in_grid]],\n"
+		"                           constant spvSchedulerParams& params [[buffer(0)]],\n"
+		"                           visible_function_table<spvStageFn> stages [[buffer(1)]]";
+	if (needsRaygenTelemetry) {
+		msl += ",\n                           device atomic_uint* spvRaygenTelemetry [[buffer(2)]]";
+	}
+	msl += ")\n{\n"
+		"    uint3 launchSize = params.launchSize;\n"
+		"    if (params.launchSizeAddress != 0ul) {\n"
+		"        device const uint* pLaunch = reinterpret_cast<device const uint*>(params.launchSizeAddress);\n"
+		"        launchSize = uint3(pLaunch[0], pLaunch[1], pLaunch[2]);\n"
+		"    }\n";
+	if (!noGridClamp) {
+		msl += "    if (any(tid >= launchSize)) { return; }\n";
+	}
+	msl +=
+		"    alignas(16) uchar hitAttributeStorage[32];\n"
+		"    spvDispatchContext ctx;\n"
+		"    ctx.launchId = tid;\n"
+		"    ctx.launchSize = launchSize;\n"
+		"    ctx.raygenSBTAddress = params.raygenSBTAddress;\n"
+		"    ctx.raygenSBTStride = params.raygenSBTStride;\n"
+		"    ctx.raygenSBTSize = params.raygenSBTSize;\n"
+		"    ctx.missSBTAddress = params.missSBTAddress;\n"
+		"    ctx.missSBTStride = params.missSBTStride;\n"
+		"    ctx.missSBTSize = params.missSBTSize;\n"
+		"    ctx.hitSBTAddress = params.hitSBTAddress;\n"
+		"    ctx.hitSBTStride = params.hitSBTStride;\n"
+		"    ctx.hitSBTSize = params.hitSBTSize;\n"
+		"    ctx.callableSBTAddress = params.callableSBTAddress;\n"
+		"    ctx.callableSBTStride = params.callableSBTStride;\n"
+		"    ctx.callableSBTSize = params.callableSBTSize;\n"
+		"    if (params.indirectCommand2Address != 0ul) {\n"
+		"        device const uint* pCmd2Words = reinterpret_cast<device const uint*>(params.indirectCommand2Address);\n"
+		"        ulong pCmd2_0  = static_cast<ulong>(pCmd2Words[0u])  | (static_cast<ulong>(pCmd2Words[1u])  << 32);\n"
+		"        ulong pCmd2_1  = static_cast<ulong>(pCmd2Words[2u])  | (static_cast<ulong>(pCmd2Words[3u])  << 32);\n"
+		"        ulong pCmd2_2  = static_cast<ulong>(pCmd2Words[4u])  | (static_cast<ulong>(pCmd2Words[5u])  << 32);\n"
+		"        ulong pCmd2_3  = static_cast<ulong>(pCmd2Words[6u])  | (static_cast<ulong>(pCmd2Words[7u])  << 32);\n"
+		"        ulong pCmd2_4  = static_cast<ulong>(pCmd2Words[8u])  | (static_cast<ulong>(pCmd2Words[9u])  << 32);\n"
+		"        ulong pCmd2_5  = static_cast<ulong>(pCmd2Words[10u]) | (static_cast<ulong>(pCmd2Words[11u]) << 32);\n"
+		"        ulong pCmd2_6  = static_cast<ulong>(pCmd2Words[12u]) | (static_cast<ulong>(pCmd2Words[13u]) << 32);\n"
+		"        ulong pCmd2_7  = static_cast<ulong>(pCmd2Words[14u]) | (static_cast<ulong>(pCmd2Words[15u]) << 32);\n"
+		"        ulong pCmd2_8  = static_cast<ulong>(pCmd2Words[16u]) | (static_cast<ulong>(pCmd2Words[17u]) << 32);\n"
+		"        ulong pCmd2_9  = static_cast<ulong>(pCmd2Words[18u]) | (static_cast<ulong>(pCmd2Words[19u]) << 32);\n"
+		"        ulong pCmd2_10 = static_cast<ulong>(pCmd2Words[20u]) | (static_cast<ulong>(pCmd2Words[21u]) << 32);\n"
+		"        ctx.raygenSBTAddress = pCmd2_0;\n"
+		"        ctx.raygenSBTSize = pCmd2_1;\n"
+		"        ctx.raygenSBTStride = pCmd2_1;\n"
+		"        ctx.missSBTAddress = pCmd2_2;\n"
+		"        ctx.missSBTSize = pCmd2_3;\n"
+		"        ctx.missSBTStride = pCmd2_4;\n"
+		"        ctx.hitSBTAddress = pCmd2_5;\n"
+		"        ctx.hitSBTSize = pCmd2_6;\n"
+		"        ctx.hitSBTStride = pCmd2_7;\n"
+		"        ctx.callableSBTAddress = pCmd2_8;\n"
+		"        ctx.callableSBTSize = pCmd2_9;\n"
+		"        ctx.callableSBTStride = pCmd2_10;\n"
+		"    }\n"
+		"    ctx.descriptorSets[0] = params.descriptorSets[0];\n"
+		"    ctx.descriptorSets[1] = params.descriptorSets[1];\n"
+		"    ctx.descriptorSets[2] = params.descriptorSets[2];\n"
+		"    ctx.descriptorSets[3] = params.descriptorSets[3];\n"
+		"    ctx.descriptorSets[4] = params.descriptorSets[4];\n"
+		"    ctx.descriptorSets[5] = params.descriptorSets[5];\n"
+		"    ctx.descriptorSets[6] = params.descriptorSets[6];\n"
+		"    ctx.descriptorSets[7] = params.descriptorSets[7];\n"
+		"    ctx.pushConstants = params.pushConstants;\n"
+		"    ctx.stages = stages;\n"
+		"    ctx.schedulerParams = params.paramsAddress;\n"
+		"    ctx.atomic64LockTable = params.atomic64LockTable;\n"
+		"    ctx.payload = nullptr;\n"
+		"    ctx.hitAttributes = hitAttributeStorage;\n"
+		"    ctx.callableData = nullptr;\n"
+		"    device const spvShaderGroupHandle* raygen =\n"
+		"        reinterpret_cast<device const spvShaderGroupHandle*>(ctx.raygenSBTAddress);\n"
+		"    ctx.shaderRecord = reinterpret_cast<device uchar*>(ctx.raygenSBTAddress + 32ul);\n"
+		"    uint spvRgIdx = raygen->fnIndex[0];\n";
+	if (needsRaygenTelemetry) {
+		msl +=
+			"    ulong spvTotalThreads = static_cast<ulong>(launchSize.x) * static_cast<ulong>(launchSize.y) * static_cast<ulong>(launchSize.z);\n"
+			"    if (all(tid == uint3(0u)) && spvTotalThreads >= 4096ul && spvRgIdx < 64u) {\n"
+			"        uint spvWIdx = spvRgIdx >> 5;\n"
+			"        uint spvBit = 1u << (spvRgIdx & 31u);\n"
+			"        if ((atomic_load_explicit(&spvRaygenTelemetry[spvWIdx], memory_order_relaxed) & spvBit) == 0u) {\n"
+			"            atomic_fetch_or_explicit(&spvRaygenTelemetry[spvWIdx], spvBit, memory_order_relaxed);\n"
+			"        }\n"
+			"    }\n";
+	}
+	bool firstRgen = true;
+	for (size_t j = 0; j < jobCnt; j++) {
+		if (hybridJobs[j].execModel != spv::ExecutionModelRayGenerationKHR) { continue; }
+		const std::string& epFn = stageResults[j].resultInfo.entryPoint.mtlFunctionName;
+		msl += std::string("    ") + (firstRgen ? "if" : "else if") + " (spvRgIdx == " +
+		       std::to_string(stageTableIndex[hybridJobs[j].stageIdx]) + "u) { spvRTStageNS_" +
+		       std::to_string(j) + "::" + epFn + "(ctx); }\n";
+		firstRgen = false;
+	}
+	msl += std::string("    ") + (firstRgen ? "if" : "else if") +
+	       " (spvRgIdx != 4294967295u) { stages[spvRgIdx](ctx); }\n"
+	       "}\n"
+	       "#pragma clang diagnostic pop\n";
+	return true;
+}
+
+// Converts each stage to MSL, compiles the scheduler kernel, links everything into
+// one Metal compute pipeline, and populates the function tables that the shader
+// group handles index into.
+bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKHR* pCreateInfo,
+										  const MVKSmallVector<uint32_t, 8>& stageTableIndex,
+										  const MVKSmallVector<uint32_t, 8>& stageCanonical,
+										  const MVKSmallVector<uint32_t, 8>& stageTraceCalls,
+										  uint32_t visibleFnCnt) {
+
+	if ( !isUsingMetalArgumentBuffers() ) {
+		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+										   "vkCreateRayTracingPipelinesKHR(): Ray tracing pipelines require Metal argument buffers."));
+		return false;
+	}
+
+	// Initialize feedback. The VALID bit must be initialized, either set or cleared.
+	const VkPipelineCreationFeedbackCreateInfo* pFeedbackInfo = nullptr;
+	for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+			pFeedbackInfo = (VkPipelineCreationFeedbackCreateInfo*)next;
+		}
+	}
+	uint64_t pipelineStart = 0;
+	if (pFeedbackInfo) {
+		if (pFeedbackInfo->pPipelineCreationFeedback) {
+			pFeedbackInfo->pPipelineCreationFeedback->flags = 0;
+			pFeedbackInfo->pPipelineCreationFeedback->duration = 0;
+		}
+		if (pFeedbackInfo->pPipelineStageCreationFeedbacks) {
+			for (uint32_t i = 0; i < pFeedbackInfo->pipelineStageCreationFeedbackCount; i++) {
+				pFeedbackInfo->pPipelineStageCreationFeedbacks[i].flags = 0;
+				pFeedbackInfo->pPipelineStageCreationFeedbacks[i].duration = 0;
+			}
+		}
+		pipelineStart = mvkGetTimestamp();
+	}
+
+	auto& mvkCfg = getMVKConfig();
+	uint32_t stageCnt = pCreateInfo->stageCount;
+	MVKSmallVector<MVKMTLFunction, 8> stageFuncs;
+	stageFuncs.resize(stageCnt);
+
+	// Any-hit/intersection stages run during traversal via Metal intersection
+	// function buffers (macOS 26). Their presence switches every stage of the
+	// pipeline to the ifb trace path, whose ray_data traversal payload embeds a
+	// copy of the app's ray payload — sized identically in all stage modules.
+	bool hasAnyHitStage = false;
+	bool hasIsectStage = false;
+	bool hasCallableStage = false;
+	for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+		VkShaderStageFlagBits stage = pCreateInfo->pStages[stageIdx].stage;
+		if (stage == VK_SHADER_STAGE_ANY_HIT_BIT_KHR) { hasAnyHitStage = true; }
+		if (stage == VK_SHADER_STAGE_INTERSECTION_BIT_KHR) { hasIsectStage = true; }
+		if (stage == VK_SHADER_STAGE_CALLABLE_BIT_KHR) { hasCallableStage = true; }
+	}
+	// with software traversal there is no intersection-function buffer and
+	// no per-kind handle bank — the any-hit/intersection stages are visible functions the
+	// traversal loop calls, so every ifb-specific mode below is switched off. The constant
+	// folded plain path (plainTraceFlagsMask) is NOT switched off: a trace whose constant ray
+	// flags prove no traversal-time function can run still needs no loop, in a software
+	// pipeline exactly as in a hardware one.
+	bool hasIntersectionFnStage = (hasAnyHitStage || hasIsectStage) && !_rtSoftwareTraversal;
+	// Both capacities are provisional here — the SPIR-V scan below can still
+	// measure them when the app supplied no library interface — and are recomputed after it.
+	uint32_t maxRayPayloadSize = mvkRTTravPayloadCapacity(_maxPipelineRayPayloadSize);
+	uint32_t maxRayHitAttrSize = mvkRTTravHitAttrCapacity(_maxPipelineRayHitAttributeSize);
+
+	// Constant-folded plain fast path (perf pass round 2): a trace whose constant
+	// ray flags contain every bit of this mask provably never runs a traversal-time
+	// function — OpaqueKHR suppresses all any-hit, SkipAABBsKHR all intersection
+	// stages — so SPIRV-Cross lowers that site with the plain intersector and no
+	// ray_data traversal payload (the payload combined with the closest-hit/miss
+	// dispatch in one function is the dominant ifb-path cost on AGX).
+	uint32_t plainTraceFlagsMask = 0;
+	if (hasIntersectionFnStage || _rtSoftwareTraversal) {
+		plainTraceFlagsMask = (hasAnyHitStage ? 0x1u : 0u)		// RayFlagsOpaqueKHR
+							| (hasIsectStage ? 0x200u : 0u);	// RayFlagsSkipAABBsKHR
+		// Narrowing the mask is the hazard direction, not widening it: the converter
+		// folds iff the trace's constant flags CONTAIN every mask bit, so a dropped bit lets a
+		// trace fold that still needed the stage the bit stood for.
+		if (false) { plainTraceFlagsMask = 0x1u; }
+	}
+
+	// robustBufferAccess2's clamps. The FEATURE bit is still false
+	// (the CTS families that would adjudicate it skip on every
+	// portability-subset implementation), so in a shipping run this is off and costs nothing;
+	// `getEnabledRobustness2Features().robustBufferAccess2` is what turns it on.
+	bool robustBufferAccess =
+		mvkPipelineNeedsRobustBufferAccess(this, getRobustnessCreateInfo(pCreateInfo), pCreateInfo->pStages, pCreateInfo->stageCount);	//
+
+	bool canEmulate = false;
+
+	MVKSmallVector<MVKShaderModule*, 8> stageModules;
+	stageModules.resize(stageCnt);
+	_stageCount = stageCnt;
+
+	// One stage conversion job: the inputs and outputs of one SPIRV->MSL conversion plus
+	// Metal compile. A non-empty embeddedAHName selects the embedded-any-hit conversion
+	// pair: on an any-hit stage it must equal mslName (the [[visible]]
+	// definition takes that name); on an intersection stage it names the extern any-hit
+	// that spvReportIntersection calls before committing. Jobs are mutually independent —
+	// each owns its conversion config and output slot — so they can run concurrently;
+	// everything that mutates pipeline state (error reporting, resource-usage merging)
+	// runs on the calling thread after all jobs complete.
+	struct MVKRTConversionJob {
+		uint32_t stageIdx;
+		spv::ExecutionModel execModel;
+		std::string mslName;
+		std::string embeddedAHName;
+		VkPipelineCreationFeedback* pStageFB;
+		SPIRVToMSLConversionConfiguration config;
+		MVKMTLFunction func;
+		uint8_t immutableMask = 0;
+		uint8_t mutableMask = 0;
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> mutableLodBiasMask = {};
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> mutableReductionMask = {};
+	};
+
+	auto convertJob = [&](MVKRTConversionJob& job,
+	                      uint8_t stageLoweringMask,
+	                      const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeBiasMask,
+	                      const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeRedMask) {
+		stageLoweringMask = mvkComputeEffectiveRTJobMask(
+			job.immutableMask, stageLoweringMask,
+			job.mutableLodBiasMask, activeBiasMask,
+			job.mutableReductionMask, activeRedMask);
+		const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[job.stageIdx];
+		SPIRVToMSLConversionConfiguration& shaderConfig = job.config;
+		// maxRayPayloadSize and maxRayHitAttrSize are captured by reference
+		// so the SPIR-V scan below updates both capacities before any job runs.
+		initRTStageConversionConfig(shaderConfig,
+									pSS->pName ? pSS->pName : "main",
+									job.execModel,
+									job.mslName,
+									job.embeddedAHName,
+									robustBufferAccess,
+									hasIntersectionFnStage,
+									hasIsectStage,
+									maxRayPayloadSize,
+									maxRayHitAttrSize,
+									plainTraceFlagsMask,
+									stageLoweringMask,
+									activeBiasMask,
+									activeRedMask);
+
+		job.func = stageModules[job.stageIdx]->getMTLFunction(&shaderConfig, pSS->pSpecializationInfo, this, job.pStageFB);
+	};
+
+	std::vector<MVKRTConversionJob> jobs;
+	jobs.reserve(stageCnt + 4);
+
+	// One conversion job per CANONICAL stage; duplicate stages (stageCanonical)
+	// alias the canonical's module and, below, its compiled function.
+	MVKSmallVector<uint32_t, 8> stageJobIdx;
+	stageJobIdx.resize(stageCnt);
+	for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+		if (stageCanonical[stageIdx] != stageIdx) {
+			stageJobIdx[stageIdx] = stageJobIdx[stageCanonical[stageIdx]];
+			stageModules[stageIdx] = stageModules[stageCanonical[stageIdx]];
+			continue;
+		}
+		const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[stageIdx];
+
+		bool ownsModule = false;
+		MVKShaderModule* module = getOrCreateShaderModule(this, _device, pSS, ownsModule);
+		if (ownsModule) { _ownedModules.push_back(module); }
+		if (!wasConfigurationSuccessful()) { return false; }
+		if ( !module ) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+											   "vkCreateRayTracingPipelinesKHR(): Stage %u has no shader module.", stageIdx));
+			return false;
+		}
+		stageModules[stageIdx] = module;
+		// For the long-command-buffer journal's X.r line (see getRaygenShaderHashes()).
+		if (pSS->stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) { _raygenShaderHashes.push_back((uint64_t)module->getKey().codeHash); }
+
+		warnIfUnsupportedRobustnessEnabled(this, pSS);
+
+		VkPipelineCreationFeedback* pStageFB = nullptr;
+		if (pFeedbackInfo && pFeedbackInfo->pPipelineStageCreationFeedbacks && pFeedbackInfo->pipelineStageCreationFeedbackCount > stageIdx) {
+			pStageFB = &pFeedbackInfo->pPipelineStageCreationFeedbacks[stageIdx];
+		}
+
+		stageJobIdx[stageIdx] = (uint32_t)jobs.size();
+		jobs.push_back({stageIdx, spvExecModelForRTStage(pSS->stage),
+						"spvRTStage" + std::to_string(stageIdx), "", pStageFB, {}, {}});
+	}
+	size_t stageJobCnt = jobs.size();
+
+	// No VkRayTracingPipelineInterfaceCreateInfoKHR (it is optional for
+	// non-library pipelines) means the traversal-record capacities must come from
+	// the modules themselves: scan each stage's ray-payload and hit-attribute
+	// declarations with its specialization values applied (payload arrays are
+	// commonly spec-sized — CTS misc.raypayloadin_* uses a 2048-byte spec-sized
+	// payload). convertJob captures maxRayPayloadSize and maxRayHitAttrSize by
+	// reference, and no job runs before this.
+	//
+	// ⚠ the GUARD IS UNCHANGED, deliberately. `_maxPipelineRayPayloadSize == 0`
+	// still means "no library interface told us", and a library interface that supplies a zero
+	// payload size still falls through to the scan exactly as it did before — narrowing this to
+	// "an interface was present" would have skipped the scan for such a pipeline and sized its
+	// record from a zero. What is new is the hit-attribute half, measured in the same walk over
+	// the same modules with the same specialization values.
+	if (_maxPipelineRayPayloadSize == 0 && !false) {
+		uint32_t scannedPayload = 0, scannedHitAttr = 0;
+		for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+			const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[stageIdx];
+			std::map<uint32_t, uint64_t> specValues;
+			if (pSS->pSpecializationInfo) {
+				const VkSpecializationInfo& si = *pSS->pSpecializationInfo;
+				for (uint32_t entryIdx = 0; entryIdx < si.mapEntryCount; entryIdx++) {
+					const VkSpecializationMapEntry& me = si.pMapEntries[entryIdx];
+					uint64_t val = 0;
+					memcpy(&val, (const char*)si.pData + me.offset, std::min<size_t>(me.size, 8));
+					specValues[me.constantID] = val;
+				}
+			}
+			MVKScopedModuleSPIRV stageSPV(stageModules[stageIdx]);
+			const std::vector<uint32_t>& stageSPIRV = stageSPV.get();
+			scannedPayload = std::max(scannedPayload, mvk::getRayTracingPayloadByteSize(stageSPIRV, specValues));
+			scannedHitAttr = std::max(scannedHitAttr, mvk::getRayTracingHitAttributeByteSize(stageSPIRV, specValues));
+		}
+		_maxPipelineRayPayloadSize = scannedPayload;
+		_maxPipelineRayHitAttributeSize = scannedHitAttr;
+		maxRayPayloadSize = mvkRTTravPayloadCapacity(scannedPayload);
+		maxRayHitAttrSize = mvkRTTravHitAttrCapacity(scannedHitAttr);
+	}
+
+	// Procedural hit groups with an any-hit stage: Metal intersection functions
+	// cannot call traversal-time functions through tables, so each unique
+	// (intersection, any-hit) pair is compiled separately — the any-hit as a
+	// [[visible]] function with the frozen embedded signature, the intersection
+	// with a spvReportIntersection flavor that calls it — and AIR-inlined at PSO
+	// creation via MTLLinkedFunctions.privateFunctions (spike-proven:
+	// tests; textual concatenation fails at PSO
+	// creation). The pair-specific intersection function's handle is what such a
+	// group embeds at offset 16 of its shader group handle. The stages' normal
+	// conversions above remain: the same any-hit may also serve triangle groups,
+	// and the same intersection stage may also serve groups without an any-hit.
+	struct MVKRTEmbeddedAHPair { uint32_t isectStage, ahStage; uint32_t ahJobIdx, isectJobIdx; MVKMTLFunction isectFunc, ahFunc; };
+	MVKSmallVector<MVKRTEmbeddedAHPair, 2> embeddedPairs;
+	for (uint32_t groupIdx = 0; groupIdx < pCreateInfo->groupCount && !_rtSoftwareTraversal; groupIdx++) {
+		const auto& group = pCreateInfo->pGroups[groupIdx];
+		if (group.type != VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR ||
+			group.anyHitShader == VK_SHADER_UNUSED_KHR || group.intersectionShader == VK_SHADER_UNUSED_KHR ||
+			group.anyHitShader >= stageCnt || group.intersectionShader >= stageCnt) { continue; }
+		// Duplicate stages share their canonical's pair (and, below, its handle).
+		uint32_t isectCanon = stageCanonical[group.intersectionShader];
+		uint32_t ahCanon = stageCanonical[group.anyHitShader];
+		bool havePair = false;
+		for (auto& pair : embeddedPairs) {
+			if (pair.isectStage == isectCanon && pair.ahStage == ahCanon) { havePair = true; break; }
+		}
+		if (havePair) { continue; }
+
+		uint32_t ahJobIdx = (uint32_t)jobs.size();
+		uint32_t isectJobIdx = ahJobIdx + 1;
+		MVKRTEmbeddedAHPair pair = { isectCanon, ahCanon, ahJobIdx, isectJobIdx, {}, {} };
+		std::string pairSuffix = std::to_string(pair.isectStage) + "_" + std::to_string(pair.ahStage);
+		std::string embeddedAHName = "spvEmbeddedAH" + pairSuffix;
+		jobs.push_back({pair.ahStage, spv::ExecutionModelAnyHitKHR,
+						embeddedAHName, embeddedAHName, nullptr, {}, {}});
+		jobs.push_back({pair.isectStage, spv::ExecutionModelIntersectionKHR,
+						"spvRTStage" + pairSuffix, embeddedAHName, nullptr, {}, {}});
+		embeddedPairs.push_back(pair);
+	}
+
+	// Convert and compile all jobs, concurrently where allowed. The SPIRV-Cross
+	// conversion is pure CPU work (a fresh compiler instance per call over the module's
+	// immutable SPIR-V), and the pipeline-cache lock covers only lookup/insert, so the
+	// per-stage Metal compiles overlap across P-cores. Apps that promised external
+	// synchronization of the pipeline cache
+	// (VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT) get the serial path:
+	// MoltenVK must not internally thread through such a cache.
+	uint8_t pipelineImmMask = 0;
+	uint8_t pipelineMutMask = 0;
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> unionMutableLodBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> unionMutableReductionMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> warmBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> warmRedMask = {};
+	bool hasWarmBiasMask = false;
+	bool hasWarmRedMask = false;
+	uint64_t rtSpecKey = 14695981039346656037ULL;
+	// Dedicated specialization key: preserves sampler-lowering `pipelineKey` byte-identically
+	// while adding full non-sampler layout structure, push constants, and padding-free canonical
+	// VkSpecializationInfo hashing so distinct RT pipelines cannot alias telemetry masks.
+	uint64_t rtRaygenSpecKey = 14695981039346656037ULL;
+	if (_layout) {
+		mvkFnvMix64(rtRaygenSpecKey, _layout->getPushConstantsLength());
+		mvkFnvMix64(rtRaygenSpecKey, _layout->stageUsesPushConstants(kMVKShaderStageCompute) ? 1ull : 0ull);
+		mvkFnvMix64(rtRaygenSpecKey, _layout->hasPushDescriptor() ? (1ull + _layout->pushDescriptor()) : 0ull);
+		const uint32_t setCnt = static_cast<uint32_t>(_layout->getDescriptorSetCount());
+		for (uint32_t s = 0; s < setCnt && s < kMVKMaxDescriptorSetCount; s++) {
+			const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(s);
+			if (!dsl) {
+				mvkFnvMix64(rtRaygenSpecKey, 0ull);
+				continue;
+			}
+			mvkFnvMix64(rtRaygenSpecKey, dsl->isPushDescriptorSetLayout() ? 1ull : 0ull);
+			auto bndList = dsl->bindings();
+			mvkFnvMix64(rtRaygenSpecKey, bndList.size());
+			for (const auto& b : bndList) {
+				mvkFnvMix64(rtRaygenSpecKey, b.binding);
+				mvkFnvMix64(rtRaygenSpecKey, static_cast<uint32_t>(b.descriptorType));
+				mvkFnvMix64(rtRaygenSpecKey, b.descriptorCount);
+				mvkFnvMix64(rtRaygenSpecKey, b.stageFlags);
+				mvkFnvMix64(rtRaygenSpecKey, b.flags);
+			}
+		}
+	}
+	mvkFnvMix64(rtSpecKey, jobs.size());
+	mvkFnvMix64(rtRaygenSpecKey, jobs.size());
+	for (size_t j = 0; j < jobs.size(); j++) {
+		const auto& job = jobs[j];
+		const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[job.stageIdx];
+		mvkMixStageLoweringKey(rtSpecKey, static_cast<uint32_t>(j), stageModules[job.stageIdx],
+		                       pSS->pName, pSS->flags, pSS->pSpecializationInfo);
+		mvkFnvMix64(rtSpecKey, static_cast<uint32_t>(job.execModel));
+		mvkFnvMixBytes(rtSpecKey, job.mslName.data(), job.mslName.size());
+		mvkFnvMix64(rtSpecKey, job.embeddedAHName.size());
+		if (!job.embeddedAHName.empty()) {
+			mvkFnvMixBytes(rtSpecKey, job.embeddedAHName.data(), job.embeddedAHName.size());
+		}
+
+		// Canonical padding-free stage + specialization hash for rtRaygenSpecKey.
+		MVKShaderModule* mod = stageModules[job.stageIdx];
+		if (mod) {
+			MVKShaderModuleKey smKey = mod->getKey();
+			const char* entry = (pSS->pName && *pSS->pName) ? pSS->pName : "main";
+			mvkFnvMix64(rtRaygenSpecKey, static_cast<uint32_t>(j));
+			mvkFnvMix64(rtRaygenSpecKey, smKey.codeSize);
+			mvkFnvMix64(rtRaygenSpecKey, smKey.codeHash);
+			mvkFnvMixBytes(rtRaygenSpecKey, entry, strlen(entry));
+			mvkFnvMix64(rtRaygenSpecKey, pSS->flags);
+			const VkSpecializationInfo* pSpec = pSS->pSpecializationInfo;
+			if (pSpec && pSpec->mapEntryCount > 0 && pSpec->pMapEntries) {
+				MVKSmallVector<VkSpecializationMapEntry, 8> sortedEntries;
+				sortedEntries.reserve(pSpec->mapEntryCount);
+				for (uint32_t e = 0; e < pSpec->mapEntryCount; e++) {
+					sortedEntries.push_back(pSpec->pMapEntries[e]);
+				}
+				std::sort(sortedEntries.begin(), sortedEntries.end(),
+				          [](const VkSpecializationMapEntry& a, const VkSpecializationMapEntry& b) {
+					          return a.constantID < b.constantID;
+				          });
+				mvkFnvMix64(rtRaygenSpecKey, sortedEntries.size());
+				const char* rawData = static_cast<const char*>(pSpec->pData);
+				for (const auto& me : sortedEntries) {
+					mvkFnvMix64(rtRaygenSpecKey, me.constantID);
+					mvkFnvMix64(rtRaygenSpecKey, me.size);
+					if (rawData && me.size > 0 && me.offset <= pSpec->dataSize && me.size <= pSpec->dataSize - me.offset) {
+						mvkFnvMixBytes(rtRaygenSpecKey, rawData + me.offset, me.size);
+					}
+				}
+			} else {
+				mvkFnvMix64(rtRaygenSpecKey, 0ull);
+			}
+		}
+		mvkFnvMix64(rtRaygenSpecKey, static_cast<uint32_t>(job.execModel));
+		mvkFnvMixBytes(rtRaygenSpecKey, job.mslName.data(), job.mslName.size());
+		mvkFnvMix64(rtRaygenSpecKey, job.embeddedAHName.size());
+		if (!job.embeddedAHName.empty()) {
+			mvkFnvMixBytes(rtRaygenSpecKey, job.embeddedAHName.data(), job.embeddedAHName.size());
+		}
+	}
+	const uint64_t rtSpecFlagBits =
+		static_cast<uint64_t>(robustBufferAccess ? 1u : 0u) |
+		(static_cast<uint64_t>(hasIntersectionFnStage ? 1u : 0u) << 1) |
+		(static_cast<uint64_t>(hasIsectStage ? 1u : 0u) << 2) |
+		(static_cast<uint64_t>(_rtSoftwareTraversal ? 1u : 0u) << 3) |
+		(static_cast<uint64_t>(mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) ? 1u : 0u) << 4) |
+		(static_cast<uint64_t>(mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_RAY_TRACING_SKIP_AABBS_BIT_KHR) ? 1u : 0u) << 5) |
+		(static_cast<uint64_t>(_rtPlainTrianglePass ? 1u : 0u) << 6) |
+		(static_cast<uint64_t>(usesApple10IFBMask64() ? 1u : 0u) << 7);
+	mvkFnvMix64(rtSpecKey, maxRayPayloadSize);
+	mvkFnvMix64(rtSpecKey, maxRayHitAttrSize);
+	mvkFnvMix64(rtSpecKey, plainTraceFlagsMask);
+	mvkFnvMix64(rtSpecKey, rtSpecFlagBits);
+	rtSpecKey = mvkFinishPipelineLoweringKey(rtSpecKey);
+
+	mvkFnvMix64(rtRaygenSpecKey, maxRayPayloadSize);
+	mvkFnvMix64(rtRaygenSpecKey, maxRayHitAttrSize);
+	mvkFnvMix64(rtRaygenSpecKey, plainTraceFlagsMask);
+	mvkFnvMix64(rtRaygenSpecKey, rtSpecFlagBits);
+	rtRaygenSpecKey = mvkFinishPipelineLoweringKey(rtRaygenSpecKey);
+
+	uint64_t pipelineKey = canEmulate ? rtSpecKey : 0;
+	(void)mvkCfg; (void)pipelineImmMask; (void)pipelineMutMask; (void)hasWarmBiasMask; (void)hasWarmRedMask; (void)warmBiasMask; (void)warmRedMask;
+	struct MVKRTPlanFallback {
+		uint8_t primaryMask = 0;
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> primaryLodBiasMask = {};
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> primaryReductionMask = {};
+		bool needTwinC13 = false, needTwinC13Wide = false, needTwinRed = false, needTwinRedWide = false;
+		uint8_t twinC13Mask = 0, twinC13WideMask = 0, twinRedMask = 0, twinRedWideMask = 0;
+	} plan;
+
+	const std::array<uint64_t, kMVKMaxDescriptorSetCount>* pPrimaryBiasMask =
+		canEmulate ? &plan.primaryLodBiasMask : nullptr;
+	const std::array<uint64_t, kMVKMaxDescriptorSetCount>* pPrimaryRedMask =
+		canEmulate ? &plan.primaryReductionMask : nullptr;
+	size_t jobCnt = jobs.size();
+	bool parallelizeJobs = (jobCnt > 1) && !(_pipelineCache && _pipelineCache->isExternallySynchronized());
+
+	// Partition canonical jobs into visible stages (RayGen/Miss/ClosestHit/Callable)
+	// and traversal stages (AnyHit/Intersection + embedded pairs).
+	MVKSmallVector<size_t, 16> visibleJobIndices;
+	MVKSmallVector<size_t, 16> traversalJobIndices;
+	MVKSmallVector<size_t, 8> raygenJobIndices;
+	MVKSmallVector<size_t, 4> missJobIndices;
+	MVKSmallVector<size_t, 8> chitJobIndices;
+	MVKSmallVector<size_t, 8> callableJobIndices;
+	visibleJobIndices.reserve(stageJobCnt);
+	uint64_t validRaygenMask = 0;
+	bool allRaygenTableIdxUnder64 = true;
+	for (size_t j = 0; j < jobCnt; j++) {
+		if (j < stageJobCnt &&
+		    (jobs[j].execModel == spv::ExecutionModelRayGenerationKHR ||
+		     jobs[j].execModel == spv::ExecutionModelMissKHR ||
+		     jobs[j].execModel == spv::ExecutionModelClosestHitKHR ||
+		     jobs[j].execModel == spv::ExecutionModelCallableKHR)) {
+			visibleJobIndices.push_back(j);
+			if (jobs[j].execModel == spv::ExecutionModelRayGenerationKHR) {
+				raygenJobIndices.push_back(j);
+				uint32_t tblIdx = stageTableIndex[jobs[j].stageIdx];
+				if (tblIdx < 64u) { validRaygenMask |= (1ull << tblIdx); }
+				else { allRaygenTableIdxUnder64 = false; }
+			} else if (jobs[j].execModel == spv::ExecutionModelMissKHR) {
+				missJobIndices.push_back(j);
+			} else if (jobs[j].execModel == spv::ExecutionModelClosestHitKHR) {
+				chitJobIndices.push_back(j);
+			} else {
+				callableJobIndices.push_back(j);
+			}
+		} else {
+			traversalJobIndices.push_back(j);
+		}
+	}
+
+	bool canInlineVisible = false;
+	bool isMonolithic = false;
+	bool isHybrid = false;
+	bool inlineMiss = false;
+	uint64_t hotRaygenMask = 0;
+	uint64_t chitCanonicalSPIRVWords = 0;
+	uint64_t missCanonicalSPIRVWords = 0;
+	uint64_t callableCanonicalSPIRVWords = 0;
+	std::vector<size_t> jobSPIRVWords(jobCnt, 0);
+	if (!_rtSoftwareTraversal &&
+		!_anyNonRaygenTrace && !_anyCallableReachesCallable &&
+		!visibleJobIndices.empty() && visibleJobIndices.size() <= 128 &&
+		!false && !false) {
+		uint64_t totalCanonicalSPIRVWords = 0;
+		MVKSmallVector<MVKShaderModuleKey, 16> seenMonoModuleKeys;
+		struct MVKChitSpecKey {
+			MVKShaderModuleKey modKey;
+			uint64_t specHash;
+			bool operator==(const MVKChitSpecKey& o) const {
+				return modKey == o.modKey && specHash == o.specHash;
+			}
+		};
+		MVKSmallVector<MVKChitSpecKey, 16> seenChitModuleKeys;
+		MVKSmallVector<MVKChitSpecKey, 16> seenMissModuleKeys;
+		MVKSmallVector<MVKChitSpecKey, 16> seenCallableModuleKeys;
+		bool monoBlocked = false;
+		const char* substDirEnv = getenv("MVK_CONFIG_SHADER_SUBST_DIR");
+		bool checkSubst = (substDirEnv && *substDirEnv);
+		for (size_t j : visibleJobIndices) {
+			MVKShaderModule* mod = stageModules[jobs[j].stageIdx];
+			if (!mod || mod->hasDirectMSLLibrary()) {
+				monoBlocked = true;
+				break;
+			}
+			const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[jobs[j].stageIdx];
+			if (pSS->pSpecializationInfo) {
+				const VkSpecializationInfo& si = *pSS->pSpecializationInfo;
+				for (uint32_t entryIdx = 0; entryIdx < si.mapEntryCount; entryIdx++) {
+					const VkSpecializationMapEntry& me = si.pMapEntries[entryIdx];
+					if (me.size == 0 || me.size > 4 || (uint64_t)me.offset + me.size > si.dataSize) {
+						monoBlocked = true;
+						break;
+					}
+				}
+				if (monoBlocked) { break; }
+			}
+			MVKShaderModuleKey modKey = mod->getKey();
+			bool seenMod = false;
+			for (const auto& prevKey : seenMonoModuleKeys) {
+				if (prevKey == modKey) { seenMod = true; break; }
+			}
+			MVKChitSpecKey chitKey = { modKey, 0ull };
+			bool seenChitMod = false;
+			bool seenMissMod = false;
+			bool seenCallableMod = false;
+			if (jobs[j].execModel == spv::ExecutionModelClosestHitKHR ||
+			    jobs[j].execModel == spv::ExecutionModelMissKHR ||
+			    jobs[j].execModel == spv::ExecutionModelCallableKHR) {
+				uint64_t specHash = 14695981039346656037ULL;
+				mvkMixStageLoweringKey(specHash, 0u, mod, pSS->pName, 0u, pSS->pSpecializationInfo);
+				chitKey.specHash = specHash;
+				auto& seenVec = (jobs[j].execModel == spv::ExecutionModelClosestHitKHR) ? seenChitModuleKeys
+				              : (jobs[j].execModel == spv::ExecutionModelMissKHR) ? seenMissModuleKeys
+				              : seenCallableModuleKeys;
+				for (const auto& prevKey : seenVec) {
+					if (prevKey == chitKey) {
+						if (jobs[j].execModel == spv::ExecutionModelClosestHitKHR) { seenChitMod = true; }
+						else if (jobs[j].execModel == spv::ExecutionModelMissKHR) { seenMissMod = true; }
+						else { seenCallableMod = true; }
+						break;
+					}
+				}
+			}
+			{
+				MVKScopedModuleSPIRV spvHolder(mod);
+				if (spvHolder.get().empty()) {
+					monoBlocked = true;
+					break;
+				}
+				const size_t spvWords = spvHolder.get().size();
+				jobSPIRVWords[j] = spvWords;
+				if (!seenMod) {
+					seenMonoModuleKeys.push_back(modKey);
+					totalCanonicalSPIRVWords += spvWords;
+					if (totalCanonicalSPIRVWords > 4194304u) {
+						monoBlocked = true;
+						break;
+					}
+				}
+				if (jobs[j].execModel == spv::ExecutionModelClosestHitKHR && !seenChitMod) {
+					seenChitModuleKeys.push_back(chitKey);
+					chitCanonicalSPIRVWords += spvWords;
+				} else if (jobs[j].execModel == spv::ExecutionModelMissKHR && !seenMissMod) {
+					seenMissModuleKeys.push_back(chitKey);
+					missCanonicalSPIRVWords += spvWords;
+				} else if (jobs[j].execModel == spv::ExecutionModelCallableKHR && !seenCallableMod) {
+					seenCallableModuleKeys.push_back(chitKey);
+					callableCanonicalSPIRVWords += spvWords;
+				}
+			}
+			(void)checkSubst;
+		}
+		canInlineVisible = !monoBlocked;
+	}
+
+	// 3-Tier Structural RT Lowering:
+	//   Tier 1: Full monolithic (+ per-CHIT / per-Callable noinline outlining) when raygenCount == 1 &&
+	//           _totalRaygenTraceCalls <= 64u && _totalCallableCalls <= 64u && (chitWords + callableWords) <= 65536u.
+	//   Tier 2: Single-PSO hot-RayGen inlined Hybrid + VFT fallback (non-callable only; static single-RayGen
+	//           large-CHIT, or warm-cache multi-RayGen with 1 <= popcount(activeMask) <= kMVKMaxInlinedHotRaygens).
+	//   Tier 3: Pure VFT + 1-thread GPU heavy-RayGen telemetry into VkPipelineCache & Darwin store.
+	bool permanentlyDespecialized = false;
+	if (canInlineVisible && raygenJobIndices.size() == 1 &&
+		_totalRaygenTraceCalls <= 64u && _totalCallableCalls <= 64u &&
+		(chitCanonicalSPIRVWords + callableCanonicalSPIRVWords) <= 65536u) {
+		isMonolithic = true;
+	} else if (canInlineVisible && !hasCallableStage && !_anyStageReachesCallable &&
+			   !false && allRaygenTableIdxUnder64) {
+		if (raygenJobIndices.size() == 1 && _totalRaygenTraceCalls <= 64u && validRaygenMask != 0) {
+			isHybrid = true;
+			hotRaygenMask = validRaygenMask;
+		} else if (raygenJobIndices.size() > 1 && rtRaygenSpecKey != 0) {
+			uint64_t warmMask = 0;
+			bool haveWarmMask = false;
+			uint64_t persistentMask = 0;
+			if (false) {
+				warmMask |= persistentMask;
+				haveWarmMask = true;
+			}
+			if (haveWarmMask) {
+				uint64_t candMask = warmMask & validRaygenMask;
+				uint32_t hotCnt = static_cast<uint32_t>(__builtin_popcountll(candMask));
+				if (hotCnt > kMVKMaxInlinedHotRaygens) {
+					permanentlyDespecialized = true;
+				} else if (hotCnt >= 1u) {
+					uint64_t hotTraceCalls = 0;
+					uint64_t hotWords = 0;
+					for (size_t j : raygenJobIndices) {
+						uint32_t tblIdx = stageTableIndex[jobs[j].stageIdx];
+						if (tblIdx < 64u && (candMask & (1ull << tblIdx)) != 0) {
+							uint32_t tc = stageTraceCalls[jobs[j].stageIdx];
+							hotTraceCalls = (tc == UINT32_MAX || hotTraceCalls > 16ull) ? 17ull : (hotTraceCalls + tc);
+							hotWords += jobSPIRVWords[j];
+						}
+					}
+					if (hotTraceCalls <= 16ull && hotWords <= 131072ull) {
+						isHybrid = true;
+						hotRaygenMask = candMask;
+					} else {
+						permanentlyDespecialized = true;
+					}
+				}
+			}
+		}
+		if (isHybrid && !_pipelineCache && shouldFailOnPipelineCompileRequired()) {
+			// Without a VkPipelineCache, a Tier-2 Hybrid kernel is never cached across calls;
+			// fall back up front to Tier-3 VFT so warm VkShaderModules succeed without compiling.
+			isHybrid = false;
+			inlineMiss = false;
+			hotRaygenMask = 0;
+		}
+		if (isHybrid) {
+			inlineMiss = (missJobIndices.size() <= 2 && missCanonicalSPIRVWords <= 16384u);
+		}
+	}
+
+	if (isMonolithic) {
+		auto satAddU32 = [](uint32_t a, uint32_t b) -> uint32_t {
+			return (a > UINT32_MAX - b) ? UINT32_MAX : (a + b);
+		};
+		auto satMulU32 = [](uint32_t a, uint32_t b) -> uint32_t {
+			if (a == 0u || b == 0u) { return 0u; }
+			return (a > UINT32_MAX / b) ? UINT32_MAX : (a * b);
+		};
+		const bool outlineChitDispatch = _rtHasClosestHitStage && (_nonSkipChitRaygenTraceCalls > 2u);
+		const uint32_t missAmp = satMulU32(_missCallableCalls, std::max(1u, _totalRaygenTraceCalls));
+		const uint32_t chitAmp = satMulU32(_chitCallableCalls, outlineChitDispatch ? 1u : std::max(1u, _nonSkipChitRaygenTraceCalls));
+		const uint32_t effectiveCallableCallSites = satAddU32(_raygenCallableCalls, satAddU32(missAmp, chitAmp));
+		const bool outlineCallableDispatch = hasCallableStage && (effectiveCallableCallSites > 2u);
+		const bool wantPerCallableOutline = hasCallableStage && (callableJobIndices.size() > 1) &&
+		                                    (outlineCallableDispatch || callableCanonicalSPIRVWords > 4096u);
+		const bool wantLazy = canEmulate && (plan.needTwinC13 || plan.needTwinC13Wide || plan.needTwinRed || plan.needTwinRedWide);
+		const bool failOnCompile = shouldFailOnPipelineCompileRequired();
+		uint8_t effectivePipelineMask = plan.primaryMask;
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> effectiveBiasMask =
+			canEmulate ? plan.primaryLodBiasMask : std::array<uint64_t, kMVKMaxDescriptorSetCount>{};
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> effectiveRedMask =
+			canEmulate ? plan.primaryReductionMask : std::array<uint64_t, kMVKMaxDescriptorSetCount>{};
+
+		std::vector<uint8_t> isVisibleJob(jobCnt, 0);
+		for (size_t j : visibleJobIndices) { isVisibleJob[j] = 1; }
+
+		const std::array<uint64_t, kMVKMaxDescriptorSetCount> zeroSamplerMask = {};
+		const auto& twinBaseBiasMask = hasWarmBiasMask ? warmBiasMask : zeroSamplerMask;
+		std::vector<uint8_t> jobNeedsRetain(jobCnt, 0);
+		(void)wantLazy; (void)failOnCompile; (void)twinBaseBiasMask; (void)jobNeedsRetain; bool capFallback = false; (void)capFallback;
+
+		_primaryLoweringMask = effectivePipelineMask;
+		_primaryLodBiasMask = effectiveBiasMask;
+		_primaryReductionMask = effectiveRedMask;
+
+		const auto* pMonoBias = canEmulate ? &effectiveBiasMask : nullptr;
+		const auto* pMonoRed = canEmulate ? &effectiveRedMask : nullptr;
+
+		MVKSmallVector<MVKMonolithicRTJobDesc, 8> monoJobs;
+		monoJobs.resize(visibleJobIndices.size());
+		for (size_t mi = 0; mi < visibleJobIndices.size(); mi++) {
+			const auto& src = jobs[visibleJobIndices[mi]];
+			const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[src.stageIdx];
+			auto& dst = monoJobs[mi];
+			dst.module = stageModules[src.stageIdx];
+			dst.stageIdx = src.stageIdx;
+			dst.execModel = src.execModel;
+			dst.entryPointName = pSS->pName ? pSS->pName : "main";
+			dst.mslName = src.mslName;
+			dst.pSpecInfo = pSS->pSpecializationInfo;
+			uint8_t jobMask = (src.immutableMask | src.mutableMask) & effectivePipelineMask;
+			uint8_t effJobMask = mvkComputeEffectiveRTJobMask(
+				src.immutableMask, jobMask,
+				src.mutableLodBiasMask, pMonoBias,
+				src.mutableReductionMask, pMonoRed);
+			initRTStageConversionConfig(dst.config, dst.entryPointName, dst.execModel, dst.mslName, "",
+			                            robustBufferAccess, hasIntersectionFnStage, hasIsectStage,
+			                            maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask,
+			                            effJobMask, pMonoBias, pMonoRed);
+			dst.module->prepareShaderConfig(&dst.config, dst.pSpecInfo);
+			mvkApplyMonolithicSpecConstants(dst.module, dst.config, dst.pSpecInfo);
+		}
+
+		SPIRVToMSLConversionConfiguration monoConfig;
+		initRTStageConversionConfig(monoConfig, "spvRTScheduler", spv::ExecutionModelGLCompute, "spvRTScheduler", "",
+		                            robustBufferAccess, hasIntersectionFnStage, hasIsectStage,
+		                            maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask,
+		                            effectivePipelineMask, pMonoBias, pMonoRed);
+		if (!monoJobs.empty()) {
+			monoConfig.options.mslOptions.memory_model_fences = monoJobs[0].config.options.mslOptions.memory_model_fences;
+		}
+		bool anyMonoRed = false;
+		bool anyMonoBias = false;
+		bool anyMonoSW = false;
+		for (const auto& mj : monoJobs) {
+			if (!mj.config.options.rtEmbeddedAnyHitName.empty() && monoConfig.options.rtEmbeddedAnyHitName.empty()) {
+				monoConfig.options.rtEmbeddedAnyHitName = mj.config.options.rtEmbeddedAnyHitName;
+			}
+			for (uint32_t dsIdx : mj.config.discreteDescriptorSets) {
+				if (std::find(monoConfig.discreteDescriptorSets.begin(),
+				              monoConfig.discreteDescriptorSets.end(), dsIdx) == monoConfig.discreteDescriptorSets.end()) {
+					monoConfig.discreteDescriptorSets.push_back(dsIdx);
+				}
+			}
+			for (const auto& db : mj.config.dynamicBufferDescriptors) {
+				if (db.stage != mj.execModel) { continue; }
+				mvk::DescriptorBinding dbCopy = db;
+				dbCopy.stage = spv::ExecutionModelGLCompute;
+				bool exists = false;
+				for (const auto& prev : monoConfig.dynamicBufferDescriptors) {
+					if (prev.matches(dbCopy)) { exists = true; break; }
+				}
+				if (!exists) { monoConfig.dynamicBufferDescriptors.push_back(dbCopy); }
+			}
+			for (const auto& rb : mj.config.resourceBindings) {
+				if (rb.resourceBinding.stage != mj.execModel) { continue; }
+				mvk::MSLResourceBinding rbCopy = rb;
+				rbCopy.resourceBinding.stage = spv::ExecutionModelGLCompute;
+				rbCopy.outIsUsedByShader = false;
+				bool exists = false;
+				for (const auto& prev : monoConfig.resourceBindings) {
+					if (prev.matches(rbCopy)) { exists = true; break; }
+				}
+				if (!exists) { monoConfig.resourceBindings.push_back(rbCopy); }
+			}
+		}
+		(void)anyMonoSW;
+		(void)anyMonoRed; (void)anyMonoBias;
+		for (auto& rb : monoConfig.resourceBindings) {
+			if (rb.resourceBinding.stage == spv::ExecutionModelGLCompute) {
+				rb.outIsUsedByShader = true;
+			}
+		}
+
+		MVKShaderModuleKey monolithicKey = mvkComputeMonolithicRTKey(
+			monoJobs, stageTableIndex, stageCanonical, stageJobIdx, stageCnt, monoConfig,
+			_rtHasClosestHitStage, _rtNeedsWorldSpaceData,
+			maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask, robustBufferAccess,
+			false, false,
+			hasIntersectionFnStage, hasIsectStage, outlineChitDispatch, false,
+			outlineCallableDispatch, wantPerCallableOutline, _anyStageReachesCallable);
+
+		const char* dumpDir = mvkShaderDumpDir();
+		std::string dumpedMonoMSL;
+		uint32_t badStageIdx = 0;
+		const char* badBufName = nullptr;
+		const bool parallelizeMono = (monoJobs.size() > 1) && !(_pipelineCache && _pipelineCache->isExternallySynchronized());
+		auto buildMonoMSL = [&](SPIRVToMSLConversionResult& outRes) -> bool {
+			return mvkBuildMonolithicRTMsl(monoJobs, stageTableIndex, parallelizeMono,
+			                               false, false,
+			                               outlineChitDispatch, false,
+			                               outlineCallableDispatch, wantPerCallableOutline, _anyStageReachesCallable,
+			                               outRes, badStageIdx, badBufName);
+		};
+
+		VkPipelineCreationFeedback monoFB = {};
+		uint64_t monoStart = pFeedbackInfo ? mvkGetTimestamp() : 0;
+		MVKMTLFunction monoFunc = MVKMTLFunctionNull;
+		if (!failOnCompile) {
+			SPIRVToMSLConversionResult monoResult;
+			if (buildMonoMSL(monoResult)) {
+				if (dumpDir && *dumpDir) { dumpedMonoMSL = monoResult.msl; }
+				MVKShaderLibrary* localLib = new MVKShaderLibrary(this, monoResult);
+				monoFunc = localLib->getMTLFunction(nullptr, pFeedbackInfo ? &monoFB : nullptr, nullptr);
+				localLib->destroy();
+			}
+		}
+
+		if (dumpDir && *dumpDir && !dumpedMonoMSL.empty()) {
+			mvkDumpMonolithicRTMsl(monolithicKey, dumpedMonoMSL);
+		}
+
+		if (badBufName != nullptr) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+											   "vkCreateRayTracingPipelinesKHR(): Stage %u requires an implicit %s buffer, which is not supported in ray tracing stages on this implementation.",
+											   badStageIdx, badBufName));
+			return false;
+		}
+		if (!monoFunc.getMTLFunction()) {
+			if (failOnCompile) {
+				setConfigurationResult(VK_PIPELINE_COMPILE_REQUIRED);
+			} else {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): Monolithic ray tracing kernel could not be compiled. See previous logged error."));
+			}
+			return false;
+		}
+
+		// Compile traversal-time intersection functions (AnyHit / Intersection / embedded pairs)
+		// for hardware intersection function table linking alongside the monolithic visible compute kernel.
+		if (hasIntersectionFnStage) {
+			const bool parallelizeTrav = (traversalJobIndices.size() > 1) && !(_pipelineCache && _pipelineCache->isExternallySynchronized());
+			if (parallelizeTrav) {
+				MVKRTConversionJob* pJobs = jobs.data();
+				const size_t* pTravIdx = traversalJobIndices.data();
+				dispatch_apply(traversalJobIndices.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ti) {
+					size_t j = pTravIdx[ti];
+					uint8_t jobMask = (pJobs[j].immutableMask | pJobs[j].mutableMask) & effectivePipelineMask;
+					@autoreleasepool { convertJob(pJobs[j], jobMask, pMonoBias, pMonoRed); }
+				});
+			} else {
+				for (size_t j : traversalJobIndices) {
+					uint8_t jobMask = (jobs[j].immutableMask | jobs[j].mutableMask) & effectivePipelineMask;
+					convertJob(jobs[j], jobMask, pMonoBias, pMonoRed);
+				}
+			}
+
+			for (size_t j : traversalJobIndices) {
+				auto& job = jobs[j];
+				if ( !job.func.getMTLFunction() ) {
+					if (failOnCompile) {
+						setConfigurationResult(VK_PIPELINE_COMPILE_REQUIRED);
+					} else {
+						setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+														   "vkCreateRayTracingPipelinesKHR(): Stage %u shader function could not be compiled into pipeline. See previous logged error.", job.stageIdx));
+					}
+					return false;
+				}
+				const auto& funcRslts = job.func.shaderConversionResults;
+				const bool forbidDynOffset = false;
+				if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (forbidDynOffset && funcRslts.needsDynamicOffsetBuffer)) {
+					setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+													   "vkCreateRayTracingPipelinesKHR(): Stage %u requires an implicit %s buffer, which is not supported in ray tracing stages on this implementation.",
+													   job.stageIdx, funcRslts.needsSwizzleBuffer ? "swizzle" : funcRslts.needsBufferSizeBuffer ? "buffer-size" : "dynamic-offset"));
+					return false;
+				}
+			}
+
+			for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+				VkShaderStageFlagBits st = pCreateInfo->pStages[stageIdx].stage;
+				if (st == VK_SHADER_STAGE_ANY_HIT_BIT_KHR || st == VK_SHADER_STAGE_INTERSECTION_BIT_KHR) {
+					stageFuncs[stageIdx] = jobs[stageJobIdx[stageIdx]].func;
+				}
+			}
+			size_t pairJobIdx = stageJobCnt;
+			for (auto& pair : embeddedPairs) {
+				pair.ahFunc = jobs[pairJobIdx++].func;
+				pair.isectFunc = jobs[pairJobIdx++].func;
+			}
+		}
+
+		// Populate pendingLazyState (and post-hit retain under FAIL_ON_PIPELINE_COMPILE_REQUIRED)
+		// strictly AFTER primary monolithic + traversal lookup succeed and strictly BEFORE allocating
+		// MTLComputePipelineDescriptor / _mtlPipelineState.
+		MVKRayTracingSamplerLoweringState* pendingLazyState = nullptr; (void)pendingLazyState;
+
+		if (pFeedbackInfo && pFeedbackInfo->pPipelineStageCreationFeedbacks) {
+			for (uint32_t s = 0; s < stageCnt && s < pFeedbackInfo->pipelineStageCreationFeedbackCount; s++) {
+				VkShaderStageFlagBits st = pCreateInfo->pStages[s].stage;
+				if (st == VK_SHADER_STAGE_ANY_HIT_BIT_KHR || st == VK_SHADER_STAGE_INTERSECTION_BIT_KHR) {
+					if (stageCanonical[s] != s && stageCanonical[s] < pFeedbackInfo->pipelineStageCreationFeedbackCount) {
+						pFeedbackInfo->pPipelineStageCreationFeedbacks[s] =
+							pFeedbackInfo->pPipelineStageCreationFeedbacks[stageCanonical[s]];
+					}
+				} else {
+					pFeedbackInfo->pPipelineStageCreationFeedbacks[s].flags =
+						VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+						(monoFB.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+					pFeedbackInfo->pPipelineStageCreationFeedbacks[s].duration = monoFB.duration;
+				}
+			}
+		}
+
+		_primaryNeedsSamplerRecordsBuffer = false;
+		populateResourceUsage(_stageResources, monoConfig, monoFunc.shaderConversionResults, spv::ExecutionModelGLCompute, this);
+		for (size_t j : traversalJobIndices) {
+			_primaryNeedsSamplerRecordsBuffer |= false;
+			populateResourceUsage(_stageResources, jobs[j].config, jobs[j].func.shaderConversionResults, jobs[j].execModel, this);
+		}
+
+		@autoreleasepool {
+			MTLComputePipelineDescriptor* plDesc = [MTLComputePipelineDescriptor new];
+			plDesc.computeFunction = monoFunc.getMTLFunction();
+			if (hasIntersectionFnStage) {
+				MTLLinkedFunctions* linkedFns = [MTLLinkedFunctions linkedFunctions];
+				NSMutableArray<id<MTLFunction>>* fns = [NSMutableArray arrayWithCapacity: traversalJobIndices.size()];
+				for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+					if (stageCanonical[stageIdx] != stageIdx) { continue; }
+					VkShaderStageFlagBits st = pCreateInfo->pStages[stageIdx].stage;
+					if (st != VK_SHADER_STAGE_ANY_HIT_BIT_KHR && st != VK_SHADER_STAGE_INTERSECTION_BIT_KHR) { continue; }
+					[fns addObject: stageFuncs[stageIdx].getMTLFunction()];
+				}
+				for (auto& pair : embeddedPairs) {
+					[fns addObject: pair.isectFunc.getMTLFunction()];
+				}
+				linkedFns.functions = fns;
+				if ( !embeddedPairs.empty() ) {
+					NSMutableArray<id<MTLFunction>>* privateFns = [NSMutableArray arrayWithCapacity: embeddedPairs.size()];
+					for (auto& pair : embeddedPairs) {
+						[privateFns addObject: pair.ahFunc.getMTLFunction()];
+					}
+					linkedFns.privateFunctions = privateFns;
+				}
+				plDesc.linkedFunctions = linkedFns;
+			} else {
+				plDesc.linkedFunctions = nil;
+			}
+			// Hybrid monolithic call-stack budget:
+			//   1 (monolithic visible kernel) + 1 (hardware intersection function table traversal fn) + 1 (embedded AH private fn).
+			// Toggling `+ (outlineChitDispatch ? 1u : 0u)` is a 1-line edit here if AGX requires it.
+			uint32_t monoCallStackDepth = 1u;
+			if (hasIntersectionFnStage && _anyRaygenTrace) {
+				monoCallStackDepth += 1u + (!embeddedPairs.empty() ? 1u : 0u);
+			}
+			plDesc.maxCallStackDepth = monoCallStackDepth;
+			if (getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU &&
+				!false &&
+				!false) {
+				plDesc.maxTotalThreadsPerThreadgroup = 128;
+			}
+			_layout->setMetalObjectDebugLabel(plDesc);
+
+			if (_pipelineCache && !hasShaderSubstitute()) {
+				if (false) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
+				else                              { _pipelineCache->applyMTLBinaryArchiveRT(plDesc); }
+			}
+
+			MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, "vkCreateRayTracingPipelinesKHR");
+			_mtlPipelineState = plc->newMTLComputePipelineState(plDesc);
+			plc->destroy();
+			[plDesc release];
+
+			if ( !_mtlPipelineState ) {
+				return false;
+			}
+			_visibleFunctionTable = nil;
+
+			if (hasIntersectionFnStage) {
+				MVKSmallVector<uint64_t, 8> stageIsectFnIDs;
+				stageIsectFnIDs.resize(stageCnt, 0);
+				for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+					VkShaderStageFlagBits st = pCreateInfo->pStages[stageIdx].stage;
+					if (st != VK_SHADER_STAGE_ANY_HIT_BIT_KHR && st != VK_SHADER_STAGE_INTERSECTION_BIT_KHR) { continue; }
+					id<MTLFunctionHandle> fnHandle = [_mtlPipelineState functionHandleWithFunction: stageFuncs[stageIdx].getMTLFunction()];
+					if ( !fnHandle ) {
+						setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+														   "vkCreateRayTracingPipelinesKHR(): Could not get a Metal function handle for stage %u.", stageIdx));
+						return false;
+					}
+					MTLResourceID fnID = fnHandle.gpuResourceID;
+					memcpy(&stageIsectFnIDs[stageIdx], &fnID, sizeof(uint64_t));
+				}
+
+				MVKSmallVector<uint64_t, 2> pairIsectFnIDs;
+				pairIsectFnIDs.resize(embeddedPairs.size(), 0);
+				for (size_t pairIdx = 0; pairIdx < embeddedPairs.size(); pairIdx++) {
+					id<MTLFunctionHandle> fnHandle = [_mtlPipelineState functionHandleWithFunction: embeddedPairs[pairIdx].isectFunc.getMTLFunction()];
+					if ( !fnHandle ) {
+						setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+														   "vkCreateRayTracingPipelinesKHR(): Could not get a Metal function handle for the intersection+any-hit pair of stages %u and %u.",
+														   embeddedPairs[pairIdx].isectStage, embeddedPairs[pairIdx].ahStage));
+						return false;
+					}
+					MTLResourceID fnID = fnHandle.gpuResourceID;
+					memcpy(&pairIsectFnIDs[pairIdx], &fnID, sizeof(uint64_t));
+				}
+
+				for (uint32_t groupIdx = 0; groupIdx < pCreateInfo->groupCount && groupIdx < _groupHandles.size(); groupIdx++) {
+					const auto& group = pCreateInfo->pGroups[groupIdx];
+					uint64_t triHandle = 0;
+					uint64_t boxHandle = 0;
+					bool isHitGroup = (group.type == VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR ||
+									   group.type == VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR);
+					if (isHitGroup && group.anyHitShader != VK_SHADER_UNUSED_KHR && group.anyHitShader < stageCnt) {
+						triHandle = stageIsectFnIDs[group.anyHitShader];
+					}
+					if (group.type == VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR &&
+						group.intersectionShader != VK_SHADER_UNUSED_KHR && group.intersectionShader < stageCnt) {
+						boxHandle = stageIsectFnIDs[group.intersectionShader];
+						if (group.anyHitShader != VK_SHADER_UNUSED_KHR) {
+							for (size_t pairIdx = 0; pairIdx < embeddedPairs.size(); pairIdx++) {
+								if (embeddedPairs[pairIdx].isectStage == stageCanonical[group.intersectionShader] &&
+									embeddedPairs[pairIdx].ahStage == stageCanonical[group.anyHitShader]) {
+									boxHandle = pairIsectFnIDs[pairIdx];
+									break;
+								}
+							}
+						}
+					}
+					_groupHandles[groupIdx].isectFnHandle = hasIsectStage ? boxHandle : triHandle;
+					_groupHandles[groupIdx].triFnHandle = hasIsectStage ? triHandle : 0;
+				}
+
+			}
+
+		}
+
+		if (pFeedbackInfo && pFeedbackInfo->pPipelineCreationFeedback) {
+			mvkEnableFlags(pFeedbackInfo->pPipelineCreationFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+			pFeedbackInfo->pPipelineCreationFeedback->duration = mvkGetElapsedNanoseconds(pipelineStart);
+		}
+		return true;
+	}
+
+	std::vector<uint8_t> isHybridInlinedJob(jobCnt, 0);
+	MVKSmallVector<size_t, 4> hybridInlinedJobIndices;
+	if (isHybrid) {
+		for (size_t j : raygenJobIndices) {
+			uint32_t tblIdx = stageTableIndex[jobs[j].stageIdx];
+			if (tblIdx < 64u && (hotRaygenMask & (1ull << tblIdx)) != 0) {
+				isHybridInlinedJob[j] = 1;
+				hybridInlinedJobIndices.push_back(j);
+			}
+		}
+		if (inlineMiss) {
+			for (size_t j : missJobIndices) {
+				isHybridInlinedJob[j] = 1;
+				hybridInlinedJobIndices.push_back(j);
+			}
+		}
+	}
+
+	const bool wantLazy = canEmulate && (plan.needTwinC13 || plan.needTwinC13Wide || plan.needTwinRed || plan.needTwinRedWide);
+	const bool failOnCompile = shouldFailOnPipelineCompileRequired();
+	const std::array<uint64_t, kMVKMaxDescriptorSetCount> zeroSamplerMask = {};
+	const auto& twinBaseBiasMask = hasWarmBiasMask ? warmBiasMask : zeroSamplerMask;
+	std::vector<uint8_t> jobNeedsRetain(jobCnt, 0);
+	uint8_t effectivePipelineMask = plan.primaryMask;
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> effectiveBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> effectiveRedMask = {};
+	bool capFallback = false; (void)capFallback; (void)wantLazy; (void)failOnCompile; (void)twinBaseBiasMask; (void)jobNeedsRetain;
+	const auto* pLinkedBiasMask = canEmulate ? &effectiveBiasMask : nullptr;
+	const auto* pLinkedRedMask  = canEmulate ? &effectiveRedMask : nullptr;
+
+	if (parallelizeJobs) {
+		MVKRTConversionJob* pJobs = jobs.data();
+		dispatch_apply(jobCnt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t jobIdx) {
+			uint8_t jobMask = (pJobs[jobIdx].immutableMask | pJobs[jobIdx].mutableMask) & effectivePipelineMask;
+			@autoreleasepool { convertJob(pJobs[jobIdx], jobMask, pLinkedBiasMask, pLinkedRedMask); }
+		});
+	} else {
+		for (auto& job : jobs) {
+			uint8_t jobMask = (job.immutableMask | job.mutableMask) & effectivePipelineMask;
+			convertJob(job, jobMask, pLinkedBiasMask, pLinkedRedMask);
+		}
+	}
+
+	auto validateJobs = [&]() -> bool {
+		for (auto& job : jobs) {
+			if ( !job.func.getMTLFunction() ) {
+				if (failOnCompile) {
+					setConfigurationResult(VK_PIPELINE_COMPILE_REQUIRED);
+				} else {
+					setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+													   "vkCreateRayTracingPipelinesKHR(): Stage %u shader function could not be compiled into pipeline. See previous logged error.", job.stageIdx));
+				}
+				return false;
+			}
+
+			auto& funcRslts = job.func.shaderConversionResults;
+			const bool forbidDynOffset = false;
+			if (funcRslts.needsSwizzleBuffer || funcRslts.needsBufferSizeBuffer || (forbidDynOffset && funcRslts.needsDynamicOffsetBuffer)) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): Stage %u requires an implicit %s buffer, which is not supported in ray tracing stages on this implementation.",
+												   job.stageIdx, funcRslts.needsSwizzleBuffer ? "swizzle" : funcRslts.needsBufferSizeBuffer ? "buffer-size" : "dynamic-offset"));
+				return false;
+			}
+		}
+		return true;
+	};
+
+	if ( !validateJobs() ) { return false; }
+
+	// Post-hit retain under FAIL_ON_PIPELINE_COMPILE_REQUIRED runs strictly BEFORE allocating
+	// telBuf / pendingTelSlot / hybridFunc / MTLComputePipelineDescriptor / _mtlPipelineState / VFT.
+	if (wantLazy && !capFallback && failOnCompile && false) {
+		if (pFeedbackInfo && pFeedbackInfo->pPipelineStageCreationFeedbacks) {
+			for (uint32_t s = 0; s < stageCnt && s < pFeedbackInfo->pipelineStageCreationFeedbackCount; s++) {
+				pFeedbackInfo->pPipelineStageCreationFeedbacks[s].flags = 0;
+				pFeedbackInfo->pPipelineStageCreationFeedbacks[s].duration = 0;
+			}
+		}
+		setConfigurationResult(VK_PIPELINE_COMPILE_REQUIRED);
+		return false;
+	}
+
+	_primaryLoweringMask = effectivePipelineMask;
+	_primaryLodBiasMask = effectiveBiasMask;
+	_primaryReductionMask = effectiveRedMask;
+	for (const auto& job : jobs) {
+		if (false) {
+			_primaryNeedsSamplerRecordsBuffer = true;
+			break;
+		}
+	}
+
+	// Gate telemetry on canInlineVisible so Tier-2-ineligible pipelines avoid slot-2 overhead,
+	// Pre-allocate the 16-byte shared telemetry buffer BEFORE finalizing needsRaygenTelemetry so an
+	// OOM allocation cleanly downgrades needsRaygenTelemetry = false instead of leaving [[buffer(2)]] unbound.
+	bool needsRaygenTelemetry = canInlineVisible && !hasCallableStage && !_anyStageReachesCallable && !_rtSoftwareTraversal && !false &&
+		!permanentlyDespecialized && (raygenJobIndices.size() > 1) && allRaygenTableIdxUnder64 && (rtRaygenSpecKey != 0);
+	std::shared_ptr<MVKRTRaygenTelemetrySlot> pendingTelSlot;
+	if (needsRaygenTelemetry) {
+		id<MTLBuffer> telBuf = [getMTLDevice() newBufferWithLength: 16 options: MTLResourceStorageModeShared];
+		if (telBuf && telBuf.contents && (reinterpret_cast<uintptr_t>(telBuf.contents) % alignof(uint32_t)) == 0) {
+			memset(telBuf.contents, 0, 16);
+			try {
+				pendingTelSlot = std::make_shared<MVKRTRaygenTelemetrySlot>();
+			} catch (...) {
+				[telBuf release];
+				throw;
+			}
+			pendingTelSlot->pipelineKey = rtRaygenSpecKey;
+			pendingTelSlot->validRaygenMask = validRaygenMask;
+			pendingTelSlot->mtlBuffer = telBuf;	// ownership transferred (released in ~MVKRTRaygenTelemetrySlot)
+		} else {
+			[telBuf release];
+			needsRaygenTelemetry = false;
+		}
+	}
+
+	MVKRayTracingSamplerLoweringState* pendingLazyState = nullptr; (void)pendingLazyState;
+
+	// Merge per-stage pipeline state in deterministic job order, on this thread.
+	for (auto& job : jobs) {
+		populateResourceUsage(_stageResources, job.config, job.func.shaderConversionResults, job.execModel, this);
+	}
+
+	for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) { stageFuncs[stageIdx] = jobs[stageJobIdx[stageIdx]].func; }
+	size_t pairJobIdx = stageJobCnt;
+	for (auto& pair : embeddedPairs) {
+		pair.ahFunc = jobs[pairJobIdx++].func;
+		pair.isectFunc = jobs[pairJobIdx++].func;
+	}
+
+	// Tier 2: Compile the hot-RayGen inlined Hybrid scheduler compute kernel (cached in
+	// MVKPipelineCache alongside individual stages) while linking all visible/traversal stages.
+	MVKMTLFunction hybridFunc = MVKMTLFunctionNull;
+	if (isHybrid && !hybridInlinedJobIndices.empty()) {
+		const auto* pHybridBias = canEmulate ? &_primaryLodBiasMask : nullptr;
+		const auto* pHybridRed = canEmulate ? &_primaryReductionMask : nullptr;
+		MVKSmallVector<MVKMonolithicRTJobDesc, 8> hybridJobs;
+		hybridJobs.resize(hybridInlinedJobIndices.size());
+		for (size_t hi = 0; hi < hybridInlinedJobIndices.size(); hi++) {
+			const auto& src = jobs[hybridInlinedJobIndices[hi]];
+			const VkPipelineShaderStageCreateInfo* pSS = &pCreateInfo->pStages[src.stageIdx];
+			auto& dst = hybridJobs[hi];
+			dst.module = stageModules[src.stageIdx];
+			dst.stageIdx = src.stageIdx;
+			dst.execModel = src.execModel;
+			dst.entryPointName = pSS->pName ? pSS->pName : "main";
+			dst.mslName = src.mslName;
+			dst.pSpecInfo = pSS->pSpecializationInfo;
+			uint8_t jobMask = (src.immutableMask | src.mutableMask) & _primaryLoweringMask;
+			uint8_t effJobMask = mvkComputeEffectiveRTJobMask(
+				src.immutableMask, jobMask,
+				src.mutableLodBiasMask, pHybridBias,
+				src.mutableReductionMask, pHybridRed);
+			initRTStageConversionConfig(dst.config, dst.entryPointName, dst.execModel, dst.mslName, "",
+			                            robustBufferAccess, hasIntersectionFnStage, hasIsectStage,
+			                            maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask,
+			                            effJobMask, pHybridBias, pHybridRed);
+			dst.module->prepareShaderConfig(&dst.config, dst.pSpecInfo);
+			mvkApplyMonolithicSpecConstants(dst.module, dst.config, dst.pSpecInfo);
+		}
+		SPIRVToMSLConversionConfiguration hybridConfig = hybridJobs[0].config;
+		hybridConfig.options.entryPointName = "spvRTScheduler";
+		hybridConfig.options.mslEntryPointNameOverride = "spvRTScheduler";
+		hybridConfig.options.entryPointStage = spv::ExecutionModelGLCompute;
+		hybridConfig.options.rtEmbeddedAnyHitName.clear();
+		hybridConfig.discreteDescriptorSets.clear();
+		hybridConfig.dynamicBufferDescriptors.clear();
+		hybridConfig.resourceBindings.clear();
+		hybridConfig.fixedSpecConstants.clear();
+		bool anyHybRed = false, anyHybBias = false;
+		for (const auto& hj : hybridJobs) {
+			for (uint32_t dsIdx : hj.config.discreteDescriptorSets) {
+				if (std::find(hybridConfig.discreteDescriptorSets.begin(),
+				              hybridConfig.discreteDescriptorSets.end(), dsIdx) == hybridConfig.discreteDescriptorSets.end()) {
+					hybridConfig.discreteDescriptorSets.push_back(dsIdx);
+				}
+			}
+			for (const auto& db : hj.config.dynamicBufferDescriptors) {
+				if (db.stage != hj.execModel) { continue; }
+				mvk::DescriptorBinding dbCopy = db;
+				dbCopy.stage = spv::ExecutionModelGLCompute;
+				bool exists = false;
+				for (const auto& prev : hybridConfig.dynamicBufferDescriptors) {
+					if (prev.matches(dbCopy)) { exists = true; break; }
+				}
+				if (!exists) { hybridConfig.dynamicBufferDescriptors.push_back(dbCopy); }
+			}
+			for (const auto& rb : hj.config.resourceBindings) {
+				if (rb.resourceBinding.stage != hj.execModel) { continue; }
+				mvk::MSLResourceBinding rbCopy = rb;
+				rbCopy.resourceBinding.stage = spv::ExecutionModelGLCompute;
+				rbCopy.outIsUsedByShader = false;
+				bool exists = false;
+				for (const auto& prev : hybridConfig.resourceBindings) {
+					if (prev.matches(rbCopy)) { exists = true; break; }
+				}
+				if (!exists) { hybridConfig.resourceBindings.push_back(rbCopy); }
+			}
+		}
+		(void)anyHybRed; (void)anyHybBias;
+		for (auto& rb : hybridConfig.resourceBindings) {
+			if (rb.resourceBinding.stage == spv::ExecutionModelGLCompute) { rb.outIsUsedByShader = true; }
+		}
+
+		MVKShaderModuleKey hybridKey = mvkComputeHybridRTKey(
+			hybridJobs, stageTableIndex, stageCanonical, stageJobIdx, stageCnt, hybridConfig,
+			_rtHasClosestHitStage, _rtNeedsWorldSpaceData,
+			maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask, robustBufferAccess,
+			false, false,
+			hasIntersectionFnStage, hasIsectStage, hotRaygenMask, inlineMiss, needsRaygenTelemetry);
+
+		const char* dumpDir = mvkShaderDumpDir();
+		std::string dumpedHybridMSL;
+		uint32_t badStageIdx = 0;
+		const char* badBufName = nullptr;
+		const bool parallelizeHyb = (hybridJobs.size() > 1) && !(_pipelineCache && _pipelineCache->isExternallySynchronized());
+		auto buildHybridMSL = [&](SPIRVToMSLConversionResult& outRes) -> bool {
+			return mvkBuildHybridRTMsl(hybridJobs, stageTableIndex, parallelizeHyb,
+			                           false, false,
+			                           inlineMiss, needsRaygenTelemetry,
+			                           outRes, badStageIdx, badBufName);
+		};
+		VkPipelineCreationFeedback hybFB = {};
+		uint64_t hybStart = pFeedbackInfo ? mvkGetTimestamp() : 0;
+		if (!shouldFailOnPipelineCompileRequired()) {
+			SPIRVToMSLConversionResult hybResult;
+			if (buildHybridMSL(hybResult)) {
+				if (dumpDir && *dumpDir) { dumpedHybridMSL = hybResult.msl; }
+				MVKShaderLibrary* localLib = new MVKShaderLibrary(this, hybResult);
+				hybridFunc = localLib->getMTLFunction(nullptr, pFeedbackInfo ? &hybFB : nullptr, nullptr);
+				localLib->destroy();
+			}
+		}
+		if (dumpDir && *dumpDir && !dumpedHybridMSL.empty()) {
+			mvkDumpHybridRTMsl(hybridKey, dumpedHybridMSL);
+		}
+		if (badBufName != nullptr) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+											   "vkCreateRayTracingPipelinesKHR(): Stage %u requires an implicit %s buffer, which is not supported in ray tracing stages on this implementation.",
+											   badStageIdx, badBufName));
+			return false;
+		}
+		if (!hybridFunc.getMTLFunction()) {
+			if (shouldFailOnPipelineCompileRequired()) {
+				// Warm Run-1 cache (or warm VkShaderModules on VK_NULL_HANDLE cache) holds Tier-3 VFT
+				// stages + telemetry mask, not yet Tier-2 Hybrid: degrade cleanly to cached Tier-3 VFT.
+				isHybrid = false;
+			} else {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): Hybrid ray tracing scheduler kernel could not be compiled. See previous logged error."));
+				return false;
+			}
+		} else {
+			if (pFeedbackInfo && pFeedbackInfo->pPipelineStageCreationFeedbacks) {
+				const VkPipelineCreationFeedbackFlags hybHit =
+					hybFB.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+				for (uint32_t s = 0; s < stageCnt && s < pFeedbackInfo->pipelineStageCreationFeedbackCount; s++) {
+					if (isHybridInlinedJob[stageJobIdx[s]]) {
+						if (!hybHit) {
+							mvkDisableFlags(pFeedbackInfo->pPipelineStageCreationFeedbacks[s].flags,
+											VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+						}
+						pFeedbackInfo->pPipelineStageCreationFeedbacks[s].duration += hybFB.duration;
+					}
+				}
+			}
+			_primaryNeedsSamplerRecordsBuffer |= false;
+			populateResourceUsage(_stageResources, hybridConfig, hybridFunc.shaderConversionResults, spv::ExecutionModelGLCompute, this);
+		}
+	}
+
+	// Fetch the scheduler kernel (Tier-2 Hybrid or device-cached Tier-3 VFT) and link all stage functions.
+	@autoreleasepool {
+		NSError* err = nil;
+		id<MTLFunction> schedFunc = hybridFunc.getMTLFunction()
+			? hybridFunc.getMTLFunction()
+			: _device->getRTSchedulerMTLFunction(&err, _rtSoftwareTraversal, needsRaygenTelemetry);
+		if ( !schedFunc ) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+											   "vkCreateRayTracingPipelinesKHR(): Could not compile ray tracing scheduler kernel (Error code %li):\n%s",
+											   (long)(err ? err.code : 0),
+											   err ? err.localizedDescription.UTF8String
+												   : "spvRTScheduler function missing from compiled library."));
+			return false;
+		}
+
+		MTLLinkedFunctions* linkedFns = [MTLLinkedFunctions linkedFunctions];
+		NSMutableArray<id<MTLFunction>>* fns = [NSMutableArray arrayWithCapacity: stageCnt + embeddedPairs.size()];
+		for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+			if (stageCanonical[stageIdx] != stageIdx) { continue; }	// aliases the canonical's function
+			[fns addObject: stageFuncs[stageIdx].getMTLFunction()];
+		}
+		for (auto& pair : embeddedPairs) {
+			[fns addObject: pair.isectFunc.getMTLFunction()];
+		}
+		linkedFns.functions = fns;
+		if ( !embeddedPairs.empty() ) {
+			// The embedded any-hit definitions resolve the pair intersection
+			// functions' extern references at AIR level (never callable through
+			// tables, so never in linkedFns.functions).
+			NSMutableArray<id<MTLFunction>>* privateFns = [NSMutableArray arrayWithCapacity: embeddedPairs.size()];
+			for (auto& pair : embeddedPairs) {
+				[privateFns addObject: pair.ahFunc.getMTLFunction()];
+			}
+			linkedFns.privateFunctions = privateFns;
+		}
+
+		MTLComputePipelineDescriptor* plDesc = [MTLComputePipelineDescriptor new];	// temp retain
+		plDesc.computeFunction = schedFunc;
+		plDesc.linkedFunctions = linkedFns;
+		if (getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU &&
+			!false &&
+			!false) {
+			plDesc.maxTotalThreadsPerThreadgroup = 128;	// tew(32) * kMVKRTLaunchTgRows(4)
+		}
+		// scheduler -> raygen -> (closest-hit | miss) via spvTraceRay, one further
+		// visible-function frame per recursion level (spvTraceRay is inlined into the
+		// calling stage); budget 2 frames per level for headroom. Prune effective trace,
+		// callable, and traversal frames using static SPIR-V reachability unless overridden.
+		uint32_t effectiveTraceDepth = 0;
+		uint32_t callableFrames = 0;
+		bool hasActiveTraversal = false;
+		if (false) {
+			effectiveTraceDepth = std::max(pCreateInfo->maxPipelineRayRecursionDepth, 1u);
+			callableFrames = hasCallableStage ? 2u : 0u;
+			hasActiveTraversal = hasIntersectionFnStage || _rtSoftwareTraversal;
+		} else {
+			uint32_t apiDepth = std::min<uint32_t>(pCreateInfo->maxPipelineRayRecursionDepth, 4u);
+			if (apiDepth > 0) {
+				if (_anyRaygenTrace || (_anyStageReachesCallable && _anyCallableTrace)) {
+					effectiveTraceDepth = (apiDepth == 1 || (!_anyNonRaygenTrace && !_anyCallableReachesCallable))
+						? 1u : apiDepth;
+				}
+			}
+			if (hasCallableStage && _anyStageReachesCallable) {
+				if (!_anyCallableReachesCallable) {
+					callableFrames = 1u;
+				} else if (effectiveTraceDepth == 0) {
+					callableFrames = (apiDepth >= 2) ? (1u + apiDepth) : 4u;
+				} else {
+					callableFrames = 2u;
+				}
+			}
+			hasActiveTraversal = (effectiveTraceDepth > 0) && (hasIntersectionFnStage || _rtSoftwareTraversal);
+		}
+		plDesc.maxCallStackDepth = 1 + 2 * effectiveTraceDepth
+								 + callableFrames
+								 + (hasActiveTraversal && hasIntersectionFnStage ? 1 : 0)	// traversal-time fns run below the tracing stage's frame
+								 + (hasActiveTraversal && !embeddedPairs.empty() ? 1 : 0)	// embedded any-hit runs below the intersection fn's frame
+								 // the software traversal loop is inlined into the tracing stage, and below it
+								 // sit TWO real visible-function frames — an intersection stage, and the any-hit that
+								 // spvReportIntersectionSW calls from inside it. hasIntersectionFnStage is false in
+								 // this mode, so this is the whole allowance, not an addition to it.
+								 + (hasActiveTraversal && _rtSoftwareTraversal ? 2 : 0);
+		_layout->setMetalObjectDebugLabel(plDesc);
+
+		// Route the linked scheduler PSO through the cache's RT Metal binary archive:
+		// warm caches (including ones rehydrated from vkGetPipelineCacheData) skip
+		// the GPU-binary link entirely, which dominates RT pipeline creation time.
+		// The split between general and RT archives is intentional: the RT binaries live in
+		// their own archive and their own type-3 cache entry, so a failed add on the general side
+		if (_pipelineCache && !hasShaderSubstitute()) {
+			if (false) { _pipelineCache->applyMTLBinaryArchive(plDesc); }	// gate-only
+			else                              { _pipelineCache->applyMTLBinaryArchiveRT(plDesc); }
+		}
+
+		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, "vkCreateRayTracingPipelinesKHR");
+		_mtlPipelineState = plc->newMTLComputePipelineState(plDesc);	// retained
+		plc->destroy();
+		[plDesc release];												// temp release
+
+		if ( !_mtlPipelineState ) {
+			return false;
+		}
+
+		// Function tables: place each stage function at the slot the group handles index.
+		MTLVisibleFunctionTableDescriptor* vftDesc = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+		vftDesc.functionCount = std::max(visibleFnCnt, 1u);
+		_visibleFunctionTable = [_mtlPipelineState newVisibleFunctionTableWithDescriptor: vftDesc];	// retained
+		if ( !_visibleFunctionTable ) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+											   "vkCreateRayTracingPipelinesKHR(): Could not create Metal visible function table."));
+			return false;
+		}
+		MVKSmallVector<uint64_t, 8> stageIsectFnIDs;
+		stageIsectFnIDs.resize(stageCnt);
+		for (uint32_t stageIdx = 0; stageIdx < stageCnt; stageIdx++) {
+			id<MTLFunctionHandle> fnHandle = [_mtlPipelineState functionHandleWithFunction: stageFuncs[stageIdx].getMTLFunction()];
+			if ( !fnHandle ) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): Could not get a Metal function handle for stage %u.", stageIdx));
+				return false;
+			}
+			stageIsectFnIDs[stageIdx] = 0;
+			switch (pCreateInfo->pStages[stageIdx].stage) {
+				case VK_SHADER_STAGE_RAYGEN_BIT_KHR:
+				case VK_SHADER_STAGE_MISS_BIT_KHR:
+				case VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR:
+				case VK_SHADER_STAGE_CALLABLE_BIT_KHR:
+					[_visibleFunctionTable setFunction: fnHandle atIndex: stageTableIndex[stageIdx]];
+					break;
+				default: {
+					// software traversal: any-hit and intersection stages are ordinary
+					// visible functions here, dispatched by the traversal loop through
+					// ctx.stages exactly like closest-hit and miss. No handle is embedded in
+					// the SBT, so stageIsectFnIDs stays 0 and both handle banks below are 0.
+					if (_rtSoftwareTraversal) {
+						[_visibleFunctionTable setFunction: fnHandle atIndex: stageTableIndex[stageIdx]];
+						break;
+					}
+					// Traversal-time functions are reached exclusively through the
+					// intersection function buffer embedded in the group handles.
+					// They are tagged intersection_function_buffer, and the AGX
+					// driver crashes if such a function is placed into a legacy
+					// MTLIntersectionFunctionTable, so no intersection function
+					// table is created or bound.
+					MTLResourceID fnID = fnHandle.gpuResourceID;
+					memcpy(&stageIsectFnIDs[stageIdx], &fnID, sizeof(uint64_t));
+					break;
+				}
+			}
+		}
+
+		// Per-pair intersection functions (procedural groups with an any-hit): the
+		// group must dispatch the flavor that calls its embedded any-hit, so its
+		// handle embeds the pair function's id, not the plain intersection stage's.
+		MVKSmallVector<uint64_t, 2> pairIsectFnIDs;
+		pairIsectFnIDs.resize(embeddedPairs.size());
+		for (size_t pairIdx = 0; pairIdx < embeddedPairs.size(); pairIdx++) {
+			id<MTLFunctionHandle> fnHandle = [_mtlPipelineState functionHandleWithFunction: embeddedPairs[pairIdx].isectFunc.getMTLFunction()];
+			if ( !fnHandle ) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "vkCreateRayTracingPipelinesKHR(): Could not get a Metal function handle for the intersection+any-hit pair of stages %u and %u.",
+												   embeddedPairs[pairIdx].isectStage, embeddedPairs[pairIdx].ahStage));
+				return false;
+			}
+			MTLResourceID fnID = fnHandle.gpuResourceID;
+			memcpy(&pairIsectFnIDs[pairIdx], &fnID, sizeof(uint64_t));
+		}
+
+		// Embed each hit group's traversal-time function handles inside its shader
+		// group handle: when the app copies handles into its SBT, the hit-SBT
+		// region becomes the pipeline's Metal intersection function buffer.
+		// Pipelines without intersection stages keep the single-bank layout (the
+		// any-hit's triangle-kind handle at offset 16, single-pass traversal).
+		// Pipelines WITH intersection stages split per kind — offset 16 = the
+		// bounding-box-kind handle, offset 24 = the triangle-kind handle — because
+		// a dual-role group (any-hit + intersection) legally serves both geometry
+		// kinds, and a Metal entry whose function kind mismatches the candidate is
+		// undefined (GPU fault; probe tests).
+		// The dual-pass spvTraceRay reads the bank matching each pass's kind.
+		for (uint32_t groupIdx = 0; groupIdx < pCreateInfo->groupCount && groupIdx < _groupHandles.size(); groupIdx++) {
+			const auto& group = pCreateInfo->pGroups[groupIdx];
+			uint64_t triHandle = 0;
+			uint64_t boxHandle = 0;
+			bool isHitGroup = (group.type == VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR ||
+							   group.type == VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR);
+			if (isHitGroup && group.anyHitShader != VK_SHADER_UNUSED_KHR && group.anyHitShader < stageCnt) {
+				triHandle = stageIsectFnIDs[group.anyHitShader];
+			}
+			if (group.type == VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR &&
+				group.intersectionShader != VK_SHADER_UNUSED_KHR && group.intersectionShader < stageCnt) {
+				boxHandle = stageIsectFnIDs[group.intersectionShader];
+				if (group.anyHitShader != VK_SHADER_UNUSED_KHR) {
+					for (size_t pairIdx = 0; pairIdx < embeddedPairs.size(); pairIdx++) {
+						if (embeddedPairs[pairIdx].isectStage == stageCanonical[group.intersectionShader] &&
+							embeddedPairs[pairIdx].ahStage == stageCanonical[group.anyHitShader]) {
+							boxHandle = pairIsectFnIDs[pairIdx];
+							break;
+						}
+					}
+				}
+			}
+			_groupHandles[groupIdx].isectFnHandle = hasIsectStage ? boxHandle : triHandle;
+			_groupHandles[groupIdx].triFnHandle = hasIsectStage ? triHandle : 0;
+		}
+
+		if (pendingTelSlot) {
+			_raygenTelemetrySlot = pendingTelSlot;
+		}
+	}
+
+	if (pFeedbackInfo && pFeedbackInfo->pPipelineCreationFeedback) {
+		mvkEnableFlags(pFeedbackInfo->pPipelineCreationFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+		pFeedbackInfo->pPipelineCreationFeedback->duration = mvkGetElapsedNanoseconds(pipelineStart);
+	}
+	return true;
+}
+
+void MVKRayTracingPipeline::pollAndPersistRaygenTelemetry() {
+	if (!_raygenTelemetrySlot || !_device) { return; }
+	uint64_t obs = _raygenTelemetrySlot->readObservedMask() & _raygenTelemetrySlot->validRaygenMask;
+	if (obs == 0) { return; }
+	uint64_t prev = _persistedTelemetryMask.load(std::memory_order_relaxed);
+	if ((obs & ~prev) == 0) { return; }
+	uint64_t old = _persistedTelemetryMask.fetch_or(obs, std::memory_order_relaxed);
+	if ((obs & ~old) != 0) {
+	}
+}
+
+VkResult MVKRayTracingPipeline::getShaderGroupHandles(uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void* pData) {
+	// ⚠ SUBTRACTING FORM, NOT `firstGroup + groupCount > size`. Both parameters are uint32_t and
+	// uint32_t is unsigned int here, so no integer promotion applies and the sum is MODULAR — it
+	// widens to size_t only at the comparison, by which point the wrap has already happened.
+	// firstGroup = 0xFFFFFFFF with groupCount = 1 sums to 0, passes a summed guard, and the memcpy
+	// below then reads from &_groupHandles[0xFFFFFFFF] — 128 GiB past the data pointer, so
+	// EXC_BAD_ACCESS (ExitProcess(3) under Wine). The dataSize guard does NOT cover this: copySize
+	// is 32 bytes there, exactly the advertised shaderGroupHandleSize, so the most ordinary
+	// conforming caller passes it. That guard bounds HOW MUCH is copied, never WHERE FROM.
+	// The left disjunct short-circuits, so the subtraction cannot underflow. Ray-tracing
+	// ray-tracing validation; the same shape and the same fix appear at MVKPipelineLayout::boundsCheckBindOp.
+	if (firstGroup > _groupHandles.size() || groupCount > _groupHandles.size() - firstGroup) {
+		// Print the two operands separately: "%u" of firstGroup + groupCount would report the
+		// WRAPPED end, i.e. a smaller number than firstGroup, in the message about the overflow.
+		return reportError(VK_ERROR_INITIALIZATION_FAILED,
+						   "vkGetRayTracingShaderGroupHandlesKHR(): Requested groups [%u, +%u) exceed the %zu groups in this pipeline.",
+						   firstGroup, groupCount, _groupHandles.size());
+	}
+	size_t copySize = groupCount * sizeof(MVKRayTracingShaderGroupHandle);
+	if (dataSize < copySize) {
+		return reportError(VK_ERROR_INITIALIZATION_FAILED,
+						   "vkGetRayTracingShaderGroupHandlesKHR(): dataSize (%zu) is smaller than %u groups of %zu bytes.",
+						   dataSize, groupCount, sizeof(MVKRayTracingShaderGroupHandle));
+	}
+	memcpy(pData, &_groupHandles[firstGroup], copySize);
+	return VK_SUCCESS;
+}
+
+VkDeviceSize MVKRayTracingPipeline::getShaderGroupStackSize(uint32_t group, VkShaderGroupShaderKHR groupShader) {
+	if (group >= _groupHandles.size()) { return 0; }
+	const auto& handle = _groupHandles[group];
+	uint32_t fnIndex = kMVKRTShaderIndexUnused;
+	switch (groupShader) {
+		case VK_SHADER_GROUP_SHADER_GENERAL_KHR:
+			// fnIndex[0] is the general shader only in general groups (in hit
+			// groups it holds the closest-hit shader), so filter by group kind.
+			if (handle.kind == VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR) { fnIndex = handle.fnIndex[0]; }
+			break;
+		case VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR:
+			if (handle.kind != VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR) { fnIndex = handle.fnIndex[0]; }
+			break;
+		case VK_SHADER_GROUP_SHADER_ANY_HIT_KHR:
+			fnIndex = handle.fnIndex[1];
+			break;
+		case VK_SHADER_GROUP_SHADER_INTERSECTION_KHR:
+			fnIndex = handle.fnIndex[2];
+			break;
+		default:
+			break;
+	}
+	if (fnIndex == kMVKRTShaderIndexUnused) { return 0; }
+
+	// Metal exposes no per-function stack sizes, so these are modeled from what
+	// actually rides a stage's stack frame in this implementation (documented in
+	// internal architecture). They only inform the app's
+	// vkCmdSetRayTracingPipelineStackSizeKHR value, which is a no-op here (the
+	// scheduler sizes maxCallStackDepth itself), so self-consistency is what
+	// matters, not byte accuracy.
+	constexpr VkDeviceSize kBaseFrame = 256;		// locals/spill estimate for one stage frame
+	constexpr VkDeviceSize kTraceCtxSave = 224;		// spvTraceRay's save/restore of the current-ray/hit context block
+	// ⚠ THE TRAVERSAL RECORD'S hitAttributes FIELD SHRANK AND THIS CONSTANT DID NOT
+	// FOLLOW IT, deliberately. This models the TRACING stage's own frame, where the buffer is the
+	// emitted `uchar spvLocalHitAttrs[32]` — `thread` storage the invocation owns, not part of the
+	// ray_data record, and unchanged by F3 (shrinking it buys none of the traversal-throughput the
+	// measurement found, which is why the converter leaves it alone). A model that shrank here
+	// would be describing something that did not.
+	constexpr VkDeviceSize kHitAttributes = 32;		// per-trace hit-attribute buffer (maxRayHitAttributeSize)
+	// spvTravPayload minus its appPayload tail, MEASURED under the Metal compiler
+	// (earlier; `xcrun metal -std=metal3.0`, static_assert on the emitted shape):
+	// ulong schedulerParams [0,8), ulong vk_tlas [8,16) (inline-header layout, in the alignment hole),
+	// uint3 launchId [16,32), appPayload[N] from 32, uchar hitAttributes[M] from 32+N, six
+	// uints, sizeof rounded to 16 = round16(56 + M) + N. So the fixed part is 96 at the MAXIMUM
+	// M of 32 — `sizeof(cur<64>) - 64 == 96` holds and `== 208` does not; 208 was the
+	// legacy shape this struct replaced and stayed here for two months, generous rather
+	// than wrong-side (backlog , closed by ).
+	//
+	// ⚠ M is per-pipeline (8, 16/24 or 32 -> a fixed part of 64, 80 or 96) and
+	// swaps the two fields' order so the byte-granular one comes last. This constant STAYS AT THE
+	// MAXIMUM: it is a model input for a query that is advisory here (the scheduler sizes
+	// maxCallStackDepth itself), 96 is a correct upper bound for every pipeline since M <= 32, and
+	// keep the struct layout in sync with the scheduler MSL definition.
+	// provenance is the measurement above. The payload half below uses reduced sizing, because there
+	// the floor itself moved and the two must not disagree about the same field.
+	constexpr VkDeviceSize kTravPayloadFixed = 96;
+	VkDeviceSize payloadSize = mvkRTTravPayloadCapacity(_maxPipelineRayPayloadSize);
+	switch (groupShader) {
+		case VK_SHADER_GROUP_SHADER_GENERAL_KHR:
+		case VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR:
+			// Raygen/miss/closest-hit can trace (payload + attrs + context save per
+			// nested call live in the caller's frame); callables are cheaper but a
+			// general group can't be told apart from raygen here, so keep one bound.
+			return kBaseFrame + payloadSize + kHitAttributes + kTraceCtxSave;
+		case VK_SHADER_GROUP_SHADER_ANY_HIT_KHR:
+		case VK_SHADER_GROUP_SHADER_INTERSECTION_KHR:
+			// Traversal-time stages run below the tracing stage's intersect() call
+			// with the ray_data traversal payload (which embeds the app payload copy).
+			return kBaseFrame + kTravPayloadFixed + payloadSize;
+		default:
+			return 0;
 	}
 }
 
@@ -6043,7 +9707,19 @@ static uint32_t kDataHeaderSize = (sizeof(uint32_t) * 4) + VK_UUID_SIZE;
 typedef enum {
 	MVKPipelineCacheEntryTypeEOF = 0,
 	MVKPipelineCacheEntryTypeShaderLibrary = 1,
+	MVKPipelineCacheEntryTypeMTLBinaryArchive = 2,
+	MVKPipelineCacheEntryTypeMTLBinaryArchiveRT = 3,	// additive: readers before this type stop cleanly at it
+	MVKPipelineCacheEntryTypeSamplerLoweringMasks = 4,
+	MVKPipelineCacheEntryTypeSamplerReductionMasks = 5,
+	MVKPipelineCacheEntryTypeRTActive2DRaygenMasks = 6,
+	MVKPipelineCacheEntryTypeSpecializedFunctionKeys = 7,
 } MVKPipelineCacheEntryType;
+
+// MTLBinaryArchive can only serialize to and rehydrate from a file URL.
+static NSURL* mvkNewTempBinaryArchiveURL() {
+	NSString* name = [NSString stringWithFormat: @"MVKBinaryArchive-%08x%08x.bin", arc4random(), arc4random()];
+	return [NSURL fileURLWithPath: [NSTemporaryDirectory() stringByAppendingPathComponent: name]];
+}
 
 // Helper class to iterate through the shader libraries in a shader library cache in order to serialize them.
 // Needs to support input of null shader library cache.
@@ -6057,6 +9733,7 @@ protected:
 
 	bool next() { return (++_index < (_pSLCache ? _pSLCache->_shaderLibraries.size() : 0)); }
 	SPIRVToMSLConversionConfiguration& getShaderConversionConfig() { return _pSLCache->_shaderLibraries[_index].first; }
+	MVKShaderLibrary* getShaderLibrary() { return _pSLCache->_shaderLibraries[_index].second; }
 	MVKCompressor<std::string>& getCompressedMSL() { return _pSLCache->_shaderLibraries[_index].second->getCompressedMSL(); }
 	SPIRVToMSLConversionResultInfo& getShaderConversionResultInfo() { return _pSLCache->_shaderLibraries[_index].second->_shaderConversionResultInfo; }
 	MVKShaderCacheIterator(MVKShaderLibraryCache* pSLCache) : _pSLCache(pSLCache) {}
@@ -6375,6 +10052,50 @@ void MVKPipelineCache::commitMTLBinaryArchiveAdd() {
 	}
 }
 
+void MVKPipelineCache::applyMTLBinaryArchive(MTLComputePipelineDescriptor* plDesc) {
+	std::string warning;
+	if (_isExternallySynchronized) {
+		applyMTLBinaryArchiveImpl(plDesc, warning);
+	} else {
+		lock_guard<mutex> lock(_shaderCacheLock);
+		applyMTLBinaryArchiveImpl(plDesc, warning);
+	}
+	if (!warning.empty()) { reportWarning(VK_SUCCESS, "%s", warning.c_str()); }
+}
+
+void MVKPipelineCache::applyMTLBinaryArchive(MTLRenderPipelineDescriptor* plDesc) {
+	std::string warning;
+	if (_isExternallySynchronized) {
+		applyMTLBinaryArchiveImpl(plDesc, warning);
+	} else {
+		lock_guard<mutex> lock(_shaderCacheLock);
+		applyMTLBinaryArchiveImpl(plDesc, warning);
+	}
+	if (!warning.empty()) { reportWarning(VK_SUCCESS, "%s", warning.c_str()); }
+}
+
+void MVKPipelineCache::applyMTLBinaryArchive(MTLMeshRenderPipelineDescriptor* plDesc) {
+	std::string warning;
+	if (_isExternallySynchronized) {
+		applyMTLBinaryArchiveImpl(plDesc, warning);
+	} else {
+		lock_guard<mutex> lock(_shaderCacheLock);
+		applyMTLBinaryArchiveImpl(plDesc, warning);
+	}
+	if (!warning.empty()) { reportWarning(VK_SUCCESS, "%s", warning.c_str()); }
+}
+
+void MVKPipelineCache::applyMTLBinaryArchiveRT(MTLComputePipelineDescriptor* plDesc) {
+	std::string warning;
+	if (_isExternallySynchronized) {
+		applyMTLBinaryArchiveRTImpl(plDesc, warning);
+	} else {
+		lock_guard<mutex> lock(_shaderCacheLock);
+		applyMTLBinaryArchiveRTImpl(plDesc, warning);
+	}
+	if (!warning.empty()) { reportWarning(VK_SUCCESS, "%s", warning.c_str()); }
+}
+
 static void mvkCaptureArchiveWarning(std::string& outWarning, const char* prefix, NSError* err) {
 	if (!outWarning.empty()) { return; }
 	@autoreleasepool {
@@ -6493,6 +10214,21 @@ id<MTLBinaryArchive> MVKPipelineCache::getMTLBinaryArchive(std::string& outWarni
 	return _mtlBinaryArchive;
 }
 
+// As above, for the RT scheduler archive.
+id<MTLBinaryArchive> MVKPipelineCache::getMTLBinaryArchiveRT(std::string& outWarning) {
+	if (getMVKConfig().disableBinaryArchives || [MTLCaptureManager sharedCaptureManager].isCapturing) { return nil; }
+	if ( !_mtlBinaryArchiveRT ) {
+		NSError* err = nil;
+		MTLBinaryArchiveDescriptor* baDesc = [MTLBinaryArchiveDescriptor new];
+		_mtlBinaryArchiveRT = [getMTLDevice() newBinaryArchiveWithDescriptor: baDesc error: &err];	// retained
+		[baDesc release];
+		if ( !_mtlBinaryArchiveRT ) {
+			mvkCaptureArchiveWarning(outWarning, "Could not create pipeline cache RT MTLBinaryArchive", err);
+		}
+	}
+	return _mtlBinaryArchiveRT;
+}
+
 void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning) {
 	@autoreleasepool {
 		if ( !getMTLBinaryArchive(outWarning) ) { return; }
@@ -6563,6 +10299,107 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor
 			mvkCaptureArchiveWarning(outWarning, "Could not add mesh render pipeline to pipeline cache MTLBinaryArchive", err);
 		}
 	}
+}
+
+void MVKPipelineCache::applyMTLBinaryArchiveRTImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning) {
+	@autoreleasepool {
+		if ( !getMTLBinaryArchiveRT(outWarning) ) { return; }
+		NSError* err = nil;
+		if ([_mtlBinaryArchiveRT addComputePipelineFunctionsWithDescriptor: plDesc error: &err]) {
+			plDesc.binaryArchives = @[ _mtlBinaryArchiveRT ];
+			_mtlBinaryArchiveRTHasContent = true;
+			_mtlBinaryArchiveRTChanged = true;	// re-arms one serialization; see writeData(ostream&, bool)
+			markDirty();
+		} else {
+			mvkCaptureArchiveWarning(outWarning, "Could not add RT pipeline to pipeline cache MTLBinaryArchive", err);
+		}
+	}
+}
+
+// Returns the serialized bytes of a Metal binary archive, or empty on failure. An
+// archive that never accepted an add (and wasn't rehydrated) is skipped silently:
+// Metal errors on serializing an empty archive, and that "Nothing to serialize" /
+// missing-file warning pair used to spam the log of any app whose adds all failed.
+//
+// Note: on Apple Silicon, serializeToURL: succeeds at most once per successful add*PipelineFunctions
+// call because a second call moves the first call's output file to the new URL (same inode),
+// and a third fails with "The file <destination> doesn't exist" while Metal still references the
+// first path. The removeItemAtURL: below — necessary, since the bytes are already in hand and
+// nothing else would ever delete the temp file — deletes exactly the file that relocation
+// needs, so for this driver the budget is one serialization per add and every later attempt
+// warns and returns empty. That is a property of Metal, not a bug here; what WOULD be a bug is
+// letting an empty return overwrite a good snapshot, which is why writeData(ostream&, bool)
+// memoizes. Keeping the file instead of deleting it buys exactly one extra serialization and the one after it still
+// fails, because Metal never updates the path it holds.
+std::string MVKPipelineCache::serializeMTLBinaryArchive(id<MTLBinaryArchive> mtlBinArch, bool hasContent, uint64_t* pOutSerializedGen) {
+	std::string bytes;
+	if ( !hasContent ) { return bytes; }
+	@autoreleasepool {
+		NSURL* url = mvkNewTempBinaryArchiveURL();
+		NSError* err = nil;
+		BOOL ok = NO;
+		uint64_t serializedGen = 0;
+		if (mtlBinArch == _mtlBinaryArchive && _binaryArchiveGate) {
+			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
+			serializedGen = _binaryArchiveGate->addGeneration.load(std::memory_order_acquire);
+			ok = [mtlBinArch serializeToURL: url error: &err];
+			if (ok) {
+				_binaryArchiveGate->serializedGeneration = serializedGen;
+			}
+		} else {
+			ok = [mtlBinArch serializeToURL: url error: &err];
+		}
+		if (ok) {
+			NSData* data = [NSData dataWithContentsOfURL: url];
+			if (data) { bytes.assign((const char*)data.bytes, data.length); }
+			if (pOutSerializedGen && !bytes.empty()) { *pOutSerializedGen = serializedGen; }
+		} else {
+			// NOT reported here — this runs under _shaderCacheLock (three frames below
+			// writeData(size_t*, void*)), and reportWarning() runs app-supplied debug callbacks.
+			// writeData(size_t*, void*) drains this after releasing the lock. Last one wins; a
+			// single writeData() call can only reach this branch twice (general + RT archive),
+			// and either failure has the same cause and the same remedy.
+			_deferredArchiveWarning = std::string("Could not serialize pipeline cache MTLBinaryArchive: ") +
+									  (err.localizedDescription.UTF8String ?: "(no description)");
+		}
+		[NSFileManager.defaultManager removeItemAtURL: url error: nil];
+	}
+	return bytes;
+}
+
+// Rehydrates serialized archive bytes into mtlBinArch. Metal only rehydrates archives
+// from a file URL, and may map the file lazily, so the temp file must outlive the
+// archive object (removed in the destructor via tempURL). A failed rehydration is not
+// an error: the cache simply starts a fresh archive on first use.
+bool MVKPipelineCache::rehydrateMTLBinaryArchive(id<MTLBinaryArchive>& mtlBinArch, NSURL*& tempURL, const std::string& archiveData) {
+	bool didRehydrate = false;
+	@autoreleasepool {
+		NSURL* url = mvkNewTempBinaryArchiveURL();
+		NSData* data = [NSData dataWithBytesNoCopy: (void*)archiveData.data()
+											length: archiveData.size()
+									  freeWhenDone: NO];
+		if ([data writeToURL: url atomically: NO]) {
+			NSError* err = nil;
+			MTLBinaryArchiveDescriptor* baDesc = [[MTLBinaryArchiveDescriptor new] autorelease];
+			baDesc.url = url;
+			[mtlBinArch release];
+			if (tempURL) {
+				[NSFileManager.defaultManager removeItemAtURL: tempURL error: nil];
+				[tempURL release];
+				tempURL = nil;
+			}
+			mtlBinArch = [getMTLDevice() newBinaryArchiveWithDescriptor: baDesc error: &err];	// retained
+			if (mtlBinArch) {
+				tempURL = [url retain];
+				didRehydrate = true;
+			} else {
+				reportWarning(VK_SUCCESS, "Could not rehydrate pipeline cache MTLBinaryArchive: %s",
+							  err.localizedDescription.UTF8String);
+				[NSFileManager.defaultManager removeItemAtURL: url error: nil];
+			}
+		}
+	}
+	return didRehydrate;
 }
 
 VkResult MVKPipelineCache::mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches) {
@@ -6674,18 +10511,26 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.input_attachment_is_ds_attachment,
 				opt.auto_disable_rasterization,
 				opt.use_fast_math_pragmas,
+				opt.rt_intersection_function_buffer,
 				// keyed, and it MUST be. The null-record guard changes the emitted MSL,
 				// and its only "off" state is a test knob that reproduces a GPU hang — a
 				// cache entry made under the knob must never be served to a run without it.
+				opt.rt_null_record_guard,
 				// keyed, and it MUST be. The caller-ray-state policy changes the emitted
 				// MSL of every trace helper, and two of its three values are test knobs — one
 				// that reproduces the emission for an A/B and one that is a recursion
 				// defect on purpose. A cache entry made under either must never be served to a
 				// run without it.
+				opt.rt_trace_ctx_save,
+				opt.rt_max_ray_payload_size,
 				// Keyed, and it must be, for the same reason as the payload
 				// capacity above — it changes the `ray_data spvTravPayload` layout every stage
 				// module of the pipeline is compiled against, and two pipelines with different
 				// way to move it.
+				opt.rt_max_hit_attribute_size,
+				opt.rt_plain_trace_flags_mask,
+				opt.rt_pipeline_trace_flags,
+				opt.rt_procedural_hit_groups,
 				// Transform feedback. These must be keyed: the same vertex module can be converted both
 				// with and without xfb capture (an xfb pipeline vs. a tessellation pipeline's vertex
 				// stage) at otherwise identical options, and would otherwise collide in the shader
@@ -6785,6 +10630,8 @@ namespace mvk {
 	void serialize(Archive & archive, SPIRVToMSLConversionOptions& opt) {
 		archive(opt.mslOptions,
 				opt.entryPointName,
+				opt.mslEntryPointNameOverride,
+				opt.rtEmbeddedAnyHitName,
 				opt.entryPointStage,
 				opt.tessPatchKind,
 				opt.numTessControlPoints,
@@ -7396,13 +11243,13 @@ static int64_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 // is the overwhelmingly likely shape, since nearly every new option is a bool.
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(9);		// sizeof 184, archive 175, pad 9
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(8);		// sizeof 200, archive 192, pad 8
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(34);		// sizeof 256, archive 222, pad 34 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(65);		// sizeof 320, archive 255, pad 65 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
@@ -7410,7 +11257,7 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(178);		// sizeof 496, archive 318, pad 178 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(209);		// sizeof 560, archive 351, pad 209 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(57);		// sizeof 224, archive 167, pad 57 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();

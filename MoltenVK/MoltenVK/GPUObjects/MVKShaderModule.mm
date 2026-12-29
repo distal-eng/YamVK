@@ -831,6 +831,14 @@ void MVKShaderModule::trimUncompressedSPIRV() {
 	_shaderLibraryCache._shaderLibraries.clear();
 }
 
+void MVKShaderModule::retainForLibrary() {
+	{
+		lock_guard<mutex> compLock(_compressedSPIRVLock);
+		_libraryRetainCount++;
+	}
+	retain();
+}
+
 void MVKShaderModule::setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z) {
 	if(_directMSLLibrary) { _directMSLLibrary->setWorkgroupSize(x, y, z); }
 }

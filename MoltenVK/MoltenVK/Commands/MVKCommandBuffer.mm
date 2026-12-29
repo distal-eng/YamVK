@@ -4069,6 +4069,29 @@ void MVKCommandEncoder::journalDispatch(uint64_t shaderHash, MTLSize groups, MTL
 							 indirect });
 }
 
+
+// The X.r line. Same attachment rule as journalDispatch(): the caller took the encoder from
+// getMTLComputeEncoder() immediately before, so the last entry is this launch's own. Only what is
+// COPIED here reaches the completed handler — the pipeline may be destroyed long before it runs.
+void MVKCommandEncoder::journalRTLaunch(MVKRayTracingPipeline* pipeline, uint32_t width, uint32_t height, uint32_t depth, MTLSize threadsPerGroup, bool indirect) {
+	MVKEncoderJournal* j = _pEncodingContext->journal();
+	if ( !j || j->encoders.empty() || !pipeline || false ) { return; }
+	MVKEncoderJournalEntry& e = j->encoders.back();
+	if (e.kind != 'C') { return; }
+	e.rtLaunchCount++;
+	if (e.rtLaunches.size() >= MVKEncoderJournalEntry::kMaxRTLaunches) { return; }
+	MVKEncoderJournalEntry::RTLaunch l = {};
+	const auto& raygen = pipeline->getRaygenShaderHashes();
+	l.raygenCount = (uint32_t)raygen.size();
+	for (uint32_t i = 0; i < l.raygenCount && i < MVKEncoderJournalEntry::RTLaunch::kMaxRaygen; i++) { l.raygenHashes[i] = raygen[i]; }
+	l.stageCount = pipeline->getStageCount();
+	l.size[0] = width; l.size[1] = height; l.size[2] = depth;
+	l.tg[0] = (uint32_t)threadsPerGroup.width; l.tg[1] = (uint32_t)threadsPerGroup.height; l.tg[2] = (uint32_t)threadsPerGroup.depth;
+	l.indirect = indirect;
+	l.afterDispatches = e.dispatchCount;
+	e.rtLaunches.push_back(l);
+}
+
 void MVKCommandEncoder::journalEncoder(char kind, MVKCommandUse cmdUse) {
 	MVKEncoderJournal* j = _pEncodingContext->journal();
 	if ( !j ) { return; }
@@ -6573,7 +6596,7 @@ void MVKCommandEncoder::attachStageTimestampsToPassDescriptor(TPassDesc* mtlPass
 	const bool allowComputePassScan = (encKind == 'C' &&
 									   passStage == kMVKBarrierStageCompute &&
 									   openUse == kMVKCommandUseDispatch &&
-									   true &&
+									   !getMVKConfig().rtDispatchEncoderSplit &&
 									   !_device->getEncoderSerialFence());
 	constexpr uint32_t kMaxLookAheadScan = 64u;
 	MVKCommand* scan = _currentEncodeCmd->_next;

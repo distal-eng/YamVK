@@ -218,6 +218,30 @@ enum MVKDescriptorBindingFlagBits {
 	MVK_DESCRIPTOR_BINDING_ALL_VULKAN_FLAG_BITS            = 0x0f,
 	/** If set, this binding uses immutable samplers, stored on the descriptor set layout. */
 	MVK_DESCRIPTOR_BINDING_USES_IMMUTABLE_SAMPLERS_BIT     = 0x80,
+	/**
+	 * ⚠ 0x10 IS FREE. It was MVK_DESCRIPTOR_BINDING_HAS_IMAGE_META_BIT , set by the layout
+	 * pass when a binding had a `spvDescMeta` record in the set's aux array. Two features gave
+	 * image-class bindings such a record — the single-texel residual and `nullDescriptor` — and
+	 *  removed both, so nothing sets it and nothing reads it; the flag and its `hasImageMeta`
+	 * accessor went rather than sit here looking live. The BUFFER classes and an inline uniform
+	 * block still carry records; they are found through `needsAuxOffset()` / `needsIUBMeta()`.
+	 *
+	 * ⚠ It is the lowest bit free above MVK_DESCRIPTOR_BINDING_ALL_VULKAN_FLAG_BITS (0x0f) and
+	 * below the immutable-sampler bit (0x80); `flags` is a uint8_t, so 0x100 would truncate to zero.
+	 * Reuse it before inventing a wider field.
+	 */
+	/**
+	 * MoltenVK : set by the layout pass exactly when `needsIUBMeta` gave this INLINE
+	 * UNIFORM BLOCK a `spvDescMeta` record carrying its byte size.  Such a binding is the one shape
+	 * that claims TWO aux-offset slots — `OutlinedData` already spends `auxIndex` on the offset of
+	 * the block's DATA, so the record's offset lives at `auxIndex + 1`.  A separate bit for the same
+	 * reason gave the image records one: the presence of the second slot must be readable
+	 * without inferring it from an index whose meaning depends on the layout.
+	 *
+	 * ⚠ 0x20 — the next bit free above the image-metadata bit and below the immutable-sampler bit
+	 * (0x80) in the `uint8_t` `flags`.
+	 */
+	MVK_DESCRIPTOR_BINDING_HAS_IUB_META_BIT                = 0x20,
 };
 
 /**
@@ -237,6 +261,27 @@ struct MVKDescriptorGPUMeta {
 	uint32_t texelOffsetAndFlags; /**< RESERVED, always zero since . See the note below. */
 };
 
+/*
+ * Note: `texelOffsetAndFlags` is unused and kept deliberately to preserve record layout.
+ *
+ * The word carried two things and both features are gone: bits 0..15 were a texel buffer's residual
+ * texel offset (single-texel alignment) and bit 31 was `nullDescriptor`'s null flag
+ * . Nothing writes it and nothing reads it; it is zero on every path.
+ *
+ * Shrinking `spvDescMeta` to a single `uint` would save four bytes per buffer descriptor in the
+ * metadata array.  MEASURED cost of taking it: the converter declares this array as
+ * `constant uint2*` and every buffer clamp reads `.x` through `to_buffer_size_expression` at EIGHT
+ * emitter sites, and 31 committed MSL goldens carry the declaration — so the change lands squarely
+ * on the clamp emitter, which is the one part of the robustness rebuild this item deliberately
+ * KEPT (it implements core Vulkan 1.0 `robustBufferAccess`), and it forces a golden regeneration,
+ * which is exactly where a silent error hides.
+ *
+ * Four bytes per buffer descriptor is not worth putting the clamps through that.  The word stays a
+ * documented reserved zero, which is what it was before gave it a meaning. If a third
+ * consumer ever wants it, it is here; if the record is ever shrunk, it is one change to the struct,
+ * eight to the emitter and a golden regeneration, and this note is the brief.
+ */
+
 /** Metadata on a single descriptor binding in a descriptor set layout. */
 struct MVKDescriptorBinding {
 	uint32_t binding;                 /**< The Vulkan binding number. */
@@ -252,10 +297,20 @@ struct MVKDescriptorBinding {
 		uint32_t gpuOffset; /**< The byte offset of the first descriptor of this binding in the descriptor set's GPU storage, if using direct descriptor writes. */
 		uint32_t argBufID;  /**< The argument buffer of the first descriptor of this binding in the descriptor set's GPU storage, if using argument encoders. */
 	};
-	union {
-		uint32_t auxIndex;        /**< The index into the descriptor set's metadata for auxiliary buffers (used by BufferAuxSize and OutlinedData). */
-		uint32_t immSamplerIndex; /**< The index into the descriptor set layout's immutable sampler list. */
-	};
+	/**
+	 * ⚠ MoltenVK : these two were a UNION and must not be one again.
+	 *
+	 * The union was safe while `auxIndex` belonged only to `BufferAuxSize` and `OutlinedData`,
+	 * which are buffer and inline-data layouts and can never carry immutable samplers.
+	 * (the texel residual) and (the null bit) gave image classes an aux slot too, and a
+	 * combined image sampler CAN have immutable samplers — so the two overlapped in both
+	 * directions: the layout pass's `auxIndex = auxOffset++` clobbered `immSamplerIndex`, and the
+	 * write paths' `auxIndex != ~0u` test read `immSamplerIndex` as if it were an aux index.
+	 * Separate members cost four bytes per binding in host-side layout storage and nothing on the
+	 * GPU; `MVK_DESCRIPTOR_BINDING_HAS_IMAGE_META_BIT` says which of the two is meaningful.
+	 */
+	uint32_t auxIndex;        /**< The index into the descriptor set's metadata for auxiliary buffers (BufferAuxSize, OutlinedData, and the / image-metadata records). */
+	uint32_t immSamplerIndex; /**< The index into the descriptor set layout's immutable sampler list. */
 
 	void populate(const VkDescriptorSetLayoutBinding& vk);
 
@@ -279,7 +334,19 @@ struct MVKDescriptorBinding {
 	}
 
 	bool hasImmutableSamplers() const { return mvkIsAnyFlagEnabled(flags, MVK_DESCRIPTOR_BINDING_USES_IMMUTABLE_SAMPLERS_BIT); }
+
+
+	/**
+	 * MoltenVK : true when this inline uniform block has a `spvDescMeta` record, whose
+	 * offset the layout pass wrote at `auxIndex + 1` (`auxIndex` itself holds the offset of the
+	 * block's DATA).
+	 */
+	bool hasIUBMeta() const { return mvkIsAnyFlagEnabled(flags, MVK_DESCRIPTOR_BINDING_HAS_IUB_META_BIT); }
 	bool isVariable() const { return mvkIsAnyFlagEnabled(flags, MVK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT); }
+	bool isDynamicBuffer() const {
+		return descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+		       descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+	}
 };
 
 /**
@@ -431,6 +498,8 @@ public:
 	/** Returns the offset of the aux buffers in the GPU buffer.  For variable descriptor sets with argument encoders, returns zero; you must get the actual value from the encoder in that case. */
 	uint32_t gpuAuxBase(uint32_t numVariable = 0) const { return _gpuAuxBase + (isMainGPUBufferVariable() ? gpuVariableBytes(numVariable) : 0); }
 	uint32_t dynamicOffsetCount(uint32_t numVariable) const { return _dynamicOffsetCount + (_flags.has(Flag::IsDynamicOffsetCountVariable) ? numVariable : 0); }
+	/** Returns the total number of dynamic-offset descriptor slots visible to any ray tracing stage in this layout. */
+	uint32_t computeRTDynamicOffsetCount() const;
 	/** Returns the argument buffer mode. */
 	MVKArgumentBufferMode argBufMode() const { return _argBufMode; }
 	/** Returns whether the size of the main GPU argument buffer (not including aux buffers) is affected by variable descriptor size. */
@@ -475,6 +544,9 @@ public:
 		assert(!isMainGPUBufferVariable());
 		return *_mtlArgumentEncoder;
 	}
+
+	/** Returns whether this layout has any immutable sampler (count-1 or array) with a non-zero emulation record. */
+	bool hasNonZeroImmutableSamplerRecord() const { return _flags.has(Flag::HasNonZeroImmutableSamplerRecord); }
 
 	/** Returns whether this layout has image bindings that can hold IOSurface-backed textures . */
 	bool hasIOSurfaceCandidateBindings() const { return _flags.has(Flag::HasIOSurfaceCandidateBindings); }
@@ -760,3 +832,24 @@ void mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout,
 /** Updates the resource bindings in the given descriptor set with the given template. */
 void mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout,
                                   MVKDescriptorUpdateTemplate* updateTemplate, const void* pData);
+
+/**
+ * Encodes the given push descriptor writes into `dst` as a Metal 3 argument buffer laid out by
+ * `twin` (a push layout's `argBufTwin()`), for ray tracing.  `dst` must hold `twin->gpuSize()`
+ * bytes and persists across pushes, exactly like the push CPU buffer.
+ */
+void mvkPushDescriptorSetArgBuf(void* dst, MVKDescriptorSetLayout* twin,
+                                uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites);
+
+/** Template form of `mvkPushDescriptorSetArgBuf`. */
+void mvkPushDescriptorSetArgBufTemplate(void* dst, MVKDescriptorSetLayout* twin,
+                                        MVKDescriptorUpdateTemplate* updateTemplate, const void* pData);
+
+/**
+ * Copies `twin->gpuSize()` staged push descriptor bytes into the argument buffer at `dst` (GPU
+ * address `dstGPUAddress`) and applies the fixups that could not be staged because they depend on
+ * where the argument buffer ended up — the pointers to its own aux regions — plus the immutable
+ * samplers.
+ */
+void mvkFinalizePushDescriptorArgBuf(const MVKDescriptorSetLayout* twin, void* dst,
+                                     uint64_t dstGPUAddress, const void* staged, size_t stagedSize);

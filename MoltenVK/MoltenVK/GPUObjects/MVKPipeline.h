@@ -90,6 +90,18 @@ struct MVKPipelineBindScript {
 
 #pragma mark - MVKPipelineLayout
 
+/** Cold sampler-record & RT dynamic-offset layout metadata across descriptor sets of an MVKPipelineLayout. */
+struct MVKPipelineLayoutSamplerInfo {
+	uint32_t setDynamicRecordOffsets[kMVKMaxDescriptorSetCount] = {};
+	uint32_t rtDynamicOffsetBases[kMVKMaxDescriptorSetCount + 1] = {};
+	uint32_t totalMaxDynamicRecords = 0;
+	uint64_t layoutSamplerID = 0;
+	bool hasNonZeroImmutableSamplerRecord = false;
+	VkShaderStageFlags nonZeroImmutableStageFlags = 0;
+};
+
+#pragma mark - MVKPipelineLayout
+
 class MVKPipelineLayout : public MVKVulkanAPIDeviceObject, public MVKInlineConstructible {
 public:
 	/** Returns the Vulkan type of this object. */
@@ -125,6 +137,15 @@ public:
 	void populateShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
 	                                    bool forRayTracing = false,
 	                                    VkShaderStageFlags activeStages = VK_SHADER_STAGE_ALL) const;
+	/** Populates dynamic-offset buffer descriptors for ray tracing `execModel`. */
+	void populateRTDynamicBufferDescriptors(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
+	                                        spv::ExecutionModel execModel) const;
+	/** Returns the starting index within the RT dynamic-offset buffer for `descSetIndex`. */
+	uint32_t getRTDynamicOffsetBase(uint32_t descSetIndex) const { return _samplerInfo ? _samplerInfo->rtDynamicOffsetBases[descSetIndex] : 0; }
+	/** Returns the count of RT-visible dynamic-offset slots contributed by `descSetIndex`. */
+	uint32_t getRTDynamicOffsetCount(uint32_t descSetIndex) const { return _samplerInfo ? (_samplerInfo->rtDynamicOffsetBases[descSetIndex + 1] - _samplerInfo->rtDynamicOffsetBases[descSetIndex]) : 0; }
+	/** Returns the total number of RT-visible dynamic-offset slots across all sets in this pipeline layout. */
+	uint32_t getRTDynamicOffsetTotalCount() const { return _samplerInfo ? _samplerInfo->rtDynamicOffsetBases[std::min<size_t>(_descriptorSetLayouts.size(), kMVKMaxDescriptorSetCount)] : 0; }
 	/** Adds all used bindings to the given bind script. */
 	void populateBindOperations(MVKPipelineBindScript& script,
 	                            const mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -152,6 +173,7 @@ private:
 	MVKShaderResourceBinding _mtlResourceCounts;
 	uint8_t _pushConstantResourceIndices[kMVKShaderStageCount];
 	int8_t _pushDescriptor = -1;
+	std::unique_ptr<MVKPipelineLayoutSamplerInfo> _samplerInfo;
 	void propagateDebugName() override {}
 	friend class MVKInlineObjectConstructor<MVKPipelineLayout>;
 	MVKPipelineLayout(MVKDevice* device);
@@ -345,6 +367,14 @@ enum class MVKSamplerLoweringSlot : uint8_t {
 	TwinC13Wide = 2,
 	TwinRed = 3,
 	TwinRedWide = 4,
+};
+
+/** Per-stage static sampler lowering usage partitioned across immutable and mutable bindings. */
+struct MVKStageSamplerLoweringMasks {
+	uint8_t immutableMask = 0; /**< MVKSamplerLoweringBits needed by statically used immutable samplers/arrays. */
+	uint8_t mutableMask = 0;   /**< Union of MVKSamplerLoweringBits needed by statically used mutable samplers. */
+	uint64_t mutableLodBiasMask[kMVKMaxDescriptorSetCount] = {};
+	uint64_t mutableReductionMask[kMVKMaxDescriptorSetCount] = {};
 };
 
 /**
@@ -944,6 +974,65 @@ protected:
 	bool _ownsModule = false;
 };
 
+
+#pragma mark -
+#pragma mark MVKRayTracingPipeline
+
+/**
+ * The opaque shader group handle returned by vkGetRayTracingShaderGroupHandlesKHR.
+ * Handles index into the pipeline's Metal visible-function and intersection-function
+ * tables, and are interpreted only by that pipeline's scheduler kernel.
+ * The layout is frozen in internal architecture; size is the spec-constant 32 bytes.
+ */
+typedef struct MVKRayTracingShaderGroupHandle {
+	uint64_t isectFnHandle;	/**< MTLFunctionHandle.gpuResourceID of the group's traversal-time function, or 0. Placed at offset 0 so the 64-byte-aligned hit-SBT region (shaderGroupBaseAlignment = 64) satisfies Apple10+ hardware intersection function table (& ~63 base-address alignment mask) directly without sidecar buffers. Pipelines without intersection stages: the any-hit (triangle-kind) handle, read by single-pass traversal. Pipelines WITH intersection stages: the BOUNDING-BOX-kind handle only (procedural groups' pair/intersection function; 0 for triangle groups), read by dual-pass traversal's procedural pass. */
+	uint64_t triFnHandle;	/**< Pipelines with intersection stages only: the TRIANGLE-kind handle (the group's any-hit compiled as a triangle intersection function; 0 if no any-hit), at offset 8, read by dual-pass traversal's triangle pass directly on < Apple10 (stride < 4096) or compacted into the 64B-aligned planar Bank 1 of compactIFBAddress on Apple10+ / stride >= 4096. A dual-role group (any-hit + intersection) legally serves both geometry kinds, and a Metal entry kind mismatch is undefined (GPU fault — tests), hence per-kind banks. */
+	uint32_t kind;			/**< VkRayTracingShaderGroupTypeKHR of the group, at offset 16. */
+	uint32_t fnIndex[3];	/**< At offsets 20..31: [0] visible-fn index (general/closest-hit), [1] intersection-fn index (any-hit), [2] intersection-fn index (intersection). kMVKRTShaderIndexUnused if absent. */
+} MVKRayTracingShaderGroupHandle;
+
+static const uint32_t kMVKRTShaderIndexUnused = ~0u;
+
+static_assert(sizeof(MVKRayTracingShaderGroupHandle) == 32, "Ray tracing shader group handles must be 32 bytes (VkPhysicalDeviceRayTracingPipelinePropertiesKHR::shaderGroupHandleSize).");
+
+/**
+ * CPU-side mirror of the scheduler kernel's spvSchedulerParams argument
+ * (layout frozen in internal architecture; MSL uint3 pads to 16 bytes).
+ * Populated at vkCmdTraceRaysKHR encode time.
+ */
+typedef struct MVKRayTracingSchedulerParams {
+	uint32_t launchSize[3];
+	uint32_t pad;
+	uint64_t raygenSBTAddress, raygenSBTStride, raygenSBTSize;
+	uint64_t missSBTAddress, missSBTStride, missSBTSize;
+	uint64_t hitSBTAddress, hitSBTStride, hitSBTSize;
+	uint64_t callableSBTAddress, callableSBTStride, callableSBTSize;
+	uint64_t descriptorSets[kMVKMaxDescriptorSetCount];
+	uint64_t pushConstants;
+	uint64_t launchSizeAddress;			/**< vkCmdTraceRaysIndirectKHR: device address of VkTraceRaysIndirectCommandKHR; overrides launchSize when non-zero. For vkCmdTraceRaysIndirect2KHR this is indirectCommand2Address + 88 (the width/height/depth offset). */
+	uint64_t indirectCommand2Address;	/**< vkCmdTraceRaysIndirect2KHR: device address of VkTraceRaysIndirectCommand2KHR; overrides all four SBT regions when non-zero. Also keeps sizeof a multiple of the MSL struct's 16-byte (uint3) alignment. */
+	uint64_t paramsAddress;				/**< Device address of this struct itself (the params live in a temp GPU buffer). Traversal-time stages reach all per-dispatch state through it, keeping the ray_data traversal payload small. */
+	uint64_t atomic64LockTable;				/**< device address of the 64-bit-atomics emulation lock table (MVK_CONFIG_EMULATE_INT64_ATOMICS); 0 when emulation is off. Appended earlier. */
+	uint64_t samplerRecords;				/**< Device address of per-dispatch dynamic sampler emulation records (`constant uint2*`), or 0 when unused. */
+	uint64_t compactIFBAddress;				/**< device address of per-dispatch 64B-aligned planar 8B-stride IFB handle buffer ([boxBank | triBank]) when stride >= 4096 on < Apple10, dual-kind on Apple10+, unaligned direct hit SBT, or forced for parity testing; 0 otherwise. */
+	uint64_t compactIFBMaxBytes;			/**< bit-packed total planar capacity (2 * bankBytes, always % 128 == 0) OR bit 0 = compactAllStrides (minStride 32 vs 4096). Keeps sizeof == 256 with zero ABI growth. */
+	uint64_t robustZeroAddress;				/**< device address of device-wide 128B zeroed storage buffer for branchless <=128B SSBO robust reads on leaf RT stages; 0 when unavailable. */
+	uint64_t dynamicOffsets;				/**< device address of per-dispatch RT dynamic buffer offsets (`constant uint*`); 0 when unused. Keeps sizeof == 256 with zero implicit padding. */
+} MVKRayTracingSchedulerParams;
+
+// The two reserved SBT-offset words were removed
+// `instanceSbtOffsets` and `rayQueryInstanceSbtOffsets`. appended `compactIFBAddress` and
+// `compactIFBMaxBytes` (240 B); appended `robustZeroAddress` and `robustZeroPad` (replaced
+// by `dynamicOffsets`:
+// MSL 16 + 12*8 + 64 + 10*8 = 256 (16-byte uint3 alignment); C 16 + 96 + 64 + 80 = 256.
+static_assert(sizeof(MVKRayTracingSchedulerParams) == 256, "MVKRayTracingSchedulerParams must match the MSL spvSchedulerParams layout.");
+
+/** Metal buffer argument indices of the ray tracing scheduler kernel:
+ *  0 = spvSchedulerParams, 1 = visible-function table, 2 = optional raygen telemetry buffer. */
+static const uint32_t kMVKRTSchedulerBufferIndexParams = 0;
+static const uint32_t kMVKRTSchedulerBufferIndexVisibleFunctionTable = 1;
+static const uint32_t kMVKRTSchedulerBufferIndexRaygenTelemetry = 2;
+
 /**
  * Shared 16-byte GPU-written 2D/heavy-RayGen bitmask slot bridging a live
  * MVKRayTracingPipeline and its MVKPipelineCache without raw cross-pointers.
@@ -978,6 +1067,181 @@ struct MVKRTRaygenTelemetrySlot {
 };
 
 struct MVKRayTracingSamplerLoweringState;
+
+
+/** Represents a Vulkan ray tracing pipeline. */
+class MVKRayTracingPipeline : public MVKPipeline {
+
+public:
+	/** Copies the handles of groupCount shader groups, starting at firstGroup, into pData. */
+	VkResult getShaderGroupHandles(uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void* pData);
+
+	/** Returns the stack size of the specified shader within the specified group. */
+	VkDeviceSize getShaderGroupStackSize(uint32_t group, VkShaderGroupShaderKHR groupShader);
+
+	/** Returns the Metal compute pipeline state of the per-pipeline scheduler kernel. */
+	id<MTLComputePipelineState> getMTLPipelineState() const { return _mtlPipelineState; }
+
+	/** Returns the visible-function table holding the raygen/miss/closest-hit/callable stage functions. */
+	id<MTLVisibleFunctionTable> getVisibleFunctionTable() const { return _visibleFunctionTable; }
+
+	/** Returns the shared GPU telemetry buffer recording observed heavy RayGen table indices, or nil. */
+	id<MTLBuffer> getRaygenTelemetryMTLBuffer() const { return _raygenTelemetrySlot ? _raygenTelemetrySlot->mtlBuffer : nil; }
+
+	/** Lock-free poll of GPU heavy-RayGen telemetry; asynchronously persists newly observed bits to the device/Darwin store. */
+	void pollAndPersistRaygenTelemetry();
+
+	/** Returns whether this pipeline retains cold state for lazy sampler-lowering twin compilation. */
+	bool hasLazySamplerLoweringTwin() const { return _samplerLowering != nullptr; }
+
+	/** Returns whether this pipeline may execute with sampler lowering enabled. */
+	bool usesSamplerLowering() const { return _primaryLoweringMask != 0 || _samplerLowering != nullptr; }
+
+	/** Returns the MVKSamplerLoweringBits mask baked into the primary RT PSO at creation time. */
+	uint8_t getPrimaryLoweringMask() const { return _primaryLoweringMask; }
+
+	/** Returns whether the primary RT pipeline references the dynamic `samplerRecords` buffer. */
+	bool primaryNeedsSamplerRecordsBuffer() const { return _primaryNeedsSamplerRecordsBuffer; }
+
+	/** Returns the resources used by the pipeline stages (union across all stages). */
+	const MVKPipelineStageResourceInfo& getStageResources() const { return _stageResources; }
+
+	/** Returns whether any stage in this pipeline consumes dynamic-offset buffers. */
+	bool needsDynamicOffsetBuffer() const { return _stageResources.implicitBuffers.needed.has(MVKImplicitBuffer::DynamicOffset); }
+
+	/** Returns whether this pipeline is a VK_PIPELINE_CREATE_LIBRARY_BIT_KHR library. */
+	bool isLibrary() const { return _isLibrary; }
+
+	/** Returns whether this pipeline traverses hardware intersection_function_buffer handles (has traversal-time stages and not software traversal). */
+	bool usesIntersectionFunctionBuffer() const { return _usesIntersectionFunctionBuffer; }
+
+	/** Returns whether this pipeline uses Case A zero-copy plain triangle Pass 1 + SBT+0 procedural Pass 2 (hasIsectStage && !hasAnyHitStage). */
+	bool usesPlainTrianglePass() const { return _rtPlainTrianglePass; }
+
+	/** Returns whether this pipeline uses Case B dual-kind hardware IFB traversal (hasIsectStage && hasAnyHitStage). */
+	bool usesDualKindHardwareIFB() const { return _rtDualKindHardware; }
+
+	/** Returns whether the Apple10 IFB mask-64 test knob was latched active when this pipeline was created. */
+	constexpr bool usesApple10IFBMask64() const { return false; }
+
+	/**
+	 * The code hashes of this pipeline's raygen stage modules, one per DISTINCT raygen stage, in
+	 * stage order — the key MVK_CONFIG_SHADER_DUMP_DIR names an RT stage file by (shader-<hash>).
+	 * For the long-command-buffer journal's X.r line: a launch cannot say which raygen the shader
+	 * binding table will pick on the GPU, but it can say which ones it could be.
+	 */
+	const MVKSmallVector<uint64_t, 2>& getRaygenShaderHashes() const { return _raygenShaderHashes; }
+
+	/** The number of shader stages linked into this pipeline, libraries included. */
+	uint32_t getStageCount() const { return _stageCount; }
+
+	/** Constructs an instance for the device and parent (which may be NULL). */
+	MVKRayTracingPipeline(MVKDevice* device,
+						  MVKPipelineCache* pipelineCache,
+						  MVKPipeline* parent,
+						  const VkRayTracingPipelineCreateInfoKHR* pCreateInfo);
+
+protected:
+	void initRTStageConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
+									 const std::string& entryPointName,
+									 spv::ExecutionModel execModel,
+									 const std::string& mslName,
+									 const std::string& embeddedAHName,
+									 bool robustBufferAccess,
+									 bool hasIntersectionFnStage,
+									 bool hasIsectStage,
+									 uint32_t maxRayPayloadSize,
+									 uint32_t maxRayHitAttrSize,
+									 uint32_t plainTraceFlagsMask,
+									 uint8_t stageLoweringMask,
+									 const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeLodBiasMaskPerSet = nullptr,
+									 const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeReductionMaskPerSet = nullptr);
+
+	bool compileStages(const VkRayTracingPipelineCreateInfoKHR* pCreateInfo,
+					   const MVKSmallVector<uint32_t, 8>& stageTableIndex,
+					   const MVKSmallVector<uint32_t, 8>& stageCanonical,
+					   const MVKSmallVector<uint32_t, 8>& stageTraceCalls,
+					   uint32_t visibleFnCnt);
+
+	/**
+	 * A library pipeline's retained copy of one shader stage. The create-info's
+	 * pointer members point into the owning struct's storage, so the containing
+	 * vector must never be resized after retainLibraryContent() populates it.
+	 */
+	struct MVKRetainedRTStage {
+		VkPipelineShaderStageCreateInfo stageCI;
+		MVKShaderModule* module = nullptr;     // retained (or owned when built from an inline module chain)
+		bool ownsModule = false;
+		bool retainedForLib = false;
+		std::string name;
+		VkSpecializationInfo specInfo = {};
+		std::vector<VkSpecializationMapEntry> specEntries;
+		std::vector<char> specData;
+	};
+
+	void retainLibraryContent(const VkRayTracingPipelineCreateInfoKHR* pCreateInfo);
+
+	MVKSmallVector<MVKRayTracingShaderGroupHandle, 8> _groupHandles;
+	MVKSmallVector<MVKShaderModule*, 8> _ownedModules;
+	std::vector<MVKRetainedRTStage> _libStages;
+	std::vector<VkRayTracingShaderGroupCreateInfoKHR> _libGroups;
+	bool _isLibrary = false;
+	MVKSmallVector<uint64_t, 2> _raygenShaderHashes;
+	uint32_t _stageCount = 0;
+	MVKPipelineStageResourceInfo _stageResources = {};
+	id<MTLComputePipelineState> _mtlPipelineState = nil;
+	id<MTLVisibleFunctionTable> _visibleFunctionTable = nil;
+	std::shared_ptr<MVKRTRaygenTelemetrySlot> _raygenTelemetrySlot;
+	std::atomic<uint64_t> _persistedTelemetryMask{0};
+	uint32_t _maxPipelineRayPayloadSize = 0;
+	/**
+	 * Ray tracing: the largest HitAttributeKHR declaration in this pipeline, the
+	 * companion of _maxPipelineRayPayloadSize above. Both size a field of the ray_data traversal
+	 * record, whose size is the cost of a trace close to linearly (notes,
+	 * earlier).
+	 *
+	 * ⚠ ZERO MEANS UNKNOWN, NOT "NONE", for both of them — which is why the flag below exists
+	 * rather than a `== 0` test. A pipeline may legitimately declare a payload or an attribute of
+	 * size 0 bytes, and a scan that THREW also answers 0; either read as "none" would size the
+	 * record below what a trace writes into it. Unknown keeps the legacy capacities (64 and 32),
+	 * which can only over-provision.
+	 */
+	uint32_t _maxPipelineRayHitAttributeSize = 0;
+	/**
+	 * this pipeline's any-hit or intersection stage reaches a ray query, so
+	 * Metal cannot run those stages as intersection functions at all . They become
+	 * ordinary [[visible]] stage functions in the VISIBLE function table and OpTraceRayKHR
+	 * walks an intersection_query loop that calls them per candidate.
+	 *
+	 * ⚠ Decided BEFORE function-table slots are assigned, because it changes which table
+	 * fnIndex[1] and fnIndex[2] of every hit group's handle index.
+	 *
+	 * ⚠ FALSE for every pipeline that works today: the stages this is true for cannot be
+	 * compiled into a pipeline at all without it.
+	 */
+	bool _rtSoftwareTraversal = false;
+	bool _usesIntersectionFunctionBuffer = false;
+	bool _rtPlainTrianglePass = false;
+	bool _rtDualKindHardware = false;
+	bool _anyRaygenTrace = false;
+	bool _anyNonRaygenTrace = false;
+	bool _anyCallableTrace = false;
+	bool _anyStageReachesCallable = false;
+	bool _anyCallableReachesCallable = false;
+	bool _rtHasClosestHitStage = true;
+	bool _rtNeedsWorldSpaceData = true;
+	uint32_t _totalRaygenTraceCalls = 0;
+	uint32_t _nonSkipChitRaygenTraceCalls = 0;
+	uint32_t _totalCallableCalls = 0;
+	uint32_t _raygenCallableCalls = 0;
+	uint32_t _chitCallableCalls = 0;
+	uint32_t _missCallableCalls = 0;
+	uint8_t _primaryLoweringMask = 0;
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryLodBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryReductionMask = {};
+	bool _primaryNeedsSamplerRecordsBuffer = false;
+	MVKRayTracingSamplerLoweringState* _samplerLowering = nullptr;
+};
 
 
 #pragma mark -
@@ -1093,6 +1357,21 @@ public:
 	bool isExternallySynchronized() { return _isExternallySynchronized; }
 
 	/**
+	 * Adds the pipeline described by plDesc to this cache's Metal binary archive
+	 * (creating the archive on first use), then attaches the archive to plDesc so the
+	 * subsequent PSO creation reuses the archived GPU binary instead of re-compiling.
+	 * The archive round-trips vkGetPipelineCacheData, so rehydrated caches skip the
+	 * GPU-binary work across processes.
+	 */
+	void applyMTLBinaryArchive(MTLComputePipelineDescriptor* plDesc);
+
+	/** As above, for render pipeline descriptors. */
+	void applyMTLBinaryArchive(MTLRenderPipelineDescriptor* plDesc);
+
+	/** As above, for object/mesh render pipeline descriptors (the GS->mesh emulation path). */
+	void applyMTLBinaryArchive(MTLMeshRenderPipelineDescriptor* plDesc);
+
+	/**
 	 * Snapshots this cache's general MTLBinaryArchive and its reader/writer gate in < 1 us under
 	 * _shaderCacheLock (no XPC compile under the lock). Any creation warning is deferred into
 	 * `deferredDiag`. Returns an empty snapshot when binary archives are disabled or Metal capture
@@ -1113,6 +1392,15 @@ public:
 	 * merge, or teardown. Must be called strictly outside `_shaderCacheLock`.
 	 */
 	void drainArchiveAddQueue() MVK_EXCLUDES(_shaderCacheLock);
+
+	/**
+	 * As above, for the RT linked scheduler PSO — kept in its OWN archive (serialized as
+	 * its own cache entry) so that a general-archive member Metal's archiver cannot pack
+	 * can never poison the all-or-nothing serialize of the RT GPU binaries, the costliest
+	 * content the cache carries (macOS 26.5.2 produced exactly such members;
+	 * item 12).
+	 */
+	void applyMTLBinaryArchiveRT(MTLComputePipelineDescriptor* plDesc);
 
 	/** Returns the live thread-safe handle to this cache (null if created EXTERNALLY_SYNCHRONIZED). */
 	std::shared_ptr<MVKLivePipelineCacheHandle> getLiveHandle() const { return _liveHandle; }
@@ -1141,9 +1429,13 @@ protected:
 	VkResult writeDataImpl(size_t* pDataSize, void* pData);
 	VkResult mergePipelineCachesImpl(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
 	id<MTLBinaryArchive> getMTLBinaryArchive(std::string& outWarning);
+	id<MTLBinaryArchive> getMTLBinaryArchiveRT(std::string& outWarning);
 	void applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning);
 	void applyMTLBinaryArchiveImpl(MTLRenderPipelineDescriptor* plDesc, std::string& outWarning);
 	void applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor* plDesc, std::string& outWarning);
+	void applyMTLBinaryArchiveRTImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning);
+	std::string serializeMTLBinaryArchive(id<MTLBinaryArchive> mtlBinArch, bool hasContent, uint64_t* pOutSerializedGen = nullptr);
+	bool rehydrateMTLBinaryArchive(id<MTLBinaryArchive>& mtlBinArch, NSURL*& tempURL, const std::string& archiveData);
 	void recordAsyncArchiveWarning(std::string&& warning) MVK_EXCLUDES(_archiveWarningLock);
 	std::string takeAsyncArchiveWarning() MVK_EXCLUDES(_archiveWarningLock);
 	void markDirty();

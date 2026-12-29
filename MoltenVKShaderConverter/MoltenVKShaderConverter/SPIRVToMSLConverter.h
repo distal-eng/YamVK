@@ -44,6 +44,25 @@ namespace mvk {
 		SPIRV_CROSS_NAMESPACE::CompilerMSL::Options mslOptions;
 		std::string entryPointName;
 
+		/**
+		 * If non-empty, the MSL function emitted for the entry point is given this name,
+		 * instead of the automatic rename of the SPIR-V entry point name. Ray tracing
+		 * pipeline stages require this: all stage functions of a pipeline are linked into
+		 * a single Metal compute pipeline, so each needs a unique MSL function name.
+		 */
+		std::string mslEntryPointNameOverride;
+
+		/**
+		 * Embedded any-hit for procedural hit groups (procedural hit-group ABI).
+		 * If non-empty on an any-hit stage, the stage is emitted as a [[visible]] bool
+		 * function with the frozen embedded signature (named via mslEntryPointNameOverride,
+		 * which must equal this name). If non-empty on an intersection stage, the emitted
+		 * intersection function declares this name extern and calls it before committing
+		 * each OpReportIntersectionKHR candidate. The pair is linked at pipeline creation
+		 * through MTLLinkedFunctions.privateFunctions.
+		 */
+		std::string rtEmbeddedAnyHitName;
+
 		spv::ExecutionModel entryPointStage = spv::ExecutionModelMax;
 		spv::ExecutionMode tessPatchKind = spv::ExecutionModeMax;
 		uint32_t numTessControlPoints = 0;
@@ -527,6 +546,36 @@ namespace mvk {
 
 		std::shared_ptr<const std::vector<uint32_t>> _spirv;
 	};
+
+	/**
+	 * returns the byte size (MSL-natural layout, conservatively
+	 * rounded up) of the largest RayPayloadKHR / IncomingRayPayloadKHR variable
+	 * declared by the module, with specialization-constant values applied
+	 * (payload arrays are commonly sized by spec constants). Returns 0 if the
+	 * module declares no ray payload or cannot be parsed. Used to size the
+	 * per-pipeline traversal payload when the app supplies no
+	 * VkRayTracingPipelineInterfaceCreateInfoKHR.
+	 */
+	uint32_t getRayTracingPayloadByteSize(const std::vector<uint32_t>& spirv,
+	                                      const std::map<uint32_t, uint64_t>& specConstValues);
+
+	/**
+	 * Ray tracing: the same measurement for HitAttributeKHR variables — the
+	 * byte size (MSL-natural layout, conservatively rounded up) of the largest one the
+	 * module declares, with specialization-constant values applied. Returns 0 if the module
+	 * declares no hit attribute or cannot be parsed.
+	 *
+	 * ⚠ A ZERO IS "UNKNOWN", NOT "NOTHING". The caller must keep the advertised
+	 * maxRayHitAttributeSize (32) in that case: the traversal record's hitAttributes field
+	 * is what an accepted OpReportIntersectionKHR's bytes are copied into, and sizing it
+	 * from a scan that answered 0 because it threw would truncate them silently.
+	 *
+	 * Shares naturalSize() with the payload scan above, deliberately: the two answer the
+	 * same question about two storage classes, and a second size model that could disagree
+	 * with the first is a defect waiting to be found by a pipeline that has both.
+	 */
+	uint32_t getRayTracingHitAttributeByteSize(const std::vector<uint32_t>& spirv,
+	                                           const std::map<uint32_t, uint64_t>& specConstValues);
 
 }
 #endif

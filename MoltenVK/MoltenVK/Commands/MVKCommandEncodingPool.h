@@ -405,6 +405,12 @@ public:
 	id<MTLComputePipelineState> getCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState();
 
 	/**
+	 * Returns a MTLComputePipelineState for converting trace-rays-indirect thread counts
+	 * to Metal threadgroup counts. The PSO is stateless and cached on the device, not in this pool.
+	 */
+	id<MTLComputePipelineState> getCmdTraceRaysConvertDispatchMTLComputePipelineState();
+
+	/**
 	 * Deletes all the internal resources. Only for a moment when no command buffer allocated from
 	 * this pool can be pending or executable: destruction, and the diagnostic knob.
 	 */

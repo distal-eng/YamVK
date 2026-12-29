@@ -5144,6 +5144,12 @@ template VkResult MVKDevice::createPipelines<MVKComputePipeline, VkComputePipeli
                                                                                               const VkAllocationCallbacks* pAllocator,
                                                                                               VkPipeline* pPipelines);
 
+template VkResult MVKDevice::createPipelines<MVKRayTracingPipeline, VkRayTracingPipelineCreateInfoKHR>(VkPipelineCache pipelineCache,
+                                                                                                       uint32_t count,
+                                                                                                       const VkRayTracingPipelineCreateInfoKHR* pCreateInfos,
+                                                                                                       const VkAllocationCallbacks* pAllocator,
+                                                                                                       VkPipeline* pPipelines);
+
 void MVKDevice::destroyPipeline(MVKPipeline* mvkPL,
                                 const VkAllocationCallbacks* pAllocator) {
 	if (mvkPL) { mvkPL->destroy(); }
@@ -5704,6 +5710,17 @@ id<MTLBuffer> MVKDevice::getDummyBlitMTLBuffer() {
 		if (refused) { reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the 1-byte dummy blit buffer."); }
 	}
 	return _dummyBlitMTLBuffer;
+}
+
+id<MTLComputePipelineState> MVKDevice::getCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	os_unfair_lock_lock(&_convertPSOLock);
+	if ( !_traceRaysConvertMTLComputePipelineState ) {
+		_traceRaysConvertMTLComputePipelineState =
+			_commandResourceFactory->newCmdTraceRaysConvertDispatchMTLComputePipelineState(owner);	// retained
+	}
+	auto cps = _traceRaysConvertMTLComputePipelineState;
+	os_unfair_lock_unlock(&_convertPSOLock);
+	return cps;
 }
 
 id<MTLComputePipelineState> MVKDevice::getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {

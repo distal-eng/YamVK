@@ -67,3 +67,100 @@ protected:
 	VkDeviceSize _mtlIndirectBufferOffset;
 	bool _hasSparseAliasedBuffer = false;
 };
+
+
+#pragma mark -
+#pragma mark MVKCmdTraceRays
+
+/**
+ * Vulkan command to dispatch a ray tracing pipeline (vkCmdTraceRaysKHR).
+ * Executes as a Metal compute dispatch of the pipeline's scheduler kernel
+ */
+class MVKCmdTraceRays : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						const VkStridedDeviceAddressRegionKHR* pRaygenShaderBindingTable,
+						const VkStridedDeviceAddressRegionKHR* pMissShaderBindingTable,
+						const VkStridedDeviceAddressRegionKHR* pHitShaderBindingTable,
+						const VkStridedDeviceAddressRegionKHR* pCallableShaderBindingTable,
+						uint32_t width, uint32_t height, uint32_t depth);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindComputeWork; }
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	/**
+	 * Encodes the scheduler dispatch. For direct traces launchSizeAddress is zero and
+	 * _width/_height/_depth are dispatched; for indirect traces it is the device address
+	 * of the VkTraceRaysIndirectCommandKHR, converted on-GPU to threadgroup counts.
+	 * For vkCmdTraceRaysIndirect2KHR, indirectCommand2Address is the device address of
+	 * the VkTraceRaysIndirectCommand2KHR; the scheduler reads all four SBT regions from
+	 * it, and launchSizeAddress points at its width/height/depth tail.
+	 */
+	void encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launchSizeAddress, uint64_t indirectCommand2Address = 0);
+
+	VkStridedDeviceAddressRegionKHR _raygenSBT;
+	VkStridedDeviceAddressRegionKHR _missSBT;
+	VkStridedDeviceAddressRegionKHR _hitSBT;
+	VkStridedDeviceAddressRegionKHR _callableSBT;
+	uint32_t _width;
+	uint32_t _height;
+	uint32_t _depth;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdTraceRaysIndirect
+
+/**
+ * Vulkan command to dispatch a ray tracing pipeline with GPU-side launch dimensions
+ * (vkCmdTraceRaysIndirectKHR). A small conversion dispatch turns the
+ * VkTraceRaysIndirectCommandKHR thread counts into Metal threadgroup counts, then the
+ * scheduler kernel is dispatched indirectly and reads the launch size via device address.
+ */
+class MVKCmdTraceRaysIndirect : public MVKCmdTraceRays {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						const VkStridedDeviceAddressRegionKHR* pRaygenShaderBindingTable,
+						const VkStridedDeviceAddressRegionKHR* pMissShaderBindingTable,
+						const VkStridedDeviceAddressRegionKHR* pHitShaderBindingTable,
+						const VkStridedDeviceAddressRegionKHR* pCallableShaderBindingTable,
+						VkDeviceAddress indirectDeviceAddress);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	VkDeviceAddress _indirectDeviceAddress;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdTraceRaysIndirect2
+
+/**
+ * Vulkan command to dispatch a ray tracing pipeline with the launch dimensions AND all
+ * four SBT regions read on-GPU from a VkTraceRaysIndirectCommand2KHR
+ * (vkCmdTraceRaysIndirect2KHR, VK_KHR_ray_tracing_maintenance1).
+ */
+class MVKCmdTraceRaysIndirect2 : public MVKCmdTraceRays {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff, VkDeviceAddress indirectDeviceAddress);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	VkDeviceAddress _indirectDeviceAddress;
+};
+
+/**
+ * creation leaves maxTotalThreadsPerThreadgroup uncapped (allowing shapes such as 32x32).
+ */

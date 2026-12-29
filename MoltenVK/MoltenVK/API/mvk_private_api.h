@@ -248,10 +248,12 @@ typedef struct {
 	const char* shaderDumpDir;                                                 /**< MVK_CONFIG_SHADER_DUMP_DIR */
 	VkBool32 shaderLogEstimatedGLSL;                                           /**< MVK_CONFIG_SHADER_LOG_ESTIMATED_GLSL */
 	VkBool32 liveCheckAllResources;                                            /**< MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES */
+	VkBool32 enableRayTracingPipeline;                                         /**< MVK_CONFIG_ENABLE_RAY_TRACING_PIPELINE */
 	VkBool32 disableBinaryArchives;                                            /**< MVK_CONFIG_DISABLE_BINARY_ARCHIVES */
 	VkBool32 forceMaxIndirectDrawCount;                                        /**< MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT */
 	VkBool32 emulateSparseBinding;                                             /**< MVK_CONFIG_EMULATE_SPARSE_BINDING */
 	VkBool32 cbErrorAttribution;                                               /**< MVK_CONFIG_CB_ERROR_ATTRIBUTION */
+	VkBool32 rtDispatchEncoderSplit;                                           /**< MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT */
 	VkBool32 presentStrict;                                                    /**< MVK_CONFIG_PRESENT_STRICT */
 	VkBool32 immediateDrawableSlack;                                           /**< MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK */
 	VkBool32 consolidateComputeBarriers;                                       /**< MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS */

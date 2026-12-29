@@ -178,10 +178,28 @@ struct MVKUseResourceHelper {
  */
 struct MVKVulkanCommonEncoderState {
 	MVKPipelineLayout* _layout = nullptr;
-	MVKDescriptorSet* _descriptorSets[kMVKMaxDescriptorSetCount];
+	/**
+	 * Bound descriptor sets, indexed by Vulkan set number.  A slot is null until
+	 * `vkCmdBindDescriptorSets` (or `setLayout`, for the push set) fills it.
+	 *
+	 * ⚠ The `= {}` is load-bearing: the constructor is `= default`, so without it every unbound
+	 * slot holds indeterminate bytes. A pipeline whose `descriptorSetData` names a set the app
+	 * never bound then walked that garbage — the crash signature was a fault at
+	 * `<garbage> + 0x28` (= `offsetof(MVKDescriptorSet, gpuBufferObject)`) inside
+	 * `bindMetalResources`. Consumers must still null-check; see there.
+	 */
+	MVKDescriptorSet* _descriptorSets[kMVKMaxDescriptorSetCount] = {};
 	MVKDescriptorSet _pushDescriptor = {};
 	MVKSmallVector<uint8_t, 16> _pushDescData;
+	/**
+	 * Host-side staging copy of the push descriptor set's Metal 3 argument buffer, lazily laid
+	 * out by the push layout's `argBufTwin()`. Filled only by ray-tracing bind-point pushes and
+	 * non-RT pushes whose layout overflows the discrete binding tables (`pushUsesArgumentBuffer()`),
+	 * so it stays empty — untouched, unallocated — for fitting discrete graphics and compute sets.
+	 */
+	MVKSmallVector<uint8_t, 16> _pushDescArgBufData;
 	void ensurePushDescriptorSize(uint32_t size);
+	void ensurePushDescriptorArgBufSize(uint32_t size);
 	void setLayout(MVKPipelineLayout* layout);
 	MVKVulkanCommonEncoderState() = default;
 	MVKVulkanCommonEncoderState(const MVKVulkanCommonEncoderState& other);
@@ -273,6 +291,16 @@ struct MVKVulkanComputeCommandEncoderState: public MVKVulkanCommonEncoderState {
  * kernel; all state here is gathered into the scheduler params at vkCmdTraceRaysKHR encode.
  */
 struct MVKVulkanRayTracingCommandEncoderState: public MVKVulkanCommonEncoderState {
+	MVKRayTracingPipeline* _pipeline = nullptr;
+	MVKImplicitBufferData _implicitBufferData;
+
+	/** Bind the given descriptor sets, placing their bindings into `_descriptorSetBindings`. */
+	void bindDescriptorSets(MVKPipelineLayout* layout,
+	                        uint32_t firstSet,
+	                        uint32_t setCount,
+	                        MVKDescriptorSet*const* sets,
+	                        uint32_t dynamicOffsetCount,
+	                        const uint32_t* dynamicOffsets);
 };
 
 struct MVKMetalSharedCommandEncoderState {
@@ -537,6 +565,8 @@ public:
 	const MVKVulkanGraphicsCommandEncoderState& vkGraphics() const { return _vkGraphics; }
 	/** Get a reference to the Vulkan compute state.  Read-only, use methods on this class (which will invalidate associated Metal state) to modify. */
 	const MVKVulkanComputeCommandEncoderState&  vkCompute()  const { return _vkCompute; }
+	/** Get a reference to the Vulkan ray tracing state.  Read-only, use methods on this class (which will invalidate associated Metal state) to modify. */
+	const MVKVulkanRayTracingCommandEncoderState& vkRayTracing() const { return _vkRayTracing; }
 	/** Returns a reference to the Metal state shared between graphics and compute. */
 	MVKMetalSharedCommandEncoderState&   mtlShared()   { return _mtlShared; }
 	/** Returns a reference to the Metal graphics state. */
@@ -577,6 +607,8 @@ public:
 	void setGraphicsEmulatedReversedDepthViewportMask(uint32_t mask);
 	/** Binds the given compute pipeline to the Vulkan graphics state, invalidating any necessary resources. */
 	void bindComputePipeline(MVKComputePipeline* pipeline);
+	/** Binds the given ray tracing pipeline to the Vulkan ray tracing state. */
+	void bindRayTracingPipeline(MVKRayTracingPipeline* pipeline);
 	/** Binds the given push constants to the Vulkan state, invalidating any necessary resources. */
 	void pushConstants(uint32_t offset, uint32_t size, const void* data);
 	/** Binds the given descriptor sets to the Vulkan state, invalidating any necessary resources. */

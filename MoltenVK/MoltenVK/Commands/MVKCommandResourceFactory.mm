@@ -43,9 +43,7 @@ id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdBlitImageMTLRenderPi
     MTLRenderPipelineDescriptor* plDesc = [MTLRenderPipelineDescriptor new];									// temp retain
 	owner->setMetalObjectLabel(plDesc, @"vkCmdBlitImage");
 
-	plDesc.vertexFunction = vtxFunc;
-	plDesc.fragmentFunction = fragFunc;
-	plDesc.sampleCount = blitKey.dstSampleCount;
+	plDesc.rasterSampleCount = blitKey.dstSampleCount;
 	if (isLayeredBlit) {
 		plDesc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
 	}
@@ -89,13 +87,7 @@ id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdBlitImageMTLRenderPi
     vbDesc.stepRate = 1;
     vbDesc.stride = vtxStride;
 
-    id<MTLRenderPipelineState> rps = newMTLRenderPipelineState(plDesc, owner);
-
-	[vtxFunc release];															// temp release
-	[fragFunc release];															// temp release
-	[plDesc release];															// temp release
-
-	return rps;
+	return compileAndReleaseMTLRenderPipelineState(plDesc, vtxFunc, fragFunc, owner);
 }
 
 id<MTLSamplerState> MVKCommandResourceFactory::newCmdBlitImageMTLSamplerState(MTLSamplerMinMagFilter mtlFilter) {
@@ -126,9 +118,7 @@ id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdClearMTLRenderPipeli
 	id<MTLFunction> fragFunc = newClearFragFunction(attKey);					// temp retain
 	MTLRenderPipelineDescriptor* plDesc = [MTLRenderPipelineDescriptor new];	// temp retain
 	owner->setMetalObjectLabel(plDesc, @"ClearRenderAttachments");
-	plDesc.vertexFunction = vtxFunc;
-    plDesc.fragmentFunction = fragFunc;
-	plDesc.sampleCount = attKey.mtlSampleCount;
+	plDesc.rasterSampleCount = attKey.mtlSampleCount;
 	plDesc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
 
     for (uint32_t caIdx = 0; caIdx < kMVKClearColorAttachmentCount; caIdx++) {
@@ -165,13 +155,7 @@ id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdClearMTLRenderPipeli
     vbDesc.stepRate = 1;
     vbDesc.stride = vtxStride;
 
-	id<MTLRenderPipelineState> rps = newMTLRenderPipelineState(plDesc, owner);
-
-	[vtxFunc release];															// temp release
-	[fragFunc release];															// temp release
-	[plDesc release];															// temp release
-
-	return rps;
+	return compileAndReleaseMTLRenderPipelineState(plDesc, vtxFunc, fragFunc, owner);
 }
 
 id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdResolveDSAttachmentMTLRenderPipelineState(const MVKRPSKeyResolveDSAtt& rpsKey, MVKVulkanAPIDeviceObject* owner) {
@@ -1501,6 +1485,53 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdBuildAccelerationSt
 	if ( !mtlFunc ) {
 		mtlFunc = newMTLFunction(_MVKAccelStructConvertShaderSource,
 								 @"cmdBuildAccelerationStructureConvertBuffers");				// temp retain
+	}
+	return compileAndReleaseMTLComputePipelineState(mtlFunc, owner);
+}
+
+// Converts the VkTraceRaysIndirectCommandKHR launch thread counts, read via buffer
+// device address, into Metal threadgroup counts for an indirect dispatch of the ray
+// tracing scheduler kernel (vkCmdTraceRaysIndirectKHR). The output matches
+// MTLDispatchThreadgroupsIndirectArguments. Compiled on demand, and only on devices
+// exposing VK_KHR_ray_tracing_pipeline, so the static command shader library remains
+// valid on systems without Metal ray tracing support.
+static NSString* _MVKTraceRaysConvertShaderSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+
+typedef struct {
+	uint threadgroupsPerGrid[3];		// MTLDispatchThreadgroupsIndirectArguments
+} MVKDispatchIndirectArguments;
+
+typedef struct {
+	ulong srcAddress;					// device address of VkTraceRaysIndirectCommandKHR
+	uint tgWidth, tgHeight, tgDepth;	// threadsPerThreadgroup of the scheduler dispatch
+	uint pad;
+} MVKTraceRaysConvertParams;
+
+kernel void cmdTraceRaysConvertDispatch(device MVKDispatchIndirectArguments* dst [[buffer(0)]],
+                                        constant MVKTraceRaysConvertParams& params [[buffer(1)]]) {
+	// Device addresses are real Metal GPU addresses, and every addressable buffer is in
+	// the device residency set, so the pointer can be consumed directly.
+	const device uint* src = reinterpret_cast<const device uint*>(params.srcAddress);
+	dst->threadgroupsPerGrid[0] = (src[0] + params.tgWidth  - 1) / params.tgWidth;
+	dst->threadgroupsPerGrid[1] = (src[1] + params.tgHeight - 1) / params.tgHeight;
+	dst->threadgroupsPerGrid[2] = (src[2] + params.tgDepth  - 1) / params.tgDepth;
+}
+)";
+
+/**
+ * Note: when using the embedded metallib, `newEmbeddedFunctionNamed` returns the
+ * build-time compile of the UNMUTATED source, so an armed knob that took that path would be
+ * inert and its arm silently green. Each replacement is checked for having actually applied.
+ */
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	NSString* convSrc = _MVKTraceRaysConvertShaderSource;
+	id<MTLFunction> mtlFunc = newEmbeddedFunctionNamed("cmdTraceRaysConvertDispatch");								// temp retain
+	if ( !mtlFunc ) {
+		mtlFunc = newMTLFunction(convSrc,
+								 @"cmdTraceRaysConvertDispatch");								// temp retain
 	}
 	return compileAndReleaseMTLComputePipelineState(mtlFunc, owner);
 }

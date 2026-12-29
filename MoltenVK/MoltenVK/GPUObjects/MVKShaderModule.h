@@ -31,6 +31,7 @@
 #import <Metal/Metal.h>
 
 class MVKPipelineCache;
+class MVKRayTracingPipeline;
 class MVKShaderCacheIterator;
 class MVKShaderLibraryCache;
 class MVKShaderModule;
@@ -45,6 +46,19 @@ struct MVKLivePipelineCacheHandle {
 	mutable std::shared_mutex lock;
 	MVKPipelineCache* cache = nullptr;
 };
+
+/**
+ * MVK_CONFIG_SHADER_DUMP_DIR, or nullptr when unset/empty.
+ *
+ * ⚠ getenv, NOT getMVKConfig(). This knob was left on the config path when earlier fixes moved
+ * its sibling off it, and it cost a Medium-settings re-dump that wrote an empty directory
+ * while the run demonstrably happened. CORRECTION earlier: the cause was NOT "loader
+ * does not deliver" — it was one shared std::string holder across all
+ * string config members in our env init, so every member but the last read the last one's
+ * text. Fixed in MVKEnvironment.cpp and gated natively. Both dump sites (MVKShaderModule and the pipeline-level file in
+ * MVKPipeline) go through this one function so they cannot disagree about the source.
+ */
+const char* mvkShaderDumpDir();
 
 /**
  * Emits one line to MVK_SAMPLER_OBS_LOG (stderr if "1", else atomically appended via O_APPEND
@@ -192,6 +206,7 @@ protected:
 	friend MVKShaderLibraryCache;
 	friend MVKShaderModule;
 	friend class MVKGraphicsPipeline;
+	friend MVKRayTracingPipeline;
 
 	MVKMTLFunction getMTLFunction(const VkSpecializationInfo* pSpecializationInfo,
 								  VkPipelineCreationFeedback* pShaderFeedback,
@@ -405,6 +420,9 @@ public:
     
 	/** Returns a key as a means of identifying this shader module in a pipeline cache. */
 	MVKShaderModuleKey getKey() { return _key; }
+
+	/** Retains this shader module for an RT library pipeline so lazy trimming never discards SPIR-V while the library exists. */
+	void retainForLibrary() MVK_EXCLUDES(_compressedSPIRVLock);
 
 	MVKShaderModule(MVKDevice* device, const VkShaderModuleCreateInfo* pCreateInfo);
 

@@ -24,6 +24,7 @@
 #include "mvk_datatypes.h"
 
 #include <functional>
+#include <spirv.hpp>
 
 class MVKBaseObject;
 class MVKPixelFormats;
@@ -108,6 +109,31 @@ static inline uint64_t mvkBarrierDstStagesFromPipelineStageFlags(VkPipelineStage
                                                                  bool* outOmittedObjectMesh = nullptr) {
 	return mvkBarrierStagesFromPipelineStageFlags(
 		vkStages & ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, device, outOmittedObjectMesh);
+}
+
+static constexpr VkShaderStageFlags kMVKShaderStageRayTracingMask =
+	VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+	VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+	VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
+	VK_SHADER_STAGE_MISS_BIT_KHR |
+	VK_SHADER_STAGE_INTERSECTION_BIT_KHR |
+	VK_SHADER_STAGE_CALLABLE_BIT_KHR;
+
+static constexpr VkShaderStageFlags kMVKShaderStageAllGraphicsMask =
+	VK_SHADER_STAGE_ALL_GRAPHICS |
+	VK_SHADER_STAGE_TASK_BIT_EXT |
+	VK_SHADER_STAGE_MESH_BIT_EXT;
+
+static inline VkShaderStageFlags mvkVkStageFlagForRTExecModel(spv::ExecutionModel execModel) {
+	switch (execModel) {
+		case spv::ExecutionModelRayGenerationKHR: return VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+		case spv::ExecutionModelAnyHitKHR:        return VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+		case spv::ExecutionModelClosestHitKHR:    return VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+		case spv::ExecutionModelMissKHR:          return VK_SHADER_STAGE_MISS_BIT_KHR;
+		case spv::ExecutionModelIntersectionKHR:  return VK_SHADER_STAGE_INTERSECTION_BIT_KHR;
+		case spv::ExecutionModelCallableKHR:      return VK_SHADER_STAGE_CALLABLE_BIT_KHR;
+		default:                                 return 0;
+	}
 }
 
 #endif

@@ -528,6 +528,45 @@ static void bindDescriptorSets(MVKImplicitBufferData& target,
 	assert(dynamicOffsets == dynamicOffsetsEnd && "All dynamic offsets should have been used, and no more than that");
 }
 
+static void bindRTDynamicOffsets(MVKImplicitBufferData& target,
+                                 MVKPipelineLayout* layout,
+                                 uint32_t firstSet, uint32_t setCount,
+                                 MVKDescriptorSet*const* sets,
+                                 uint32_t dynamicOffsetCount, const uint32_t* dynamicOffsets) {
+	uint32_t rtTotal = layout->getRTDynamicOffsetTotalCount();
+	if (rtTotal > 0) {
+		mvkEnsureSize(target.dynamicOffsets, rtTotal);
+	}
+	uint32_t dynOffsetIdx = 0;
+	for (uint32_t i = 0; i < setCount; i++) {
+		uint32_t setIdx = firstSet + i;
+		MVKDescriptorSet* set = sets[i];
+		MVKDescriptorSetLayout* setLayout = layout->getDescriptorSetLayout(setIdx);
+		uint32_t varCount = set ? set->variableDescriptorCount : 0;
+		uint32_t setDynCount = setLayout->dynamicOffsetCount(varCount);
+		if (!setDynCount) { continue; }
+		uint32_t rtBase = layout->getRTDynamicOffsetBase(setIdx);
+		uint32_t rtCnt = layout->getRTDynamicOffsetCount(setIdx);
+		if (rtCnt > 0) {
+			uint32_t* write = &target.dynamicOffsets[rtBase];
+			[[maybe_unused]] uint32_t* writeEnd = write + rtCnt;
+			for (const auto& binding : setLayout->bindings()) {
+				if (!binding.isDynamicBuffer() || !binding.descriptorCount) { continue; }
+				if (mvkIsAnyFlagEnabled(binding.stageFlags, kMVKShaderStageRayTracingMask)) {
+					assert(write + binding.descriptorCount <= writeEnd && dynOffsetIdx + binding.descriptorCount <= dynamicOffsetCount);
+					mvkCopy(write, dynamicOffsets + dynOffsetIdx, binding.descriptorCount);
+					write += binding.descriptorCount;
+				}
+				dynOffsetIdx += binding.descriptorCount;
+			}
+			assert(write == writeEnd);
+		} else {
+			dynOffsetIdx += setDynCount;
+		}
+	}
+	assert(dynOffsetIdx == dynamicOffsetCount && "All dynamic offsets should have been used, and no more than that");
+}
+
 static void bindImmediateData(id<MTLCommandEncoder> encoder,
                               MVKCommandEncoder& mvkEncoder,
                               const uint8_t* data, size_t size,
@@ -684,10 +723,15 @@ static void executeBindOps(id<MTLCommandEncoder> encoder,
 	bool didUseResource = false;
 	for (const MVKDescriptorBindOperation& op : ops) {
 		MVKDescriptorSet* set = common._descriptorSets[op.set];
+		// Same contract as the argument-buffer path in bindMetalResources: a bind script can name
+		// a set the app never bound, and reading `set->cpuBuffer` below would walk a null (or,
+		// before `_descriptorSets` was zero-initialized, an indeterminate) pointer.
+		if ( !set && !mvkEncStateNoBindOpNullGuard() ) { continue; }
 		uint32_t target = op.target;
 		MVKDescriptorSetLayout* setLayout = common._layout->getDescriptorSetLayout(op.set);
 		const MVKDescriptorBinding& binding = setLayout->bindings()[op.bindingIdx];
-		const char* src = set->cpuBuffer + binding.cpuOffset + op.offset();
+		const char* src = set->cpuBuffer ? (set->cpuBuffer + binding.cpuOffset + op.offset()) : nullptr;
+		if (!src && op.opcode != MVKDescriptorBindOperationCode::BindImmutableSampler) { continue; }
 		const uint32_t* dynOffs = implicitBufferData.dynamicOffsets.data() + op.target2;
 		uint32_t count = binding.isVariable() ? set->variableDescriptorCount : binding.descriptorCount;
 		size_t stride = descriptorCPUSize(binding.cpuLayout);
@@ -711,6 +755,7 @@ static void executeBindOps(id<MTLCommandEncoder> encoder,
 			CASE(BindBufferDynamic)
 			CASE(BindTexture)
 			CASE(BindSampler)
+			CASE(BindAccelerationStructure)
 			CASE(BindBufferWithLiveCheck)
 			CASE(BindBufferDynamicWithLiveCheck)
 			CASE(BindTextureWithLiveCheck)
@@ -1083,6 +1128,16 @@ void MVKVulkanCommonEncoderState::ensurePushDescriptorSize(uint32_t size) {
 	}
 }
 
+void MVKVulkanCommonEncoderState::ensurePushDescriptorArgBufSize(uint32_t size) {
+	if (size > _pushDescArgBufData.size()) {
+		// Grown, never shrunk, and zero-filled: an argument buffer slot that was never written
+		// must read as a null resource rather than as stale bytes from a previous layout.
+		size_t oldSize = _pushDescArgBufData.size();
+		_pushDescArgBufData.resize(size);
+		memset(_pushDescArgBufData.data() + oldSize, 0, size - oldSize);
+	}
+}
+
 void MVKVulkanCommonEncoderState::setLayout(MVKPipelineLayout* layout) {
 	_layout = layout;
 	if (layout && layout->hasPushDescriptor()) {
@@ -1190,6 +1245,24 @@ void MVKVulkanComputeCommandEncoderState::bindDescriptorSets(
 	const uint32_t* dynamicOffsets)
 {
 	::bindDescriptorSets(_implicitBufferData, kMVKShaderStageCompute, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+	for (uint32_t i = 0; i < setCount; i++) {
+		_descriptorSets[firstSet + i] = sets[i];
+	}
+}
+
+#pragma mark - MVKVulkanRayTracingCommandEncoderState
+
+void MVKVulkanRayTracingCommandEncoderState::bindDescriptorSets(
+	MVKPipelineLayout* layout,
+	uint32_t firstSet,
+	uint32_t setCount,
+	MVKDescriptorSet*const* sets,
+	uint32_t dynamicOffsetCount,
+	const uint32_t* dynamicOffsets)
+{
+	if (dynamicOffsetCount > 0) {
+		::bindRTDynamicOffsets(_implicitBufferData, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+	}
 	for (uint32_t i = 0; i < setCount; i++) {
 		_descriptorSets[firstSet + i] = sets[i];
 	}
@@ -1920,6 +1993,17 @@ void MVKCommandEncoderState::bindComputePipeline(MVKComputePipeline* pipeline) {
 	}
 }
 
+void MVKCommandEncoderState::bindRayTracingPipeline(MVKRayTracingPipeline* pipeline) {
+	_vkRayTracing._pipeline = pipeline;
+	MVKPipelineLayout* layout = pipeline->getLayout();
+	if (_vkRayTracing._layout != layout) {
+		// Trace dispatches re-gather all state into the scheduler params on every
+		// encode, so no Metal-side invalidation is needed here.
+		mvkEnsureSize(_vkShared._pushConstants, layout->getPushConstantsLength());
+		_vkRayTracing.setLayout(layout);
+	}
+}
+
 void MVKCommandEncoderState::pushConstants(uint32_t offset, uint32_t size, const void* data) {
 	mvkEnsureSize(_vkShared._pushConstants, offset + size);
 	memcpy(_vkShared._pushConstants.data() + offset, data, size);
@@ -1950,8 +2034,9 @@ void MVKCommandEncoderState::bindDescriptorSets(
 
 MVKVulkanCommonEncoderState* MVKCommandEncoderState::getVkEncoderState(VkPipelineBindPoint bindPoint) {
 	switch (bindPoint) {
-		case VK_PIPELINE_BIND_POINT_GRAPHICS: return &_vkGraphics;
-		case VK_PIPELINE_BIND_POINT_COMPUTE:  return &_vkCompute;
+		case VK_PIPELINE_BIND_POINT_GRAPHICS:        return &_vkGraphics;
+		case VK_PIPELINE_BIND_POINT_COMPUTE:         return &_vkCompute;
+		case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: return &_vkRayTracing;
 		default: return nullptr;
 	}
 }

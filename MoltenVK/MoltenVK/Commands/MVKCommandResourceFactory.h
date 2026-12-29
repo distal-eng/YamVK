@@ -581,6 +581,9 @@ public:
 	/** Returns a new MTLComputePipelineState writing a serialization-size query result. */
 	id<MTLComputePipelineState> newCmdWriteSerializedAccelerationStructureSizeMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
+	/** Returns a new MTLComputePipelineState for converting trace-rays-indirect thread counts to Metal threadgroup counts. */
+	id<MTLComputePipelineState> newCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
 	/**
 	 * Returns the retained named function from the build-time internal-shader metallib
 	 * embedded in the dylib, or nil if this build carries no embedded metallib (the

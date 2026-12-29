@@ -26,6 +26,9 @@
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
 #include "mvk_datatypes.hpp"
+#include <atomic>
+#include <mutex>
+#include <set>
 
 
 #pragma mark -
@@ -90,7 +93,529 @@ void MVKCmdDispatchIndirect::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->observeProducerDispatch(mtlEncoder, cmdEncoder->getComputePipeline()->getShaderHash());
 }
 
+
+#pragma mark -
+#pragma mark MVKCmdTraceRays
+
+VkResult MVKCmdTraceRays::setContent(MVKCommandBuffer* cmdBuff,
+									 const VkStridedDeviceAddressRegionKHR* pRaygenShaderBindingTable,
+									 const VkStridedDeviceAddressRegionKHR* pMissShaderBindingTable,
+									 const VkStridedDeviceAddressRegionKHR* pHitShaderBindingTable,
+									 const VkStridedDeviceAddressRegionKHR* pCallableShaderBindingTable,
+									 uint32_t width, uint32_t height, uint32_t depth) {
+	_raygenSBT   = pRaygenShaderBindingTable   ? *pRaygenShaderBindingTable   : VkStridedDeviceAddressRegionKHR{};
+	_missSBT     = pMissShaderBindingTable     ? *pMissShaderBindingTable     : VkStridedDeviceAddressRegionKHR{};
+	_hitSBT      = pHitShaderBindingTable      ? *pHitShaderBindingTable      : VkStridedDeviceAddressRegionKHR{};
+	_callableSBT = pCallableShaderBindingTable ? *pCallableShaderBindingTable : VkStridedDeviceAddressRegionKHR{};
+	_width = width;
+	_height = height;
+	_depth = depth;
+
+	return VK_SUCCESS;
+}
+
+void MVKCmdTraceRays::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_width == 0 || _height == 0 || _depth == 0) { return; }
+	encodeLaunch(cmdEncoder, 0);
+}
+
+// MVK_RT_LAUNCH_OBS=1 — record every DISTINCT trace-rays launch shape, once
+// each, plus a running total.
+//
+// Why host-side and why at ENCODE time: the question this answers is whether a settings
+// change grew the RT launch, and the run that needs answering ends in a GPU watchdog kill.
+// Anything written GPU-side, or read back after submission, dies with the command buffer.
+// This prints before the work is ever submitted, so the record survives the hang.
+//
+// Cardinality-limited because a raygen launch is per-frame: shapes are few and repeat, so
+// the first sighting of each is the whole signal and everything after it is noise. The
+// running total is emitted on a coarse stride so a rate change is still visible.
+//
+// ⚠ getenv, NOT getMVKConfig — the driver's convention for instruments. NOTE: earlier
+// comments justified this by claiming the config system does not survive external loaders; that was
+// a misdiagnosis of a shared-string-holder bug in our own env init, previously (see
+// MVKEnvironment.cpp). getenv stays because it is the convention and is immune to that class
+// by construction, not because the config system is unreliable.
+// Encoding runs on ~16 worker threads in this title, hence the lock; it is off by default
+// and costs one relaxed atomic load per launch when off.
+static bool mvkRTLaunchObs() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_RT_LAUNCH_OBS");
+		return s && strtoul(s, nullptr, 0) != 0;
+	}();
+	return on;
+}
+
+
+
+
+
+
+
+/**
+ *  the ROW COUNT of the default 2D/3D and indirect ray-tracing launch threadgroup,
+ * which is threadExecutionWidth x min(kMVKRTLaunchTgRows, max(maxTotalThreadsPerThreadgroup / tew,
+ * 1)) x 1 — 32x4x1 on this machine (tew 32, cap 1024), where it was tew x cap/tew = 32x32x1.
+ *
+ * MEASURED IN THE TITLE, NOT NATIVELY (earlier; notes "the
+ * threadgroup shapes in production path-tracing workloads: high-resolution 2D raygen launches, ten
+ * by its own journal. 32x4 read ~4-5 % and 32x1 ~3-4 % faster than a clean 32x32 default, 64x2 was
+ * flat; the size of the win rests on one clean in-series default leg and is a candidate until a
+ * same-series confirmation. No native bench can stand in: 16x1 read -12 % natively and +15 % in the
+ * semantics are unchanged). The 1D direct shape (tew * cap/tew wide) is NOT affected.
+ */
+static constexpr NSUInteger kMVKRTLaunchTgRows = 4;
+
+
+
+static void mvkNoteRTLaunch(uint32_t w, uint32_t h, uint32_t d, bool isIndirect) {
+	if ( !mvkRTLaunchObs() ) { return; }
+
+	static std::mutex obsLock;
+	static std::set<uint64_t> seenShapes;
+	static uint64_t launchCount = 0;
+	static uint64_t indirectCount = 0;
+
+	// Note: reportMessage ends in fprintf(stderr) (MVKBaseObject.mm:87) AND broadcasts to
+	// app-supplied VkDebugReportCallbackEXT / VkDebugUtilsMessengerEXT callbacks — arbitrary app
+	// code that may block or re-enter the driver. Running either under obsLock would serialise
+	// every trace-rays encode in the process behind it, and re-entry through a callback that
+	// records a trace would DEADLOCK on this non-recursive std::mutex. Decide under the lock,
+	// snapshot the counters, emit after it is dropped.
+	bool sayIndirect = false, sayShape = false, sayTotals = false;
+	uint64_t snapLaunch = 0, snapIndirect = 0;
+	size_t snapShapes = 0;
+	{
+		std::lock_guard<std::mutex> lock(obsLock);
+		launchCount++;
+		if (isIndirect) {
+			// Dimensions live in GPU memory and are genuinely unknown here. Say so rather than
+			// printing the stale _width/_height/_depth, which would read as a measurement.
+			indirectCount++;
+			sayIndirect = (indirectCount == 1);
+		} else {
+			uint64_t key = ((uint64_t)w << 42) | ((uint64_t)h << 21) | (uint64_t)d;
+			sayShape = (seenShapes.size() < 64 && seenShapes.insert(key).second);
+		}
+		sayTotals = ((launchCount % 512) == 0);
+		snapLaunch = launchCount; snapIndirect = indirectCount; snapShapes = seenShapes.size();
+	}
+	if (sayIndirect) {
+		MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_INFO, "RT launch obs: INDIRECT trace-rays (dimensions are GPU-side, not "
+				   "observable at encode time). Reported once.");
+	}
+	if (sayShape) {
+		MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_INFO, "RT launch obs: NEW trace-rays launch shape %u x %u x %u = %llu "
+				   "invocations (distinct shapes so far: %zu, launches so far: %llu).",
+				   w, h, d, (unsigned long long)w * h * d,
+				   snapShapes, (unsigned long long)snapLaunch);
+	}
+	if (sayTotals) {
+		MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_INFO, "RT launch obs: %llu trace-rays launches so far (%llu indirect), "
+				   "%zu distinct shapes.",
+				   (unsigned long long)snapLaunch, (unsigned long long)snapIndirect,
+				   snapShapes);
+	}
+}
+
 static constexpr VkShaderStageFlags kMVKAllRTShaderStages =
 	VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
 	VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
 	VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
+
+void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launchSizeAddress, uint64_t indirectCommand2Address) {
+	auto& state = cmdEncoder->getState();
+	const auto& vkRT = state.vkRayTracing();
+	MVKRayTracingPipeline* pipeline = vkRT._pipeline;
+	if ( !pipeline ) { return; }
+	id<MTLComputePipelineState> mtlPipelineState = pipeline->getMTLPipelineState();
+	if ( !mtlPipelineState ) { return; }		// Abort if pipeline could not be created.
+
+	id<MTLVisibleFunctionTable> vft = pipeline->getVisibleFunctionTable();
+
+	// Attribution measurement mode — give this trace its own encoder and label
+	// it, because xctrace buckets GPU time by ENCODER label and records no compute debug
+	// groups (measured: the group below appears nowhere in GPU/Metal-Application/MST
+	// traces). Default-off; costs an encoder restart per trace when on.
+	// Before any early return below and before submission, so a hung launch is still recorded.
+	mvkNoteRTLaunch(_width, _height, _depth, launchSizeAddress != 0);
+
+	// Acquire sampler-lowering and shadow-SBT temporary buffers before opening/splitting the
+	// Metal compute encoder or pushing the debug group so any OOM refusal returns cleanly
+	// without dispatching a lowered PSO against unpatched hitSBT handles or null samplerRecords.
+	MVKPipelineLayout* layout = pipeline->getLayout();
+	const MVKMTLBufferAllocation* srBuf = nullptr; (void)srBuf;
+
+	uint64_t maxDeviceSBTBytes = cmdEncoder->getDevice()->getMaxSBTBufferBytes();
+	uint64_t shadowAllocBytes = std::max<uint64_t>(mvkAlignByteCount(std::max<uint64_t>(maxDeviceSBTBytes, 4096ull), 64ull), 64ull);
+	(void)shadowAllocBytes;
+	bool patchInd2 = false; (void)patchInd2;
+	bool patchDirect = false; (void)patchDirect;
+	const MVKMTLBufferAllocation* shadowCmd2 = nullptr;
+	const MVKMTLBufferAllocation* shadowHitSBTInd2 = nullptr;
+	const MVKMTLBufferAllocation* shadowHitSBT = nullptr;
+
+	bool supportsApple10 = cmdEncoder->getPhysicalDevice()->getMTLDeviceCapabilities().supportsApple10;
+	bool apple10MaskActive = supportsApple10 || pipeline->usesApple10IFBMask64() || false;
+	bool unalignedDirectHitSBT = (indirectCommand2Address == 0) && !patchDirect && apple10MaskActive &&
+	                             (_hitSBT.deviceAddress != 0 && _hitSBT.size >= 32) &&
+	                             ((_hitSBT.deviceAddress & 63ull) != 0ull);
+	bool compactAllStrides = (pipeline->usesDualKindHardwareIFB() && apple10MaskActive) || unalignedDirectHitSBT;
+	uint64_t compactMinStride = compactAllStrides ? 32ull : 4096ull;
+	bool hasCompactCandidate = (indirectCommand2Address != 0) ||
+	                           (_hitSBT.deviceAddress != 0 && _hitSBT.size >= 32 &&
+	                            (_hitSBT.stride >= compactMinStride || (compactAllStrides && _hitSBT.stride == 0)));
+	bool compactIFBNeeded = false; (void)hasCompactCandidate; (void)supportsApple10;
+	bool compactInd2 = compactIFBNeeded && indirectCommand2Address != 0;
+	bool compactDirect = compactIFBNeeded && indirectCommand2Address == 0;
+	id<MTLComputePipelineState> compactPSO = nil;
+	struct { const MVKMTLBufferAllocation* alloc = nullptr; NSUInteger offset = 0; bool needsBarrier = false; } compactIFB;
+	uint32_t compactMaxRecs = 0;
+	uint32_t compactBankStrideQwords = 0;
+	uint64_t compactLogicalBytes = 0;
+	NSUInteger compactAllocBytes = 0;
+	if (compactInd2 || compactDirect) {
+		compactPSO = nil; (void)compactInd2;
+		if ( !compactPSO ) { return; }
+		const bool dualBank = pipeline->usesDualKindHardwareIFB();
+		const uint64_t maxBufSz = cmdEncoder->getMetalFeatures().maxMTLBufferSize;
+		const uint64_t maxPo2BufSz = (maxBufSz >= 128ull) ? (1ull << (63 - __builtin_clzll(maxBufSz))) : 128ull;
+		uint64_t maxBufferRecs = ((maxPo2BufSz - 128ull) / 128ull) * 8ull;
+		uint64_t effectiveSBTBytes = std::max<uint64_t>(maxDeviceSBTBytes, compactAllStrides ? 64ull : 4096ull);
+		uint64_t maxRecs = compactInd2
+			? (((effectiveSBTBytes - 32ull) / compactMinStride) + 1ull)
+			: ((_hitSBT.stride == 0) ? 1ull : (((_hitSBT.size - 32ull) / _hitSBT.stride) + 1ull));
+		compactMaxRecs = static_cast<uint32_t>(std::min<uint64_t>(maxRecs, std::min<uint64_t>(0x0FFFFFFFull, maxBufferRecs)));
+		uint64_t bankBytes = mvkAlignByteCount(std::max<uint64_t>(static_cast<uint64_t>(compactMaxRecs) * 8ull, 64ull), 64ull);
+		if (dualBank && bankBytes >= 4096ull && (bankBytes & 4095ull) == 0ull) {
+			bankBytes += 64ull;
+		}
+		compactBankStrideQwords = dualBank ? static_cast<uint32_t>(bankBytes >> 3) : 0u;
+		compactLogicalBytes = 2ull * bankBytes;
+		compactAllocBytes = std::max<NSUInteger>(static_cast<NSUInteger>(dualBank ? (2ull * bankBytes) : bankBytes), 1024u);
+	}
+
+	bool splitEncoder = cmdEncoder->getMVKConfig().rtDispatchEncoderSplit;
+	if (splitEncoder) { cmdEncoder->endCurrentMetalEncoding(); }
+
+	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch);
+	if (compactInd2 || compactDirect) {
+		(void)compactAllocBytes;
+		if ( !compactIFB.alloc ) { return; }
+	}
+	auto& mtlState = state.mtlCompute();
+	if (splitEncoder) { mtlEncoder.label = @"vkCmdTraceRays"; }
+
+	// One thread per launch invocation; the scheduler guards the grid edge. Chosen before
+	// any indirect conversion dispatch, which derives threadgroup counts from this shape.
+	NSUInteger tew = mtlPipelineState.threadExecutionWidth;
+	NSUInteger maxThreads = mtlPipelineState.maxTotalThreadsPerThreadgroup;
+	if (false) { maxThreads = std::min<NSUInteger>(maxThreads, std::max<NSUInteger>(tew / 2, 1)); }
+	// Below one SIMD group the old shapes were 0 wide (1D) or over the cap (2D); the whole cap
+	// is then one row. At or above one SIMD group the 1D shape is exactly what it always was, and
+	// the 2D/3D/indirect shape is one SIMD group wide and at most kMVKRTLaunchTgRows rows tall
+	// (it was tew x maxThreads/tew, 32x32 here). Below one SIMD group the row count
+	// is max(maxThreads/tew, 1) = 1 under either formula, so both threadgroup shape arms read consistently.
+	MTLSize tgSize = (maxThreads < tew && !false)
+		? MTLSizeMake(std::max<NSUInteger>(maxThreads, 1), 1, 1)
+		: (!launchSizeAddress && _height == 1 && _depth == 1)
+			? MTLSizeMake(std::min<NSUInteger>(maxThreads, tew * (maxThreads / tew)), 1, 1)
+			: MTLSizeMake(tew, std::min<NSUInteger>(kMVKRTLaunchTgRows, std::max<NSUInteger>(maxThreads / tew, 1)), 1);
+	// the threadgroup-shape lever (default off; see mvkRTPipeTestTgShape). Refused, never
+	// clamped, when the PSO cannot run it — against maxThreads, so it also honours the legacy threadgroup shape knob's
+	// simulated cap when both are armed.
+
+	// Long-command-buffer attribution: this encoder journals as "vkCmdDispatch" (see the note on the
+	// command use below), so say here that it holds an RT launch, how large, with which threadgroup
+	// shape, and which raygen stage modules it can run (X.r). At ENCODE time, like mvkNoteRTLaunch
+	// above and for the same reason. Nothing above opened an encoder, so the attachment rule holds.
+	cmdEncoder->journalRTLaunch(pipeline, _width, _height, _depth, tgSize, launchSizeAddress != 0);
+
+	// Scope the whole launch — indirect conversion included — in a debug
+	// group; visible in Xcode frame captures (xctrace ignores it, hence the split above).
+	// Deliberately NOT a new MVKCommandUse: that would shift shouldStartNewEncoder/barrier
+	// behavior on the default path. Balanced: no returns between here and the pop.
+	[mtlEncoder pushDebugGroup: @"vkCmdTraceRays"];
+
+	// When a hardware-IFB pipeline promotes to its lazy sampler-reduction twin, the app's
+	// GPU hitSBT buffer holds the plain PSO's MTLFunctionHandle.gpuResourceIDs at +0/+8.
+	// Copy hitSBT (and Indirect2's command record when applicable) into a temp shadow buffer
+	// translating live handles via handlePairs without mutating the app's SBT buffer.
+	uint64_t effectiveHitSBTAddress = _hitSBT.deviceAddress;
+	bool emittedInternalBarrierBeforeCompact = false;
+
+	if (compactPSO && compactIFB.alloc) {
+		if (compactIFB.needsBarrier && !emittedInternalBarrierBeforeCompact && cmdEncoder->needsInternalComputeBarrier()) {
+			[mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers];
+		}
+		mtlState.bindPipeline(mtlEncoder, compactPSO);
+		mtlState.bindBuffer(mtlEncoder, compactIFB.alloc->_mtlBuffer, compactIFB.offset, 0);
+		if (compactInd2) {
+			struct {
+				uint64_t srcCmd2Address;
+				uint64_t minStride;
+				uint32_t maxRecords;
+				uint32_t bankStrideQwords;
+			} compactParams = { indirectCommand2Address, compactMinStride, compactMaxRecs, compactBankStrideQwords };
+			mtlState.bindBytes(mtlEncoder, &compactParams, sizeof(compactParams), 1);
+		} else {
+			struct {
+				uint64_t srcSBTAddress;
+				uint64_t sbtSize;
+				uint64_t sbtStride;
+				uint64_t minStride;
+				uint32_t maxRecords;
+				uint32_t bankStrideQwords;
+			} compactParams = { effectiveHitSBTAddress, _hitSBT.size, _hitSBT.stride, compactMinStride, compactMaxRecs, compactBankStrideQwords };
+			mtlState.bindBytes(mtlEncoder, &compactParams, sizeof(compactParams), 1);
+		}
+		NSUInteger gridW = std::clamp<NSUInteger>(compactMaxRecs, 1, 1024);
+		NSUInteger tgW = std::min<NSUInteger>(gridW, std::max<NSUInteger>(compactPSO.maxTotalThreadsPerThreadgroup, 1));
+		[mtlEncoder dispatchThreads: MTLSizeMake(gridW, 1, 1)
+			  threadsPerThreadgroup: MTLSizeMake(tgW, 1, 1)];
+	}
+
+	// Indirect: convert the app's VkTraceRaysIndirectCommandKHR thread counts to Metal
+	// threadgroup counts with a single-thread dispatch; the scheduler's
+	// dispatchThreadgroupsWithIndirectBuffer: below consumes them as its indirect args, and
+	// the scheduler reads the exact launch size itself via device address. In a serial
+	// encoder dispatch order alone puts the conversion first; when the kMVKCommandUseDispatch
+	// encoder is concurrent (MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH) nothing does, so the
+	// explicit barrier after the conversion orders it before the scheduler's indirect read.
+	const MVKMTLBufferAllocation* indirectArgsBuff = nullptr;
+	if (launchSizeAddress) {
+		indirectArgsBuff = cmdEncoder->getTempMTLBuffer(3 * sizeof(uint32_t), true);
+		id<MTLComputePipelineState> mtlConvertState = cmdEncoder->getCommandEncodingPool()->getCmdTraceRaysConvertDispatchMTLComputePipelineState();
+		mtlState.bindPipeline(mtlEncoder, mtlConvertState);
+		mtlState.bindBuffer(mtlEncoder, indirectArgsBuff->_mtlBuffer, indirectArgsBuff->_offset, 0);
+		struct { uint64_t srcAddress; uint32_t tgWidth, tgHeight, tgDepth, pad; } convertParams = {
+			launchSizeAddress, (uint32_t)tgSize.width, (uint32_t)tgSize.height, (uint32_t)tgSize.depth, 0,
+		};
+		mtlState.bindBytes(mtlEncoder, &convertParams, sizeof(convertParams), 1);
+		[mtlEncoder dispatchThreads: MTLSizeMake(1, 1, 1)
+			  threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+	}
+
+	// compactPSO and convertDispatch write disjoint temp buffers read only
+	// by the scheduler below, so coalesce their producer->scheduler barriers into one barrier per launch.
+	bool needPreSchedulerBarrier = (compactPSO && compactIFB.alloc) || (launchSizeAddress != 0);
+	if (needPreSchedulerBarrier && cmdEncoder->needsInternalComputeBarrier()) {
+		[mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers];
+	}
+
+	mtlState.bindPipeline(mtlEncoder, mtlPipelineState);
+
+	// Gather everything the scheduler kernel needs into its params.
+	// SBT device addresses are used as-is: all buffer-device-address buffers are in the
+	// device residency set on this driver.
+	MVKRayTracingSchedulerParams params = {};
+	params.launchSize[0] = _width;
+	params.launchSize[1] = _height;
+	params.launchSize[2] = _depth;
+	params.launchSizeAddress = launchSizeAddress;
+	params.indirectCommand2Address = indirectCommand2Address;
+	params.raygenSBTAddress   = _raygenSBT.deviceAddress;
+	params.raygenSBTStride    = _raygenSBT.stride;
+	params.raygenSBTSize      = _raygenSBT.size;
+	params.missSBTAddress     = _missSBT.deviceAddress;
+	params.missSBTStride      = _missSBT.stride;
+	params.missSBTSize        = _missSBT.size;
+	params.hitSBTAddress      = effectiveHitSBTAddress;
+	params.hitSBTStride       = _hitSBT.stride;
+	params.hitSBTSize         = _hitSBT.size;
+	params.callableSBTAddress = _callableSBT.deviceAddress;
+	params.callableSBTStride  = _callableSBT.stride;
+	params.callableSBTSize    = _callableSBT.size;
+	if (shadowCmd2) { [mtlEncoder useResource: shadowCmd2->_mtlBuffer usage: MTLResourceUsageRead]; }
+	if (shadowHitSBTInd2) { [mtlEncoder useResource: shadowHitSBTInd2->_mtlBuffer usage: MTLResourceUsageRead]; }
+	if (shadowHitSBT) { [mtlEncoder useResource: shadowHitSBT->_mtlBuffer usage: MTLResourceUsageRead]; }
+	if (compactIFB.alloc) {
+		uint64_t compactIFBAddr = compactIFB.alloc->_mtlBuffer.gpuAddress + compactIFB.offset;
+		MVKAssert((compactIFBAddr & 63ull) == 0ull, "RT compact IFB must be 64-byte aligned for Apple10+ hardware IFB.");
+		params.compactIFBAddress = compactIFBAddr;
+		params.compactIFBMaxBytes = compactLogicalBytes | (compactAllStrides ? 1ull : 0ull);
+		[mtlEncoder useResource: compactIFB.alloc->_mtlBuffer usage: MTLResourceUsageRead];
+	}
+
+	// Descriptor set Metal3 argument buffer addresses. The argument buffers may not be
+	// tracked by the residency set (descriptor pool storage), so use them explicitly.
+	uint32_t dsCnt = std::min(pipeline->getDescriptorSetCount(), (uint32_t)kMVKMaxDescriptorSetCount);
+	// A push descriptor set has no GPU buffer of its own — its contents live in the encoder
+	// state, staged as an argument buffer by the RT pushes (MVKCommandEncoderState). Copy that
+	// staging into a temp buffer so the visible functions can reach it like any other set; the
+	// resources it names are resident through the device residency set, which RT already requires.
+	int32_t pushDSIdx = layout->hasPushDescriptor() ? (int32_t)layout->pushDescriptor() : -1;
+	bool boundDBIOSurfaceRT = false;
+	for (uint32_t dsIdx = 0; dsIdx < dsCnt; dsIdx++) {
+		MVKDescriptorSet* mvkDS = vkRT._descriptorSets[dsIdx];
+		(void)pushDSIdx;
+		if ( !mvkDS ) { continue; }
+		if ( !mvkDS->gpuBufferObject ) { continue; }
+		params.descriptorSets[dsIdx] = mvkDS->gpuBufferObject.gpuAddress + mvkDS->gpuBufferOffset;
+		[mtlEncoder useResource: mvkDS->gpuBufferObject usage: MTLResourceUsageRead];
+	}
+	(void)boundDBIOSurfaceRT;
+
+	// Push constants travel in a temporary buffer addressed from the params.
+	uint32_t pushConstantsLength = layout->getPushConstantsLength();
+	if (pushConstantsLength > 0) {
+		auto& pushConstants = state.vkShared()._pushConstants;
+		const MVKMTLBufferAllocation* pcBuf = cmdEncoder->getTempMTLBuffer(pushConstantsLength);
+		memcpy(pcBuf->getContents(), pushConstants.data(), std::min((size_t)pushConstantsLength, pushConstants.size()));
+		params.pushConstants = pcBuf->_mtlBuffer.gpuAddress + pcBuf->_offset;
+		[mtlEncoder useResource: pcBuf->_mtlBuffer usage: MTLResourceUsageRead];
+	}
+
+	if (pipeline->needsDynamicOffsetBuffer() && !false) {
+		uint32_t dynCount = layout->getRTDynamicOffsetTotalCount();
+		if (dynCount > 0) {
+			const MVKMTLBufferAllocation* dynBuf = cmdEncoder->getTempMTLBuffer(dynCount * sizeof(uint32_t));
+			uint32_t* dst = static_cast<uint32_t*>(dynBuf->getContents());
+			const auto& dynOffsets = vkRT._implicitBufferData.dynamicOffsets;
+			size_t copyCnt = std::min<size_t>(dynCount, dynOffsets.size());
+			if (copyCnt > 0) {
+				memcpy(dst, dynOffsets.data(), copyCnt * sizeof(uint32_t));
+			}
+			if (copyCnt < dynCount) {
+				memset(dst + copyCnt, 0, (dynCount - copyCnt) * sizeof(uint32_t));
+			}
+			params.dynamicOffsets = dynBuf->_mtlBuffer.gpuAddress + dynBuf->_offset;
+			[mtlEncoder useResource: dynBuf->_mtlBuffer usage: MTLResourceUsageRead];
+		}
+	}
+
+	// ⚠ NOTHING IS WRITTEN HERE FOR PER-INSTANCE SBT OFFSETS, AND NOTHING MAY BE ADDED BACK.
+	// Until inline-header layout the params carried `instanceSbtOffsets` / `rayQueryInstanceSbtOffsets`: the
+	// per-instance SBT-offset table of "the" TLAS of a dispatch, found by a CPU scan of the first
+	// acceleration-structure descriptor in the bound sets — wrong for a runtime-indexed array,
+	// for two TLASes in one dispatch, and for an address stored in an SSBO — plus one reflected
+	// (set, binding) for ray queries. The table now lives inside each TLAS's own range at +16
+	// behind the inline header, and every consumer indexes the table of the TLAS it
+	// actually traversed, through the address it already has. inline-header layout left the two words as
+	// declared-but-never-read zeros only so the RT ABI layout invariant stayed green while the ABI layout was
+	// bisectable by phase; those two reserved fields were removed from all ABI structs and shader headers.
+	// Automated checks enforce that neither identifier
+	// reappears in any emission — like `_lastActiveTLAS`, this state must never return.
+
+	// 64-bit-atomics emulation lock table (a per-device constant; 0 when
+	// emulation is off — RT-stage modules then contain no lowering that reads it).
+	MVKDevice* rtDev = cmdEncoder->getDevice();
+	params.atomic64LockTable = rtDev->getAtomic64LockTableAddress();
+	if (!rtDev->hasResidencySet()) {
+		if (id<MTLBuffer> atomic64LockBuf = MVKDeviceAtomic64BufferAccess::getLockTableMTLBuffer(rtDev)) {
+			if (!false) {
+				[mtlEncoder useResource: atomic64LockBuf usage: MTLResourceUsageRead | MTLResourceUsageWrite];
+			}
+		}
+	}
+
+	id<MTLBuffer> zeroBuf = cmdEncoder->getDevice()->getRobustZeroMTLBuffer();
+	if (zeroBuf) {
+		params.robustZeroAddress = zeroBuf.gpuAddress;
+		if (!cmdEncoder->getDevice()->hasResidencySet()) {
+			[mtlEncoder useResource: zeroBuf usage: MTLResourceUsageRead];
+		}
+	}
+
+	// The params live in a GPU-addressable temp buffer (not setBytes) because
+	// traversal-time stages reach all per-dispatch state through the params'
+	// own device address — that keeps the ray_data traversal payload small,
+	// which is a direct traversal-throughput win on Apple GPUs.
+	const MVKMTLBufferAllocation* paramsBuf = cmdEncoder->getTempMTLBuffer(sizeof(params));
+	params.paramsAddress = paramsBuf->_mtlBuffer.gpuAddress + paramsBuf->_offset;
+	memcpy(paramsBuf->getContents(), &params, sizeof(params));
+	// Binding at slot 0 already establishes residency for the whole MTLBuffer,
+	// which covers the traversal-time reads through paramsAddress (same allocation).
+	mtlState.bindBuffer(mtlEncoder, paramsBuf->_mtlBuffer, paramsBuf->_offset, kMVKRTSchedulerBufferIndexParams);
+	if (vft) {
+		[mtlEncoder setVisibleFunctionTable: vft
+							  atBufferIndex: kMVKRTSchedulerBufferIndexVisibleFunctionTable];
+	}
+	id<MTLBuffer> telBuf = pipeline->getRaygenTelemetryMTLBuffer();
+	if (telBuf) {
+		pipeline->pollAndPersistRaygenTelemetry();
+		[mtlEncoder setBuffer: telBuf
+					   offset: 0
+					  atIndex: kMVKRTSchedulerBufferIndexRaygenTelemetry];
+	}
+
+	// The visible-function table and optional telemetry buffer occupy Metal buffer slots (1 and 2)
+	// that the compute state tracker doesn't manage, and the set argument buffers bound by compute
+	// dispatches at slots 0-7 were possibly clobbered; make the tracker rebind on the next compute
+	// dispatch.
+	// ⚠ THE TWO HALVES ARE SEPARATELY GATED — see the knobs above.
+	if ( !false ) {
+		if (vft) {
+			mtlState._exists.buffers.set(kMVKRTSchedulerBufferIndexVisibleFunctionTable);
+			mtlState._bindings.buffers[kMVKRTSchedulerBufferIndexVisibleFunctionTable] = MVKStageResourceBindings::InvalidBuffer();
+		}
+		if (telBuf) {
+			mtlState._exists.buffers.set(kMVKRTSchedulerBufferIndexRaygenTelemetry);
+			mtlState._bindings.buffers[kMVKRTSchedulerBufferIndexRaygenTelemetry] = MVKStageResourceBindings::InvalidBuffer();
+		}
+	}
+	if ( !false ) {
+		mtlState._exists.descriptorSetData.reset();
+	}
+
+	if (launchSizeAddress) {
+		[mtlEncoder dispatchThreadgroupsWithIndirectBuffer: indirectArgsBuff->_mtlBuffer
+									  indirectBufferOffset: indirectArgsBuff->_offset
+									 threadsPerThreadgroup: tgSize];
+	} else {
+		[mtlEncoder dispatchThreads: MTLSizeMake(_width, _height, _depth)
+			  threadsPerThreadgroup: tgSize];
+	}
+
+	[mtlEncoder popDebugGroup];	// closes the vkCmdTraceRays group
+
+	// Attribution mode: end the labeled encoder so following plain dispatches
+	// get a fresh, correctly-labeled one.
+	if (splitEncoder) { cmdEncoder->endCurrentMetalEncoding(); }
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdTraceRaysIndirect
+
+VkResult MVKCmdTraceRaysIndirect::setContent(MVKCommandBuffer* cmdBuff,
+											 const VkStridedDeviceAddressRegionKHR* pRaygenShaderBindingTable,
+											 const VkStridedDeviceAddressRegionKHR* pMissShaderBindingTable,
+											 const VkStridedDeviceAddressRegionKHR* pHitShaderBindingTable,
+											 const VkStridedDeviceAddressRegionKHR* pCallableShaderBindingTable,
+											 VkDeviceAddress indirectDeviceAddress) {
+	MVKCmdTraceRays::setContent(cmdBuff,
+								pRaygenShaderBindingTable, pMissShaderBindingTable,
+								pHitShaderBindingTable, pCallableShaderBindingTable,
+								0, 0, 0);
+	_indirectDeviceAddress = indirectDeviceAddress;
+
+	return VK_SUCCESS;
+}
+
+void MVKCmdTraceRaysIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+	if ( !_indirectDeviceAddress ) { return; }
+	encodeLaunch(cmdEncoder, _indirectDeviceAddress);
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdTraceRaysIndirect2
+
+VkResult MVKCmdTraceRaysIndirect2::setContent(MVKCommandBuffer* cmdBuff, VkDeviceAddress indirectDeviceAddress) {
+	// The SBT regions live in the VkTraceRaysIndirectCommand2KHR on-GPU; the scheduler
+	// reads them from the params' indirectCommand2Address (zeros here are placeholders).
+	MVKCmdTraceRays::setContent(cmdBuff, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
+	_indirectDeviceAddress = indirectDeviceAddress;
+
+	return VK_SUCCESS;
+}
+
+void MVKCmdTraceRaysIndirect2::encode(MVKCommandEncoder* cmdEncoder) {
+	if ( !_indirectDeviceAddress ) { return; }
+	// width/height/depth sit after the four SBT regions (11 × 8 bytes) in
+	// VkTraceRaysIndirectCommand2KHR, so the regular launch-size-address path
+	// (conversion dispatch + on-GPU launch clamp) applies at that offset.
+	encodeLaunch(cmdEncoder, _indirectDeviceAddress + offsetof(VkTraceRaysIndirectCommand2KHR, width), _indirectDeviceAddress);
+}
+

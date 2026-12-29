@@ -560,6 +560,11 @@ void MVKDescriptorBinding::populate(const VkDescriptorSetLayoutBinding& vk) {
 	descriptorCount = vk.descriptorCount;
 	stageFlags = vk.stageFlags;
 	flags = canUseImmutableSamplers(descriptorType) && vk.pImmutableSamplers ? MVK_DESCRIPTOR_BINDING_USES_IMMUTABLE_SAMPLERS_BIT : 0;
+	// both indices start invalid. They used to be one union member, so writing either one
+	// initialised the other; now that they are separate, a binding the layout pass short-circuits
+	// (descriptorCount == 0) would otherwise leave the one it does not write uninitialised.
+	auxIndex = ~0u;
+	immSamplerIndex = ~0u;
 }
 
 #pragma mark - MVKDescriptorSetLayout
@@ -2647,4 +2652,14 @@ MVKVulkanAPIDeviceObject(device), _pipelineBindPoint(pCreateInfo->pipelineBindPo
 		}
 		_size = std::max(_size, entryEnd);
 	}
+}
+
+uint32_t MVKDescriptorSetLayout::computeRTDynamicOffsetCount() const {
+	uint32_t count = 0;
+	for (const MVKDescriptorBinding& binding : _bindings) {
+		if (binding.isDynamicBuffer() && mvkIsAnyFlagEnabled(binding.stageFlags, kMVKShaderStageRayTracingMask)) {
+			count += binding.descriptorCount;
+		}
+	}
+	return count;
 }

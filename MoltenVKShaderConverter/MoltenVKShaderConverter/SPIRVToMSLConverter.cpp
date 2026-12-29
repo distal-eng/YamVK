@@ -64,6 +64,8 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionOptions::matches(const SPIRVToMSLConv
 	if (memcmp(&mslOptions, &other.mslOptions, sizeof(mslOptions)) != 0) { return false; }
 	if (entryPointStage != other.entryPointStage) { return false; }
 	if (entryPointName != other.entryPointName) { return false; }
+	if (mslEntryPointNameOverride != other.mslEntryPointNameOverride) { return false; }
+	if (rtEmbeddedAnyHitName != other.rtEmbeddedAnyHitName) { return false; }
 	if (tessPatchKind != other.tessPatchKind) { return false; }
 	if (numTessControlPoints != other.numTessControlPoints) { return false; }
 	if (shouldFlipVertexY != other.shouldFlipVertexY) { return false; }
@@ -456,7 +458,9 @@ static uint32_t mvkReflectTaskPayloadByteSize(const SPIRV_CROSS_NAMESPACE::Compi
 
 	uint32_t payloadSize = 0;
 	if (shaderConfig.options.hasEntryPoint()) {
-		const std::string& epName = shaderConfig.options.entryPointName;
+		const std::string& epName = shaderConfig.options.mslEntryPointNameOverride.empty()
+			? shaderConfig.options.entryPointName
+			: shaderConfig.options.mslEntryPointNameOverride;
 		const auto& ep = compiler.get_entry_point(epName, shaderConfig.options.entryPointStage);
 		std::unordered_set<uint32_t> epPayloadVars;
 		// Populate epPayloadVars exclusively from instructions statically reachable from
@@ -815,8 +819,16 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 
 		if (shaderConfig.options.hasEntryPoint()) {
 			pMSLCompiler->set_entry_point(shaderConfig.options.entryPointName, shaderConfig.options.entryPointStage);
+			if ( !shaderConfig.options.mslEntryPointNameOverride.empty() ) {
+				pMSLCompiler->rename_entry_point(shaderConfig.options.entryPointName,
+												 shaderConfig.options.mslEntryPointNameOverride,
+												 shaderConfig.options.entryPointStage);
+			}
 		}
 
+		if ( !shaderConfig.options.rtEmbeddedAnyHitName.empty() ) {
+			pMSLCompiler->set_rt_embedded_any_hit_name(shaderConfig.options.rtEmbeddedAnyHitName);
+		}
 
 
 		// Resolve IO-layout-affecting specialization constants to literals (see the field's doc in
@@ -868,7 +880,9 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			if (!anyLiveSpec && (isMeshOrTask || isConstOp(idx) || isConstOp(idy) || isConstOp(idz))) {
 				uint32_t wgSize[3] = { 1, 1, 1 };
 				if (shaderConfig.options.hasEntryPoint()) {
-					const std::string& epName = shaderConfig.options.entryPointName;
+					const std::string& epName = shaderConfig.options.mslEntryPointNameOverride.empty()
+						? shaderConfig.options.entryPointName
+						: shaderConfig.options.mslEntryPointNameOverride;
 					const auto& spvEP = pMSLCompiler->get_entry_point(epName, shaderConfig.options.entryPointStage);
 					mvkEvaluateEntryPointWorkgroupSize(*pMSLCompiler, spvEP, wgSize);
 				} else {
@@ -1123,8 +1137,9 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 	const bool isRTStage = (compiledStage >= ExecutionModelRayGenerationKHR &&
 							compiledStage <= ExecutionModelCallableKHR);
 	conversionResult.resultInfo.needsDynamicOffsetBuffer = false;
-	(void)isRTStage;
-	if (shaderConfig.options.mslOptions.argument_buffers) {
+	if (isRTStage) {
+		conversionResult.resultInfo.needsDynamicOffsetBuffer = (pMSLCompiler && pMSLCompiler->has_active_dynamic_buffer());
+	} else if (shaderConfig.options.mslOptions.argument_buffers) {
 		for (auto& db : shaderConfig.dynamicBufferDescriptors) {
 			if (db.stage == rbMatchStage) {
 				conversionResult.resultInfo.needsDynamicOffsetBuffer = true;
@@ -1333,7 +1348,10 @@ void SPIRVToMSLConverter::populateEntryPoint(CompilerMSL* pMSLCompiler,
 #endif
 		SPIREntryPoint spvEP;
 		if (options.hasEntryPoint()) {
-			spvEP = pMSLCompiler->get_entry_point(options.entryPointName, options.entryPointStage);
+			// If the entry point was renamed during conversion, it is now registered under the new name.
+			const std::string& epName = options.mslEntryPointNameOverride.empty() ? options.entryPointName
+																				  : options.mslEntryPointNameOverride;
+			spvEP = pMSLCompiler->get_entry_point(epName, options.entryPointStage);
 		} else {
 			const auto& entryPoints = pMSLCompiler->get_entry_points_and_stages();
 			if ( !entryPoints.empty() ) {
@@ -1425,3 +1443,82 @@ void SPIRVToMSLConverter::populateSpecializationMacros(CompilerMSL* pMSLCompiler
 	}
 }
 
+#pragma mark -
+#pragma mark Ray payload size scan
+
+namespace mvk {
+
+// Payload variables are not surfaced by Compiler::get_shader_resources(), so a
+// thin subclass walks the parsed IR directly (ir is a protected member).
+class MVKRayPayloadScanner : public SPIRV_CROSS_NAMESPACE::Compiler {
+public:
+	using SPIRV_CROSS_NAMESPACE::Compiler::Compiler;
+
+	// Conservative MSL-natural size/alignment of a payload type: 3-component
+	// vectors count as 4 (MSL float3 is 16 bytes), matrices as column arrays,
+	// structs use natural member alignment. Over-estimation only wastes a few
+	// traversal-payload bytes; under-estimation would corrupt payload data.
+	uint32_t naturalSize(uint32_t typeID, uint32_t& alignOut) {
+		return mvkNaturalSPIRVTypeSize(*this, typeID, alignOut, false, 0, false, false);
+	}
+
+	// The largest variable in ONE storage class, with the module's spec constants applied.
+	// Making the storage class a parameter rather than copying the walk: the
+	// traversal record now sizes BOTH its variable-length fields from this scanner, and two
+	// size models that could disagree would be a defect only a pipeline carrying both kinds
+	// would find.
+	uint32_t scanStorage(const std::map<uint32_t, uint64_t>& specConstValues,
+						 spv::StorageClass sc, spv::StorageClass scAlso) {
+		using namespace SPIRV_CROSS_NAMESPACE;
+
+		for (auto& specConst : get_specialization_constants()) {
+			auto iter = specConstValues.find(specConst.constant_id);
+			if (iter == specConstValues.end()) { continue; }
+			get_constant(specConst.id).m.c[0].r[0].u64 = iter->second;
+		}
+
+		uint32_t maxSize = 0;
+		ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable& var) {
+			if (var.storage != sc && var.storage != scAlso) { return; }
+			uint32_t align = 0;
+			maxSize = std::max(maxSize, naturalSize(get_variable_data_type_id(var), align));
+		});
+		return maxSize;
+	}
+
+	uint32_t scan(const std::map<uint32_t, uint64_t>& specConstValues) {
+		return scanStorage(specConstValues, spv::StorageClassRayPayloadKHR,
+						   spv::StorageClassIncomingRayPayloadKHR);
+	}
+
+	uint32_t scanHitAttributes(const std::map<uint32_t, uint64_t>& specConstValues) {
+		// One storage class, so the second is the same one — HitAttributeKHR has no
+		// "incoming" twin (a traversal-time stage's attributes arrive in the same class).
+		return scanStorage(specConstValues, spv::StorageClassHitAttributeKHR,
+						   spv::StorageClassHitAttributeKHR);
+	}
+};
+
+uint32_t getRayTracingPayloadByteSize(const std::vector<uint32_t>& spirv,
+									  const std::map<uint32_t, uint64_t>& specConstValues) {
+	try {
+		MVKRayPayloadScanner scanner(spirv);
+		return scanner.scan(specConstValues);
+	} catch (...) {
+		return 0;
+	}
+}
+
+uint32_t getRayTracingHitAttributeByteSize(const std::vector<uint32_t>& spirv,
+										   const std::map<uint32_t, uint64_t>& specConstValues) {
+	try {
+		MVKRayPayloadScanner scanner(spirv);
+		return scanner.scanHitAttributes(specConstValues);
+	} catch (...) {
+		// 0 is "unknown" to the caller, which keeps the advertised 32. See the header note:
+		// an exception here must never be read as "this pipeline needs no attribute bytes".
+		return 0;
+	}
+}
+
+}

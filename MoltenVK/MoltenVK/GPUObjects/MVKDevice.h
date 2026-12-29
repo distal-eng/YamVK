@@ -604,6 +604,8 @@ protected:
 	const MVKMTLDeviceCapabilities _gpuCapabilities;
 	const MVKExtensionList _supportedExtensions;
 	bool _emulatesSamplerReduction = false;
+	bool _emulatesSamplerLodBias = false;
+	bool _emulatesInt64Atomics = false;
 	MVKPixelFormats _pixelFormats;
 	VkPhysicalDeviceFeatures _features;
 	MVKPhysicalDeviceVulkan12NoExtFeatures _vulkan12NoExtFeatures;
@@ -642,6 +644,13 @@ typedef enum {
 	MVKActivityPerformanceValueTypeDuration,
 	MVKActivityPerformanceValueTypeByteCount,
 } MVKActivityPerformanceValueType;
+
+/** Reason an MVKRayTracingPipeline switched from hardware IFB traversal to intersection_query + VFT. */
+enum class MVKRTSWTraversalReason : uint8_t {
+	None = 0,
+	RayQueryInTraversalStage = 1,
+	ForcedByTestKnob = 2,
+};
 
 typedef struct MVKMTLBlitEncoder {
 	id<MTLBlitCommandEncoder> mtlBlitEncoder = nil;
@@ -1279,6 +1288,25 @@ public:
 	 */
 	MTLCompileOptions* getMTLCompileOptions(uint32_t fpFastMathFlags = ~0, bool preserveInvariance = false);
 
+	/**
+	 * Returns the ray tracing scheduler kernel function shared by all ray tracing pipelines
+	 * on this device, compiling and caching it on first use. Returns nil and sets *pError
+	 * (autoreleased) if compilation fails. Defined in MVKPipeline.mm beside the kernel source.
+	 */
+	/** MoltenVK: the per-pipeline scheduler kernel. `software` selects the software-traversal
+	 *  VARIANT, whose spvDispatchContext carries two extra fields. The two layouts are
+	 *  cached separately and the hardware one is byte-identical to what shipped before  —
+	 *  measured, because emitting those fields unconditionally cost the plain visible-function
+	 *  path +74%%. */
+	id<MTLFunction> getRTSchedulerMTLFunction(NSError** pError, bool software = false, bool raygenTelemetry = false);
+
+	/**
+	 * Returns the stateless indirect-dispatch convert kernel PSO for vkCmdTraceRaysIndirectKHR,
+	 * creating and caching it on first use. Device-shared: unlike the keyed blit/clear pipelines,
+	 * nothing about it varies per command pool. The owner receives any creation error.
+	 */
+	id<MTLComputePipelineState> getCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
 	/** As above, for the acceleration-structure instance-buffer convert kernel PSO. */
 	id<MTLComputePipelineState> getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
@@ -1758,6 +1786,8 @@ public:
 		while (target > cur && !_maxSBTBufferBytes.compare_exchange_weak(cur, target, std::memory_order_release, std::memory_order_relaxed)) {}
 	}
 
+	uint64_t getMaxSBTBufferBytes() const { return _maxSBTBufferBytes.load(std::memory_order_acquire); }
+
 	/** Per-queue MTL3 <-> MTL4 sparse synchronization interface across all queues/families. */
 	void markHasSparseResource() {
 		if (!_hasAnySparseResource.load(std::memory_order_relaxed)) {
@@ -2049,6 +2079,7 @@ protected:
 	id<MTLFunction> _rtSchedulerMTLFunction = nil;
 	id<MTLFunction> _rtSchedulerMTLFunctionSW = nil;	// software-traversal layout
 	id<MTLFunction> _rtSchedulerMTLFunctionTelemetry = nil;	// Tier-3 1-thread heavy-RayGen telemetry variant
+	os_unfair_lock _rtSchedulerLock = OS_UNFAIR_LOCK_INIT;
 	id<MTLComputePipelineState> _traceRaysConvertMTLComputePipelineState = nil;
 	id<MTLComputePipelineState> _accStructConvertMTLComputePipelineState = nil;
 	id<MTLComputePipelineState> _accStructConditionAABBsMTLComputePipelineState = nil;
