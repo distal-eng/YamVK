@@ -103,8 +103,11 @@ static constexpr uint32_t descriptorGPUSizeMetal3(MVKDescriptorGPULayout layout)
 		case MVKDescriptorGPULayout::TexSampSoA:    return sizeof(uint64_t) * 2;
 		case MVKDescriptorGPULayout::Tex2SampSoA:       return sizeof(uint64_t) * 3;
 		case MVKDescriptorGPULayout::Tex3SampSoA:       return sizeof(uint64_t) * 4;
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA: return sizeof(uint64_t) * 4;
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA: return sizeof(uint64_t) * 6;
 		case MVKDescriptorGPULayout::BufferAuxSize:     return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::OutlinedData:  return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::BufferSized:   return sizeof(uint64_t) * 2;
 	}
 }
 
@@ -131,8 +134,11 @@ static constexpr uint32_t descriptorGPUStrideMetal3(MVKDescriptorGPULayout layou
 		case MVKDescriptorGPULayout::TexSampSoA:    return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::Tex2SampSoA:       return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::Tex3SampSoA:       return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA: return sizeof(uint64_t) * 2;
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA: return sizeof(uint64_t) * 3;
 		case MVKDescriptorGPULayout::BufferAuxSize:     return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::OutlinedData:  return 1;
+		case MVKDescriptorGPULayout::BufferSized:   return sizeof(uint64_t) * 2;
 	}
 }
 
@@ -148,8 +154,11 @@ static constexpr uint32_t descriptorGPUBindingCount(MVKDescriptorGPULayout layou
 		case MVKDescriptorGPULayout::TexSampSoA:    return 2;
 		case MVKDescriptorGPULayout::Tex2SampSoA:       return 3;
 		case MVKDescriptorGPULayout::Tex3SampSoA:       return 4;
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA: return 2;
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA: return 2;
 		case MVKDescriptorGPULayout::BufferAuxSize:     return 1;
 		case MVKDescriptorGPULayout::OutlinedData:  return 1;
+		case MVKDescriptorGPULayout::BufferSized:   return 1;
 	}
 }
 
@@ -166,8 +175,11 @@ static constexpr uint32_t descriptorGPUBindingStride(MVKDescriptorGPULayout layo
 		case MVKDescriptorGPULayout::TexSampSoA:    return 1;
 		case MVKDescriptorGPULayout::Tex2SampSoA:       return 1;
 		case MVKDescriptorGPULayout::Tex3SampSoA:       return 1;
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA: return 2;
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA: return 3;
 		case MVKDescriptorGPULayout::BufferAuxSize:     return 1;
 		case MVKDescriptorGPULayout::OutlinedData:  return 1;
+		case MVKDescriptorGPULayout::BufferSized:   return 1;
 	}
 }
 
@@ -384,6 +396,9 @@ static MVKDescriptorResourceCount perDescriptorResourceCount(VkDescriptorType ty
 			case MVKDescriptorGPULayout::OutlinedData:
 				count.buffer = 1;
 				break;
+			case MVKDescriptorGPULayout::BufferSized:
+				count.buffer = 2;
+				break;
 			case MVKDescriptorGPULayout::TexBufSoA:
 				count.buffer = 1;
 				count.texture = 1;
@@ -398,6 +413,14 @@ static MVKDescriptorResourceCount perDescriptorResourceCount(VkDescriptorType ty
 				break;
 			case MVKDescriptorGPULayout::Tex3SampSoA:
 				count.sampler = 1;
+				count.texture = 3;
+				break;
+			case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+				count.sampler = 2;
+				count.texture = 2;
+				break;
+			case MVKDescriptorGPULayout::PlanarTex3SampSoA:
+				count.sampler = 3;
 				count.texture = 3;
 				break;
 		}
@@ -498,9 +521,13 @@ static MVKDescriptorGPULayout pickGPULayout(
 	switch (type) {
 		case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
 			if (planes.planeCount() > 2) {
+				if (selfContained)
+					return MVKDescriptorGPULayout::PlanarTex3SampSoA;
 				return MVKDescriptorGPULayout::Tex3SampSoA;
 			}
 			if (planes.planeCount() == 2) {
+				if (selfContained)
+					return MVKDescriptorGPULayout::PlanarTex2SampSoA;
 				return MVKDescriptorGPULayout::Tex2SampSoA;
 			}
 			return MVKDescriptorGPULayout::TexSampSoA;
@@ -510,8 +537,12 @@ static MVKDescriptorGPULayout pickGPULayout(
 		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:   return MVKDescriptorGPULayout::Texture;
 		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:   return storageImg;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+			if (selfContained)
+				return MVKDescriptorGPULayout::BufferSized;
 			return MVKDescriptorGPULayout::BufferAuxSize;
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+			if (selfContained)
+				return MVKDescriptorGPULayout::BufferSized;
 			return MVKDescriptorGPULayout::BufferAuxSize;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return MVKDescriptorGPULayout::BufferAuxSize;
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return MVKDescriptorGPULayout::BufferAuxSize;
@@ -625,6 +656,11 @@ static id<MTLArgumentEncoder> createArgumentEncoder(MVKArrayRef<const MVKDescrip
 					break;
 				}
 
+				case MVKDescriptorGPULayout::BufferSized:
+				case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+				case MVKDescriptorGPULayout::PlanarTex3SampSoA:
+					assert(0);
+					break;
 
 				case MVKDescriptorGPULayout::None:
 					break;
@@ -1334,6 +1370,8 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::CreateImpl(MVKDevice* device, co
 				    b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) { continue; }
 				if (b.gpuLayout == MVKDescriptorGPULayout::Tex2SampSoA ||
 				    b.gpuLayout == MVKDescriptorGPULayout::Tex3SampSoA ||
+				    b.gpuLayout == MVKDescriptorGPULayout::PlanarTex2SampSoA ||
+				    b.gpuLayout == MVKDescriptorGPULayout::PlanarTex3SampSoA ||
 				    b.perDescriptorResourceCount.texture > 1) { continue; }
 
 				MVKDescriptorSetLayoutSamplerBindingInfo sb;
@@ -1714,6 +1752,7 @@ static bool canUseFastPathUpdate(MVKDescriptorGPULayout layout, MVKArgumentBuffe
 		case MVKDescriptorGPULayout::Sampler:
 		case MVKDescriptorGPULayout::Buffer:
 		case MVKDescriptorGPULayout::BufferAuxSize:
+		case MVKDescriptorGPULayout::BufferSized:
 		case MVKDescriptorGPULayout::AccelStruct:
 		case MVKDescriptorGPULayout::InlineData:
 			return true;
@@ -1721,6 +1760,8 @@ static bool canUseFastPathUpdate(MVKDescriptorGPULayout layout, MVKArgumentBuffe
 		case MVKDescriptorGPULayout::TexSampSoA:
 		case MVKDescriptorGPULayout::Tex2SampSoA:
 		case MVKDescriptorGPULayout::Tex3SampSoA:
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA:
 		case MVKDescriptorGPULayout::OutlinedData:
 			return false;
 	}
@@ -2062,7 +2103,41 @@ static void writeDescriptorSetGPUBuffer(
 				break;
 			}
 
+			case MVKDescriptorGPULayout::PlanarTex2SampSoA: {
+				assert(srcType == MVKDescriptorUpdateSourceType::ImageSampler);
+				assert(binding.hasImmutableSamplers());
+				if constexpr (ArgBufMode == MVKArgumentBufferMode::Metal3) {
+					auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
+					if (img) {
+						for (uint8_t p = 0; p < 2; p++)
+							enc.setTexture(img, p, p);
+					} else {
+						for (size_t p = 0; p < 2; p++)
+							enc.setNullTexture(p);
+					}
+				} else {
+					assert(0);
+				}
+				break;
+			}
 
+			case MVKDescriptorGPULayout::PlanarTex3SampSoA: {
+				assert(srcType == MVKDescriptorUpdateSourceType::ImageSampler);
+				assert(binding.hasImmutableSamplers());
+				if constexpr (ArgBufMode == MVKArgumentBufferMode::Metal3) {
+					auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
+					if (img) {
+						for (uint8_t p = 0; p < 3; p++)
+							enc.setTexture(img, p, p);
+					} else {
+						for (size_t p = 0; p < 3; p++)
+							enc.setNullTexture(p);
+					}
+				} else {
+					assert(0);
+				}
+				break;
+			}
 
 			case MVKDescriptorGPULayout::BufferAuxSize: {
 				assert(srcType == MVKDescriptorUpdateSourceType::Buffer);
@@ -2090,6 +2165,24 @@ static void writeDescriptorSetGPUBuffer(
 				break;
 			}
 
+			case MVKDescriptorGPULayout::BufferSized: {
+				assert(srcType == MVKDescriptorUpdateSourceType::Buffer);
+				if constexpr (ArgBufMode == MVKArgumentBufferMode::Metal3) {
+					auto* info = static_cast<const VkDescriptorBufferInfo*>(src);
+					auto* buf = reinterpret_cast<MVKBuffer*>(info->buffer);
+					if (buf) {
+						enc.setBuffer(buf, info->offset);
+						uint32_t clampedSize = mvkClampDescriptorBufferByteSize(buf->getByteCount(), info->offset, info->range);
+						enc.setRawGPUAddress(static_cast<uint64_t>(false ? UINT32_MAX : clampedSize), 1);
+					} else {
+						enc.setNullBuffer(0);
+						enc.setNullBuffer(1);
+					}
+				} else {
+					assert(0);
+				}
+				break;
+			}
 
 			case MVKDescriptorGPULayout::None:
 			case MVKDescriptorGPULayout::InlineData:
@@ -2126,6 +2219,7 @@ static void writeDescriptorSetGPUBuffer(
 			case MVKDescriptorGPULayout::Sampler:       DISPATCH(Sampler);       break;
 			case MVKDescriptorGPULayout::Buffer:        DISPATCH(Buffer);        break;
 			case MVKDescriptorGPULayout::BufferAuxSize: DISPATCH(BufferAuxSize); break;
+			case MVKDescriptorGPULayout::BufferSized:   DISPATCH(BufferSized);   break;
 			case MVKDescriptorGPULayout::AccelStruct:   DISPATCH(AccelStruct);   break;
 
 			case MVKDescriptorGPULayout::InlineData:
@@ -2139,6 +2233,8 @@ static void writeDescriptorSetGPUBuffer(
 			case MVKDescriptorGPULayout::TexSampSoA:
 			case MVKDescriptorGPULayout::Tex2SampSoA:
 			case MVKDescriptorGPULayout::Tex3SampSoA:
+			case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+			case MVKDescriptorGPULayout::PlanarTex3SampSoA:
 			case MVKDescriptorGPULayout::OutlinedData:
 				assert(0); // Not fast path
 #undef DISPATCH
@@ -2156,6 +2252,8 @@ static void writeDescriptorSetGPUBuffer(
 				case MVKDescriptorGPULayout::TexSampSoA:    DISPATCH(TexSampSoA);   break;
 				case MVKDescriptorGPULayout::Tex2SampSoA:       DISPATCH(Tex2SampSoA);       break;
 				case MVKDescriptorGPULayout::Tex3SampSoA:       DISPATCH(Tex3SampSoA);       break;
+				case MVKDescriptorGPULayout::PlanarTex2SampSoA: DISPATCH(PlanarTex2SampSoA); break;
+				case MVKDescriptorGPULayout::PlanarTex3SampSoA: DISPATCH(PlanarTex3SampSoA); break;
 				case MVKDescriptorGPULayout::OutlinedData:      DISPATCH(OutlinedData);      break;
 
 				case MVKDescriptorGPULayout::InlineData:
@@ -2170,6 +2268,7 @@ static void writeDescriptorSetGPUBuffer(
 				case MVKDescriptorGPULayout::Sampler:
 				case MVKDescriptorGPULayout::Buffer:
 				case MVKDescriptorGPULayout::BufferAuxSize:
+				case MVKDescriptorGPULayout::BufferSized:
 				case MVKDescriptorGPULayout::AccelStruct:
 					assert(0); // Fast path
 #undef DISPATCH
@@ -3461,11 +3560,14 @@ static void copyDescriptorSetBinding(
 						copyArgBuf<MVKDescriptorGPULayout::AccelStruct>(dev, dstEnc, src, cpuStride, dst, count);
 						break;
 
+					case MVKDescriptorGPULayout::BufferSized:
 					case MVKDescriptorGPULayout::InlineData:
 					case MVKDescriptorGPULayout::TexBufSoA:
 					case MVKDescriptorGPULayout::TexSampSoA:
 					case MVKDescriptorGPULayout::Tex2SampSoA:
 					case MVKDescriptorGPULayout::Tex3SampSoA:
+					case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+					case MVKDescriptorGPULayout::PlanarTex3SampSoA:
 					case MVKDescriptorGPULayout::OutlinedData:
 						assert(0); // Not fast path
 				}
@@ -3532,6 +3634,8 @@ static void copyDescriptorSetBinding(
 						case MVKDescriptorGPULayout::TexSampSoA:  elems = 2; break;
 						case MVKDescriptorGPULayout::Tex2SampSoA:       elems = 3; break;
 						case MVKDescriptorGPULayout::Tex3SampSoA:       elems = 4; break;
+						case MVKDescriptorGPULayout::PlanarTex2SampSoA: elemSize = sizeof(uint64_t) * 2; elems = 2; break;
+						case MVKDescriptorGPULayout::PlanarTex3SampSoA: elemSize = sizeof(uint64_t) * 3; elems = 2; break;
 
 						case MVKDescriptorGPULayout::None:
 						case MVKDescriptorGPULayout::Texture:
@@ -3540,6 +3644,7 @@ static void copyDescriptorSetBinding(
 						case MVKDescriptorGPULayout::AccelStruct:
 						case MVKDescriptorGPULayout::InlineData:
 						case MVKDescriptorGPULayout::BufferAuxSize:
+						case MVKDescriptorGPULayout::BufferSized:
 						case MVKDescriptorGPULayout::OutlinedData:
 							assert(0); // Handled elsewhere
 					}
@@ -3567,6 +3672,9 @@ static void copyDescriptorSetBinding(
 						case MVKDescriptorGPULayout::AccelStruct:
 						case MVKDescriptorGPULayout::InlineData:
 						case MVKDescriptorGPULayout::BufferAuxSize:
+						case MVKDescriptorGPULayout::BufferSized:
+						case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+						case MVKDescriptorGPULayout::PlanarTex3SampSoA:
 						case MVKDescriptorGPULayout::OutlinedData:
 							assert(0); // Handled elsewhere
 					}
@@ -3768,7 +3876,7 @@ public:
 	}
 
 	/** Lock the dst encoder */
-	void lockDst(MVKMTLArgumentEncoder* enc) MVK_NO_THREAD_SAFETY_ANALYSIS {
+	void lockDst(MVKMTLArgumentEncoder* enc) {
 		if (dstEnc == enc)
 			return;
 		if (srcEnc && tryLock(&dstEnc, enc))
@@ -4710,7 +4818,10 @@ static uint32_t maxGPUSize(MVKDescriptorGPULayout layout, const MVKPhysicalDevic
 		case MVKDescriptorGPULayout::TexSampSoA:    return sizes.texture.size + sizes.sampler.size;
 		case MVKDescriptorGPULayout::Tex2SampSoA:       return sizes.texture.size * 2 + sizes.sampler.size;
 		case MVKDescriptorGPULayout::Tex3SampSoA:       return sizes.texture.size * 3 + sizes.sampler.size;
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA: return sizes.texture.size * 2 + sizes.sampler.size * 2;
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA: return sizes.texture.size * 3 + sizes.sampler.size * 3;
 		case MVKDescriptorGPULayout::BufferAuxSize:     return sizes.pointer.size; // Aux is handled separately
+		case MVKDescriptorGPULayout::BufferSized:   return sizes.pointer.size + sizeof(uint64_t);
 		case MVKDescriptorGPULayout::InlineData:
 		case MVKDescriptorGPULayout::OutlinedData:
 			// Should be handled separately

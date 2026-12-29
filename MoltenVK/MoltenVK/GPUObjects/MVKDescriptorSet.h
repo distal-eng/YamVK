@@ -120,15 +120,18 @@ enum class MVKDescriptorGPULayout : uint8_t {
 	TexBufSoA,     /**< A texture pointer and a buffer pointer.  When arrayed, this is an array of textures followed by an array of pointers. */
 	TexSampSoA,    /**< A texture pointer and a sampler pointer.  When arrayed, this is an array of textures followed by an array of samplers. */
 	Tex2SampSoA,   /**< Two texture pointers and a sampler pointer.  When arrayed, this is 2 arrays of textures followed by an array of samplers. */
-	Tex3SampSoA,   /**< Three texture pointers and a sampler pointer.  When arrayed, this is 3 arrays of textures followed by an array of samplers. */
+	Tex3SampSoA,       /**< Three texture pointers and a sampler pointer.  When arrayed, this is 3 arrays of textures followed by an array of samplers. */
+	PlanarTex2SampSoA, /**< Element-major 2-plane YCbCr combined image sampler (`[N*2]` textures then `[N*2]` sampler/pad slots, VK_EXT_descriptor_buffer). */
+	PlanarTex3SampSoA, /**< Element-major 3-plane YCbCr combined image sampler (`[N*3]` textures then `[N*3]` sampler/pad slots, VK_EXT_descriptor_buffer). */
 	OutlinedData,  /**< An inline uniform buffer that is being represented as a pointer to a buffer instead, with 16-byte alignment. */
+	BufferSized,   /**< A 16-byte self-contained Metal buffer descriptor: 8-byte GPU address + 32-bit byte size + 32-bit pad (VK_EXT_descriptor_buffer). */
 };
 
 /** The number of each resource used by a descriptor. */
 struct MVKDescriptorResourceCount {
 	uint8_t texture : 2;
-	uint8_t buffer : 1;
-	uint8_t sampler : 1;
+	uint8_t buffer : 2;
+	uint8_t sampler : 2;
 	uint8_t dynamicOffset : 1;
 
 	MVKShaderStageResourceBinding operator*(uint32_t count) const {
@@ -211,8 +214,10 @@ static constexpr uint32_t descriptorTextureCount(MVKDescriptorGPULayout layout) 
 		case MVKDescriptorGPULayout::TexSampSoA:
 			return 1;
 		case MVKDescriptorGPULayout::Tex2SampSoA:
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA:
 			return 2;
 		case MVKDescriptorGPULayout::Tex3SampSoA:
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA:
 			return 3;
 		default:
 			return 0;

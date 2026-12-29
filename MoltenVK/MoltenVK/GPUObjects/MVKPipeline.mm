@@ -270,7 +270,12 @@ static void addResourceBindingToShaderConfig(SPIRVToMSLConversionConfiguration& 
 			break;
 		case MVKDescriptorGPULayout::Buffer:
 		case MVKDescriptorGPULayout::BufferAuxSize:
+		case MVKDescriptorGPULayout::BufferSized:
 			shaderConfig.resourceBindings.push_back(makeResourceBinding(binding, stage, descriptorSetIndex, bindingIndex, count, SPIRType::Void, immutableSampler));
+			break;
+		case MVKDescriptorGPULayout::AccelStruct:
+			// Acceleration structures consume the buffer resource index (SPIRV-Cross assigns [[buffer(n)]] / argument buffer [[id(n)]] from msl_buffer).
+			shaderConfig.resourceBindings.push_back(makeResourceBinding(binding, stage, descriptorSetIndex, bindingIndex, count, SPIRType::AccelerationStructure, immutableSampler));
 			break;
 		case MVKDescriptorGPULayout::OutlinedData:
 			shaderConfig.resourceBindings.push_back(makeResourceBinding(binding, stage, descriptorSetIndex, bindingIndex, 1, SPIRType::Void, immutableSampler));
@@ -282,15 +287,20 @@ static void addResourceBindingToShaderConfig(SPIRVToMSLConversionConfiguration& 
 		case MVKDescriptorGPULayout::TexSampSoA:
 		case MVKDescriptorGPULayout::Tex2SampSoA:
 		case MVKDescriptorGPULayout::Tex3SampSoA:
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA:
 			shaderConfig.resourceBindings.push_back(makeResourceBinding(binding, stage, descriptorSetIndex, bindingIndex, count, SPIRType::SampledImage, immutableSampler));
 			break;
 
 		case MVKDescriptorGPULayout::None:
 			return;
 
-		case MVKDescriptorGPULayout::InlineData:
-			assert(!"SPIRV-Cross doesn't currently support inline data");
-			return;
+		case MVKDescriptorGPULayout::InlineData: {
+			mvk::MSLResourceBinding rb = makeResourceBinding(binding, stage, descriptorSetIndex, bindingIndex, count, SPIRType::Void, immutableSampler);
+			rb.isInlineUniformBlock = true;
+			shaderConfig.resourceBindings.push_back(rb);
+			break;
+		}
 	}
 }
 
@@ -304,6 +314,8 @@ void MVKPipelineLayout::populateShaderConversionConfig(SPIRVToMSLConversionConfi
 	shaderConfig.discreteDescriptorSets.clear();
 	shaderConfig.dynamicBufferDescriptors.clear();
 	shaderConfig.samplerRecordDescriptors.clear();
+	shaderConfig.sizedBufferDescriptorSetMask = 0;
+	shaderConfig.elementMajorPlanarDescriptorSetMask = 0;
 
 	// Add any resource bindings used by push-constants.
 	for (uint32_t i = 0; i < kMVKShaderStageCount; i++) {
@@ -325,6 +337,8 @@ void MVKPipelineLayout::populateShaderConversionConfig(SPIRVToMSLConversionConfi
 		bool argbuf = layout->argBufMode() != MVKArgumentBufferMode::Off;
 		const bool isMetal3DB = argbuf && layout->isDescriptorBuffer() && layout->argBufMode() == MVKArgumentBufferMode::Metal3;
 		if (isMetal3DB) {
+			shaderConfig.sizedBufferDescriptorSetMask |= (1u << dslIdx);
+			shaderConfig.elementMajorPlanarDescriptorSetMask |= (1u << dslIdx);
 		}
 		if (argbuf) {
 			if (layout->needsSizeBuf()) {
@@ -864,6 +878,7 @@ static bool hasBuffer(MVKDescriptorGPULayout layout) {
 	switch (layout) {
 		case MVKDescriptorGPULayout::Buffer:
 		case MVKDescriptorGPULayout::BufferAuxSize:
+		case MVKDescriptorGPULayout::BufferSized:
 		case MVKDescriptorGPULayout::TexBufSoA:
 			return true;
 		default:
@@ -1504,7 +1519,7 @@ static MVKShaderStage mvkSlotStageForExecModel(spv::ExecutionModel execModel) {
 } // anonymous namespace
 
 /** Populate a MVKStageResourceBits based on the resources used by the given shader info. */
-static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLConversionConfiguration& src, SPIRVToMSLConversionResultInfo& results, spv::ExecutionModel stage, const MVKPipeline* pipeline = nullptr) { (void)pipeline;
+static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLConversionConfiguration& src, SPIRVToMSLConversionResultInfo& results, spv::ExecutionModel stage, const MVKPipeline* pipeline) {
 	// cardinality-limited emulated-64-bit-atomics warnings (once per
 	// device per flavor; every pipeline type and stage funnels through here).
 	if (results.usesEmulatedInt64Atomics)
@@ -1875,10 +1890,6 @@ static void warnIfUnsupportedRobustnessEnabled(MVKPipeline* pipeline, const T* p
 	}
 }
 
-static MVKShaderModule* getOrCreateShaderModule(MVKPipeline* pipeline, MVKDevice* device, const VkPipelineShaderStageCreateInfo* pCreateInfo, bool& ownsModule);
-[[maybe_unused]] static MVKShaderModule* getOrCreateShaderModule(MVKDevice* device, const VkPipelineShaderStageCreateInfo* pCreateInfo, bool& ownsModule) {
-	return getOrCreateShaderModule(nullptr, device, pCreateInfo, ownsModule);
-}
 static MVKShaderModule* getOrCreateShaderModule(MVKPipeline* pipeline, MVKDevice* device,
                                                 const VkPipelineShaderStageCreateInfo* pCreateInfo,
                                                 bool& ownsShaderModule) {
@@ -11853,6 +11864,8 @@ static MVKShaderModuleKey mvkComputeMonolithicRTKey(const MVKSmallVector<MVKMono
 		mix2(cfg.options.rtSoftwareTraversal ? 1u : 0u);
 		mix2(static_cast<uint64_t>(cfg.options.entryPointStage));
 		mix2((cfg.options.shouldFlipVertexY ? 1u : 0u) | (cfg.options.shouldFixupClipSpace ? 2u : 0u));
+		mix2(cfg.sizedBufferDescriptorSetMask);
+		mix2(cfg.elementMajorPlanarDescriptorSetMask);
 
 		mix2(cfg.discreteDescriptorSets.size());
 		for (uint32_t dsIdx : cfg.discreteDescriptorSets) {
@@ -11877,6 +11890,7 @@ static MVKShaderModuleKey mvkComputeMonolithicRTKey(const MVKSmallVector<MVKMono
 			mix2(rbb.msl_texture);
 			mix2(rbb.msl_sampler);
 			mix2(rb.requiresConstExprSampler ? 1u : 0u);
+			mix2(rb.isInlineUniformBlock ? 1u : 0u);
 			if (rb.requiresConstExprSampler) {
 				const auto& cs = rb.constExprSampler;
 				uint32_t lodMinBits = 0, lodMaxBits = 0;
@@ -15887,10 +15901,180 @@ void MVKPipelineCache::writeData(ostream& outstream, bool isCounting) {
 #endif
 }
 
+#if MVK_USE_CEREAL
+namespace cereal {
+
+template <class T>
+struct MVKCerealMinWireBytes {
+	static constexpr uint64_t value = (std::is_arithmetic<T>::value || std::is_enum<T>::value) ? sizeof(T) : 1ull;
+};
+template <class A, class B>
+struct MVKCerealMinWireBytes<std::pair<A, B>> {
+	static constexpr uint64_t value = MVKCerealMinWireBytes<A>::value + MVKCerealMinWireBytes<B>::value;
+};
+template <> struct MVKCerealMinWireBytes<mvk::MSLResourceBinding>         { static constexpr uint64_t value = 135ull; };
+template <> struct MVKCerealMinWireBytes<mvk::MSLShaderInterfaceVariable> { static constexpr uint64_t value = 41ull; };
+template <> struct MVKCerealMinWireBytes<mvk::MVKGSRecordNode>            { static constexpr uint64_t value = 28ull; };
+template <> struct MVKCerealMinWireBytes<mvk::SamplerRecordDescriptor>    { static constexpr uint64_t value = 21ull; };
+template <> struct MVKCerealMinWireBytes<mvk::SPIRVToMSLSamplerRecordFC>  { static constexpr uint64_t value = 20ull; };
+template <> struct MVKCerealMinWireBytes<mvk::DescriptorBinding>          { static constexpr uint64_t value = 16ull; };
+template <> struct MVKCerealMinWireBytes<mvk::MSLFallbackUsedBinding>     { static constexpr uint64_t value = 12ull; };
+template <> struct MVKCerealMinWireBytes<mvk::MSLSpecializationMacroInfo> { static constexpr uint64_t value = 10ull; };
+
+// Bounds-checked BinaryInputArchive for untrusted VkPipelineCache blobs.
+// Prevents zero-byte OOM amplification on forged container lengths before resize().
+class MVKBoundedBinaryInputArchive : public InputArchive<MVKBoundedBinaryInputArchive, AllowEmptyClassElision> {
+public:
+	MVKBoundedBinaryInputArchive(std::istream& stream, size_t initialDataSize) :
+		InputArchive<MVKBoundedBinaryInputArchive, AllowEmptyClassElision>(this),
+		_stream(stream),
+		_allocBudget(std::max<uint64_t>(256ull * 1024ull * 1024ull,
+										(static_cast<uint64_t>(initialDataSize) <= (UINT64_MAX / 4ull))
+											? static_cast<uint64_t>(initialDataSize) * 4ull
+											: UINT64_MAX)) {}
+
+	~MVKBoundedBinaryInputArchive() CEREAL_NOEXCEPT = default;
+
+	void loadBinary(void* const data, std::streamsize size) {
+		if (size < 0) {
+			throw Exception("Negative read size in pipeline cache stream.");
+		}
+		if (size == 0) { return; }
+		auto const readSize = _stream.rdbuf()->sgetn(reinterpret_cast<char*>(data), size);
+		if (readSize != size) {
+			throw Exception("Failed to read " + std::to_string(size) + " bytes from input stream! Read " + std::to_string(readSize));
+		}
+	}
+
+	uint64_t availableBytes() const {
+		auto* rdb = _stream.rdbuf();
+		return rdb ? static_cast<uint64_t>(std::max<std::streamsize>(0, rdb->in_avail())) : 0ull;
+	}
+
+	void reserveAllocBudget(uint64_t bytes) {
+		if (bytes > _allocBudget || _allocUsed > _allocBudget - bytes) {
+			throw Exception("Pipeline cache deserialization exceeded cumulative allocation budget.");
+		}
+		_allocUsed += bytes;
+	}
+
+private:
+	std::istream& _stream;
+	uint64_t _allocBudget = 0;
+	uint64_t _allocUsed = 0;
+};
+
+template <class T> inline
+typename std::enable_if<std::is_arithmetic<T>::value, void>::type
+CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, T& t) {
+	ar.loadBinary(std::addressof(t), sizeof(t));
+}
+
+template <class T> inline
+void CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, NameValuePair<T>& t) {
+	ar(t.value);
+}
+
+template <class T> inline
+void CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, SizeTag<T>& t) {
+	ar(t.size);
+}
+
+template <class T> inline
+void CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, BinaryData<T>& bd) {
+	ar.loadBinary(bd.data, static_cast<std::streamsize>(bd.size));
+}
+
+template <class T, class A> inline
+typename std::enable_if<std::is_arithmetic<T>::value && !std::is_same<T, bool>::value, void>::type
+CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, std::vector<T, A>& vector) {
+	size_type count = 0;
+	ar(make_size_tag(count));
+	const uint64_t n = static_cast<uint64_t>(count);
+	const uint64_t minWire = MVKCerealMinWireBytes<T>::value;
+	if (n > ar.availableBytes() / minWire || n > UINT64_MAX / sizeof(T)) {
+		throw Exception("Corrupt arithmetic vector count in pipeline cache.");
+	}
+	ar.reserveAllocBudget(n * sizeof(T));
+	vector.resize(static_cast<std::size_t>(n));
+	if (n > 0) {
+		ar(binary_data(vector.data(), static_cast<std::size_t>(n) * sizeof(T)));
+	}
+}
+
+template <class T, class A> inline
+typename std::enable_if<!std::is_arithmetic<T>::value && !std::is_same<T, bool>::value, void>::type
+CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, std::vector<T, A>& vector) {
+	size_type count = 0;
+	ar(make_size_tag(count));
+	const uint64_t n = static_cast<uint64_t>(count);
+	const uint64_t minWire = MVKCerealMinWireBytes<T>::value;
+	if (n > ar.availableBytes() / minWire || n > UINT64_MAX / sizeof(T)) {
+		throw Exception("Corrupt vector count in pipeline cache.");
+	}
+	ar.reserveAllocBudget(n * sizeof(T));
+	vector.resize(static_cast<std::size_t>(n));
+	for (auto&& v : vector) {
+		ar(v);
+	}
+}
+
+template <class A> inline
+void CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, std::vector<bool, A>& vector) {
+	size_type count = 0;
+	ar(make_size_tag(count));
+	const uint64_t n = static_cast<uint64_t>(count);
+	if (n > ar.availableBytes()) {
+		throw Exception("Corrupt bool vector count in pipeline cache.");
+	}
+	ar.reserveAllocBudget((n + 7ull) / 8ull);
+	vector.resize(static_cast<std::size_t>(n));
+	for (auto&& v : vector) {
+		bool b = false;
+		ar(b);
+		v = b;
+	}
+}
+
+template <class CharT, class Traits, class Alloc> inline
+void CEREAL_LOAD_FUNCTION_NAME(MVKBoundedBinaryInputArchive& ar, std::basic_string<CharT, Traits, Alloc>& str) {
+	size_type count = 0;
+	ar(make_size_tag(count));
+	const uint64_t n = static_cast<uint64_t>(count);
+	if (n > ar.availableBytes() / sizeof(CharT) || n > UINT64_MAX / sizeof(CharT)) {
+		throw Exception("Corrupt string length in pipeline cache.");
+	}
+	ar.reserveAllocBudget(n * sizeof(CharT));
+	str.resize(static_cast<std::size_t>(n));
+	if (n > 0) {
+		ar(binary_data(const_cast<CharT*>(str.data()), static_cast<std::size_t>(n) * sizeof(CharT)));
+	}
+}
+
+namespace traits {
+namespace detail {
+template <>
+struct get_output_from_input<MVKBoundedBinaryInputArchive> {
+	using type = BinaryOutputArchive;
+};
+} // namespace detail
+} // namespace traits
+
+} // namespace cereal
+
+CEREAL_REGISTER_ARCHIVE(cereal::MVKBoundedBinaryInputArchive)
+#endif
+
 // Loads any data indicated by the creation info.
 // This is the compliment of the writeData() function. The two must be kept aligned.
 void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 #if MVK_USE_CEREAL
+	MVKPipelineCacheLoadCompileSink* deserSink = new MVKPipelineCacheLoadCompileSink(_device);
+	struct DeserSinkGuard {
+		MVKPipelineCacheLoadCompileSink* sink;
+		~DeserSinkGuard() { if (sink) { sink->destroy(); } }
+	} deserGuard{deserSink};
+
 	try {
 
 		size_t byteCount = pCreateInfo->initialDataSize;
@@ -15901,7 +16085,7 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 
 		mvk::membuf mb((char*)pCreateInfo->pInitialData, byteCount);
 		istream inStream(&mb);
-		cereal::BinaryInputArchive reader(inStream);
+		cereal::MVKBoundedBinaryInputArchive reader(inStream, byteCount);
 
 		// Read the data header...and ensure correct byte-order.
 		uint32_t hdrComponent;
@@ -15923,6 +16107,7 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 		reader(pcUUID);			// Pipeline cache UUID
 		if ( !mvkAreEqual(pcUUID, dvcProps.pipelineCacheUUID, VK_UUID_SIZE) ) { return; }
 
+		std::vector<MVKShaderLibrary*> loadedLibrariesByOrdinal;
 		bool done = false;
 		while ( !done ) {
 			reader(cacheEntryType);
@@ -15942,11 +16127,187 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 					MVKCompressor<std::string> compressedMSL;
 					reader(compressedMSL);
 
-					// Add the shader library to the staging cache.
-					MVKShaderLibraryCache* slCache = getShaderLibraryCache(smKey);
-					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
-					slCache->addShaderLibrary(&shaderConversionConfig, resultInfo, compressedMSL);
+					// validate MVKCompressor metadata before any decompression allocation.
+					switch (compressedMSL._algorithm) {
+						case MVK_CONFIG_COMPRESSION_ALGORITHM_NONE:
+						case MVK_CONFIG_COMPRESSION_ALGORITHM_LZFSE:
+						case MVK_CONFIG_COMPRESSION_ALGORITHM_ZLIB:
+						case MVK_CONFIG_COMPRESSION_ALGORITHM_LZ4:
+						case MVK_CONFIG_COMPRESSION_ALGORITHM_LZMA:
+							break;
+						default:
+							throw cereal::Exception("Invalid compression algorithm in pipeline cache.");
+					}
+					if (compressedMSL._uncompressedSize > kMVKMaxCachedMSLBytes) {
+						throw cereal::Exception("Cached MSL uncompressed size exceeds maximum allowed limit.");
+					}
+					if (compressedMSL._algorithm == MVK_CONFIG_COMPRESSION_ALGORITHM_NONE) {
+						if (compressedMSL._uncompressedSize != compressedMSL._compressed.size()) {
+							throw cereal::Exception("Uncompressed cached MSL size mismatch.");
+						}
+					} else {
+						if (compressedMSL._uncompressedSize > 0 && compressedMSL._compressed.empty()) {
+							throw cereal::Exception("Empty compressed payload for non-empty cached MSL.");
+						}
+						const uint64_t compSz = static_cast<uint64_t>(compressedMSL._compressed.size());
+						if (compSz <= (UINT64_MAX - 256ull * 1024ull) / 4096ull &&
+							static_cast<uint64_t>(compressedMSL._uncompressedSize) > compSz * 4096ull + 256ull * 1024ull) {
+							throw cereal::Exception("Cached MSL compression ratio exceeds maximum allowed limit.");
+						}
+						reader.reserveAllocBudget(static_cast<uint64_t>(compressedMSL._uncompressedSize));
+					}
 
+					// Add the shader library to the staging cache without poisoning this cache on invalid MSL.
+					MVKShaderLibraryCache* slCache = getShaderLibraryCache(smKey);
+					MVKDeferredCompileDiagnostics deserDiag;
+					MVKShaderLibrary* shLib = slCache->addShaderLibrary(&shaderConversionConfig, resultInfo, compressedMSL, deserSink, &deserDiag);
+					loadedLibrariesByOrdinal.push_back(shLib);
+					for (auto& e : deserDiag.entries) {
+						if (!e.message.empty()) {
+							if (e.isWarningOnly) {
+								reportMessage(MVK_CONFIG_LOG_LEVEL_INFO, "%s", e.message.c_str());
+							} else {
+								reportWarning(VK_SUCCESS, "Ignoring cached shader library during pipeline cache load: %s", e.message.c_str());
+							}
+						}
+						if (e.owner) {
+							e.owner->release();
+							e.owner = nullptr;
+						}
+					}
+					deserDiag.entries.clear();
+					deserDiag.emit();
+					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
+
+					break;
+				}
+
+				case MVKPipelineCacheEntryTypeSpecializedFunctionKeys: {
+					uint64_t startTime = getPerformanceTimestamp();
+					uint32_t groupCount = 0;
+					reader(groupCount);
+					const auto avail = std::max<std::streamsize>(0, inStream.rdbuf()->in_avail());
+					if (groupCount > 65536u || uint64_t(groupCount) * 8ull > static_cast<uint64_t>(avail)) {
+						throw cereal::Exception("Corrupt specialized function-key group count in pipeline cache.");
+					}
+					for (uint32_t gi = 0; gi < groupCount; ++gi) {
+						uint32_t libOrdinal = 0;
+						uint32_t keyCount = 0;
+						reader(libOrdinal);
+						reader(keyCount);
+						const auto keyAvail = std::max<std::streamsize>(0, inStream.rdbuf()->in_avail());
+						if (keyCount > 65536u || uint64_t(keyCount) * 4ull > static_cast<uint64_t>(keyAvail)) {
+							throw cereal::Exception("Corrupt specialized function-key entry count in pipeline cache.");
+						}
+						std::vector<std::string> keys;
+						keys.reserve(keyCount);
+						for (uint32_t ki = 0; ki < keyCount; ++ki) {
+							uint32_t kLen = 0;
+							reader(kLen);
+							const auto strAvail = std::max<std::streamsize>(0, inStream.rdbuf()->in_avail());
+							if (kLen > 65536u || static_cast<uint64_t>(kLen) > static_cast<uint64_t>(strAvail)) {
+								throw cereal::Exception("Corrupt specialized function-key length in pipeline cache.");
+							}
+							std::string kStr(kLen, '\0');
+							if (kLen > 0) {
+								reader(cereal::binary_data(&kStr[0], kLen));
+							}
+							keys.push_back(std::move(kStr));
+						}
+						if (libOrdinal < loadedLibrariesByOrdinal.size() && loadedLibrariesByOrdinal[libOrdinal]) {
+							loadedLibrariesByOrdinal[libOrdinal]->restoreSpecializedFunctionKeys(keys);
+						}
+					}
+					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
+					break;
+				}
+
+				case MVKPipelineCacheEntryTypeMTLBinaryArchive: {
+					uint64_t startTime = getPerformanceTimestamp();
+					std::string archiveData;
+					reader(archiveData);
+					_mtlBinaryArchiveHasContent = rehydrateMTLBinaryArchive(_mtlBinaryArchive, _binaryArchiveGate->tempURL, archiveData);
+					if (_mtlBinaryArchiveHasContent) {
+						_binaryArchiveGate->wasRehydrated.store(true, std::memory_order_release);
+						_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
+					}
+					_mtlBinaryArchiveChanged = _mtlBinaryArchiveHasContent;		// snapshot it on the first counting pass
+					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
+					break;
+				}
+
+				case MVKPipelineCacheEntryTypeMTLBinaryArchiveRT: {
+					uint64_t startTime = getPerformanceTimestamp();
+					std::string archiveData;
+					reader(archiveData);
+					_mtlBinaryArchiveRTHasContent = rehydrateMTLBinaryArchive(_mtlBinaryArchiveRT, _mtlBinaryArchiveRTTempURL, archiveData);
+					_mtlBinaryArchiveRTChanged = _mtlBinaryArchiveRTHasContent;	// snapshot it on the first counting pass
+					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
+					break;
+				}
+
+				case MVKPipelineCacheEntryTypeSamplerLoweringMasks:
+				case MVKPipelineCacheEntryTypeSamplerReductionMasks: {
+					uint64_t startTime = getPerformanceTimestamp();
+					auto& targetMap = (cacheEntryType == MVKPipelineCacheEntryTypeSamplerReductionMasks)
+					    ? _pipelineSamplerReductionMasks
+					    : _pipelineSamplerLodBiasMasks;
+					uint32_t maskCount = 0;
+					reader(maskCount);
+					const auto avail = std::max<std::streamsize>(0, inStream.rdbuf()->in_avail());
+					if (maskCount > 65536u || uint64_t(maskCount) * 9ull > static_cast<uint64_t>(avail)) {
+						throw cereal::Exception("Corrupt sampler mask count in pipeline cache.");
+					}
+					std::vector<std::pair<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>>> parsedMasks;
+					parsedMasks.reserve(maskCount);
+					for (uint32_t i = 0; i < maskCount; i++) {
+						uint64_t key = 0;
+						uint8_t setBitMask = 0;
+						reader(key);
+						reader(setBitMask);
+						std::array<uint64_t, kMVKMaxDescriptorSetCount> masks = {};
+						for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+							if ((setBitMask & static_cast<uint8_t>(1u << s)) != 0) {
+								reader(masks[s]);
+							}
+						}
+						if (key != 0 && mvkAnySamplerBit(masks)) {
+							parsedMasks.emplace_back(key, masks);
+						}
+					}
+					for (const auto& entry : parsedMasks) {
+						auto& dst = targetMap[entry.first];
+						for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+							dst[s] |= entry.second[s];
+						}
+					}
+					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
+					break;
+				}
+
+				case MVKPipelineCacheEntryTypeRTActive2DRaygenMasks: {
+					uint64_t startTime = getPerformanceTimestamp();
+					uint32_t rgCount = 0;
+					reader(rgCount);
+					const auto avail = std::max<std::streamsize>(0, inStream.rdbuf()->in_avail());
+					if (rgCount > 65536u || uint64_t(rgCount) * 16ull > static_cast<uint64_t>(avail)) {
+						throw cereal::Exception("Corrupt RT active raygen mask count in pipeline cache.");
+					}
+					std::vector<std::pair<uint64_t, uint64_t>> parsedMasks;
+					parsedMasks.reserve(rgCount);
+					for (uint32_t i = 0; i < rgCount; i++) {
+						uint64_t key = 0;
+						uint64_t mask = 0;
+						reader(key);
+						reader(mask);
+						if (key != 0 && mask != 0) {
+							parsedMasks.emplace_back(key, mask);
+						}
+					}
+					for (const auto& entry : parsedMasks) {
+						_pipelineActive2DRaygenMasks[entry.first] |= entry.second;
+					}
+					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
 					break;
 				}
 
@@ -15957,11 +16318,15 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 			}
 		}
 
-	} catch (cereal::Exception& ex) {
-		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Error reading pipeline cache data: %s", ex.what()));
+	} catch (const cereal::Exception& ex) {
+		reportWarning(VK_SUCCESS, "Ignoring corrupt or incompatible pipeline cache data: %s", ex.what());
+	} catch (const std::exception& ex) {
+		reportWarning(VK_SUCCESS, "Ignoring corrupt or incompatible pipeline cache data: %s", ex.what());
+	} catch (...) {
+		reportWarning(VK_SUCCESS, "Ignoring corrupt or incompatible pipeline cache data: unknown exception");
 	}
 #else
-	setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build MoltenVK with MVK_USE_CEREAL=1 build setting."));
+	reportWarning(VK_SUCCESS, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build MoltenVK with MVK_USE_CEREAL=1 build setting.");
 #endif
 }
 
@@ -16911,7 +17276,8 @@ namespace mvk {
 		archive(rb.resourceBinding,
 				rb.constExprSampler,
 				rb.requiresConstExprSampler,
-				rb.outIsUsedByShader);
+				rb.outIsUsedByShader,
+				rb.isInlineUniformBlock);
 	}
 
 	template<class Archive>
@@ -16982,10 +17348,12 @@ namespace mvk {
 				cfg.prevStageOutputsComplete,
 				cfg.gsKeptVertexOutputBuiltins,
 				cfg.gsSuppressCullToClipLowering,
+				cfg.sizedBufferDescriptorSetMask,
 				cfg.fixedSpecConstants,
 				cfg.samplerRecordDescriptors,
 				cfg.outFallbackUsedBindings,
-				cfg.fbFetchSlotMap);
+				cfg.fbFetchSlotMap,
+				cfg.elementMajorPlanarDescriptorSetMask);
 	}
 
 	template<class Archive>
@@ -17834,14 +18202,14 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(71);		// sizeof 376, archive 305, pad 71 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
-	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(1);		// sizeof 136, archive 135, pad 1
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SamplerRecordDescriptor>(3);		// sizeof 24, archive 21, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFallbackUsedBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(231);		// sizeof 640, archive 409, pad 231 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(223);		// sizeof 640, archive 417, pad 223 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLSamplerRecordFC>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(76);		// sizeof 256, archive 180, pad 76 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)

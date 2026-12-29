@@ -133,6 +133,7 @@ MVK_PUBLIC_SYMBOL mvk::MSLShaderInterfaceVariable::MSLShaderInterfaceVariable() 
 MVK_PUBLIC_SYMBOL bool mvk::MSLResourceBinding::matches(const MSLResourceBinding& other) const {
 	if (memcmp(&resourceBinding, &other.resourceBinding, sizeof(resourceBinding)) != 0) { return false; }
 	if (requiresConstExprSampler != other.requiresConstExprSampler) { return false; }
+	if (isInlineUniformBlock != other.isInlineUniformBlock) { return false; }
 	if (requiresConstExprSampler) {
 		if (memcmp(&constExprSampler, &other.constExprSampler, sizeof(constExprSampler)) != 0) { return false; }
 	}
@@ -255,6 +256,8 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
 	if (gsMaskVertexOutputBuiltins != other.gsMaskVertexOutputBuiltins) { return false; }
 	if (gsKeptVertexOutputBuiltins != other.gsKeptVertexOutputBuiltins) { return false; }
 	if (gsSuppressCullToClipLowering != other.gsSuppressCullToClipLowering) { return false; }
+	if (sizedBufferDescriptorSetMask != other.sizedBufferDescriptorSetMask) { return false; }
+	if (elementMajorPlanarDescriptorSetMask != other.elementMajorPlanarDescriptorSetMask) { return false; }
 	if (prevStageOutputsComplete != other.prevStageOutputsComplete) { return false; }
 	// Baked spec-constant values change the emitted interface structs (member counts), so they
 	// are part of conversion identity. MVKShaderModule builds the list sorted by constant ID,
@@ -1019,6 +1022,9 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 				if (rb.requiresConstExprSampler) {
 					pMSLCompiler->remap_constexpr_sampler_by_binding(rbb.desc_set, rbb.binding, rb.constExprSampler);
 				}
+				if (rb.isInlineUniformBlock && shaderConfig.options.mslOptions.argument_buffers) {
+					pMSLCompiler->add_inline_uniform_block(rbb.desc_set, rbb.binding, rbb.count);
+				}
 			}
 		}
 
@@ -1074,6 +1080,23 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			pMSLCompiler->add_discrete_descriptor_set(dsIdx);
 		}
 
+		// VK_EXT_descriptor_buffer: opt-in per descriptor set to 16-byte sized buffer descriptors.
+		if (shaderConfig.options.mslOptions.argument_buffers && shaderConfig.sizedBufferDescriptorSetMask != 0u) {
+			for (uint32_t dsIdx = 0; dsIdx < SPIRV_CROSS_NAMESPACE::kMaxArgumentBuffers; ++dsIdx) {
+				if (shaderConfig.sizedBufferDescriptorSetMask & (1u << dsIdx)) {
+					pMSLCompiler->set_argument_buffer_sized_buffer_descriptors(dsIdx, true);
+				}
+			}
+		}
+
+		// VK_EXT_descriptor_buffer: opt-in per descriptor set to element-major [N * P] YCbCr planes.
+		if (shaderConfig.options.mslOptions.argument_buffers && shaderConfig.elementMajorPlanarDescriptorSetMask != 0u) {
+			for (uint32_t dsIdx = 0; dsIdx < SPIRV_CROSS_NAMESPACE::kMaxArgumentBuffers; ++dsIdx) {
+				if (shaderConfig.elementMajorPlanarDescriptorSetMask & (1u << dsIdx)) {
+					pMSLCompiler->set_argument_buffer_planes_element_major(dsIdx, true);
+				}
+			}
+		}
 
 		// Add any dynamic buffer bindings.
 		// This only has an applies if SPIRVToMSLConversionConfiguration::options::mslOptions::argument_buffers is enabled.

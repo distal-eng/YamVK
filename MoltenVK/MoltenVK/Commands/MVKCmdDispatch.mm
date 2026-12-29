@@ -311,7 +311,12 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	id<MTLComputePipelineState> mtlPipelineState = pipeline->getMTLPipelineState();
 	if ( !mtlPipelineState ) { return; }		// Abort if pipeline could not be created.
 
-	id<MTLVisibleFunctionTable> vft = pipeline->getVisibleFunctionTable();
+	id<MTLVisibleFunctionTable> vft = nil;
+	bool needsSRBuf = false;
+	MVKArrayRef<const MVKRTFnHandlePair> handlePairs;
+	MVKDynamicSamplerLoweringReq dynReq = mvkComputeDynamicSamplerLoweringMask(pipeline, vkRT._descriptorSets);
+	MVKSamplerLoweringSlot slot = pipeline->resolveSamplerLoweringSlot(
+		dynReq, &mtlPipelineState, &vft, &needsSRBuf, &handlePairs);
 
 	// Attribution measurement mode — give this trace its own encoder and label
 	// it, because xctrace buckets GPU time by ENCODER label and records no compute debug
@@ -324,16 +329,44 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	// Metal compute encoder or pushing the debug group so any OOM refusal returns cleanly
 	// without dispatching a lowered PSO against unpatched hitSBT handles or null samplerRecords.
 	MVKPipelineLayout* layout = pipeline->getLayout();
-	const MVKMTLBufferAllocation* srBuf = nullptr; (void)srBuf;
+	const MVKMTLBufferAllocation* srBuf = nullptr;
+	if ((pipeline->getPrimaryLoweringMask() != 0 || slot != MVKSamplerLoweringSlot::Primary) && needsSRBuf) {
+		const MVKPipelineLayoutSamplerInfo* layoutInfo = layout ? layout->samplerInfo() : nullptr;
+		uint32_t totalRecords = layoutInfo ? layoutInfo->totalMaxDynamicRecords : 0;
+		if (totalRecords > 0) {
+			uint32_t wordCount = totalRecords * 2u;
+			srBuf = state.gatherRTSamplerRecords(*cmdEncoder, pipeline, wordCount);
+			if ( !srBuf ) { return; }
+		}
+	}
 
 	uint64_t maxDeviceSBTBytes = cmdEncoder->getDevice()->getMaxSBTBufferBytes();
 	uint64_t shadowAllocBytes = std::max<uint64_t>(mvkAlignByteCount(std::max<uint64_t>(maxDeviceSBTBytes, 4096ull), 64ull), 64ull);
-	(void)shadowAllocBytes;
-	bool patchInd2 = false; (void)patchInd2;
-	bool patchDirect = false; (void)patchDirect;
+	bool patchInd2 = (slot != MVKSamplerLoweringSlot::Primary) && handlePairs.size() > 0 && indirectCommand2Address != 0;
+	bool patchDirect = (slot != MVKSamplerLoweringSlot::Primary) && handlePairs.size() > 0 && indirectCommand2Address == 0 &&
+	                   _hitSBT.deviceAddress != 0 && _hitSBT.size >= 32 && (_hitSBT.stride == 0 || _hitSBT.stride >= 32);
+	id<MTLComputePipelineState> patchPSO = nil;
+	const MVKMTLBufferAllocation* pairsBuf = nullptr;
 	const MVKMTLBufferAllocation* shadowCmd2 = nullptr;
 	const MVKMTLBufferAllocation* shadowHitSBTInd2 = nullptr;
 	const MVKMTLBufferAllocation* shadowHitSBT = nullptr;
+	size_t pairsBytes = handlePairs.size() * sizeof(MVKRTFnHandlePair);
+	if (patchInd2 || patchDirect) {
+		patchPSO = cmdEncoder->getDevice()->getRTPatchHitSBTHandlesMTLComputePipelineState(patchInd2);
+		if ( !patchPSO ) { return; }
+		if (pairsBytes > 4096) {
+			pairsBuf = cmdEncoder->getTempMTLBuffer(pairsBytes);
+			if ( !pairsBuf ) { return; }
+			memcpy(pairsBuf->getContents(), handlePairs.data(), pairsBytes);
+		}
+		if (patchInd2) {
+			shadowCmd2 = cmdEncoder->getTempMTLBuffer(sizeof(VkTraceRaysIndirectCommand2KHR), true);
+			if ( !shadowCmd2 ) { return; }
+		} else {
+			shadowHitSBT = cmdEncoder->getTempMTLBuffer(std::max<NSUInteger>(_hitSBT.size, 64), true);
+			if ( !shadowHitSBT ) { return; }
+		}
+	}
 
 	bool supportsApple10 = cmdEncoder->getPhysicalDevice()->getMTLDeviceCapabilities().supportsApple10;
 	bool apple10MaskActive = supportsApple10 || pipeline->usesApple10IFBMask64() || false;
@@ -382,6 +415,10 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	if (splitEncoder) { cmdEncoder->endCurrentMetalEncoding(); }
 
 	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch);
+	if (patchInd2) {
+		shadowHitSBTInd2 = cmdEncoder->acquireRTShadowHitSBTInd2Buffer(shadowAllocBytes, mtlEncoder);
+		if ( !shadowHitSBTInd2 ) { return; }
+	}
 	if (compactInd2 || compactDirect) {
 		compactIFB = cmdEncoder->acquireRTCompactIFBBuffer(compactAllocBytes, mtlEncoder);
 		if ( !compactIFB.alloc ) { return; }
@@ -426,6 +463,73 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	// translating live handles via handlePairs without mutating the app's SBT buffer.
 	uint64_t effectiveHitSBTAddress = _hitSBT.deviceAddress;
 	bool emittedInternalBarrierBeforeCompact = false;
+	if (patchInd2 || patchDirect) {
+		auto bindHandlePairs = [&](uint32_t slot) {
+			if (pairsBuf) {
+				mtlState.bindBuffer(mtlEncoder, pairsBuf->_mtlBuffer, pairsBuf->_offset, slot);
+			} else {
+				mtlState.bindBytes(mtlEncoder, handlePairs.data(), pairsBytes, slot);
+			}
+		};
+		if (patchInd2) {
+			uint64_t cmd2LaunchSizeOffset = launchSizeAddress - indirectCommand2Address;
+			uint64_t shadowCmd2Addr = shadowCmd2->_mtlBuffer.gpuAddress + shadowCmd2->_offset;
+			uint64_t shadowHitSBTAddr = shadowHitSBTInd2->_mtlBuffer.gpuAddress + shadowHitSBTInd2->_offset;
+			MVKAssert((shadowHitSBTAddr & 63ull) == 0ull, "RT shadow hit SBT (Indirect2) must be 64-byte aligned for Apple10+ hardware IFB.");
+			mtlState.bindPipeline(mtlEncoder, patchPSO);
+			mtlState.bindBuffer(mtlEncoder, shadowCmd2->_mtlBuffer, shadowCmd2->_offset, 0);
+			mtlState.bindBuffer(mtlEncoder, shadowHitSBTInd2->_mtlBuffer, shadowHitSBTInd2->_offset, 1);
+			struct {
+				uint64_t srcCmd2Address;
+				uint64_t shadowSBTAddress;
+				uint64_t shadowSBTMaxBytes;
+				uint32_t pairCount;
+				uint32_t pad;
+			} patchParams = {
+				indirectCommand2Address, shadowHitSBTAddr, shadowAllocBytes,
+				static_cast<uint32_t>(handlePairs.size()), 0,
+			};
+			mtlState.bindBytes(mtlEncoder, &patchParams, sizeof(patchParams), 2);
+			bindHandlePairs(3);
+			NSUInteger gridW = 1024;
+			NSUInteger tgW = std::min<NSUInteger>(gridW, std::max<NSUInteger>(patchPSO.maxTotalThreadsPerThreadgroup, 1));
+			[mtlEncoder dispatchThreads: MTLSizeMake(gridW, 1, 1)
+				  threadsPerThreadgroup: MTLSizeMake(tgW, 1, 1)];
+			if (cmdEncoder->needsInternalComputeBarrier()) {
+				[mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers];
+				emittedInternalBarrierBeforeCompact = true;
+			}
+			indirectCommand2Address = shadowCmd2Addr;
+			launchSizeAddress = shadowCmd2Addr + cmd2LaunchSizeOffset;
+		} else {
+			uint64_t shadowHitSBTAddr = shadowHitSBT->_mtlBuffer.gpuAddress + shadowHitSBT->_offset;
+			MVKAssert((shadowHitSBTAddr & 63ull) == 0ull, "RT shadow hit SBT must be 64-byte aligned for Apple10+ hardware IFB.");
+			mtlState.bindPipeline(mtlEncoder, patchPSO);
+			mtlState.bindBuffer(mtlEncoder, shadowHitSBT->_mtlBuffer, shadowHitSBT->_offset, 0);
+			struct {
+				uint64_t srcSBTAddress;
+				uint64_t sbtSize;
+				uint64_t sbtStride;
+				uint32_t pairCount;
+				uint32_t pad;
+			} patchParams = {
+				_hitSBT.deviceAddress, _hitSBT.size, _hitSBT.stride,
+				static_cast<uint32_t>(handlePairs.size()), 0,
+			};
+			mtlState.bindBytes(mtlEncoder, &patchParams, sizeof(patchParams), 1);
+			bindHandlePairs(2);
+			uint64_t words = (_hitSBT.size + 7ull) / 8ull;
+			NSUInteger gridW = static_cast<NSUInteger>(std::clamp<uint64_t>(words, 1ull, 1024ull));
+			NSUInteger tgW = std::min<NSUInteger>(gridW, std::max<NSUInteger>(patchPSO.maxTotalThreadsPerThreadgroup, 1));
+			[mtlEncoder dispatchThreads: MTLSizeMake(gridW, 1, 1)
+				  threadsPerThreadgroup: MTLSizeMake(tgW, 1, 1)];
+			if (cmdEncoder->needsInternalComputeBarrier()) {
+				[mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers];
+				emittedInternalBarrierBeforeCompact = true;
+			}
+			effectiveHitSBTAddress = shadowHitSBTAddr;
+		}
+	}
 
 	if (compactPSO && compactIFB.alloc) {
 		if (compactIFB.needsBarrier && !emittedInternalBarrierBeforeCompact && cmdEncoder->needsInternalComputeBarrier()) {
@@ -648,6 +752,10 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 		}
 	}
 
+	if (srBuf) {
+		params.samplerRecords = srBuf->_mtlBuffer.gpuAddress + srBuf->_offset;
+		[mtlEncoder useResource: srBuf->_mtlBuffer usage: MTLResourceUsageRead];
+	}
 	id<MTLBuffer> zeroBuf = cmdEncoder->getDevice()->getRobustZeroMTLBuffer();
 	if (zeroBuf) {
 		params.robustZeroAddress = zeroBuf.gpuAddress;

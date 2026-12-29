@@ -182,6 +182,7 @@ namespace mvk {
 		SPIRV_CROSS_NAMESPACE::MSLConstexprSampler constExprSampler;
 		bool requiresConstExprSampler = false;
 		bool outIsUsedByShader = false;
+		bool isInlineUniformBlock = false;
 
 		/**
 		 * Returns whether the specified resource binding match this one.
@@ -330,6 +331,10 @@ namespace mvk {
 		 stage must consume) the raw, unmerged clip/cull interface. Part of conversion identity —
 		 the same VS/FS module converts differently inside and outside a geometry pipeline. */
 		bool gsSuppressCullToClipLowering = false;
+		/** VK_EXT_descriptor_buffer: per-descriptor-set bitmask (bit d => set d) whose UBO/SSBO
+		 argument-buffer entries use 16-byte spvBufferDescriptor<AS T*> with inline uint length.
+		 Placed in the existing 4-byte alignment hole after gsSuppressCullToClipLowering (+532, +0 B). */
+		uint32_t sizedBufferDescriptorSetMask = 0;
 		/** Specialization constants to resolve to literals BEFORE MSL generation, as sorted
 		 (constantID, value) pairs. Needed when a spec constant sizes an INPUT/OUTPUT interface
 		 array: the flattened stage-in/out struct's member COUNT bakes into the MSL text, so the
@@ -341,6 +346,10 @@ namespace mvk {
 		std::vector<SamplerRecordDescriptor> samplerRecordDescriptors;
 		std::vector<MSLFallbackUsedBinding> outFallbackUsedBindings;
 		MSLFramebufferFetchSlotMap fbFetchSlotMap;
+		/** VK_EXT_descriptor_buffer: per-descriptor-set bitmask (bit d => set d) whose multi-planar
+		 YCbCr combined image-sampler bindings pack planes element-major (`[N * P]`) inside the argument
+		 buffer struct. Placed in the trailing 4-byte tail hole after fbFetchSlotMap (+636, +0 B). */
+		uint32_t elementMajorPlanarDescriptorSetMask = 0;
 
 
 		/** Returns whether the pipeline stage being converted supports vertex attributes. */
