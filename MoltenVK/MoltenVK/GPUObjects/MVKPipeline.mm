@@ -15967,7 +15967,7 @@ VkResult MVKPipelineCache::writeDataImpl(size_t* pDataSize, void* pData,
 	}
 #else
 	*pDataSize = 0;
-	return reportError(VK_INCOMPLETE, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build MoltenVK with MVK_USE_CEREAL=1 build setting.");
+	return reportError(VK_INCOMPLETE, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build YamVK (MoltenVK fork) with MVK_USE_CEREAL=1 build setting.");
 #endif
 }
 
@@ -16158,7 +16158,7 @@ void MVKPipelineCache::writeData(ostream& outstream, bool isCounting) {
 	cacheEntryType = MVKPipelineCacheEntryTypeEOF;
 	writer(cacheEntryType);
 #else
-	MVKAssert(false, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build MoltenVK with MVK_USE_CEREAL=1 build setting.");
+	MVKAssert(false, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build YamVK (MoltenVK fork) with MVK_USE_CEREAL=1 build setting.");
 #endif
 }
 
@@ -16587,7 +16587,7 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 		reportWarning(VK_SUCCESS, "Ignoring corrupt or incompatible pipeline cache data: unknown exception");
 	}
 #else
-	reportWarning(VK_SUCCESS, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build MoltenVK with MVK_USE_CEREAL=1 build setting.");
+	reportWarning(VK_SUCCESS, "Pipeline cache serialization is unavailable. To enable pipeline cache serialization, build YamVK (MoltenVK fork) with MVK_USE_CEREAL=1 build setting.");
 #endif
 }
 

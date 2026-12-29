@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKLayers.h"
 #include "MVKFoundation.h"
 #include <mutex>
@@ -42,7 +43,7 @@ MVKLayer::MVKLayer() : _supportedInstanceExtensions(nullptr, true) {
 	mvkClear(_layerProperties.layerName, VK_MAX_EXTENSION_NAME_SIZE);
 	strcpy(_layerProperties.layerName, kMVKMoltenVKDriverLayerName);
 	mvkClear(_layerProperties.description, VK_MAX_DESCRIPTION_SIZE);
-	strcpy(_layerProperties.description, "MoltenVK driver layer");
+	strcpy(_layerProperties.description, "YamVK driver layer (MoltenVK fork)");
 	_layerProperties.specVersion = getMVKConfig().apiVersionToAdvertise;
 	_layerProperties.implementationVersion = MVK_VERSION;
 

@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKExtensions.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
@@ -168,7 +169,7 @@ VkResult MVKExtensionList::enable(uint32_t count, const char* const* names, cons
 			if (mvkStringsAreEqual(extnName, VK_MVK_MOLTENVK_EXTENSION_NAME)) {
 				reportMessage(MVK_CONFIG_LOG_LEVEL_WARNING, "Extension %s is deprecated."
 							  " For access to Metal objects, use extension %s."
-							  " For MoltenVK configuration, use extension %s,  or environment variables."
+							  " For YamVK (MoltenVK fork) configuration, use extension %s,  or environment variables."
 							  " For other %s functions, use with extreme caution. Calling these functions with"
 							  " handles and objects retrieved from other Vulkan layers will cause crashes.",
 							  VK_MVK_MOLTENVK_EXTENSION_NAME, VK_EXT_METAL_OBJECTS_EXTENSION_NAME,

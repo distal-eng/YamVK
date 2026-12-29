@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKEnvironment.h"
 #include "mvk_deprecated_api.h"
 #include "MVKInstance.h"
@@ -68,7 +69,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkSetMoltenVKConfigurationMVK(
 	size_t*                                     pConfigurationSize) {
 
 	// Start with copy of current config, in case incoming is not fully copied
-	MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_WARNING, "vkSetMoltenVKConfigurationMVK() is deprecated. To set MoltenVK configuration parameters, the VK_EXT_layer_settings extension, or environment variables.");
+	MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_WARNING, "vkSetMoltenVKConfigurationMVK() is deprecated. To set YamVK (MoltenVK fork) configuration parameters, use the VK_EXT_layer_settings extension, or environment variables.");
 	MVKConfiguration mvkCfg = getGlobalMVKConfig();
 	VkResult rslt = mvkCopyGrowingStruct(&mvkCfg, pConfiguration, pConfigurationSize);
 	mvkSetGlobalConfig(mvkCfg);

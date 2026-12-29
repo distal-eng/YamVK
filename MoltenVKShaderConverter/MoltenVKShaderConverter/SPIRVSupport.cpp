@@ -83,7 +83,7 @@ bool mvk::ensureSPIRVEndianness(vector<uint32_t>& spv) {
 void mvk::logSPIRV(const vector<uint32_t>& /*spirv*/, string& spvLog) {
 	spvLog.append("\n");
 	spvLog.append("Decompiled SPIR-V is unavailable. To log decompiled SPIR-V code,\n");
-	spvLog.append("build MoltenVK without the MVK_EXCLUDE_SPIRV_TOOLS build setting.");
+	spvLog.append("build YamVK (MoltenVK fork) without the MVK_EXCLUDE_SPIRV_TOOLS build setting.");
 	spvLog.append("\n");
 }
 

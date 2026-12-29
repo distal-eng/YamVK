@@ -66,6 +66,15 @@
 /** Macro to determine the Vulkan version supported by MoltenVK. */
 #define MVK_VULKAN_API_VERSION					MVK_VULKAN_API_VERSION_HEADER(VK_API_VERSION_1_4)
 
+/** the driver driver identity and version strings (preserving MVK_VERSION_STRING for upstream ABI). */
+#define YAMVK_VERSION_STRING					"1.0"
+#define MVK_DRIVER_NAME							"YamVK"
+#define MVK_DRIVER_INFO							YAMVK_VERSION_STRING " (MoltenVK " MVK_STRINGIFY(MVK_VERSION_MAJOR) "." MVK_STRINGIFY(MVK_VERSION_MINOR) "." MVK_STRINGIFY(MVK_VERSION_PATCH) " fork)"
+#ifdef __cplusplus
+static_assert(sizeof(MVK_DRIVER_NAME) <= VK_MAX_DRIVER_NAME_SIZE, "MVK_DRIVER_NAME exceeds VK_MAX_DRIVER_NAME_SIZE.");
+static_assert(sizeof(MVK_DRIVER_INFO) <= VK_MAX_DRIVER_INFO_SIZE, "MVK_DRIVER_INFO exceeds VK_MAX_DRIVER_INFO_SIZE.");
+#endif
+
 
 #pragma mark -
 #pragma mark MoltenVK Configuration

@@ -1094,8 +1094,8 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 	supportedProps12.driverID = (getMVKConfig().spoofDriverID
 								 ? (VkDriverId)getMVKConfig().spoofDriverID
 								 : VK_DRIVER_ID_MOLTENVK);
-	strcpy(supportedProps12.driverName, kMVKMoltenVKDriverLayerName);
-	strcpy(supportedProps12.driverInfo, MVK_VERSION_STRING);
+	strcpy(supportedProps12.driverName, MVK_DRIVER_NAME);
+	strcpy(supportedProps12.driverInfo, MVK_DRIVER_INFO);
 	supportedProps12.conformanceVersion = testedCTSVer;
 	supportedProps12.denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
 	supportedProps12.roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
@@ -4340,7 +4340,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 39;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 40;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }

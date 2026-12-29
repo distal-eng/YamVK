@@ -735,7 +735,7 @@ MVKInstance::MVKInstance(const VkInstanceCreateInfo* pCreateInfo) : _enabledExte
 	}
     
 	if (_physicalDevices.empty()) {
-		setConfigurationResult(reportError(VK_ERROR_INCOMPATIBLE_DRIVER, "Vulkan is not supported on this device. MoltenVK requires Metal, which is not available on this device."));
+		setConfigurationResult(reportError(VK_ERROR_INCOMPATIBLE_DRIVER, "Vulkan is not supported on this device. YamVK (MoltenVK fork) requires Metal, which is not available on this device."));
 	}
 
 	// Warn if the Vulkan version requires buffer device address, but it is not available.
@@ -1302,7 +1302,8 @@ void MVKInstance::logVersions() {
 	static_assert(string_view(MVK_STRINGIFY(MVK_FRAMEWORK_VERSION)) == MVK_VERSION_STRING, "Xcode build setting CURRENT_PROJECT_VERSION must be identical to the MoltenVK version (MVK_VERSION_STRING).");
 
 	MVKExtensionList allExtns(this, true);
-	MVKLogInfo("MoltenVK version %s, supporting Vulkan version %s.\n\tThe following %d Vulkan extensions are supported:%s",
+	MVKLogInfo("YamVK %s (MoltenVK %s fork), supporting Vulkan version %s.\n\tThe following %d Vulkan extensions are supported:%s",
+			   YAMVK_VERSION_STRING,
 			   MVK_VERSION_STRING,
 			   mvkGetVulkanVersionString(getMVKConfig().apiVersionToAdvertise).c_str(),
 			   allExtns.getEnabledCount(),
