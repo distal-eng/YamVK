@@ -130,6 +130,12 @@ struct MVKImplicitBufferData {
 	uint32_t emulatedReversedDepthViewportMask = 0;
 };
 
+struct MVKSamplerRecordStats {
+	uint64_t scans = 0;
+	uint64_t hits = 0;
+	uint64_t uploads = 0;
+};
+
 enum class MVKResourceUsageStages : uint8_t {
 	Vertex   = static_cast<uint32_t>(MVKMetalGraphicsStage::Vertex),
 	Fragment = static_cast<uint32_t>(MVKMetalGraphicsStage::Fragment),
@@ -186,16 +192,40 @@ struct MVKVulkanGraphicsCommandEncoderState: public MVKVulkanCommonEncoderState 
 	MVKGraphicsPipeline* _pipeline = nullptr;
 	MVKRenderStateData _renderState;
 	MVKVertexMTLBufferBinding _vertexBuffers[kMVKMaxBufferCount];
+	/**
+	 * bumped by every write to `_vertexBuffers` that moves a binding's `size` or
+	 * `stride` (there is exactly one writer, MVKCommandEncoderState::bindVertexBuffers).  The
+	 * vertex-input bounds table is a pure function of the pipeline, the Metal pass's view count and
+	 * those two members of each binding, so this counter is the third member of its cache key
+	 * (MVKVertexBoundsKey) — a dynamic stride arrives through the same write, so it needs no member
+	 * of its own.
+	 */
+	uint32_t _vertexBuffersGeneration = 0;
 	MVKIndexMTLBufferBinding _indexBuffer;
 	VkViewport _viewports[kMVKMaxViewportScissorCount];
 	VkRect2D _scissors[kMVKMaxViewportScissorCount];
 	MTLSamplePosition _sampleLocations[kMVKMaxSampleCount];
 	MVKImplicitBufferData _implicitBufferData[kMVKShaderStageFragment + 1];
 
+	/**
+	 * Transform feedback: the dynamically-SET Vulkan topology (VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY).
+	 * The MTL render state collapses fans and adjacency to plain MTLPrimitiveTypes, which the
+	 * transform-feedback capture cannot classify; this shadow keeps the exact Vulkan value.
+	 * MAX_ENUM until the app sets one (drawing then with a dynamic-topology pipeline is invalid
+	 * usage, which the xfb validate turns into a structured reject).
+	 */
+	VkPrimitiveTopology _dynamicVkPrimitiveTopology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+
 	/** Choose between the dynamic and pipeline render states based on whether the given state flag is marked dynamic on the pipeline. */
 	const MVKRenderStateData& pickRenderState(MVKRenderStateFlag state) const {
 		bool dynamic = _pipeline->getDynamicStateFlags().has(state);
 		return *(dynamic ? &_renderState : &_pipeline->getStaticStateData());
+	}
+
+	/** The draw-time Vulkan primitive topology: the dynamic shadow when the pipeline marks topology dynamic, else the static value. */
+	VkPrimitiveTopology getVkPrimitiveTopology() const {
+		return _pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::PrimitiveTopology)
+			? _dynamicVkPrimitiveTopology : _pipeline->getVkPrimitiveTopology();
 	}
 	MVKArrayRef<const MTLSamplePosition> getSamplePositions() const;
 	bool isBresenhamLines() const;
@@ -216,6 +246,9 @@ struct MVKVulkanGraphicsCommandEncoderState: public MVKVulkanCommonEncoderState 
 	                        MVKDescriptorSet*const* sets,
 	                        uint32_t dynamicOffsetCount,
 	                        const uint32_t* dynamicOffsets);
+	/** Updates `_vertexBuffers` and bumps `_vertexBuffersGeneration` iff any binding's size or stride changed. */
+	void bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers);
+
 };
 
 /** Tracks the state of a Vulkan compute encoder. */

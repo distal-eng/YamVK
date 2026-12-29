@@ -67,7 +67,7 @@ public:
                                 MVKSmallVector<MVKActivatedQuery, kMVKDefaultQueryCount>& out);
 
     /** Finishes the specified queries and marks them as available. */
-    virtual void finishQueries(MVKArrayRef<const uint32_t> queries);
+    virtual void finishQueries(MVKArrayRef<const MVKActivatedQuery> queries);
 
     /** Returns whether a MTLCounterSampleBuffer is being used by this query pool. */
     virtual bool hasMTLCounterBuffer() const { return false; }
@@ -281,7 +281,7 @@ class MVKTimestampQueryPool : public MVKGPUCounterQueryPool {
 public:
 	void endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) override;
 	void endQuery(uint32_t query, VkPipelineStageFlags2 stage, MVKCommandEncoder* cmdEncoder);
-	void finishQueries(MVKArrayRef<const uint32_t> queries) override;
+	void finishQueries(MVKArrayRef<const MVKActivatedQuery> queries) override;
 	/** TS record: the span of the available timestamps an app read (MVK_PRESENT_OBS_FILE armed). */
 	void noteResultsRead(uint32_t firstQuery, uint32_t queryCount, NSData* srcData, std::string& obsOut) override;
 

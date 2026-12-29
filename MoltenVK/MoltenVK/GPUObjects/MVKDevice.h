@@ -1476,6 +1476,7 @@ public:
 	id<MTLFence> getFence(MVKBarrierStage stage, int index) {
 		return _barrierFences[stage][index];
 	}
+	bool disableIndirectCountICB() const { return _disableIndirectCountICB; }
 
 	/** Returns a shared global fence when global test fences are armed. */
 
@@ -1778,6 +1779,7 @@ protected:
 	bool _robustBufferAccessByDefault = false;	// see robustBufferAccessByDefault
 
 	id<MTLFence> _encoderSerialFence = nil;
+	bool _disableIndirectCountICB = false;
 
 	MVKPerformanceStatistics _performanceStats;
     MVKCommandResourceFactory* _commandResourceFactory = nullptr;

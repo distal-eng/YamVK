@@ -191,27 +191,34 @@ protected:
 /**
  * Mixin that can be added to a class whose instances are configured from Vulkan configuration
  * info, and the result of which can be validated and tracked as a queriable Vulkan VkResult.
+ *
+ * the result is atomic with a CAS in setConfigurationResult, because
+ * error reporting can reach it from concurrent compile jobs (MVKMetalCompiler::compile ->
+ * handleError() -> owner setConfigurationResult(), under the dispatch_apply parallel-compile
+ * paths). The CAS preserves the first-error-wins contract under concurrency; single-threaded
+ * behavior is unchanged.
  */
 class MVKConfigurableMixin {
 
 public:
 
 	/** Returns a indication of the success of the configuration of this instance. */
-	VkResult getConfigurationResult() { return _configurationResult; }
+	VkResult getConfigurationResult() { return _configurationResult.load(std::memory_order_acquire); }
 
 	/** If the existing configuration result is VK_SUCCESS, it is set to the specified value. */
 	void setConfigurationResult(VkResult vkResult) {
-		if (_configurationResult == VK_SUCCESS) { _configurationResult = vkResult; }
+		VkResult expected = VK_SUCCESS;
+		_configurationResult.compare_exchange_strong(expected, vkResult, std::memory_order_acq_rel, std::memory_order_acquire);
 	}
 
 	/** Returns whether the configuration was successful. */
-	bool wasConfigurationSuccessful() { return _configurationResult == VK_SUCCESS; }
+	bool wasConfigurationSuccessful() { return _configurationResult.load(std::memory_order_acquire) == VK_SUCCESS; }
 
 	/** Resets the indication of the success of the configuration of this instance back to VK_SUCCESS. */
-	void clearConfigurationResult() { _configurationResult = VK_SUCCESS; }
+	void clearConfigurationResult() { _configurationResult.store(VK_SUCCESS, std::memory_order_release); }
 
 protected:
-	VkResult _configurationResult = VK_SUCCESS;
+	std::atomic<VkResult> _configurationResult = VK_SUCCESS;
 };
 
 

@@ -112,11 +112,13 @@ void MVKQueryPool::appendActivatedQueries(uint32_t firstQuery, uint32_t queryCou
 }
 
 // Mark queries as available
-void MVKQueryPool::finishQueries(MVKArrayRef<const uint32_t> queries) {
+void MVKQueryPool::finishQueries(MVKArrayRef<const MVKActivatedQuery> queries) {
     lock_guard<mutex> lock(_availabilityLock);
-    for (uint32_t qry : queries) {
-        if (_availability[qry] == DeviceAvailable) {
-            _availability[qry] = Available;
+    for (const auto& aq : queries) {
+        if (aq.query < _availability.size() &&
+            aq.generation == _queryGenerations[aq.query] &&
+            _availability[aq.query] == DeviceAvailable) {
+            _availability[aq.query] = Available;
         }
     }
     _availabilityBlocker.notify_all();      // Predicate of each wait() call will check whether all required queries are available
@@ -559,10 +561,20 @@ void MVKTimestampQueryPool::noteResultsRead(uint32_t firstQuery, uint32_t queryC
 }
 
 // If not using MTLCounterSampleBuffer, update timestamp values, then mark queries as available
-void MVKTimestampQueryPool::finishQueries(MVKArrayRef<const uint32_t> queries) {
+void MVKTimestampQueryPool::finishQueries(MVKArrayRef<const MVKActivatedQuery> queries) {
 	if ( !_mtlCounterBuffer ) {
 		uint64_t ts = mvkGetElapsedNanoseconds();
-		for (uint32_t qry : queries) { _timestamps[qry] = ts; }
+		lock_guard<mutex> lock(_availabilityLock);
+		for (const auto& aq : queries) {
+			if (aq.query < _availability.size() &&
+				aq.generation == _queryGenerations[aq.query] &&
+				_availability[aq.query] == DeviceAvailable) {
+				_timestamps[aq.query] = ts;
+				_availability[aq.query] = Available;
+			}
+		}
+		_availabilityBlocker.notify_all();
+		return;
 	}
 	MVKQueryPool::finishQueries(queries);
 }

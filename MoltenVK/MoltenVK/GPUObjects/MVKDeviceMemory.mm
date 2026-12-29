@@ -321,11 +321,20 @@ bool MVKDeviceMemory::ensureHostMemory() {
 
 	if (_pMemory) { return true; }
 
+	if (_allocationSize == 0) { return false; }
+
 	if ( !_pHostMemory) {
 		size_t memAlign = getMetalFeatures().mtlBufferAlignment;
-		NSUInteger memLen = mvkAlignByteCount(_allocationSize, memAlign);
-		int err = posix_memalign(&_pHostMemory, memAlign, memLen);
-		if (err) { return false; }
+		VkDeviceSize alignedLen = mvkAlignByteCount(_allocationSize, memAlign);
+		if (alignedLen < _allocationSize || alignedLen > (VkDeviceSize)std::numeric_limits<size_t>::max()) { return false; }
+		size_t memLen = (size_t)alignedLen;
+		void* hostMem = nullptr;
+		int err = posix_memalign(&hostMem, memAlign, memLen);
+		if (err || !hostMem) { return false; }
+		if (memLen > _allocationSize) {
+			memset((uint8_t*)hostMem + _allocationSize, 0, memLen - (size_t)_allocationSize);
+		}
+		_pHostMemory = hostMem;
 	}
 
 	_pMemory = _pHostMemory;

@@ -89,7 +89,9 @@ void MVKCommandEncodingContext::syncFences(MVKDevice *device, id<MTLCommandBuffe
 
 // Release rendering objects in case this instance is destroyed before ending the current renderpass.
 MVKCommandEncodingContext::~MVKCommandEncodingContext() {
+	rpCoalesce.clear(true);
 	setRenderingContext(nullptr, nullptr);
+	delete _journal;
 }
 
 static inline bool mvkTopologyNeedsComputeExpansion(VkPrimitiveTopology t) {
@@ -116,6 +118,32 @@ static constexpr uint32_t kMVKMaxCoalesceGapCommands = 64u;
 
 static uint32_t mvkForceFullStateReissueEvery();
 static uint32_t mvkBarrierStageWillWaitMask(const BarrierFenceSlots& fs, MVKBarrierStage consumerStage);
+
+
+#pragma mark -
+#pragma mark Long command-buffer attribution (encoder journal)
+
+// Armed by the same key as the present-obs records: a leg that reads P/C/D from the obs file gets
+// the X blocks in the same stream, at the same clock, with no extra key to forget. Read via getenv
+// like every other obs knob (see the note above barrierStatsEnabled).
+const char* mvkEncoderJournalObsPath() {
+	static const char* path = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_FILE");
+		return (s && *s) ? s : nullptr;
+	}();
+	return path;
+}
+double mvkLongCommandBufferThresholdMs() {
+	static const double ms = [] {
+		const char* s = getenv("MVK_LONG_CB_MS");
+		if ( !s || !*s ) { return 200.0; }
+		char* end = nullptr;
+		double v = strtod(s, &end);
+		return (end != s && v >= 0.0) ? v : 200.0;
+	}();
+	return ms;
+}
+bool mvkEncoderJournalArmed() { return mvkEncoderJournalObsPath() != nullptr && mvkLongCommandBufferThresholdMs() > 0.0; }
 
 
 #pragma mark -
@@ -238,9 +266,14 @@ void MVKCommandBuffer::beginSecondaryEncoding(MVKCommandEncoder* cmdEncoder) {
 }
 
 void MVKCommandBuffer::releaseCommands(MVKCommand* command) {
-    while(command) {
+    MVKCommandPool* cmdPool = getCommandPool();
+    // LIFO for immediate single-command release & L1-resident short CBs; FIFO for bulk >64 CBs.
+    const bool useLIFO = !command || !command->_next || _commandCount <= 64;
+    while (command) {
         MVKCommand* nextCommand = command->_next; // Establish next before returning current to pool.
-        (command->getTypePool(getCommandPool()))->returnObject(command);
+        auto* pool = command->getTypePool(cmdPool);
+        if (useLIFO) { pool->returnCommandLIFO(command); }
+        else { pool->returnObject(command); }
         command = nextCommand;
     }
 }
@@ -1175,6 +1208,63 @@ static bool mvkBarConsObsScope() {
 	return on;
 }
 
+void MVKCommandEncoder::consolidateComputeBarrier(MTLBarrierScope scope, uint64_t srcStages, uint64_t dstStages,
+												  const uint8_t dstBySrc[kMVKBarrierStageCount]) {
+	MVKQueue* mvkQueue = _pEncodingContext->mvkQueue;
+	const uint64_t inEncoderSrcMask = inEncoderComputeBarrierSrcMask();
+	uint64_t xStageSrc = srcStages & ~inEncoderSrcMask;
+	auto &fenceSlots = _pEncodingContext->fenceSlots;
+	for (int i = 0; xStageSrc && i < kMVKBarrierStageCount; ++i) {
+		if ( !mvkIsAnyFlagEnabled(xStageSrc, 1ull << i) || !mvkQueue ) { continue; }
+		xStageSrc &= ~(1ull << i);
+		const uint64_t uncovered = _pEncodingContext->collectUncoveredProducerSlots(
+			kMVKBarrierStageCompute, i, static_cast<uint64_t>(dstBySrc[i] & kMVKPendingBarrierDstMask));
+		if (uncovered != 0ull) {
+			uint64_t rem = uncovered;
+			while (rem) {
+				int slot = __builtin_ctzll(rem);
+				rem &= (rem - 1);
+				[_mtlComputeEncoder waitForFence: mvkQueue->getFence((MVKBarrierStage)i, slot)];
+			}
+			const bool hasLive = (fenceSlots.update[i] > 0) ||
+								 (fenceSlots.update[i] == 0 && ((fenceSlots.unwaitedStages & (1u << i)) != 0));
+			const bool coversLive = hasLive && (((uncovered >> fenceSlots.update[i]) & 1ull) != 0);
+			_pEncodingContext->noteEncoderWait(kMVKBarrierStageCompute, i, uncovered, coversLive);
+			if (coversLive) {
+				const uint32_t wbit = (1u << i) | fenceSlots.transitiveWaitedBy[i];
+				_encoderWaitedStagesMask |= wbit;
+				_encoderVertexWaitedStagesMask |= wbit;
+				_encoderObjectMeshWaitedStagesMask |= wbit;
+			}
+		}
+	}
+	const bool emitScopeBarrier = (srcStages != 0) && mvkIsAnyFlagEnabled(dstStages, 1ull << kMVKBarrierStageCompute);
+	if (emitScopeBarrier) {
+		if (liveComputeEncoderIsConcurrent() && !false) {
+			scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+		}
+		[_mtlComputeEncoder memoryBarrierWithScope: scope];
+		_pendingInEncoderCopyBarrierScope &= ~static_cast<uint8_t>(scope);
+	} else if (srcStages != 0 && mvkIsAnyFlagEnabled(dstStages, 1ull << kMVKBarrierStageCopy)) {
+		const MTLBarrierScope copyScope = (_mtlComputeEncoderIsConcurrent && !false)
+			? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+			: scope;
+		_pendingInEncoderCopyBarrierScope |= static_cast<uint8_t>(copyScope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures));
+	}
+	if (mvkBarConsObsScope()) {
+		fprintf(stderr, "BARCONS_SCOPE src=0x%llx dst=0x%llx emitted=%d scope=%u\n",
+				(unsigned long long)srcStages, (unsigned long long)dstStages, emitScopeBarrier ? 1 : 0, (unsigned)scope);
+		fflush(stderr);
+	}
+	if (srcStages != 0) {
+		for (int s = 0; s < kMVKBarrierStageCount; ++s) {
+			if (dstBySrc[s] != 0u) {
+				recordPendingBarrier(1ull << s, static_cast<uint64_t>(dstBySrc[s] & kMVKPendingBarrierDstMask));
+			}
+		}
+	}
+}
+
 
 #pragma mark Compute-barrier consolidation (MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS)
 
@@ -1195,6 +1285,104 @@ void MVKCommandEncoder::noteBarrierSrcMask(uint64_t srcStageMask) {
 		_barrierStats.srcMaskHist[srcStageMask]++;
 	}
 	_barrierStatsCmdSrcMasks.push_back(srcStageMask);	// consumed by the next eval call
+}
+
+bool MVKCommandEncoder::evalComputeBarrierConsolidation(bool typesEligible,
+														bool hostFree,
+														bool srcAllCompute,
+														uint64_t totalSrcStages,
+														uint64_t totalDstStages,
+														const uint8_t dstBySrc[kMVKBarrierStageCount]) {
+	// consolidation predicates. predicate (the knob) is applied separately below so the stats answer the initial
+	// question "how many barriers WOULD consolidate" even on a knob-OFF leg.
+	const bool e[9] = {
+		/* fences     */ getDevice()->barriersUseFences(),
+		/* noRender   */ !_mtlRenderEncoder,
+		/* noSerialF  */ !_device->getEncoderSerialFence(),
+		/* hasCompute */ _mtlComputeEncoder != nil,
+		/* isCompute  */ commandUseToBarrierStage(_mtlComputeEncoderUse) == kMVKBarrierStageCompute,
+		(mvkAreAllFlagsEnabled(_pEncodingContext->fenceSlots.updateDirtyBits, 1 << kMVKBarrierStageCompute)),
+		/* typesOK    */ typesEligible,
+		/* srcCompute */ srcAllCompute,
+		/* hostFree   */ hostFree,
+	};
+	bool eligible = true;
+	for (uint32_t i = 0; i < std::size(e); i++) { eligible = eligible && e[i]; }
+
+	if (barrierStatsEnabled()) {
+		_barrierStats.barriers++;
+		if (eligible) { _barrierStats.eligible++; }
+		for (uint32_t i = 0; i < std::size(e); i++) { if ( !e[i] ) { _barrierStats.inelig[i]++; } }
+
+		// v2: exact failure set, as a bitmask over predicate..predicate (e[3..8] -> bits 0..5). predicate
+		// are constant inside this branch and excluded so the combo space stays 64 wide.
+		if ( !eligible ) {
+			uint32_t combo = 0;
+			for (uint32_t i = 3; i < std::size(e); i++) { if ( !e[i] ) { combo |= 1u << (i - 3); } }
+			_barrierStats.comboHist[combo]++;
+			// predicate-only failures are exactly what the extension would convert; record
+			// which source masks it must admit to do so.
+			if (combo == (1u << 4)) {
+				for (uint64_t m : _barrierStatsCmdSrcMasks) {
+					if (m < std::size(_barrierStats.srcE9onlyHist)) { _barrierStats.srcE9onlyHist[m]++; }
+				}
+			}
+		}
+	}
+	_barrierStatsCmdSrcMasks.clear();
+
+	// Keep the compute-only source tally separate so cross-stage eligibility is a second
+	// verdict over the same predicates without requiring all sources to be compute:
+	// consolidateComputeBarrier() encodes the cross-stage fence waits the split would
+	// otherwise provide. All other predicates (including barrier-type eligibility) still apply.
+	if (eligible && getMVKConfig().consolidateComputeBarriers) { return true; }
+
+	// The extension is strictly ADDITIVE: it only ever admits barriers the shipped rules
+	// REJECTED, and only because of predicate. Without the !eligible guard, xstage=1 with
+	// consolidateComputeBarriers=0 would also consolidate the pure-compute population —
+	// i.e. the knob would silently subsume the base one, and anybody using that pair as an
+	// A/B control would measure the base path's effect and attribute it here.
+	if (eligible) { return false; }
+	static constexpr uint32_t kE9Index = 7;		// e[] holds predicate..predicate, so predicate is index 7. Named
+	static_assert(kE9Index == 9 - 2, "e[] is indexed E(n)-2; keep kE9Index in step");
+	bool blockedOnlyByE9 = true;				// because the two neighbouring loops derive
+	for (uint32_t i = 0; i < std::size(e); i++) {	// predicate names arithmetically (i+2, i-3),
+		if (i == kE9Index) { continue; }			// so a bare index 7 cannot silently drift onto an adjacent predicate
+		blockedOnlyByE9 = blockedOnlyByE9 && e[i];	// if a predicate is ever inserted.
+	}
+	if ( !blockedOnlyByE9 ) { return false; }
+	if (totalSrcStages == 0ull) { return false; }
+
+	// when all unfenced Copy work in the submission lives inside this open compute
+	// encoder (inlined vkCmdCopyBuffer / vkCmdResetQueryPool) and no unfenced closed Copy
+	// encoder exists (updateDirtyBits[Copy] == 1), a Copy-sourced barrier folds without split.
+	if (getMVKConfig().consolidateComputeBarriers && canConsolidateInlinedCopyBarrier(totalSrcStages)) {
+		return true;
+	}
+
+	// Subsumed-XStage compute barrier consolidation under consolidateComputeBarriers.
+	// Admits cross-stage barriers whose non-in-encoder producer slots were already waited
+	// (directly or transitively) by this live compute encoder, guarded so active in-encoder
+	// producers releasing only to graphics/AS stages still split promptly.
+	const uint64_t inEncSrc = inEncoderComputeBarrierSrcMask();
+	if (getMVKConfig().consolidateComputeBarriers != VK_FALSE &&
+	    !false) {
+		const bool targetsComputeOrCopy =
+			subsumedXStageTargetsComputeOrCopy(inEncSrc & totalSrcStages, totalDstStages, dstBySrc);
+		if (targetsComputeOrCopy && areXStageSourcesSubsumedByLiveCompute(totalSrcStages, dstBySrc)) {
+			return true;
+		}
+	}
+
+	if (getMVKConfig().consolidateXStageBarriers == VK_FALSE) { return false; }
+	// If the live compute encoder already carries a non-in-encoder source stage (e.g. inlined Copy
+	// whose updateDirtyBits[Copy] == 0 from a prior unfenced Blit encoder), refuse xstage
+	// consolidation so we never wait+update the same slot without noteSelfWait.
+	const uint64_t xStageSrc = totalSrcStages & ~inEncSrc;
+	if ((_mtlComputeEncoderStageMask & static_cast<uint32_t>(xStageSrc)) != 0u) {
+		return false;
+	}
+	return true;
 }
 
 // One greppable line per command-buffer encode pass. Goes to stderr rather than the MVK
@@ -1300,6 +1488,52 @@ void MVKCommandEncoder::encodeBarrierUpdates() {
 			barrierUpdate(stage, _mtlBlitEncoder);
 		}
 	}
+}
+
+
+
+MVKCommandEncoder::MVKAttachmentlessPassDrawInfo
+MVKCommandEncoder::analyzeSubpassDrawsForAttachmentlessPass(MVKCommandUse cmdUse) {
+	if (false) { return { true, true }; }
+	MVKRenderSubpass* subpass = getSubpass();
+	if (_cmdBuffer->_immediateCmdEncoder != nullptr ||
+		_isEncodingSecondary ||
+		(subpass && subpass->isMultiview()) ||
+		!_currentEncodeCmd) {
+		return { true, true };
+	}
+
+	const bool isPassStart = (cmdUse == kMVKCommandUseBeginRenderPass ||
+							  cmdUse == kMVKCommandUseBeginRendering ||
+							  cmdUse == kMVKCommandUseNextSubpass);
+	MVKCommand* scan = isPassStart ? _currentEncodeCmd->_next : _currentEncodeCmd;
+	MVKGraphicsPipeline* curGP = getGraphicsPipeline();
+	bool hasDraws = false;
+	bool sawEnd = false;
+	for (; scan; scan = scan->_next) {
+		const MVKCommandKind k = scan->getKind();
+		if (k == kMVKCommandKindNextSubpass ||
+			k == kMVKCommandKindEndRenderPass ||
+			k == kMVKCommandKindEndRendering) {
+			sawEnd = true;
+			break;
+		}
+		if (k == kMVKCommandKindExecuteCommands) {
+			return { true, true };
+		}
+		if (k == kMVKCommandKindBindGraphicsPipeline) {
+			curGP = static_cast<MVKGraphicsPipeline*>(static_cast<MVKCmdBindGraphicsPipeline*>(scan)->getPipeline());
+			continue;
+		}
+		if (scan->encodesMetalRenderDraw()) {
+			hasDraws = true;
+			if (!curGP || curGP->writesLayer()) {
+				return { true, true };
+			}
+		}
+	}
+	if (!sawEnd) { return { true, true }; }
+	return { hasDraws, false };
 }
 
 void MVKCommandEncoder::handleFailedMetalRenderPass(MVKCommandUse cmdUse, const char* reason,
@@ -1760,6 +1994,26 @@ bool MVKCommandEncoder::canInlineComputeCopyBuffer() const {
 		   !false;
 }
 
+uint64_t MVKCommandEncoder::inEncoderComputeBarrierSrcMask() const {
+	const bool inlinedCopyEligible =
+		(_computeEncoderHasInlinedCopy || _computeEncoderHasInlinedQueryReset) &&
+		!false &&
+		_pEncodingContext &&
+		mvkAreAllFlagsEnabled(_pEncodingContext->fenceSlots.updateDirtyBits, 1u << kMVKBarrierStageCopy);
+	return (1ull << kMVKBarrierStageCompute) | (inlinedCopyEligible ? (1ull << kMVKBarrierStageCopy) : 0ull);
+}
+
+bool MVKCommandEncoder::areXStageSourcesSubsumedByLiveCompute(uint64_t totalSrcStages,
+															  const uint8_t dstBySrc[kMVKBarrierStageCount]) const {
+	if (!_pEncodingContext) { return false; }
+	const uint64_t inEncSrc = inEncoderComputeBarrierSrcMask();
+	const uint64_t xStageSrc = totalSrcStages & ~inEncSrc;
+	if ((_mtlComputeEncoderStageMask & static_cast<uint32_t>(xStageSrc)) != 0u) {
+		return false;
+	}
+	return _pEncodingContext->areProducerStagesSubsumed(kMVKBarrierStageCompute, xStageSrc, dstBySrc);
+}
+
 bool MVKCommandEncoder::canDeferBlitEncoderBarrier(bool typesEligible, bool hostFree,
 												   uint64_t totalSrcStages, uint64_t totalDstStages,
 												   const uint8_t dstBySrc[kMVKBarrierStageCount]) const {
@@ -1780,6 +2034,13 @@ void MVKCommandEncoder::flushBlitEncoderIfPendingBarriersAndLarge(uint64_t trans
 	if (_mtlBlitEncoder && hasPendingBarriers() && transferBytes >= kMVKLargeBlitDeferFlushThresholdBytes) {
 		endCurrentMetalEncoding();
 	}
+}
+
+bool MVKCommandEncoder::canConsolidateInlinedCopyBarrier(uint64_t totalSrcStages) const {
+	if (!_pEncodingContext || !_pEncodingContext->mvkQueue) { return false; }
+	const uint64_t inEncSrc = inEncoderComputeBarrierSrcMask();
+	if ((inEncSrc & (1ull << kMVKBarrierStageCopy)) == 0ull) { return false; }
+	return totalSrcStages != 0 && (totalSrcStages & ~inEncSrc) == 0;
 }
 
 static MTLDispatchType getDispatchType(MVKCommandUse use) {
@@ -1855,6 +2116,31 @@ id<MTLBlitCommandEncoder> MVKCommandEncoder::getMTLBlitEncoder(MVKCommandUse cmd
 		encodeBarrierWaits(cmdUse);
 	}
 	return _mtlBlitEncoder;
+}
+
+// Long-CB attribution: one journal entry per encoder opened (or re-purposed) into the active
+// MTLCommandBuffer, carrying the fence slots the encoder waits on (read at open, as encodeBarrierWaits
+// does) and the slots it updates (rewritten at close by journalEncoderClose, after the rotation)
+// — plus, for a render pass, the attachment identities. Free when unarmed (one branch).
+
+
+// Attaches to the LAST journal entry, which is this dispatch's own encoder by construction: the
+// caller took the encoder from getMTLComputeEncoder() immediately before dispatching, and that
+// either appended a fresh 'C' entry (new encoder, or a relabelled reuse) or left the existing one
+// on top — no other encoder can have been opened in between without ending this one and appending
+// its own entry first. Unarmed, this is journal()'s one branch, the cost journalEncoder() already
+// pays per encoder.
+void MVKCommandEncoder::journalDispatch(uint64_t shaderHash, MTLSize groups, MTLSize threadsPerGroup, bool indirect) {
+	MVKEncoderJournal* j = _pEncodingContext->journal();
+	if ( !j || j->encoders.empty() || false ) { return; }
+	MVKEncoderJournalEntry& e = j->encoders.back();
+	if (e.kind != 'C') { return; }
+	e.dispatchCount++;
+	if (e.dispatches.size() >= MVKEncoderJournalEntry::kMaxDispatches) { return; }
+	e.dispatches.push_back({ shaderHash,
+							 { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth },
+							 { (uint32_t)threadsPerGroup.width, (uint32_t)threadsPerGroup.height, (uint32_t)threadsPerGroup.depth },
+							 indirect });
 }
 
 // the closing encoder's update slots, AFTER the rotation. getBarrierStageFence rotates
@@ -1958,6 +2244,267 @@ void MVKCommandEncoder::setComputeBytes(id<MTLComputeCommandEncoder> mtlEncoder,
 		const MVKMTLBufferAllocation* mtlBuffAlloc = copyToTempMTLBufferAllocation(bytes, length);
 		getMtlCompute().bindBuffer(mtlEncoder, mtlBuffAlloc->_mtlBuffer, mtlBuffAlloc->_offset, mtlBuffIndex);
 	}
+}
+
+// Return the MTLBuffer allocation to the pool once the command buffer is done with it
+// Count-observation instrument (disappearing-objects triage): records the GPU-side count
+// word of every indirect-count draw. The count is written by the app's culling kernels and
+// read only on the GPU (clamp kernel / ICB encode kernel), so this is the sole per-frame
+// window onto it. A one-thread cmdCopyBufferBytes dispatch in the CALLER'S compute encoder
+// copies the raw 4-byte word into a per-command-buffer shared buffer; on completion, one
+// log line reports min(raw, maxDrawCount) per slot as count:max:path triples. maxDrawCount
+// is capped at 2^20 (kMVKMaxIndirectDrawCount), so bit 31 carries the path tag.
+static const char* mvkCountObsPath() {
+	static const char* obsPath = getenv("MVK_COUNT_OBS_FILE");
+	return (obsPath && *obsPath) ? obsPath : nullptr;
+}
+
+bool MVKCommandEncoder::isCountObsArmed() const {
+	return mvkCountObsPath() != nullptr;
+}
+
+static const uint32_t kMVKCountObsSlotCap = 4096;
+
+bool MVKCommandEncoder::ensureCountObsBuffer(const char* obsPath) {
+	if ( !_mtlCmdBuffer ) { return false; }
+	if ( !_countObsBuf ) {
+		_countObsBuf = [getMTLDevice() newBufferWithLength: kMVKCountObsSlotCap * sizeof(uint32_t)
+												   options: MTLResourceStorageModeShared];	// retained; handler releases
+		if ( !_countObsBuf ) { return false; }
+		_countObsMax = new std::vector<uint32_t>();
+		id<MTLBuffer> obsBuf = _countObsBuf;
+		std::vector<uint32_t>* obsMax = _countObsMax;
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+			if (FILE* f = fopen(obsPath, "a")) {
+				uint64_t nowMs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull;
+				const uint32_t* raw = (const uint32_t*)obsBuf.contents;
+				size_t n = obsMax->size();
+				fprintf(f, "t=%llu n=%zu counts=", (unsigned long long)nowMs, n);
+				for (size_t i = 0; i < n; i++) {
+					uint32_t m = (*obsMax)[i] & 0x7FFFFFFFu;
+					fprintf(f, "%s%u:%u:%c", i ? "," : "",
+							std::min(raw[i], m), m, ((*obsMax)[i] & 0x80000000u) ? 'i' : 'c');
+				}
+				fputc('\n', f);
+				fclose(f);
+			}
+			delete obsMax;
+			[obsBuf release];
+		}];
+	}
+	return _countObsMax && _countObsMax->size() < kMVKCountObsSlotCap;
+}
+
+void MVKCommandEncoder::observeIndirectCount(id<MTLComputeCommandEncoder> mtlEncoder,
+											 id<MTLBuffer> countBuf, VkDeviceSize countOfst,
+											 uint32_t maxDrawCount, bool viaICB) {
+	const char* obsPath = mvkCountObsPath();
+	if ( !obsPath || !ensureCountObsBuffer(obsPath) ) { return; }
+	uint32_t slot = (uint32_t)_countObsMax->size();
+	_countObsMax->push_back(maxDrawCount | (viaICB ? 0x80000000u : 0u));
+
+	typedef struct { uint32_t srcOffset, dstOffset, size; } MVKObsCopyInfo;	// = shader-side CopyInfo
+	MVKObsCopyInfo copyInfo = { 0, 0, (uint32_t)sizeof(uint32_t) };
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	state.bindPipeline(mtlEncoder, getCommandEncodingPool()->getCmdCopyBufferBytesMTLComputePipelineState());
+	state.bindBuffer(mtlEncoder, countBuf, countOfst, 0);
+	state.bindBuffer(mtlEncoder, _countObsBuf, slot * sizeof(uint32_t), 1);
+	state.bindStructBytes(mtlEncoder, &copyInfo, 2);
+	// cmdCopyBufferBytes is a single-thread serial loop.
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+}
+
+void MVKCommandEncoder::observeZeroMaxIndirectCount(id<MTLBuffer> countBuf, VkDeviceSize countOfst) {
+	const char* obsPath = mvkCountObsPath();
+	if ( !obsPath ) { return; }
+	// If a private count buffer is observed while a compute encoder is already open pre-pass,
+	// reuse observeIndirectCount's 4-byte GPU copy without splitting any render pass.
+	if (countBuf && countBuf.storageMode == MTLStorageModePrivate && _mtlComputeEncoder) {
+		observeIndirectCount(_mtlComputeEncoder, countBuf, countOfst, 0u, false);
+		return;
+	}
+	if ( !ensureCountObsBuffer(obsPath) ) { return; }
+	uint32_t rawVal = 0u;
+	// Strict MTLStorageModePrivate safety: never read .contents on a Private buffer.
+	if (countBuf && countBuf.storageMode != MTLStorageModePrivate && countBuf.contents &&
+		countOfst <= countBuf.length && (countBuf.length - countOfst) >= sizeof(uint32_t)) {
+		memcpy(&rawVal, (const char*)countBuf.contents + countOfst, sizeof(uint32_t));
+	}
+	uint32_t slot = (uint32_t)_countObsMax->size();
+	((uint32_t*)_countObsBuf.contents)[slot] = rawVal;
+	_countObsMax->push_back(0u);
+}
+
+// Argument-content observation instrument (disappearing-objects triage): snapshots the
+// count word AND the leading blocks of the app's argument buffer for big indirect-count
+// draws, at the exact point the clamp/ICB-encode kernel consumes them (same compute
+// encoder, serial dispatch order). The completed handler XOR-folds the first `count`
+// blocks per field lane: the fold is invariant under block permutation, so GPU-compaction
+// reorder does not read as churn, while any content difference in the drawn set does.
+// Stale tail blocks (>= count) are excluded from the fold; inter-block stride padding is
+// never folded. Analysis note: content may churn LEGITIMATELY frame-to-frame (menu
+// slayer breathes/rotates slightly), so verdicts come from comparing churn RATE at equal
+// counts across identities, never from churn existing at all.
+// CPU-side lane fold over the first `blocks` records of a CPU-readable MTLBuffer.
+// Returns false (acc untouched beyond zeroing) when the storage is not CPU-readable —
+// which itself is a finding: private storage means the args are GPU-generated and no
+// CPU-timeline peek can exist for them.
+static bool mvkArgCmpFoldCPU(id<MTLBuffer> buf, VkDeviceSize ofst, uint32_t stride,
+							 uint32_t argWords, uint32_t blocks, uint32_t* acc) {
+	for (uint32_t w = 0; w < 8; w++) { acc[w] = 0; }
+	if ( !buf || buf.storageMode == MTLStorageModePrivate ) { return false; }
+	const void* contents = buf.contents;
+	if ( !contents ) { return false; }
+	const uint32_t* base = (const uint32_t*)((const char*)contents + ofst);
+	uint32_t sw = stride / 4;
+	for (uint32_t b = 0; b < blocks; b++)
+		for (uint32_t w = 0; w < argWords; w++)
+			acc[w] ^= base[b * sw + w];
+	return true;
+}
+
+static uint32_t mvkArgCmpReadCount(id<MTLBuffer> buf, VkDeviceSize ofst) {
+	if ( !buf || buf.storageMode == MTLStorageModePrivate ) { return 0; }
+	const void* contents = buf.contents;
+	if ( !contents ) { return 0; }
+	return *(const uint32_t*)((const char*)contents + ofst);
+}
+
+// Producer-attribution watch list (MVK_PRODUCER_OBS_FILE). Populated by observeIndirectArgs
+// when it sees an arena worth attributing, consumed by observeProducerDispatch on every app
+// dispatch thereafter. File-static with a mutex because it must outlive the command buffer
+// that discovered the arena — the arming draw is in a LATER command buffer than the
+// dispatches it arms (see the header comment on observeProducerDispatch).
+struct MVKProducerWatch {
+	id<MTLBuffer> countBuf;		// retained for the process lifetime of the diagnostic
+	VkDeviceSize countOfst;
+	uint32_t maxDrawCount;
+};
+static std::mutex _mvkProducerWatchLock;
+static std::vector<MVKProducerWatch>* _mvkProducerWatch = nullptr;
+
+// Only arenas the user names are watched: the bank is sampled once per dispatch per arena, and
+// Some workloads run ~27 dispatches/frame, so watching everything would multiply the log for nothing.
+// MVK_PRODUCER_OBS_EQ=<maxDrawCount>[,<maxDrawCount>...]; empty = every observed arena.
+static bool mvkProducerWatchWanted(uint32_t maxDrawCount) {
+	static const std::vector<uint32_t> wanted = [] {
+		std::vector<uint32_t> v;
+		const char* s = getenv("MVK_PRODUCER_OBS_EQ");
+		if ( !s || !*s ) { return v; }
+		for (const char* p = s; *p; ) {
+			char* end = nullptr;
+			unsigned long n = strtoul(p, &end, 0);
+			if (end == p) { break; }
+			if (n) { v.push_back((uint32_t)n); }
+			p = (*end == ',') ? end + 1 : end;
+		}
+		return v;
+	}();
+	if (wanted.empty()) { return true; }
+	for (uint32_t w : wanted) { if (w == maxDrawCount) { return true; } }
+	return false;
+}
+
+static void mvkProducerWatchAdd(id<MTLBuffer> countBuf, VkDeviceSize countOfst, uint32_t maxDrawCount) {
+	// ⚠ Gated on the probe's own env var, not just on arg-obs being on. The watch list
+	// RETAINS the app's count buffers for the process lifetime, which is a lifetime change —
+	// and every raw2/safeB/late baseline was captured in a plain arg-obs configuration, so
+	// arming there would silently make those runs non-comparable with their own baselines.
+	static const bool enabled = [] {
+		const char* s = getenv("MVK_PRODUCER_OBS_FILE");
+		return s && *s;
+	}();
+	if ( !enabled || !countBuf || !mvkProducerWatchWanted(maxDrawCount) ) { return; }
+	static const uint32_t kWatchCap = 8;
+	std::lock_guard<std::mutex> lock(_mvkProducerWatchLock);
+	if ( !_mvkProducerWatch ) { _mvkProducerWatch = new std::vector<MVKProducerWatch>(); }
+	for (auto& w : *_mvkProducerWatch) {
+		if (w.countBuf == countBuf && w.countOfst == countOfst) { return; }		// already watched
+	}
+	if (_mvkProducerWatch->size() >= kWatchCap) { return; }
+	_mvkProducerWatch->push_back({ [countBuf retain], countOfst, maxDrawCount });
+}
+
+void MVKCommandEncoder::observeProducerDispatch(id<MTLComputeCommandEncoder> mtlEncoder, uint64_t shaderHash) {
+	static const char* obsPath = getenv("MVK_PRODUCER_OBS_FILE");
+	if ( !obsPath || !*obsPath || !mtlEncoder ) { return; }
+
+	// Snapshot under the lock, then release it: the sampling dispatches below must not run
+	// with a global lock held, and the watch list only ever grows.
+	std::vector<MVKProducerWatch> watch;
+	{
+		std::lock_guard<std::mutex> lock(_mvkProducerWatchLock);
+		if ( !_mvkProducerWatch || _mvkProducerWatch->empty() ) { return; }
+		watch = *_mvkProducerWatch;
+	}
+
+	static const uint32_t kProdSlotCap = 8192;
+	if ( !_prodObsBuf ) {
+		_prodObsBuf = [getMTLDevice() newBufferWithLength: kProdSlotCap * sizeof(uint32_t)
+												  options: MTLResourceStorageModeShared];	// retained; handler releases
+		if ( !_prodObsBuf ) { return; }
+		_prodObsTag = new std::vector<uint64_t>();
+		id<MTLBuffer> obsBuf = _prodObsBuf;
+		std::vector<uint64_t>* tags = _prodObsTag;
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+			if (FILE* f = fopen(obsPath, "a")) {
+				uint64_t nowMs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull;
+				const uint32_t* raw = (const uint32_t*)obsBuf.contents;
+				// prod=<dispatchOrdinal>:<shaderHash>:<watchIdx>/<maxDrawCount>:<countWordValue>,...
+				// The ordinal counts app dispatches within this command buffer, so a value
+				// that first exceeds the arena's fill between ordinal N and N+1 attributes
+				// the write to the kernel whose hash is logged at N+1.
+				// ⚠ watchIdx is load-bearing, not decoration. SEVERAL arenas can share one
+				// maxDrawCount — three separate buffers carry a 129-capacity arena in real workloads —
+				// so without it a reader compares samples taken from DIFFERENT buffers and
+				// manufactures transitions that never happened. The first analysis of this
+				// log did exactly that and had to be discarded; it was only recoverable
+				// because the emission order below is stable (append-only watch list), which
+				// allowed de-interleaving by position after the fact.
+				fprintf(f, "t=%llu n=%zu prod=", (unsigned long long)nowMs, tags->size() / 2);
+				for (size_t i = 0; i + 1 < tags->size(); i += 2) {
+					uint64_t packed = (*tags)[i];	// ordinal<<32 | watchIdx<<24 | maxDrawCount
+					fprintf(f, "%s%u:%016llx:%u/%u:%u", i ? "," : "",
+							(uint32_t)(packed >> 32), (unsigned long long)(*tags)[i + 1],
+							(uint32_t)((packed >> 24) & 0xFFu), (uint32_t)(packed & 0xFFFFFFu),
+							raw[i / 2]);
+				}
+				fputc('\n', f);
+				fclose(f);
+			}
+			delete tags;
+			[obsBuf release];
+		}];
+	}
+	if ( !_prodObsTag ) { return; }
+	// the sampling dispatches below READ count words the app dispatch just encoded may have
+	// written; a concurrent encoder does not order them without a barrier.
+	if (needsInternalComputeBarrier()) { [mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+
+	typedef struct { uint32_t srcOffset, dstOffset, size; } MVKObsCopyInfo;	// = shader-side CopyInfo
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	for (auto& w : watch) {
+		if (_prodObsTag->size() / 2 >= kProdSlotCap) { break; }				// bank full
+		uint32_t slot = (uint32_t)(_prodObsTag->size() / 2);
+		// ordinal<<32 | watchIdx<<24 | maxDrawCount. maxDrawCount is bounded by
+		// kMVKMaxIndirectDrawCount (2^20) so 24 bits hold it, and the watch list is capped at
+		// 8 entries so the index fits in the byte above.
+		uint32_t watchIdx = (uint32_t)(&w - watch.data());
+		_prodObsTag->push_back(((uint64_t)_prodObsDispatchOrdinal << 32) |
+							   ((uint64_t)(watchIdx & 0xFFu) << 24) |
+							   (uint64_t)(w.maxDrawCount & 0xFFFFFFu));
+		_prodObsTag->push_back(shaderHash);
+		MVKObsCopyInfo copyInfo = { 0, 0, (uint32_t)sizeof(uint32_t) };
+		state.bindPipeline(mtlEncoder, getCommandEncodingPool()->getCmdCopyBufferBytesMTLComputePipelineState());
+		state.bindBuffer(mtlEncoder, w.countBuf, w.countOfst, 0);
+		state.bindBuffer(mtlEncoder, _prodObsBuf, slot * sizeof(uint32_t), 1);
+		state.bindStructBytes(mtlEncoder, &copyInfo, 2);
+		// cmdCopyBufferBytes is a single-thread serial loop, like observeIndirectCount's.
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+	}
+	// ...and the samples complete before a LATER app dispatch can overwrite a sampled word.
+	if (needsInternalComputeBarrier()) { [mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers]; }
+	_prodObsDispatchOrdinal++;
 }
 
 #pragma mark -
@@ -2285,6 +2832,38 @@ void MVKCommandEncoder::noteEncodingOutOfMemory() {
 	}
 	if (_pEncodingContext) { _pEncodingContext->faultSummary.cbFlags |= kMVKCBSummaryHadOOM; }
 	if (isInRenderPass()) { _oomSkipRestOfPass = true; }
+}
+
+void MVKCommandEncoder::setHoistedOverflowICBs(MVKHoistedCountDraw& h, const id<MTLIndirectCommandBuffer>* icbs, uint32_t chunkCount) {
+	if (chunkCount <= 2) { return; }
+	if ( !_hoistedOverflowICBs ) { _hoistedOverflowICBs = new std::vector<id<MTLIndirectCommandBuffer>>(); }
+	h.overflowOffset = (uint32_t)_hoistedOverflowICBs->size();
+	for (uint32_t c = 2; c < chunkCount; c++) { _hoistedOverflowICBs->push_back(icbs[c]); }
+}
+
+id<MTLIndirectCommandBuffer> MVKCommandEncoder::getHoistedCountDrawICB(const MVKHoistedCountDraw& h, uint32_t chunkIdx) const {
+	if (chunkIdx >= h.chunkCount) { return nil; }
+	if (chunkIdx == 0) { return h.icb; }
+	if (chunkIdx == 1) { return h.icb1; }
+	if ( !_hoistedOverflowICBs ) { return nil; }
+	uint32_t idx = h.overflowOffset + (chunkIdx - 2);
+	return idx < _hoistedOverflowICBs->size() ? (*_hoistedOverflowICBs)[idx] : nil;
+}
+
+// Draws encode in the order the plan was scanned, so the cursor only ever moves forward; a
+// planned draw that never looks itself up (it cannot happen today — the lookup is the first
+// thing a planned draw does — but a future early-return would) is simply skipped over.
+MVKCommandEncoder::MVKHoistedCountDraw* MVKCommandEncoder::takeHoistedCountDraw(MVKCommand* cmd) {
+	uint32_t n = (uint32_t)_hoistedCountDraws.size();
+	for (uint32_t i = _hoistedCountDrawCursor; i < n; i++) {
+		MVKHoistedCountDraw& h = _hoistedCountDraws[i];
+		if (h.cmd != cmd) { continue; }
+		_hoistedCountDrawCursor = i + 1;
+		if (h.consumed) { return nullptr; }
+		h.consumed = true;
+		return &h;
+	}
+	return nullptr;
 }
 
 MVKCommandEncodingPool* MVKCommandEncoder::getCommandEncodingPool() {
@@ -2777,11 +3356,13 @@ void MVKCommandEncoder::resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQue
 
 // Marks the specified queries as activated
 void MVKCommandEncoder::addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t query, uint32_t queryCount) {
+    if ( !pQueryPool ) { return; }
     if ( !_pActivatedQueries ) { _pActivatedQueries = new MVKActivatedQueries(); }
-    uint32_t endQuery = query + queryCount;
-    while (query < endQuery) {
-        (*_pActivatedQueries)[pQueryPool].push_back(query++);
+    auto [it, inserted] = _pActivatedQueries->try_emplace(pQueryPool);
+    if (inserted && !false) {
+        pQueryPool->retain();
     }
+    pQueryPool->appendActivatedQueries(query, queryCount, it->second);
 }
 
 // Register a command buffer completion handler that finishes each activated query.
@@ -2790,13 +3371,26 @@ void MVKCommandEncoder::finishQueries() {
     if ( !_pActivatedQueries ) { return; }
 
     MVKActivatedQueries* pAQs = _pActivatedQueries;
+    _pActivatedQueries = nullptr;
+    const bool skipRetain = false;
+    if ( !_mtlCmdBuffer ) {
+        if ( !skipRetain ) {
+            for (auto& qryPair : *pAQs) { qryPair.first->release(); }
+        }
+        delete pAQs;
+        return;
+    }
+
+    MVKDevice* mvkDev = getDevice();
+    beginAsyncCompletion();
     [_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mtlCmdBuff) {
         for (auto& qryPair : *pAQs) {
             qryPair.first->finishQueries(qryPair.second.contents());
+            if ( !skipRetain ) { qryPair.first->release(); }
         }
         delete pAQs;
+        mvkDev->endAsyncCompletion();
     }];
-    _pActivatedQueries = nullptr;
 }
 
 void MVKCommandEncoder::addPendingQueryHostCopy(MVKQueryPool* queryPool,
@@ -2910,6 +3504,7 @@ NSString* mvkMTLRenderCommandEncoderLabel(MVKCommandUse cmdUse) {
 NSString* mvkMTLBlitCommandEncoderLabel(MVKCommandUse cmdUse) {
     switch (cmdUse) {
         case kMVKCommandUsePipelineBarrier:                 return @"vkCmdPipelineBarrier BlitEncoder";
+        case kMVKCommandUseDispatch:                        return @"vkCmdDispatch (MetalFX adapter) BlitEncoder";
         case kMVKCommandUseCopyImage:                       return @"vkCmdCopyImage BlitEncoder";
         case kMVKCommandUseResolveCopyImage:                return @"vkCmdResolveImage (copy stage) RenderEncoder";
         case kMVKCommandUseCopyBuffer:                      return @"vkCmdCopyBuffer BlitEncoder";
@@ -2920,6 +3515,8 @@ NSString* mvkMTLBlitCommandEncoderLabel(MVKCommandUse cmdUse) {
         case kMVKCommandUseResetQueryPool:                  return @"vkCmdResetQueryPool BlitEncoder";
         case kMVKCommandUseCopyQueryPoolResults:            return @"vkCmdCopyQueryPoolResults BlitEncoder";
 		case kMVKCommandUseRecordGPUCounterSample:          return @"Record GPU Counter Sample BlitEncoder";
+		case kMVKCommandUseDrawIndirectConvertBuffers:      return @"vkCmdDraw (convert indirect buffers) BlitEncoder";
+		case kMVKCommandUseIndirectCountPrep:               return @"vkCmdDrawIndirectCount (prep hoisted to pass start) BlitEncoder";
         default:                                            return @"Unknown Use BlitEncoder";
     }
 }

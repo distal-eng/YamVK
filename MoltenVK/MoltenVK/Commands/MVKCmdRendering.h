@@ -75,6 +75,7 @@ public:
 						MVKArrayRef<MVKImageView*> attachments);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindBeginRenderPass; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -114,6 +115,7 @@ public:
 						const VkSubpassEndInfo* pSubpassEndInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindNextSubpass; }
 	bool hasHoistCandidate() const override { return _hasHoistCandidate; }
 	void setHasHoistCandidate(bool has) override { _hasHoistCandidate = has; }
 
@@ -136,6 +138,7 @@ public:
 						const VkSubpassEndInfo* pSubpassEndInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindEndRenderPass; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -284,6 +287,7 @@ public:
 	VkResult setContent(MVKCommandBuffer* cmdBuff);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindEndRendering; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -667,6 +671,7 @@ class MVKCmdSetPolygonMode : public MVKSingleValueCommand<VkPolygonMode> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindSetPolygonMode; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
 
 protected:
@@ -710,6 +715,7 @@ class MVKCmdSetPrimitiveTopology : public MVKSingleValueCommand<VkPrimitiveTopol
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindSetPrimitiveTopology; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
 
 protected:
@@ -752,6 +758,7 @@ class MVKCmdSetProvokingVertexMode : public MVKSingleValueCommand<VkProvokingVer
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindSetProvokingVertexMode; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:

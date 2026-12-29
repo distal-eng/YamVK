@@ -83,6 +83,12 @@ public:
 	/** Render-pass attachment index of the color attachment at colorAttIdx (VK_ATTACHMENT_UNUSED if none). Long-CB attribution journal. */
 	uint32_t getColorAttachmentIndex(uint32_t colorAttIdx) { return colorAttIdx < _colorAttachments.size() ? _colorAttachments[colorAttIdx].attachment : VK_ATTACHMENT_UNUSED; }
 
+	/** Render-pass attachment index of the depth attachment (VK_ATTACHMENT_UNUSED if none). */
+	uint32_t getDepthAttachmentIndex() { return _depthAttachment.attachment; }
+
+	/** Render-pass attachment index of the stencil attachment (VK_ATTACHMENT_UNUSED if none). */
+	uint32_t getStencilAttachmentIndex() { return _stencilAttachment.attachment; }
+
 	/** Returns the clear-attachments color index for the color attachment. */
 	uint32_t getClearColorAttachmentIndex(uint32_t colorAttIdx);
 

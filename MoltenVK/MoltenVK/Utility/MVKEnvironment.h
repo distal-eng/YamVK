@@ -390,6 +390,21 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * Makes vkCmdDraw{,Indexed}IndirectCount ignore the app's GPU-side count buffer and
+ * always issue maxDrawCount draws.
+ *
+ * Diagnostic sledgehammer for "objects sporadically disappear": when an engine culls
+ * on the GPU by lowering that count, forcing the maximum makes the dropped draws
+ * reappear, which localises the loss to the count buffer (i.e. to the engine's culling
+ * output) rather than to anything the driver does afterwards. Draws past the real count
+ * read whatever is in the argument buffer, so expect stale or garbage geometry — this is
+ * for A/B diagnosis, never for play.
+ */
+#ifndef MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT
+#   define MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT 0
+#endif
+
+/**
  * present swapchain drawables via [MTLCommandBuffer presentDrawable:] so
  * the drawable can latch only after its present command buffer (the encoded semaphore
  * waits) completes. The upstream scheduled-handler pattern ([MTLDrawable present] at

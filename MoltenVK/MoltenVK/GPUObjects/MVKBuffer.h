@@ -114,9 +114,16 @@ public:
 
 	/** Returns the offset at which the contents of this instance starts within the underlying Metal buffer. */
 	inline NSUInteger getMTLBufferOffset() { return !_deviceMemory || _deviceMemory->getMTLHeap() ? 0 : _deviceMemoryOffset; }
-    
+
+	/** Returns whether this buffer is suballocated from a Metal placement heap. */
+	inline bool hasMTLHeap() { return _deviceMemory && _deviceMemory->getMTLHeap() != nil; }
+
+
 	/** Returns the GPU address for this MTLBuffer, respecting its offset. */
 	uint64_t getMTLBufferGPUAddress();
+
+	/** Returns the cached GPU address without invoking getMTLBuffer() or touching _deviceMemory. */
+	uint64_t peekCachedGPUAddress() const { return _gpuAddress.load(std::memory_order_acquire); }
 
 #pragma mark Construction
 	

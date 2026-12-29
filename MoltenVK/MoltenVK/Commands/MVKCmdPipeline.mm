@@ -59,6 +59,20 @@ static inline uint64_t mvkBarrierDstStagesForPipelineBarrier(const MVKPipelineBa
 	return mvkBarrierStagesFromPipelineStageFlags(b.dstStageMask, mvkDvc, outOmittedOM);
 }
 
+static inline MTLBarrierScope mvkConsolidatedComputeScopeFromAccess2(VkAccessFlags2 flags) {
+	MTLBarrierScope s = mvkMTLBarrierScopeFromVkAccessFlags(flags);
+	if (mvkIsAnyFlagEnabled(flags, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)) {
+		s |= MTLBarrierScopeTextures;
+	}
+	if (mvkIsAnyFlagEnabled(flags, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) {
+		s |= (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+	}
+	if (mvkIsAnyFlagEnabled(flags, VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT)) {
+		s |= MTLBarrierScopeBuffers;
+	}
+	return s & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+}
+
 
 #pragma mark -
 #pragma mark MVKCmdExecuteCommands

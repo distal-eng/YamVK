@@ -139,6 +139,13 @@ kernel void cmdCopyBufferWords(const device uint* src [[ buffer(0) ]],
 	}
 }
 
+kernel void cmdObsCopyWords(const device uint32_t* src [[ buffer(0) ]],
+                            device uint32_t* dst [[ buffer(1) ]],
+                            constant uint32_t& wordCount [[ buffer(2) ]],
+                            uint i [[thread_position_in_grid]]) {
+	if (i < wordCount) { dst[i] = src[i]; }
+}
+
 kernel void cmdFillBuffer(device uint32_t* dst [[ buffer(0) ]],
                           constant uint32_t& fillValue [[ buffer(1) ]],
                           uint pos [[thread_position_in_grid]]) {
@@ -530,7 +537,7 @@ kernel void cmdDrawIndirectConvertBuffers(const device char* srcBuff [[buffer(0)
                                           constant uint32_t& viewCount [[buffer(4)]],
                                           uint idx [[thread_position_in_grid]]) {
 	if (idx >= drawCount) { return; }
-	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
+	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(srcStride));
 	destBuff[idx] = src;
 	destBuff[idx].instanceCount *= viewCount;
 }
@@ -611,6 +618,150 @@ kernel void cmdDrawIndexedIndirectConvertBuffers(const device char* srcBuff [[bu
 	}
 }
 
+// Mesh shader: compact an indirect-draw buffer against a GPU-side count. Emits maxDrawCount
+// tightly-packed (argWords x uint32) blocks: block i copies argWords words from the app buffer when
+// i < count, else is zeroed so the matching draw becomes a no-op (zero grid / zero vertex+instance
+// count). count = min(*countBuff, maxDrawCount). Shared by the mesh (argWords=3), plain (4) and
+// indexed (5) indirect-count paths — the one kernel behind vkCmdDrawMeshTasksIndirectCountEXT and the
+// de-stubbed vkCmdDraw{,Indexed}IndirectCount.
+// Count adjustment (MVK_INDIRECT_COUNT_PROFILE, disappearing-objects triage). The engine
+// publishes indirect-draw counts that EXCEED the argument records it actually wrote, and each
+// counted-but-unwritten position rasterizes whatever stale record the ring holds there
+// (vanish + stray) diagnostic word-copy utility.
+// These rules only ever REDUCE the drawn count or neutralize a record — never add coverage,
+// which is what makes them safe against the engine's HiZ occlusion feedback loop (the count
+// FLOOR experiment perturbed that loop and garbled the scene; see the same doc).
+//
+// ⚠ `cap` and `evenMinusOne` key on maxDrawCount alone, which is NOT a unique batch identity:
+// two different command buffers can carry the same maxDrawCount with different true fills
+// (measured: the 46-capacity batch riding with 44c/71i/82i is honest at a constant 46, while
+// the one riding with 157i/300i/45c/72i obeys the parity law). A rule applied to the wrong one
+// EATS A REAL DRAW. `tailGuardBits` is the self-discriminating rule and needs no such keying.
+typedef struct {
+	uint32_t floor;			// 0 = inert. MVK_FORCE_MIN_INDIRECT_DRAW_COUNT (raises the count).
+	uint32_t cap;			// 0 = inert. count = min(count, cap).
+	uint32_t flags;			// bit0 = evenMinusOne: an EVEN count drops its last position.
+	uint32_t tailGuard;		// 0 = inert. See mvkIndirectCountTailIsForeign().
+	uint32_t prefixGuard;	// 0 = inert. See mvkIndirectCountPrefixLimit().
+	uint32_t trimGuard;		// 0 = inert. See mvkIndirectCountTrimLimit(). PREFER THIS ONE.
+} MVKCountAdjust;
+
+// Self-discriminating tail guard. Every measured event ends on a FOREIGN last record — a
+// stale ring resident from a different index pool — so the last counted record is tested
+// against the SPAN of the records before it, on the field that names the pool (firstIndex
+// for indexed draws, firstVertex for plain ones: word 2 either way). A last record an order
+// of magnitude outside that span is from another pool.
+//
+// ⚠ DO NOT re-implement this as a bit-prefix comparison ("do the top N bits of the first and
+// last record match"). That was tried, shipped, and had to be reverted: it fires whenever a
+// batch's own records straddle a power-of-two boundary, which is the NORMAL case — application
+// 129-arena records span 333-338 M, straddling 2^24 at 335,544,320, so first and last differ
+// in their top byte on most honest frames. Measured against the real captured records:
+// bit-prefix false-fired on 56.9 % of clean frames (1397/2457) and in game it dropped a real
+// draw so often that an object vanished continuously. The span test measures 0/2457 false
+// fires on the same data while still catching 67.2 % of the real events.
+//
+// The span is computed only for small arenas: the scan is O(count) per thread, and the
+// susceptible arenas are 46 and 129. Larger batches leave the guard inert rather than paying
+// for it.
+static inline bool mvkIndirectCountTailIsForeign(const device char* srcBuff, uint32_t srcStride,
+                                                 uint32_t count, uint32_t argWords, uint32_t enabled) {
+	// argWords < 4 is a mesh draw {groupCountX,Y,Z}: word 2 is a grid dimension, not a pool
+	// identifier, so the guard has nothing to compare and must stay inert.
+	if (enabled == 0u || argWords < 4u || count < 3u || count > 256u) { return false; }
+	uint32_t lo = 0xFFFFFFFFu, hi = 0u;
+	for (uint32_t i = 0u; i + 1u < count; i++) {
+		uint32_t v = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(i) * srcStride)[2];
+		lo = min(lo, v);
+		hi = max(hi, v);
+	}
+	uint32_t last = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(count - 1u) * srcStride)[2];
+	// Shifted rather than multiplied so a high `hi` cannot wrap the comparison.
+	return (last < (lo >> 1u)) || ((last >> 1u) > hi);
+}
+
+// Prefix scan: the self-calibrating form of the tail guard, for arenas whose counted-but-
+// unwritten region is not a single tail position. The whole-arena events clamp a count word of
+// ~316 down to the arena's 129, leaving 121 counted-but-unwritten positions — a tail guard
+// removes ONE of those and the object still vanishes.
+//
+// Anchor on record 0, walk forward accepting records that stay within an order of magnitude of
+// the running span, and stop at the first outlier. The corrected count is what was accepted,
+// so it needs NO per-scene constant: a scene that legitimately draws 12 keeps 12, while a fill
+// of 8 followed by stale ring content is cut to exactly 8.
+//
+// ⚠ Validated per-arena against captured records before shipping, because it is NOT universal:
+//   129 arena     0/2457 wrong cuts on honest frames, 930/936 (99.4%) cut to the exact fill
+//   46 world      336/3131 = 10.7% WRONG CUTS -- that batch's own records legitimately span
+//                 more than an order of magnitude, so the scan breaks early on a real record.
+// Enable it per signature, and never assume it transfers to an arena it was not measured on.
+static inline uint32_t mvkIndirectCountPrefixLimit(const device char* srcBuff, uint32_t srcStride,
+                                                   uint32_t count, uint32_t argWords, uint32_t enabled) {
+	if (enabled == 0u || argWords < 4u || count < 2u || count > 256u) { return count; }
+	uint32_t lo = reinterpret_cast<const device uint32_t*>(srcBuff)[2];
+	uint32_t hi = lo;
+	uint32_t n = 1u;
+	for (uint32_t i = 1u; i < count; i++) {
+		uint32_t v = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(i) * srcStride)[2];
+		if (v < (lo >> 1u) || (v >> 1u) > hi) { break; }
+		lo = min(lo, v);
+		hi = max(hi, v);
+		n++;
+	}
+	return n;
+}
+
+// Trim guard — the rule to prefer, and the one measured safe on every arena tested.
+//
+// Take the reference span from a TRUSTED HEAD (the first quarter, at least 2 records), then
+// remove trailing records that fall an order of magnitude outside it. Two properties the other
+// rules lack:
+//   * it only ever removes a CONTIGUOUS TAIL, so a batch that legitimately draws from two
+//     pools keeps everything after the pool change. Prefix guard cuts at the FIRST outlier
+//     and therefore truncates such a batch from that point on — which is how it regressed
+//     flags in game while measuring 0% wrong cuts on the menu capture that lacked that shape.
+//   * the reference span excludes the tail it is judging, so unlike a naive repeat-the-tail-
+//     test it does not widen its own threshold with the very records it should reject
+//     (that variant measured only 66% effective for the same reason).
+//
+// Measured against captured records before shipping, on both defective arenas:
+//   129 arena   0/2457 wrong cuts on honest frames, 915/935 (97.9%) cut to the exact fill
+//   46 world    0/3131 wrong cuts on honest frames, 258/259 (99.6%) cut to the exact fill
+static inline uint32_t mvkIndirectCountTrimLimit(const device char* srcBuff, uint32_t srcStride,
+                                                 uint32_t count, uint32_t argWords, uint32_t enabled) {
+	if (enabled == 0u || argWords < 4u || count < 3u || count > 256u) { return count; }
+	uint32_t k = max(2u, count / 4u);
+	uint32_t lo = 0xFFFFFFFFu, hi = 0u;
+	for (uint32_t i = 0u; i < k; i++) {
+		uint32_t v = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(i) * srcStride)[2];
+		lo = min(lo, v);
+		hi = max(hi, v);
+	}
+	uint32_t n = count;
+	while (n > k) {
+		uint32_t v = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(n - 1u) * srcStride)[2];
+		if (v < (lo >> 1u) || (v >> 1u) > hi) { n--; } else { break; }
+	}
+	return n;
+}
+
+// ⚠ Nothing this returns may exceed maxDrawCount: the floor is min'd against it and every
+// guard only ever shrinks the count. For the ICB encode kernels below that ceiling is half
+// of the pooled-ICB stale-slot contract — full statement at
+// MVKICBExecRange.
+static inline uint32_t mvkAdjustIndirectDrawCount(uint32_t rawCount, uint32_t maxDrawCount,
+                                                  constant MVKCountAdjust& adj,
+                                                  const device char* srcBuff, uint32_t srcStride,
+                                                  uint32_t argWords) {
+	uint32_t count = clamp(rawCount, min(adj.floor, maxDrawCount), maxDrawCount);
+	if (adj.cap != 0u) { count = min(count, adj.cap); }
+	if ((adj.flags & 1u) != 0u && count != 0u && (count & 1u) == 0u) { count -= 1u; }
+	if (mvkIndirectCountTailIsForeign(srcBuff, srcStride, count, argWords, adj.tailGuard)) { count -= 1u; }
+	count = mvkIndirectCountPrefixLimit(srcBuff, srcStride, count, argWords, adj.prefixGuard);
+	count = mvkIndirectCountTrimLimit(srcBuff, srcStride, count, argWords, adj.trimGuard);
+	return count;
+}
+
 kernel void cmdDrawIndirectTessConvertBuffers(const device char* srcBuff [[buffer(0)]],
                                               device char* destBuff [[buffer(1)]],
                                               device char* paramsBuff [[buffer(2)]],
@@ -622,10 +773,10 @@ kernel void cmdDrawIndirectTessConvertBuffers(const device char* srcBuff [[buffe
                                               constant uint32_t& tcWorkgroupSize [[buffer(8)]],
                                               uint idx [[thread_position_in_grid]]) {
 	if (idx >= drawCount) { return; }
-	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
+	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(srcStride));
 	device char* dest;
-	device auto* params = reinterpret_cast<device uint32_t*>(paramsBuff + idx * 256);
-	dest = destBuff + idx * (sizeof(MTLStageInRegionIndirectArguments) + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2 + sizeof(MTLDrawPatchIndirectArguments));
+	device auto* params = reinterpret_cast<device uint32_t*>(paramsBuff + ulong(idx) * 256ul);
+	dest = destBuff + ulong(idx) * ulong(sizeof(MTLStageInRegionIndirectArguments) + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2 + sizeof(MTLDrawPatchIndirectArguments));
 	device auto& destSI = *(device MTLStageInRegionIndirectArguments*)dest;
 	dest += sizeof(MTLStageInRegionIndirectArguments);
 	device auto& destVtx = *(device MTLDispatchThreadgroupsIndirectArguments*)dest;
@@ -661,10 +812,10 @@ kernel void cmdDrawIndexedIndirectTessConvertBuffers(const device char* srcBuff 
                                                      constant uint32_t& tcWorkgroupSize [[buffer(8)]],
                                                      uint idx [[thread_position_in_grid]]) {
 	if (idx >= drawCount) { return; }
-	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
+	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(srcStride));
 	device char* dest;
-	device auto* params = reinterpret_cast<device uint32_t*>(paramsBuff + idx * 256);
-	dest = destBuff + idx * (sizeof(MTLStageInRegionIndirectArguments) + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2 + sizeof(MTLDrawPatchIndirectArguments));
+	device auto* params = reinterpret_cast<device uint32_t*>(paramsBuff + ulong(idx) * 256ul);
+	dest = destBuff + ulong(idx) * ulong(sizeof(MTLStageInRegionIndirectArguments) + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2 + sizeof(MTLDrawPatchIndirectArguments));
 	device auto& destSI = *(device MTLStageInRegionIndirectArguments*)dest;
 	dest += sizeof(MTLStageInRegionIndirectArguments);
 	device auto& destVtx = *(device MTLDispatchThreadgroupsIndirectArguments*)dest;
@@ -693,14 +844,14 @@ kernel void cmdDrawIndexedCopyIndex16Buffer(const device uint16_t* srcBuff [[buf
                                             device uint16_t* destBuff [[buffer(1)]],
                                             const device MTLDrawIndexedPrimitivesIndirectArguments& params [[buffer(2)]],
                                             uint i [[thread_position_in_grid]]) {
-	destBuff[i] = srcBuff[params.indexStart + i];
+	destBuff[i] = srcBuff[ulong(params.indexStart) + ulong(i)];
 }
 
 kernel void cmdDrawIndexedCopyIndex32Buffer(const device uint32_t* srcBuff [[buffer(0)]],
                                             device uint32_t* destBuff [[buffer(1)]],
                                             const device MTLDrawIndexedPrimitivesIndirectArguments& params [[buffer(2)]],
                                             uint i [[thread_position_in_grid]]) {
-	destBuff[i] = srcBuff[params.indexStart + i];
+	destBuff[i] = srcBuff[ulong(params.indexStart) + ulong(i)];
 }
 
 typedef struct alignas(8) {

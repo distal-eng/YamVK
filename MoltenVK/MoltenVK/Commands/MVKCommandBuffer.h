@@ -28,6 +28,8 @@
 #include "MVKQueryPool.h"
 #include "MVKSmallVector.h"
 #include <unordered_map>
+#include <vector>
+#include <type_traits>
 
 class MVKCommandPool;
 class MVKQueue;
@@ -900,9 +902,18 @@ protected:
 #pragma mark -
 #pragma mark MVKCommandEncoder
 
-/*** Holds a collection of active queries for each query pool. */
-typedef std::unordered_map<MVKQueryPool*, MVKSmallVector<uint32_t, kMVKDefaultQueryCount>> MVKActivatedQueries;
+/*** Holds a collection of active queries and per-query reset generations for each query pool. */
+typedef MVKSmallVector<MVKActivatedQuery, kMVKDefaultQueryCount> MVKActivatedQueryList;
+typedef std::unordered_map<MVKQueryPool*, MVKActivatedQueryList> MVKActivatedQueries;
+
+/** Indirect draw count & chunked multi-ICB capacity limits (Wave E ). */
+static constexpr uint32_t kMVKMaxIndirectDrawCount = 1u << 20;
 static constexpr uint32_t kMVKICBMinDrawCount = 64;
+static constexpr uint32_t kMVKICBChunkCapacity = 65536;
+static constexpr uint32_t kMVKICBMaxChunks = 16;
+static constexpr uint32_t kMVKICBMaxDrawCount = kMVKMaxIndirectDrawCount;
+static_assert(kMVKICBMaxChunks * kMVKICBChunkCapacity == kMVKICBMaxDrawCount,
+              "kMVKICBMaxChunks * kMVKICBChunkCapacity must equal kMVKICBMaxDrawCount");
 
 /** 
  * MVKCommandEncoder uses a visitor design pattern iterate the commands in a MVKCommandBuffer, 
@@ -951,6 +962,7 @@ public:
 		bool hasDraws;
 		bool mayWriteLayer;
 	};
+	MVKAttachmentlessPassDrawInfo analyzeSubpassDrawsForAttachmentlessPass(MVKCommandUse cmdUse);
 
 	/** Begins a Metal render pass for the current render subpass. */
 	void beginMetalRenderPass(MVKCommandUse cmdUse);
@@ -1217,6 +1229,27 @@ public:
 	void noteEncodingOutOfMemory();
 
 	/**
+	 * Count-observation instrument (MVK_COUNT_OBS_FILE, disappearing-objects triage):
+	 * piggybacks a 4-byte GPU copy of an indirect-count draw's count word into a
+	 * per-command-buffer shared buffer, inside the caller's current compute encoder,
+	 * and logs all observed counts when the command buffer completes. The count is
+	 * GPU-decided (engine culling output), so this is the only way to see it per frame.
+	 * No-op unless the env var names a log file.
+	 */
+	void observeIndirectCount(id<MTLComputeCommandEncoder> mtlEncoder,
+							  id<MTLBuffer> countBuf, VkDeviceSize countOfst,
+							  uint32_t maxDrawCount, bool viaICB);
+
+	/**
+	 * returns true when MVK_COUNT_OBS_FILE is armed, and records a zero-max
+	 * indirect-count draw without splitting an active render pass or dereferencing
+	 * a MTLStorageModePrivate count buffer on CPU.
+	 */
+	bool isCountObsArmed() const;
+	void observeZeroMaxIndirectCount(id<MTLBuffer> countBuf, VkDeviceSize countOfst);
+	bool ensureCountObsBuffer(const char* obsPath);
+
+	/**
 	 * writes the temp-allocation size census block (MVK_TEMPALLOC_OBS_FILE) and does NOT
 	 * reset the counters — they are process-global and CUMULATIVE, so the LAST block written by
 	 * a pid is that pid's whole-run answer and every earlier block is a prefix of it.
@@ -1226,6 +1259,30 @@ public:
 	 * bare constant. No-op unless the env var names a log file.
 	 */
 	void flushTempAllocObservations();
+
+	/**
+	 * Producer attribution (MVK_PRODUCER_OBS_FILE, disappearing-objects triage).
+	 *
+	 * The defect is count-side — the engine publishes an indirect-draw count exceeding the
+	 * records it wrote — but the count word is produced by an engine COMPUTE kernel that no
+	 * draw-side instrument can name, and every arena is `MTLStorageModePrivate`, so the
+	 * buffer has no identity to log except its GPU address. A differential audit of all 66
+	 * atomic-add kernels found none that could write the two defective arenas, so the
+	 * producer must be identified by observation rather than by reading shaders.
+	 *
+	 * Called after every app `vkCmdDispatch`: samples each watched count word into a
+	 * per-command-buffer bank, tagged with the dispatching pipeline's shader hash. The
+	 * dispatch after which the value first exceeds the arena's written fill IS the producer,
+	 * and its hash names the `.spv`/`.metal` in the shader dump directly.
+	 *
+	 * ⚠ Self-arming from a PREVIOUS frame: the watch list is populated by
+	 * `observeIndirectArgs` at draw time, which is necessarily after the producing dispatches
+	 * in the same command buffer. The arenas are persistent allocations, so frame N's draw
+	 * arms frame N+1's dispatches. Nothing is sampled until an arena has been seen once.
+	 * No-op unless the env var names a log file.
+	 */
+	/** Record one compute dispatch against the journal entry of the encoder it was just encoded into. No-op unless MVK_PRESENT_OBS_FILE is armed. `groups` is ignored when `indirect` (the launch size is GPU-side). */
+	void journalDispatch(uint64_t shaderHash, MTLSize groups, MTLSize threadsPerGroup, bool indirect);
 	/** Long-CB attribution: counts a Metal encoder opened into the active MTLCommandBuffer. See MVKCommandEncodingContext::noteMTLEncoderOpened. */
 	void noteMTLEncoderOpened(MVKEncoderCountKind kind = kMVKEncoderCountOther) {
 		if (_pEncodingContext) { _pEncodingContext->noteMTLEncoderOpened(kind); }
@@ -1243,6 +1300,7 @@ public:
 	void noteBoundIndexBufferSparseAlias(bool isSparseAliased);
 	void noteBoundXfbBufferSparseAlias(uint32_t binding, bool isSparseAliased);
 	bool hasSparseAliasedAttachment(bool conservative);
+	void observeProducerDispatch(id<MTLComputeCommandEncoder> mtlEncoder, uint64_t shaderHash);
 
 	/**
 	 * Copy the bytes to a temporary MTLBuffer that will be returned to a pool after the command buffer is finished.
@@ -1369,9 +1427,29 @@ public:
 		}
 		return true;
 	}
+	uint64_t inEncoderComputeBarrierSrcMask() const;
+	bool areXStageSourcesSubsumedByLiveCompute(uint64_t totalSrcStages,
+											   const uint8_t dstBySrc[kMVKBarrierStageCount]) const;
+
+	bool evalComputeBarrierConsolidation(bool typesEligible, bool hostFree, bool srcAllCompute,
+										 uint64_t totalSrcStages, uint64_t totalDstStages,
+										 const uint8_t dstBySrc[kMVKBarrierStageCount]);
 
 	/** Records one barrier's source-stage bucket mask into the stats histogram. */
 	void noteBarrierSrcMask(uint64_t srcStageMask);
+
+	/**
+	 * legacy split path's compute->compute setBarrier() cleared the per-command-buffer flag.
+	 */
+
+	/**
+	 * The consolidation itself: emit the scoped memory barrier into the live compute
+	 * encoder and accumulate the bucket masks whose fence-matrix setBarrier() will be
+	 * synthesized when that encoder closes. Only call when
+	 * evalComputeBarrierConsolidation() returned true.
+	 */
+	void consolidateComputeBarrier(MTLBarrierScope scope, uint64_t srcStages, uint64_t dstStages,
+								   const uint8_t dstBySrc[kMVKBarrierStageCount]);
 
 	/**
 	 * MoltenVK : whether the LIVE compute encoder was OPENED MTLDispatchTypeConcurrent — the dispatch type
@@ -1458,6 +1536,53 @@ public:
 	void barrierUpdate(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder);
 	void barrierUpdate(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder);
 
+#pragma mark Transform feedback (VK_EXT_transform_feedback)
+
+	/** Tracks transform-feedback state across a command encoding. */
+	typedef struct MVKXfbEncoderState {
+		MVKXfbMTLBufferBinding buffers[kMVKMaxTransformFeedbackBuffers];
+		MVKXfbCounterMTLBufferBinding beginCounters[kMVKMaxTransformFeedbackBuffers];
+		/**
+		 * Bytes captured to each buffer since the active BeginTransformFeedback, i.e. where the
+		 * next draw's capture starts within the bound capture window. Vulkan accumulates the
+		 * capture across every draw between Begin and End, so this advances per draw and resets
+		 * only at Begin. Valid only while !gpuCounters — once the running total depends on a
+		 * GPU-side value, runningCounters is the live copy and this stops being advanced.
+		 */
+		VkDeviceSize capturedBytes[kMVKMaxTransformFeedbackBuffers] = {};
+		/**
+		 * The per-buffer running capture byte counters, held GPU-side as uint32[4] once a GPU-side
+		 * value feeds them (a Begin resume counter). Null until promoteXfbCountersToGPU().
+		 */
+		const MVKMTLBufferAllocation* runningCounters = nullptr;
+		/** The ulong[8] capture-parameter block cmdXfbBuildParams writes; reused across draws. */
+		const MVKMTLBufferAllocation* paramsBuffer = nullptr;
+		/** Whether runningCounters, rather than capturedBytes, holds the live running totals. */
+		bool gpuCounters = false;
+		/** Whether the next build-params dispatch must still fold in this Begin's resume counters. */
+		bool needsCounterLoad = false;
+		bool isActive = false;
+		/**
+		 * The active transform-feedback stream query's result slot: {primitivesWritten,
+		 * primitivesNeeded} accumulated by cmdXfbBuildParams on each capture draw. Nil while no
+		 * VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT query is active. Independent of isActive:
+		 * the query may begin before BeginTransformFeedback and span several Begin/End windows —
+		 * but only CAPTURE draws (inside a window, on an xfb pipeline) are counted, matching the
+		 * extension's tie of both statistics to transform-feedback operation.
+		 */
+		id<MTLBuffer> queryResultsBuffer = nil;
+		NSUInteger queryResultsOffset = 0;
+		/**
+		 * Transform feedback: the active stream query's vertex stream (vkCmdBeginQueryIndexedEXT
+		 * index). Statistics count only that stream's primitives — its buffers bound the written
+		 * min, and the draw's per-stream record count feeds the needed arithmetic.
+		 */
+		uint32_t queryStream = 0;
+	} MVKXfbEncoderState;
+
+	/** Returns the transform-feedback encoder state (consumed, and advanced, by the capture encode). */
+	MVKXfbEncoderState& getXfbState() { return _xfbState; }
+
 #pragma mark Indirect-count draw prep hoist
 
 	/**
@@ -1493,6 +1618,20 @@ public:
 		bool hasCountBuffer = false;				/**< true: GPU count buffer bound. */
 		uint16_t rangeSlotBase = 0;				/**< Starting slot index inside shared per-pass rangeBuff. */
 	};
+	static_assert(sizeof(MVKHoistedCountDraw) == 96, "MVKHoistedCountDraw grew past 96B tail padding");
+
+	/** Appends chunks 2..chunkCount-1 to lazy overflow storage and sets h.overflowOffset. */
+	void setHoistedOverflowICBs(MVKHoistedCountDraw& h, const id<MTLIndirectCommandBuffer>* icbs, uint32_t chunkCount);
+
+	/** Returns chunk chunkIdx's ICB (inline for 0..1, *_hoistedOverflowICBs for 2..chunkCount-1). */
+	id<MTLIndirectCommandBuffer> getHoistedCountDrawICB(const MVKHoistedCountDraw& h, uint32_t chunkIdx) const;
+
+	/**
+	 * Returns the hoisted prep planned for cmd in the current render subpass and marks it consumed,
+	 * or nullptr when the draw was not planned (it then takes the per-draw path). Draws encode in
+	 * chain order, so this is a cursor walk, not a search.
+	 */
+	MVKHoistedCountDraw* takeHoistedCountDraw(MVKCommand* cmd);
 
 	/** Discards any planned prep (subpass begin, pass end, encode-session begin). */
 	void resetHoistedCountDraws() {
@@ -1500,6 +1639,12 @@ public:
 		_hoistedCountDrawCursor = 0;
 		if (_hoistedOverflowICBs) { _hoistedOverflowICBs->clear(); }
 	}
+
+	/** Appends a planned prep entry (mvkPlanIndirectCountPrep). */
+	MVKHoistedCountDraw& addHoistedCountDraw() { _hoistedCountDraws.emplace_back(); return _hoistedCountDraws.back(); }
+
+	/** The plan for the current subpass, in chain order. */
+	MVKArrayRef<MVKHoistedCountDraw> getHoistedCountDraws() { return _hoistedCountDraws.contents(); }
 
 	/** : one pre-raster hoisted GS draw (Feeder VS + Gather computed before render pass). */
 	struct MVKHoistedGSDraw {
@@ -1617,12 +1762,30 @@ public:
 	/** Indicates whether the current draw is an indexed draw. */
 	bool _isIndexedDraw;
 
+	/** Active sampler-lowering slot for the current graphics draw. */
+	MVKSamplerLoweringSlot _drawSamplerLoweringSlot = MVKSamplerLoweringSlot::Primary;
+
+	/** Per-command-buffer sampler-record gather telemetry (SRSTAT). */
+	MVKSamplerRecordStats _samplerRecordStats = {};
+
 #pragma mark Construction
 
 	MVKCommandEncoder(MVKCommandBuffer* cmdBuffer,
 					  MVKPrefillMetalCommandBuffersStyle prefillStyle = MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_NO_PREFILL);
 
 	~MVKCommandEncoder() override;
+
+protected:
+	// Count-observation instrument state: the shared MTLBuffer receiving GPU count copies
+	// and the CPU-side per-slot maxDrawCounts. Heap-owned so the completed handler can
+	// outlive this encoder; reset to null after the handler is registered.
+	id<MTLBuffer> _countObsBuf = nil;
+	std::vector<uint32_t>* _countObsMax = nullptr;
+	// Producer attribution (MVK_PRODUCER_OBS_FILE): one sample of each watched count word
+	// after each app dispatch, tagged with that dispatch's shader hash.
+	id<MTLBuffer> _prodObsBuf = nil;
+	std::vector<uint64_t>* _prodObsTag = nullptr;
+	uint32_t _prodObsDispatchOrdinal = 0;
 
 	// Full-state-reissue chaos knob (MVK_FORCE_FULL_STATE_REISSUE): finalize calls since
 	// the last forced reissue. See the knob comment above finalizeDrawState in the .mm.
@@ -1688,7 +1851,6 @@ public:
 	};
 	std::vector<MVKArgObsSlot>* _argObs = nullptr;
 
-protected:
     void addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t query, uint32_t queryCount);
     void finishQueries();
 	inline void flushPendingQueryHostCopies();
@@ -1756,6 +1918,8 @@ protected:
 	} PendingQueryHostCopy;
 
 	VkRect2D _renderArea = {};	// set only by beginRenderpass, so value-initialize it
+	MVKXfbEncoderState _xfbState;
+	uint32_t _xfbPendingQueryStream = 0;	/**< Transform feedback: staged vkCmdBeginQueryIndexedEXT index. */
 	MVKCommand* _lastMultiviewPassCmd;
 	MVKCommand* _currentEncodeCmd = nullptr;
     MVKActivatedQueries* _pActivatedQueries;
@@ -1817,6 +1981,7 @@ protected:
 	bool _flushingASHeaderCopies = false;
 	bool _isEncodingSecondary = false;
 	MVKCommandUse _mtlAccelerationStructureEncoderUse;
+	bool _isRenderingEntireAttachment;
 	uint16_t _boundRenderPassMemorylessAttachmentMask = 0;
 	uint16_t _boundRenderPassResolveAttachmentMask = 0;
 	id<MTLFence> _stageCountersMTLFence;
@@ -1827,7 +1992,9 @@ protected:
 	uint32_t _renderSubpassIndex;
 	uint32_t _multiviewPassIndex;
     uint32_t _flushCount;
+	const MVKMTLBufferAllocation* _rtCompactIFBBuf = nullptr;
 	id<MTLComputeCommandEncoder> _rtCompactIFBLastEncoder = nil;
+	const MVKMTLBufferAllocation* _rtShadowHitSBTInd2Buf = nullptr;
 	id<MTLComputeCommandEncoder> _rtShadowHitSBTInd2LastEncoder = nil;
 	MVKCommandUse _mtlComputeEncoderUse;
 	bool _mtlComputeEncoderIsConcurrent = false;	/**< MoltenVK : the live compute encoder was opened MTLDispatchTypeConcurrent. */
@@ -1835,7 +2002,13 @@ protected:
 	bool _computeEncoderRelabeledForInlineReset = false;	/**< MoltenVK : live compute encoder label is vkCmdResetQueryPool or vkCmdCopyBuffer; next dispatch restores label + journal entry. */
 	uint32_t _mtlComputeEncoderStageMask = 0;		/**< MoltenVK : 1 << barrier stage of EVERY use the live compute encoder served; all are updated at close. */
 	MVKCommandUse _mtlBlitEncoderUse;
-	bool _isRenderingEntireAttachment;
+	bool _computeEncoderHasInlinedCopy = false;		/**< MoltenVK : at least one vkCmdCopyBuffer has been inlined into the live compute encoder (packed in _mtlBlitEncoderUse padding hole). */
+	bool _subpassMayHaveObjectMeshWork = false;		/**< MoltenVK : true if current Metal render pass may run Object/Mesh or GS->Mesh draws (packed in _mtlBlitEncoderUse padding hole). */
+	// Pending in-encoder Copy-stage MTLBarrierScope bits (Buffers | Textures)
+	// deferred from consolidated compute barriers that targeted Copy without emitting a scope barrier
+	// (packed in 1B alignment hole before _mtlBlitEncoderStageMask -> same cache line, +0 B).
+	static_assert((MTLBarrierScopeBuffers | MTLBarrierScopeTextures) <= 0xFFu,
+	              "MTLBarrierScope copy bits fit in uint8_t");
 	uint8_t _pendingInEncoderCopyBarrierScope = 0;
 	uint32_t _mtlBlitEncoderStageMask = 0;			/**< MoltenVK : the same for the live blit encoder. */
 	std::vector<id<MTLIndirectCommandBuffer>>* _hoistedOverflowICBs = nullptr;	/**< Lazy overflow for hoisted draws with chunkCount > 2. */
@@ -1882,6 +2055,7 @@ protected:
 	uint32_t _hoistedCountDrawCursor = 0;
 	// Uses [18020..18024) tail padding so sizeof(MVKCommandEncoder) remains unchanged.
 	uint16_t _rtCompactIFBRingCursor = 0;
+	uint16_t _rtCompactIFBRingCap = 0;
 	void journalEncoderClose();	// rewrites the closing encoder's update slots after the rotation
 
 public:
@@ -1909,7 +2083,12 @@ public:
 	bool canCoalesceIndirectPrepIntoLiveCompute() const;
 	bool canInlineComputeQueryReset(size_t byteCount) const;
 	bool canInlineComputeCopyBuffer() const;
+	bool canConsolidateInlinedCopyBarrier(uint64_t totalSrcStages) const;
 };
+static_assert(std::is_trivially_destructible_v<MVKCommandEncoder::MVKHoistedCountDraw>,
+              "MVKHoistedCountDraw must stay trivially destructible");
+static_assert(std::is_trivially_copyable_v<MVKCommandEncoder::MVKHoistedCountDraw>,
+              "MVKHoistedCountDraw must stay trivially copyable");
 
 
 #pragma mark -

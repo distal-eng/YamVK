@@ -710,6 +710,10 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdCopyBufferWordsMTLC
 	return newMTLComputePipelineState("cmdCopyBufferWords", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdObsCopyWordsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdObsCopyWords", owner);
+}
+
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdFillBufferMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	return newMTLComputePipelineState("cmdFillBuffer", owner);
 }
@@ -775,6 +779,14 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectConvert
 
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectPopulateIndexesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	return newMTLComputePipelineState("cmdDrawIndirectPopulateIndexes", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdEncodeDrawsICBMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdEncodeDrawsICB", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdEncodeDrawsIndexedICBMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState(type == MTLIndexTypeUInt16 ? "cmdEncodeDrawsIndexedICB16" : "cmdEncodeDrawsIndexedICB32", owner);
 }
 
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(bool indexed,

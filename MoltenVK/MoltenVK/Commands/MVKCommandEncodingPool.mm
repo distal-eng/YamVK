@@ -20,6 +20,8 @@
 #include "MVKCommandEncodingPool.h"
 #include "MVKCommandPool.h"
 #include "MVKImage.h"
+#include <atomic>
+#include <unistd.h>
 
 using namespace std;
 
@@ -153,6 +155,77 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectPopulateIn
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed) {
 	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectConvertBuffersComputePipelineState[indexed ? 1 : 0], newCmdDrawIndirectConvertBuffersMTLComputePipelineState(indexed, _commandPool));
 }
+
+// pow2-bucketed free-lists of draw ICBs — one pool per command-type set
+// (mesh: DrawMeshThreadgroups; plain: Draw|DrawIndexed). The bucket is derivable on return
+// from the ICB's own command capacity (MTLIndirectCommandBuffer.size), so the wrapper-free
+// id<> travels through the encoder like a temp buffer (completion handler returns it to the
+// pool it was acquired from). Bucket layout and the per-bucket cap: MVKPooledDrawICBs.
+// ⚠ A recycled ICB is returned with its commands INTACT (nothing here resets it), so a fresh
+// acquire can hand back slots still holding a previous frame's GPU-encoded draws — baked
+// gpuAddresses included. The per-use FULL-CAPACITY reset inside the encode kernels
+// (render_command::reset on every slot, dispatched over icb.size — mvkEncodeICBBuild in
+// MVKCmdDraw.mm) is what makes reuse safe; see the MVKICBExecRange stale-slot contract
+// before changing either half.
+
+// MVK_DEBUG_ICB_POOL_STATS=<N>: emit one greppable ISTAT line to stderr every N acquires
+// (N=1 -> 1024). Exists to DISCRIMINATE the TP-re-leg hotspot (3.33 core-s in this
+// function, internal architecture) between its two hypotheses before any fix:
+// hit-rate ~100% with high `cont` = the pool mutex convoy; low hit-rate = pool-miss
+// newIndirectCommandBuffer allocations. Read via getenv, never getMVKConfig() (measured
+// trap). Counters are process-global atomics across all pools — attribution per pool is
+// not needed to pick between the hypotheses.
+static bool mvkICBPoolStatsPeriod(uint64_t& period) {
+	static const uint64_t p = [] {
+		const char* s = getenv("MVK_DEBUG_ICB_POOL_STATS");
+		long v = s ? strtol(s, nullptr, 0) : 0;
+		return (uint64_t)(v <= 0 ? 0 : (v == 1 ? 1024 : v));
+	}();
+	period = p;
+	return p != 0;
+}
+
+static std::atomic<uint64_t> _icbStatAcq{0}, _icbStatHit{0}, _icbStatCont{0},
+							 _icbStatRet{0}, _icbStatDrop{0}, _icbStatDynStride{0},
+							 _icbStatRayTracing{0};
+static std::atomic<uint64_t> _icbStatBucketAcq[32] = {}, _icbStatBucketHit[32] = {};
+
+static void mvkICBPoolStatNote(uint32_t bucket, bool hit, bool contended) {
+	uint64_t period;
+	if ( !mvkICBPoolStatsPeriod(period) ) { return; }
+	uint64_t acq = _icbStatAcq.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (hit) { _icbStatHit.fetch_add(1, std::memory_order_relaxed); }
+	if (contended) { _icbStatCont.fetch_add(1, std::memory_order_relaxed); }
+	_icbStatBucketAcq[bucket].fetch_add(1, std::memory_order_relaxed);
+	if (hit) { _icbStatBucketHit[bucket].fetch_add(1, std::memory_order_relaxed); }
+	if (acq % period) { return; }
+
+	char line[512];
+	int n = snprintf(line, sizeof(line), "ISTAT pid=%d acq=%llu hit=%llu cont=%llu ret=%llu drop=%llu",
+					 (int)getpid(), (unsigned long long)acq,
+					 (unsigned long long)_icbStatHit.load(std::memory_order_relaxed),
+					 (unsigned long long)_icbStatCont.load(std::memory_order_relaxed),
+					 (unsigned long long)_icbStatRet.load(std::memory_order_relaxed),
+					 (unsigned long long)_icbStatDrop.load(std::memory_order_relaxed));
+	for (uint32_t b = 0; b < 32 && n > 0 && n < (int)sizeof(line); b++) {
+		uint64_t a = _icbStatBucketAcq[b].load(std::memory_order_relaxed);
+		if (a) {
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " b%u=%llu:%llu", b, (unsigned long long)a,
+						  (unsigned long long)_icbStatBucketHit[b].load(std::memory_order_relaxed));
+		}
+	}
+	if (n > 0 && n < (int)sizeof(line)) {
+		snprintf(line + n, sizeof(line) - (size_t)n, " dynStride=%llu rayTracing=%llu",
+				 (unsigned long long)_icbStatDynStride.load(std::memory_order_relaxed),
+				 (unsigned long long)_icbStatRayTracing.load(std::memory_order_relaxed));
+	}
+	fprintf(stderr, "%s\n", line);
+}
+
+// ICB pool test knobs (mvkICBTestDisableDevicePool, mvkICBTestNoDynStrideFlag,
+
+static_assert(MVKDeviceDrawICBPool::kBucketCount == MVKPooledDrawICBs::kBucketCount,
+			  "L1 and L2 draw ICB pools must agree on bucket count");
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(bool indexed) {
 	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectTessConvertBuffersComputePipelineState[indexed ? 1 : 0], newCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(indexed, _commandPool));

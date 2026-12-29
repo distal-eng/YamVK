@@ -22,12 +22,31 @@
 #include "MVKCommandResourceFactory.h"
 #include "MVKMTLBufferAllocation.h"
 #include <unordered_map>
+#include <vector>
 #include <mutex>
 
 #import <Metal/Metal.h>
 
 
 class MVKCommandPool;
+
+/**
+ * Returns true when pooled draw ICBs are allocated with icbDesc.supportRayTracing = YES
+ * (see acquirePooledICB in MVKCommandEncodingPool.mm). Uses cached @available and
+ * MVKPhysicalDeviceMetalFeatures::accelerationStructures for zero per-draw Objective-C sends.
+ */
+inline bool mvkICBPoolSupportsRayTracing(const MVKPhysicalDeviceMetalFeatures& mtlFeats) {
+#if !MVK_TVOS
+	static const bool kOSHasICBRayTracing = []() {
+		if (@available(macOS 13.0, iOS 16.0, visionOS 1.0, *)) { return true; }
+		return false;
+	}();
+	return mtlFeats.accelerationStructures && kOSHasICBRayTracing && !false;
+#else
+	(void)mtlFeats;
+	return false;
+#endif
+}
 
 
 #pragma mark -
@@ -92,6 +111,13 @@ struct MVKPooledDrawICBs {
 	id<MTLIndirectCommandBuffer> icbs[kBucketCount][kMaxSlotsPerBucket] = {};
 	uint8_t counts[kBucketCount] = {};
 };
+
+// Compile-time checks on the cap policy (runtime checks verify pool bounds separately
+// the runtime behavior; these gate the table itself). Member constexpr functions are not
+// callable in constant expressions until the class is complete, so they live out here.
+static_assert(MVKPooledDrawICBs::slotCapForBucket(0, false) == MVKPooledDrawICBs::kMaxSlotsPerBucket,
+			  "smallest plain buckets get the slot ceiling");
+static_assert(MVKPooledDrawICBs::kMaxSlotsPerBucket <= UINT8_MAX, "counts[] is uint8");
 
 
 #pragma mark -

@@ -56,6 +56,11 @@ void MVKCmdDispatch::encode(MVKCommandEncoder* cmdEncoder) {
 	}
 	[mtlEncoder dispatchThreadgroups: mtlThreadgroupCount.size
 			   threadsPerThreadgroup: pipeline->getThreadgroupSize()];
+	// Long-command-buffer attribution: name the kernel and its launch size (X.d). No-op unless armed.
+	cmdEncoder->journalDispatch(pipeline->getShaderHash(), mtlThreadgroupCount.size, pipeline->getThreadgroupSize(), false);
+	// Producer attribution: sample every watched indirect-draw count word right after this
+	// dispatch, tagged with the shader that just ran. See MVKCommandEncoder::observeProducerDispatch.
+	cmdEncoder->observeProducerDispatch(mtlEncoder, pipeline->getShaderHash());
 }
 
 
@@ -72,12 +77,17 @@ VkResult MVKCmdDispatchIndirect::setContent(MVKCommandBuffer* cmdBuff, VkBuffer 
 }
 
 void MVKCmdDispatchIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
     cmdEncoder->finalizeDispatchState();	// Ensure all updated state has been submitted to Metal
-    [cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch) dispatchThreadgroupsWithIndirectBuffer: _mtlIndirectBuffer
-																				indirectBufferOffset: _mtlIndirectBufferOffset
-																			   threadsPerThreadgroup: cmdEncoder->getComputePipeline()->getThreadgroupSize()];
+    id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch);
+    [mtlEncoder dispatchThreadgroupsWithIndirectBuffer: _mtlIndirectBuffer
+								 indirectBufferOffset: _mtlIndirectBufferOffset
+								threadsPerThreadgroup: cmdEncoder->getComputePipeline()->getThreadgroupSize()];
+	// The launch size of an indirect dispatch lives in GPU memory: say so rather than print a guess.
+	cmdEncoder->journalDispatch(cmdEncoder->getComputePipeline()->getShaderHash(), MTLSizeMake(0, 0, 0),
+								cmdEncoder->getComputePipeline()->getThreadgroupSize(), true);
+	cmdEncoder->observeProducerDispatch(mtlEncoder, cmdEncoder->getComputePipeline()->getShaderHash());
 }
-
 
 static constexpr VkShaderStageFlags kMVKAllRTShaderStages =
 	VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |

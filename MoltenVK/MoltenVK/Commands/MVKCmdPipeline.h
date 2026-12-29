@@ -48,6 +48,7 @@ public:
 						const VkCommandBuffer* pCommandBuffers);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindExecuteCommands; }
 	MVKArrayRef<const MVKCommandBuffer*const> getSecondaryCommandBuffers() const override {
 		return MVKArrayRef<const MVKCommandBuffer*const>(_secondaryCommandBuffers.data(), _secondaryCommandBuffers.size());
 	}
@@ -166,6 +167,7 @@ class MVKCmdBindGraphicsPipeline : public MVKCmdBindPipeline {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindBindGraphicsPipeline; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
 
 	bool isTessellationPipeline() const override;
@@ -377,6 +379,7 @@ public:
 						VkPipelineStageFlags stageMask);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindSyncInsidePass; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -396,6 +399,7 @@ public:
 						VkPipelineStageFlags2 stageMask);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindSyncInsidePass; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -434,6 +438,7 @@ public:
 						const VkImageMemoryBarrier* pImageMemoryBarriers);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindSyncInsidePass; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

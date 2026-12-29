@@ -1076,6 +1076,20 @@ void MVKVulkanGraphicsCommandEncoderState::bindDescriptorSets(
 	}
 }
 
+void MVKVulkanGraphicsCommandEncoderState::bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers) {
+	// the vertex-input bounds table reads exactly two members of a binding — its Vulkan RANGE
+	// and its stride — so only a write that moves one of those moves the table's cache key. An app
+	// that re-binds the same ranges before every draw must not turn the cache back into a per-draw
+	// upload. (A changed offset moves the range too whenever the range is the buffer's remainder.)
+	bool boundsInputsMoved = false;
+	for (size_t i = 0; i < buffers.size(); i++) {
+		const MVKVertexMTLBufferBinding& was = _vertexBuffers[firstBinding + i];
+		if (was.size != buffers[i].size || was.stride != buffers[i].stride) { boundsInputsMoved = true; break; }
+	}
+	mvkCopy(&_vertexBuffers[firstBinding], buffers.data(), buffers.size());
+	if (boundsInputsMoved) { _vertexBuffersGeneration++; }
+}
+
 #pragma mark - MVKVulkanComputeCommandEncoderState
 
 void MVKVulkanComputeCommandEncoderState::bindDescriptorSets(

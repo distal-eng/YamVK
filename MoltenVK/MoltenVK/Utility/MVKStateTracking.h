@@ -170,20 +170,33 @@ struct std::hash<MVKMTLDepthStencilDescriptorData> {
 enum class MVKNonVolatileImplicitBuffer : uint32_t {
 	PushConstant,
 	Swizzle,
+	// per-stage uint2 sampler-record array for shader-emulated sampler state
+	// (MVK_CONFIG_EMULATE_SAMPLER_REDUCTION). Shares the Swizzle slot (engagement requires
+	// nativeTextureSwizzle, so texture swizzles never occupy it) keeping Count == 7.
+	SamplerRecords = Swizzle,
 	BufferSize,
 	DynamicOffset,
 	ViewRange,
 	EmulatedReversedDepthViewport,
+	// device address of the 64-bit-atomics emulation lock table
+	// (MVK_CONFIG_EMULATE_INT64_ATOMICS). A per-device constant — never invalidated by
+	// state changes, only ever (re)bound when the binding index moves.
+	Atomic64LockTable,
+	// device-resident 128B zero buffer for branchless SSBO robustBufferAccess loads.
+	RobustZero,
 	Count
 };
 
 enum class MVKImplicitBuffer : uint32_t {
-	PushConstant  = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::PushConstant),
-	Swizzle       = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::Swizzle),
-	BufferSize    = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::BufferSize),
-	DynamicOffset = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::DynamicOffset),
-	ViewRange     = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::ViewRange),
+	PushConstant   = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::PushConstant),
+	Swizzle        = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::Swizzle),
+	SamplerRecords = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::SamplerRecords),
+	BufferSize     = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::BufferSize),
+	DynamicOffset  = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::DynamicOffset),
+	ViewRange      = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::ViewRange),
 	EmulatedReversedDepthViewport = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::EmulatedReversedDepthViewport),
+	Atomic64LockTable  = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::Atomic64LockTable),
+	RobustZero         = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::RobustZero),
 
 	// Volatile implicit buffers
 	// These buffers are updated per draw call, and are therefore always considered dirty
@@ -194,6 +207,20 @@ enum class MVKImplicitBuffer : uint32_t {
 	Index,
 	DispatchBase,
 	DrawId,
+	// robustBufferAccess2 for VERTEX INPUT. One `uint4` per attribute
+	// LOCATION, rewritten per draw because the bound depends on the vertex buffers bound then.
+	// Vertex stage only, and only on a pipeline built with the robustness option on.
+	VertexRobustness,
+
+	// Transform-feedback capture (VK_EXT_transform_feedback). Vertex stage only,
+	// and only on an xfb pipeline's VS-as-compute capture path. XfbBuffer0..3 must stay adjacent
+	// and in this order: SPIRV-Cross addresses capture buffer b at xfb_buffer_index_base + b, so
+	// the assignment in MVKPipeline relies on them forming one contiguous ascending index block.
+	XfbBuffer0,
+	XfbBuffer1,
+	XfbBuffer2,
+	XfbBuffer3,
+	XfbParams,
 	Count,
 };
 

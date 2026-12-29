@@ -366,6 +366,12 @@ public:
 	/** Returns the original SPIR-V code that was specified when this object was created. */
 	const std::vector<uint32_t>& getSPIRV() { return _spvConverter.getSPIRV(); }
 
+	/**
+	 * Returns true if this module's SPIR-V declares CapabilityRayQueryKHR (or if static
+	 * inspection is unavailable, e.g. direct MSL). Computed once at creation; immutable thereafter.
+	 */
+	bool mayUseRayQuery() const { return _mayUseRayQuery; }
+
     /** Sets the number of threads in a single compute kernel workgroup, per dimension. */
     void setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z);
     
@@ -416,6 +422,7 @@ protected:
 	uint32_t _lazyPipelineRetainCount MVK_GUARDED_BY(_compressedSPIRVLock) = 0;
 	uint32_t _libraryRetainCount MVK_GUARDED_BY(_compressedSPIRVLock) = 0;
 	bool _appDestroyed MVK_GUARDED_BY(_compressedSPIRVLock) = false;
+	bool _mayUseRayQuery = true;
 };
 
 

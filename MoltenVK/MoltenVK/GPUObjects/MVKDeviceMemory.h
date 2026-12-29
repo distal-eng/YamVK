@@ -21,6 +21,7 @@
 
 #include "MVKDevice.h"
 #include "MVKSmallVector.h"
+#include <atomic>
 #include <mutex>
 
 #import <Metal/Metal.h>
@@ -151,6 +152,7 @@ public:
 		       _dedicatedBufferTag != nullptr &&
 		       _dedicatedBufferTag == static_cast<const void*>(buf);
 	}
+	inline void noteSparseImageBinding() { _hasImageBindings.store(true, std::memory_order_release); }
 
 	/** Returns the Metal storage mode used by this memory allocation. */
 	MTLStorageMode getMTLStorageMode() { return _mtlStorageMode; }

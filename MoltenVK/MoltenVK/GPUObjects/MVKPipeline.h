@@ -151,6 +151,16 @@ static const uint32_t kMVKTessEvalInputBufferBinding = 0;
 static const uint32_t kMVKTessEvalPatchInputBufferBinding = 1;
 static const uint32_t kMVKTessEvalLevelBufferBinding = 2;
 
+// Emulated geometry shader: Metal buffer indices reserved in the mesh stage of an emulated geometry
+// pipeline for the GS->mesh transform's synthetic buffers (input-record SSBO + primCount UBO).
+// Fed to the converter via gsMeshInputBufferIndex / gsMeshPrimCountBufferIndex (Phase B).
+// Transform feedback transform feedback adds the transform-feedback capture interface: the ulong[8] capture
+// params + the 4 capture buffers; multi-stream adds the dynamic-emit per-thread count SSBO. Reserved
+// UNCONDITIONALLY (the reservation feeds implicit-buffer assignment before the shader compile
+// reports whether the GS captures); the 6 extra slots only bind when it does.
+static const uint32_t kMVKGeometryNumReservedBuffers = 8;
+static const uint32_t kMVKGeometryNonXfbNumReservedBuffers = 2;
+
 /** Represents an abstract Vulkan pipeline. */
 class MVKPipeline : public MVKVulkanAPIDeviceObject {
 
@@ -176,6 +186,12 @@ public:
 
 	/** Returns the Vulkan pipeline create flags (including VkPipelineCreateFlags2). */
 	VkPipelineCreateFlags2 getFlags() const { return _flags; }
+
+	/** Records that at least one stage of this pipeline loaded an MSL substitute from MVK_CONFIG_SHADER_SUBST_DIR. */
+	void markShaderSubstituteUsed() { _hasShaderSubstitute.store(true, std::memory_order_release); }
+
+	/** Returns whether any stage of this pipeline loaded an MSL substitute from MVK_CONFIG_SHADER_SUBST_DIR. */
+	bool hasShaderSubstitute() const { return _hasShaderSubstitute.load(std::memory_order_acquire); }
 
 	/** Returns whether the pipeline creation fail if a pipeline compile is required. */
 	bool shouldFailOnPipelineCompileRequired() {
@@ -215,6 +231,8 @@ protected:
 	uint32_t _descriptorSetCount;
 	bool _stageUsesPushConstants[kMVKShaderStageCount];
 	bool _hasValidMTLPipelineStates = true;
+	std::atomic<bool> _hasShaderSubstitute{false};
+
 };
 
 
@@ -278,6 +296,32 @@ public:
 	MTLPrimitiveTopologyClass getOutputPrimitiveTopologyClass() const { return _outputPrimitiveTopologyClass; }
 
 	/**
+	 * TRUE iff this pipeline's indirect draws are plain Metal pass-throughs
+	 * with NO per-draw convert chain, per-draw implicit-buffer updates, or CPU-side
+	 * divisor-0 vertex buffer offsetting. This is the pipeline-shape half of the ICB
+	 * fast-path gate (MVKCmdDraw.mm mvkCanUseICBForPlainCountDraw). IF YOU ADD A NEW EMULATED
+	 * STAGE OR PER-DRAW ADJUSTMENT (a new *_isXxxPipeline flag, a new draw-time implicit
+	 * buffer), it MUST be excluded here — otherwise indirect-count draws above the ICB floor
+	 * silently skip your emulation.
+	 */
+	bool takesPlainIndirectDrawPath() {
+		return !isGeometryPipeline() && !isTessellationPipeline() && !isXfbPipeline() &&
+			   !isMeshShaderPipeline() && !needsDrawIdBuffer() && _zeroDivisorVertexBindings.empty();
+	}
+
+	/** For an app mesh pipeline: whether it has a task (Metal object) stage (VK_EXT_mesh_shader). */
+	bool hasTaskStage() { return _hasTaskStage; }
+
+	/** For an app mesh pipeline: the mesh module's LocalSize (the draw's threadsPerMeshThreadgroup). */
+	MTLSize getMeshThreadsPerThreadgroup() { return MTLSizeMake(_meshThreadsPerThreadgroup[0], _meshThreadsPerThreadgroup[1], _meshThreadsPerThreadgroup[2]); }
+
+	/** For an app mesh pipeline with a task stage: the task module's LocalSize (threadsPerObjectThreadgroup). */
+	MTLSize getObjectThreadsPerThreadgroup() { return MTLSizeMake(_taskThreadsPerThreadgroup[0], _taskThreadsPerThreadgroup[1], _taskThreadsPerThreadgroup[2]); }
+
+	/** whether any stage of this graphics pipeline reaches OpRayQueryInitializeKHR (or lacks SPIR-V when VK_KHR_ray_query is enabled). */
+	bool usesRayQuery() const { return _usesRayQuery; }
+
+	/**
 	 * Returns whether this pipeline captures vertex outputs to transform-feedback buffers
 	 * (VK_EXT_transform_feedback). Such a pipeline never rasterizes (enforced at
 	 * creation), and is encoded purely as the VS-as-compute capture pass.
@@ -289,6 +333,21 @@ public:
 
 	/** Returns true if this pipeline uses remapped dynamic-rendering attachment locations. */
 	bool hasRemappedAttachmentLocations() const { return _hasRemappedAttachmentLocations; }
+
+	/**
+	 * For an xfb pipeline: the byte stride of transform-feedback buffer xfbBuffer, or 0 if this
+	 * pipeline's vertex shader captures nothing to it. Used to advance the capture byte counters.
+	 */
+	uint32_t getXfbStride(uint32_t xfbBuffer) { return _xfbStrides[xfbBuffer]; }
+
+	/** For a geometry pipeline: mesh threads per threadgroup (the GS->mesh batch factor B). */
+	uint32_t getGSMeshThreadsPerThreadgroup() { return _gsMeshThreadsPerThreadgroup; }
+
+	/** For a geometry pipeline: input vertices per input primitive (1, 2, 3, 4-adj, or 6-adj). */
+	uint32_t getGSInputVertsPerPrim() { return _gsInputVertsPerPrim; }
+
+	/** For a geometry pipeline: byte stride of one input-vertex record the feeder writes. */
+	uint32_t getGSInputRecordStride() { return _gsInputRecordStride; }
 
 	/** Returns the number of output tessellation patch control points. */
 	uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
@@ -449,6 +508,23 @@ protected:
 	bool _ownsTessEvalModule = false;
 	bool _ownsFragmentModule = false;
 
+	// Emulated geometry shader: reported by the GS->mesh lowering (SPIRVToMSLConversionResultInfo).
+	uint32_t _gsMeshThreadsPerThreadgroup = 0;
+	uint32_t _gsInputVertsPerPrim = 0;
+	uint32_t _gsInputRecordStride = 0;
+	// Mesh shader: app VK_EXT_mesh_shader pipeline. _meshThreadsPerThreadgroup is the mesh module's
+	// LocalSize (x,y,z) — the draw's threadsPerMeshThreadgroup; its product is the PSO's
+	// maxTotalThreadsPerMeshThreadgroup. _hasTaskStage marks an object-stage (task) module.
+	uint32_t _meshThreadsPerThreadgroup[3] = {1, 1, 1};
+	// Mesh shader: the task (Metal object) module's LocalSize (x,y,z) — the draw's
+	// threadsPerObjectThreadgroup and the PSO's maxTotalThreadsPerObjectThreadgroup — and its
+	// reflected TaskPayloadWorkgroupEXT block size (the PSO's payloadMemoryLength).
+	uint32_t _taskThreadsPerThreadgroup[3] = {1, 1, 1};
+	bool _hasTaskStage = false;
+	bool _meshPSOSupportsICB = false;	// descriptor built with supportIndirectCommandBuffers
+	bool _plainPSOSupportsICB = false;	// ditto for the plain-raster descriptor
+	bool _usesRayQuery = false;			// any graphics stage reaches OpRayQueryInitializeKHR
+
 	uint8_t _primitiveTopologyClass;
 	bool _isRasterizing = false;
 	bool _isRasterizingColor = false;
@@ -457,6 +533,7 @@ protected:
 	bool _isMeshShaderPipeline = false;
 	bool _isXfbPipeline = false;
 	bool _writesLayer = true;
+	uint32_t _xfbStrides[kMVKMaxTransformFeedbackBuffers] = {};
 	bool _inputAttachmentIsDSAttachment = false;
 	bool _hasRemappedAttachmentLocations = false;
 };
@@ -487,6 +564,22 @@ public:
 	/** Returns the threadgroup size */
 	const MTLSize& getThreadgroupSize() const { return _mtlThreadgroupSize; }
 
+	/**
+	 * The shader module's code hash — the same value that names the dump files
+	 * (shader-cs-<hash>.spv/.metal) and labels the PSO for a GPU capture. Producer
+	 * attribution logs it per dispatch so a suspect kernel can be opened directly.
+	 *
+	 * ⚠ Returns a value cached at construction and does NOT touch _module. This is
+	 * called on the encode path (MVKCmdDispatch/MVKCmdDispatchIndirect), and _module is
+	 * not retained — getOrCreateShaderModule hands back the app's handle with
+	 * _ownsModule false — while Vulkan lets the app destroy its VkShaderModule the moment
+	 * vkCreateComputePipelines returns. Reading the module here was a use-after-free on
+	 * every dispatch, and because the hash is passed as an ARGUMENT to
+	 * observeProducerDispatch it happened even with MVK_PRODUCER_OBS_FILE unset.
+	 * Gate: tests (needs guard malloc to have fault-injection check).
+	 */
+	uint64_t getShaderHash() const { return _shaderHash; }
+
 	/** Constructs an instance for the device and parent (which may be NULL). */
 	MVKComputePipeline(MVKDevice* device,
 					   MVKPipelineCache* pipelineCache,
@@ -506,6 +599,7 @@ protected:
 	bool _allowsDispatchBase = false;
 
 	MVKShaderModule* _module = nullptr;
+	uint64_t _shaderHash = 0;		// captured while _module is live; see getShaderHash()
 	bool _ownsModule = false;
 };
 

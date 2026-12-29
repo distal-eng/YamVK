@@ -267,6 +267,9 @@ public:
 	/** Returns whether this image uses a direct Metal 4 placement-sparse MTLTexture. */
 	bool useDirectPlacementSparseTexture() const { return _isDirectPlacementSparse; }
 
+	/** Returns whether this image uses an opaque placement-sparse MTLBuffer backing synced to its MTLTexture. */
+	bool useOpaqueBufferSparse() const { return _isOpaqueBufferSparse; }
+
 	/**
 	 * Returns whether this image is a swapchain image, whose underlying Metal texture can
 	 * ROTATE to a different CAMetalDrawable at every acquire. Any cached derivative of
@@ -449,6 +452,14 @@ public:
 	bool hasTexelBuffer() {
 		for (auto* mb : _memoryBindings) {
 			if (mb && mb->_mtlTexelBuffer) { return true; }
+		}
+		return false;
+	}
+
+	/** Returns whether any plane memory binding is backed by a Metal placement heap. */
+	bool hasMTLHeap() {
+		for (auto* mb : _memoryBindings) {
+			if (mb && mb->getDeviceMemory() && mb->getDeviceMemory()->getMTLHeap()) { return true; }
 		}
 		return false;
 	}

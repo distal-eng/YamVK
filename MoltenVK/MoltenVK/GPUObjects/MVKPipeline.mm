@@ -50,6 +50,33 @@ using namespace std;
 using namespace mvk;
 using namespace SPIRV_CROSS_NAMESPACE;
 
+// Width probe (internal architecturestep 0): when MVK_WIDTH_PROBE_FILE
+// names a file, every compute-PSO creation appends one line with the SIMD width Metal
+// actually compiled at (threadExecutionWidth: 16 or 32 by register pressure), while the
+// driver advertises subgroupSize==32 unconditionally. A 16-wide culling kernel that
+// believes it has 32 lanes does half-empty ballots — the disappearing-objects hypothesis.
+static const char* mvkWidthProbeFile() {
+	static const char* path = getenv("MVK_WIDTH_PROBE_FILE");
+	return (path && *path) ? path : nullptr;
+}
+
+
+
+
+
+
+static uint32_t mvkDefaultFixedSubgroupSize(const MVKPhysicalDeviceMetalFeatures& mtlFeats,
+											VkPipelineShaderStageCreateFlags stageFlags) {
+	if (mvkIsAnyFlagEnabled(stageFlags, VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT)) {
+		return 0;
+	}
+	if (false) {
+		return mtlFeats.maxSubgroupSize;
+	}
+	uint32_t minSubgroupSize = false ? 8u : mtlFeats.minSubgroupSize;
+	return (minSubgroupSize == mtlFeats.maxSubgroupSize) ? mtlFeats.maxSubgroupSize : 0;
+}
+
 
 #pragma mark - MVKPipelineLayout
 
@@ -1138,6 +1165,9 @@ id<MTLComputePipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLCompute
 	}
 	return plState;
 }
+
+static inline void mvkParkRetiredSlabCompanionPSO(const MVKGraphicsPipeline*, id<MTLRenderPipelineState>) {}
+static inline void mvkReleaseRetiredSlabCompanionPSOs(MVKGraphicsPipeline*) {}
 
 // Must run after _isRasterizing and _dynamicState are populated
 void MVKGraphicsPipeline::initSampleLocations(const VkGraphicsPipelineCreateInfo* pCreateInfo) {

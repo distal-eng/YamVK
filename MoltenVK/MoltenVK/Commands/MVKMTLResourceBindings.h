@@ -41,10 +41,26 @@ typedef struct MVKVertexMTLBufferBinding {
 typedef struct MVKIndexMTLBufferBinding {
     union { id<MTLBuffer> mtlBuffer = nil; id<MTLBuffer> mtlResource; }; // aliases
     VkDeviceSize offset = 0;
-    VkDeviceSize size = 0;
+    VkDeviceSize size = 0;  // the VULKAN RANGE of this index binding, 64-bit: never narrow it
     VkIndexType vkIndexType = VK_INDEX_TYPE_UINT32;
     uint8_t mtlIndexType = 0;		// MTLIndexType
 } MVKIndexMTLBufferBinding;
+
+/** Maximum bound transform-feedback buffers (Transform feedback): matches D3D11_SO_BUFFER_SLOT_COUNT. */
+static constexpr uint32_t kMVKMaxTransformFeedbackBuffers = 4;
+
+/** Describes a MTLBuffer binding used as a transform-feedback capture buffer (VK_EXT_transform_feedback, Transform feedback). */
+typedef struct MVKXfbMTLBufferBinding {
+	id<MTLBuffer> mtlBuffer = nil;
+	VkDeviceSize offset = 0;
+	VkDeviceSize size = 0;
+} MVKXfbMTLBufferBinding;
+
+/** Describes a MTLBuffer binding used as a transform-feedback counter buffer (nil buffer = no counter). */
+typedef struct MVKXfbCounterMTLBufferBinding {
+	id<MTLBuffer> mtlBuffer = nil;
+	VkDeviceSize offset = 0;
+} MVKXfbCounterMTLBufferBinding;
 
 /** Concise and consistent structure for holding pipeline barrier info. */
 typedef struct MVKPipelineBarrier {

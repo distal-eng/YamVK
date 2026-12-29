@@ -190,7 +190,13 @@ id<MTLBuffer> MVKBuffer::getMTLBuffer() {
 }
 
 uint64_t MVKBuffer::getMTLBufferGPUAddress() {
-	return [getMTLBuffer() gpuAddress] + getMTLBufferOffset();
+	uint64_t addr = _gpuAddress.load(std::memory_order_acquire);
+	if (addr) { return addr; }
+	id<MTLBuffer> buf = getMTLBuffer();
+	if ( !buf ) { return 0; }
+	addr = [buf gpuAddress] + getMTLBufferOffset();
+	_gpuAddress.store(addr, std::memory_order_release);
+	return addr;
 }
 
 #pragma mark Construction

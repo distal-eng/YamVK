@@ -80,16 +80,43 @@ public:
 						VkIndexType indexType);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindBindIndexBuffer; }
 	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override {
 		return (_binding.vkIndexType != VK_INDEX_TYPE_UINT8) ? MVKCoalesceGapRole::Safe : MVKCoalesceGapRole::Stop;
 	}
 	VkIndexType getVkIndexType() const { return _binding.vkIndexType; }
+
+	/**
+	 * The recorded binding (read by encode-time look-ahead scans). ⚠ mtlBuffer is nil for a
+	 * null VkBuffer until encode() substitutes a per-encode placeholder — a scan seeing nil
+	 * cannot predict what the draw will bind and must treat the binding as unknown.
+	 */
+	const MVKIndexMTLBufferBinding& getBinding() const { return _binding; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
     MVKIndexMTLBufferBinding _binding;
 	bool _isSparseAliased = false;
+};
+
+
+#pragma mark -
+#pragma mark MVKIndirectCountDrawParams
+
+/**
+ * The app-side arguments of a vkCmdDraw[Indexed]IndirectCount, as the count-draw prep hoist
+ * (MVKCmdDraw.mm mvkPlanIndirectCountPrep) reads them off the recorded command during its
+ * look-ahead over a render pass. Everything the clamp / ICB-build kernels consume that does
+ * NOT depend on encoder state.
+ */
+struct MVKIndirectCountDrawParams {
+	id<MTLBuffer> appIndirectBuffer;
+	VkDeviceSize appIndirectBufferOffset;
+	uint32_t appIndirectStride;
+	id<MTLBuffer> countBuffer;
+	VkDeviceSize countBufferOffset;
+	uint32_t maxDrawCount;
 };
 
 
@@ -163,6 +190,12 @@ public:
 	MVKCommandKind getKind() const override { return kMVKCommandKindDrawIndirect; }
 	bool encodesMetalRenderDraw() const override { return _drawCount > 0; }
 
+	/** The recorded app arguments (read by the draw-prep hoist's look-ahead). */
+	MVKIndirectCountDrawParams getIndirectParams() const {
+		return { _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+				 nil, 0, _drawCount };
+	}
+
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 	void encodeIndexedIndirect(MVKCommandEncoder* cmdEncoder);
@@ -179,6 +212,10 @@ protected:
 	uint32_t _appIndirectStride;
 	uint32_t _drawCount;
 	uint32_t _directCmdFirstInstance = 0;
+	// Transform feedback: set (unconditionally, per encode) by MVKCmdDrawIndirectByteCount when it has
+	// already encoded the draw's xfb capture — the base encode then skips the vertex (capture)
+	// stage and its indirect-xfb structured reject. Plain MVKCmdDrawIndirect never sets it.
+	bool _xfbCaptureEncoded = false;
 	bool _hasSparseAliasedBuffer = false;
 };
 
@@ -207,6 +244,12 @@ public:
 	bool encodesMetalRenderDraw() const override { return _drawCount > 0; }
 	void encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig);
 
+	/** The recorded app arguments (read by the draw-prep hoist's look-ahead). */
+	MVKIndirectCountDrawParams getIndirectParams() const {
+		return { _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+				 nil, 0, _drawCount };
+	}
+
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
@@ -219,8 +262,109 @@ protected:
 	VkDeviceSize _appIndirectBufferEnd = 0;
 	uint32_t _appIndirectStride;
 	uint32_t _drawCount;
-	uint32_t _directCmdFirstInstance;
+	uint32_t _directCmdFirstInstance = 0;
 	bool _hasSparseAliasedBuffer = false;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdDrawIndirectCount
+
+/**
+ * Vulkan command for vkCmdDrawIndirectCount (Vulkan 1.2 / KHR_draw_indirect_count).
+ * The draw count is GPU-side, so a compute prepass (the shared cmdClampIndirectDrawCount kernel)
+ * compacts the app indirect buffer against min(*countBuffer, maxDrawCount) into a temp buffer of
+ * maxDrawCount tightly-packed 16 B blocks (tail zeroed = no-op draws); the base MVKCmdDrawIndirect
+ * then draws it as a maxDrawCount-wide multi-draw. Composes with the GS/tess/xfb/multiview chains.
+ */
+class MVKCmdDrawIndirectCount : public MVKCmdDrawIndirect {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						VkBuffer buffer,
+						VkDeviceSize offset,
+						VkBuffer countBuffer,
+						VkDeviceSize countBufferOffset,
+						uint32_t maxDrawCount,
+						uint32_t stride);
+	MVKCommandKind getKind() const override { return kMVKCommandKindDrawIndirectCount; }
+	bool encodesMetalRenderDraw() const override { return _maxDrawCount > 0; }
+
+	/** The recorded app arguments (read by the count-draw prep hoist's look-ahead). */
+	MVKIndirectCountDrawParams getIndirectCountParams() const {
+		return { _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+				 _countMTLBuffer, _countMTLBufferOffset, _maxDrawCount };
+	}
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	id<MTLBuffer> _countMTLBuffer;
+	VkDeviceSize _countMTLBufferOffset;
+	uint32_t _maxDrawCount;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdDrawIndexedIndirectCount
+
+/**
+ * Vulkan command for vkCmdDrawIndexedIndirectCount (Vulkan 1.2 / KHR_draw_indirect_count). As MVKCmdDrawIndirectCount, but the clamp kernel packs 20 B blocks and the base
+ * MVKCmdDrawIndexedIndirect draws them (picking up the currently-bound index buffer).
+ */
+class MVKCmdDrawIndexedIndirectCount : public MVKCmdDrawIndexedIndirect {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						VkBuffer buffer,
+						VkDeviceSize offset,
+						VkBuffer countBuffer,
+						VkDeviceSize countBufferOffset,
+						uint32_t maxDrawCount,
+						uint32_t stride);
+	MVKCommandKind getKind() const override { return kMVKCommandKindDrawIndexedIndirectCount; }
+	bool encodesMetalRenderDraw() const override { return _maxDrawCount > 0; }
+
+	/** The recorded app arguments (read by the count-draw prep hoist's look-ahead). */
+	MVKIndirectCountDrawParams getIndirectCountParams() const {
+		return { _appIndirectBuffer, _appIndirectBufferOffset, _appIndirectStride,
+				 _countMTLBuffer, _countMTLBufferOffset, _maxDrawCount };
+	}
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	id<MTLBuffer> _countMTLBuffer;
+	VkDeviceSize _countMTLBufferOffset;
+	uint32_t _maxDrawCount;
+};
+
+
+#pragma mark -
+#pragma mark Indirect-count draw prep hoist
+
+/**
+ * Called by MVKCommandEncoder::setSubpass, after the subpass dependency barriers and BEFORE the
+ * Metal render pass opens: looks ahead over the recorded commands of the subpass that starts at
+ * passCmd (vkCmdBeginRendering / vkCmdBeginRenderPass / vkCmdNextSubpass), predicts for every
+ * vkCmdDraw[Indexed]IndirectCount the encoder state its GPU-side prep depends on, and encodes all
+ * of that prep now — ONE compute encoder (clamp / ICB-build dispatches; the ICB builds reset
+ * their pooled slots in-kernel, so there is no blit encoder) — so the draws
+ * execute in-pass without a store + render-pass restart each. Each draw verifies the prediction against the live encoder state at its own
+ * position (MVKCommandEncoder::takeHoistedCountDraw) and takes the per-draw path on a mismatch.
+ * No-op for secondary-buffer contents, multiview passes, immediate-prefill encoding (the chain
+ * does not exist yet), MVK_DISABLE_INDIRECT_COUNT_HOIST=1, and while MVK_ARG_OBS_FILE is armed
+ * (that instrument's late re-read is defined relative to the draw position).
+ */
+/**
+ * Shared pre-pass compute encoder session passed across subpass-entry planners
+ * (mvkPlanIndirectCountPrep and future hoisted GS prep) in MVKCommandEncoder::setSubpass(),
+ * finalized unconditionally by a single post-planner block before beginMetalRenderPass().
+ */
+struct MVKPrePassComputeSession {
+	id<MTLComputeCommandEncoder> enc = nil;
+	bool isConcurrent = false;
+	bool hasHoistedGS = false;
 };
 
 class MVKCmdBeginRenderingBase;
