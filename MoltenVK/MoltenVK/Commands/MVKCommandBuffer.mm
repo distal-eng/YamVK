@@ -867,6 +867,201 @@ void MVKCommandEncoder::beginEncoding(id<MTLCommandBuffer> mtlCmdBuff,
 	_cmdBuffer->setMetalObjectDebugLabel(_mtlCmdBuffer);
 }
 
+MVKCommandEncoder::MVKDescriptorBufferEncoderState& MVKCommandEncoder::ensureDescriptorBufferState() {
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->dbState) { _pDeferredEncodeState->dbState = new MVKDescriptorBufferEncoderState(); }
+	return *_pDeferredEncodeState->dbState;
+}
+
+void MVKCommandEncoder::bindDescriptorBuffers(uint32_t bufferCount, const VkDescriptorBufferBindingInfoEXT* pBindingInfos) {
+	auto& state = ensureDescriptorBufferState();
+	MVKDevice* dev = getDevice();
+	if (auto* dbDevState = dev->descriptorBufferState()) {
+		if (__builtin_expect(dbDevState->trackIdleCounters, 0)) {
+			dbDevState->boundBuffers.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (dev->hasSparseAliasedResources()) {
+		noteSparseAliasResourceTouched();
+	}
+	uint32_t count = std::min(bufferCount, MVKDescriptorBufferEncoderState::kMaxBoundBuffers);
+	for (uint32_t i = 0; i < count; i++) {
+		VkDeviceAddress addr = pBindingInfos ? pBindingInfos[i].address : 0;
+		if (!addr) {
+			state.boundBuffers[i] = { nil, 0 };
+		} else {
+			MVKResolvedBufferRegion reg = dev->resolveBufferDeviceAddress(addr);
+			state.boundBuffers[i] = {
+				reg.mtlBuffer,
+				static_cast<VkDeviceSize>(reg.offset)
+			};
+		}
+	}
+	state.boundBufferCount = count;
+	for (uint32_t bp = 0; bp < MVKDescriptorBufferEncoderState::kBindPointCount; bp++) {
+		uint8_t oldMask = state.setMasks[bp];
+		uint8_t keepMask = oldMask & state.embeddedSetMasks[bp];
+		uint8_t cleared = oldMask & static_cast<uint8_t>(~keepMask);
+		state.setMasks[bp] = keepMask;
+		if (keepMask == 0u) {
+			_dbBoundBindPointMask &= static_cast<uint8_t>(~(1u << bp));
+		}
+		if (cleared) {
+			const VkPipelineBindPoint vkBP = (bp == 0u) ? VK_PIPELINE_BIND_POINT_GRAPHICS
+			                               : (bp == 1u) ? VK_PIPELINE_BIND_POINT_COMPUTE
+			                               : VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
+			MVKStaticBitSet<kMVKMaxDescriptorSetCount> affected;
+			for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+				if (cleared & (1u << s)) { affected.set(s); }
+			}
+			_state.invalidateDescriptorSetData(vkBP, affected);
+		}
+	}
+}
+
+void MVKCommandEncoder::setDescriptorBufferOffsets(VkPipelineBindPoint bindPoint,
+												   uint32_t firstSet,
+												   uint32_t setCount,
+												   const uint32_t* pBufferIndices,
+												   const VkDeviceSize* pOffsets) {
+	uint32_t bp = descriptorBufferBindPointIndex(bindPoint);
+	if (bp >= MVKDescriptorBufferEncoderState::kBindPointCount ||
+	    firstSet >= kMVKMaxDescriptorSetCount ||
+	    !setCount) {
+		return;
+	}
+	auto& state = ensureDescriptorBufferState();
+	MVKDevice* dev = getDevice();
+	if (auto* dbDevState = dev->descriptorBufferState()) {
+		if (__builtin_expect(dbDevState->trackIdleCounters, 0)) {
+			dbDevState->setOffsets.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (dev->hasSparseAliasedResources()) {
+		noteSparseAliasResourceTouched();
+	}
+	const uint32_t endSet = std::min(firstSet + setCount, static_cast<uint32_t>(kMVKMaxDescriptorSetCount));
+	const uint8_t oldSetMask = state.setMasks[bp];
+	uint8_t changedMask = 0;
+	for (uint32_t s = firstSet; s < endSet; s++) {
+		const uint32_t i = s - firstSet;
+		const uint8_t bit = static_cast<uint8_t>(1u << s);
+		const bool embeddedBitChanged = (state.embeddedSetMasks[bp] & bit) != 0u;
+		state.embeddedSetMasks[bp] &= static_cast<uint8_t>(~bit);
+		if (MVKEmbeddedSamplerSlice* prevSlice = state.boundEmbeddedSlices[bp][s]) {
+			state.boundEmbeddedSlices[bp][s] = nullptr;
+			prevSlice->release();
+		}
+		uint32_t bufIdx = pBufferIndices ? pBufferIndices[i] : ~0u;
+		VkDeviceSize off = pOffsets ? pOffsets[i] : 0;
+		id<MTLBuffer> newBuf = nil;
+		VkDeviceSize newOff = 0;
+		if (bufIdx < state.boundBufferCount && state.boundBuffers[bufIdx].mtlBuffer) {
+			newBuf = state.boundBuffers[bufIdx].mtlBuffer;
+			newOff = state.boundBuffers[bufIdx].offset + off;
+		}
+		if (state.sets[bp][s].mtlBuffer != newBuf ||
+		    state.sets[bp][s].offset != newOff ||
+		    !(oldSetMask & bit) ||
+		    embeddedBitChanged) {
+			state.sets[bp][s] = { newBuf, newOff };
+			changedMask |= bit;
+		}
+		state.setMasks[bp] |= bit;
+	}
+	_dbBoundBindPointMask |= static_cast<uint8_t>(1u << bp);
+	if (changedMask != 0u) {
+		_boundDescSetSparseAliasMask[bp] &= static_cast<uint8_t>(~changedMask);
+		_state.clearDescriptorSetsForDescriptorBuffer(bindPoint, changedMask);
+	}
+}
+
+void MVKCommandEncoder::bindDescriptorBufferEmbeddedSamplers(VkPipelineBindPoint bindPoint,
+															 uint32_t set,
+															 MVKEmbeddedSamplerSlice* slice) {
+	const uint32_t bp = descriptorBufferBindPointIndex(bindPoint);
+	if (bp >= MVKDescriptorBufferEncoderState::kBindPointCount || set >= kMVKMaxDescriptorSetCount) {
+		return;
+	}
+	auto& state = ensureDescriptorBufferState();
+	MVKDevice* dev = getDevice();
+	if (auto* dbDevState = dev->descriptorBufferState()) {
+		if (__builtin_expect(dbDevState->trackIdleCounters, 0)) {
+			dbDevState->setOffsets.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (dev->hasSparseAliasedResources()) {
+		noteSparseAliasResourceTouched();
+	}
+	const uint8_t bit = static_cast<uint8_t>(1u << set);
+	MVKEmbeddedSamplerSlice* prevSlice = state.boundEmbeddedSlices[bp][set];
+	id<MTLBuffer> newBuf = slice ? slice->slabBuffer : nil;
+	VkDeviceSize newOff = slice ? slice->offset : 0;
+	if (slice != prevSlice) {
+		if (slice) {
+			slice->retain();
+			retainEmbeddedSamplerSliceForCB(slice);
+		}
+		state.boundEmbeddedSlices[bp][set] = slice;
+		if (prevSlice) { prevSlice->release(); }
+	}
+
+	const bool wasSet = (state.setMasks[bp] & bit) != 0u;
+	const bool wasEmbedded = (state.embeddedSetMasks[bp] & bit) != 0u;
+	const bool changed = !wasSet || !wasEmbedded ||
+	                     state.sets[bp][set].mtlBuffer != newBuf ||
+	                     state.sets[bp][set].offset != newOff;
+	state.sets[bp][set] = { newBuf, newOff };
+	state.setMasks[bp] |= bit;
+	state.embeddedSetMasks[bp] |= bit;
+	_dbBoundBindPointMask |= static_cast<uint8_t>(1u << bp);
+	if (changed) {
+		_boundDescSetSparseAliasMask[bp] &= static_cast<uint8_t>(~bit);
+		_state.clearDescriptorSetsForDescriptorBuffer(bindPoint, bit);
+	}
+}
+
+void MVKCommandEncoder::retainEmbeddedSamplerSliceForCB(MVKEmbeddedSamplerSlice* slice) {
+	if (!slice) { return; }
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->retainedEmbeddedSlices) {
+		_pDeferredEncodeState->retainedEmbeddedSlices = new MVKSmallVector<MVKEmbeddedSamplerSlice*, 4>();
+	}
+	auto& vec = *_pDeferredEncodeState->retainedEmbeddedSlices;
+	for (MVKEmbeddedSamplerSlice* existing : vec) {
+		if (existing == slice) { return; }
+	}
+	slice->retain();
+	vec.push_back(slice);
+}
+
+void MVKCommandEncoder::clearDescriptorBufferSets(VkPipelineBindPoint bindPoint, uint32_t firstSet, uint32_t setCount) {
+	uint32_t bp = descriptorBufferBindPointIndex(bindPoint);
+	if (bp >= MVKDescriptorBufferEncoderState::kBindPointCount ||
+	    firstSet >= kMVKMaxDescriptorSetCount ||
+	    !setCount) {
+		return;
+	}
+	if (!(_dbBoundBindPointMask & (1u << bp)) || !_pDeferredEncodeState || !_pDeferredEncodeState->dbState) {
+		return;
+	}
+	auto& state = *_pDeferredEncodeState->dbState;
+	uint32_t endSet = std::min(firstSet + setCount, static_cast<uint32_t>(kMVKMaxDescriptorSetCount));
+	uint8_t clrMask = 0;
+	for (uint32_t s = firstSet; s < endSet; s++) {
+		clrMask |= static_cast<uint8_t>(1u << s);
+		if (MVKEmbeddedSamplerSlice* prevSlice = state.boundEmbeddedSlices[bp][s]) {
+			state.boundEmbeddedSlices[bp][s] = nullptr;
+			prevSlice->release();
+		}
+	}
+	state.setMasks[bp] &= static_cast<uint8_t>(~clrMask);
+	state.embeddedSetMasks[bp] &= static_cast<uint8_t>(~clrMask);
+	if (state.setMasks[bp] == 0u) {
+		_dbBoundBindPointMask &= static_cast<uint8_t>(~(1u << bp));
+	}
+}
+
 // Multithread autorelease prefill style uses a dedicated autorelease pool when encoding each command.
 void MVKCommandEncoder::encodeCommands(MVKCommand* command) {
 	if (_prefillStyle == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_IMMEDIATE_ENCODING) {
@@ -955,6 +1150,13 @@ void MVKCommandEncoder::endEncoding() {
 	flushPendingQueryHostCopies();		// MUST follow finishQueries() -- see below
 	flushRetainedIOSurfaceTextures();
 	flushRetainedMetalFXState();
+	flushRetainedEmbeddedSlices();
+	if (_pDeferredEncodeState && _pDeferredEncodeState->dbState) {
+		delete _pDeferredEncodeState->dbState;
+		_pDeferredEncodeState->dbState = nullptr;
+		maybeDeleteDeferredEncodeState();
+	}
+	_dbBoundBindPointMask = 0;
 	_state.clearSamplerRecordAllocCaches(false);
 	resetHoistedCountDraws();
 	resetHoistedGSDraws();
@@ -1072,6 +1274,7 @@ void MVKCommandEncoder::splitMTLCommandBufferForSparseAlias() {
 	}
 	flushRetainedIOSurfaceTextures();
 	flushRetainedMetalFXState();
+	flushRetainedEmbeddedSlices();
 	_state.clearSamplerRecordAllocCaches(false);
 	resetHoistedCountDraws();
 	resetHoistedGSDraws();
@@ -1094,6 +1297,18 @@ void MVKCommandEncoder::splitMTLCommandBufferForSparseAlias() {
 	_prodObsBuf = nil;
 	_prodObsTag = nullptr;
 	_mtlCmdBuffer = _cmdSubmission->splitActiveMTLCommandBufferForSparseAlias();
+	if (_pDeferredEncodeState && _pDeferredEncodeState->dbState) {
+		auto* db = _pDeferredEncodeState->dbState;
+		db->clearIOSurfaceDedup();
+		for (uint32_t bp = 0; bp < MVKDescriptorBufferEncoderState::kBindPointCount; bp++) {
+			if (!db->embeddedSetMasks[bp]) { continue; }
+			for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+				if (MVKEmbeddedSamplerSlice* slice = db->boundEmbeddedSlices[bp][s]) {
+					retainEmbeddedSamplerSliceForCB(slice);
+				}
+			}
+		}
+	}
 	if (_pEncodingContext) {
 		_pEncodingContext->activeCBHasUnsplitSparseAliasWrite = false;
 		const bool bdaActive = _pEncodingContext->submissionHasPendingWait
@@ -1104,7 +1319,7 @@ void MVKCommandEncoder::splitMTLCommandBufferForSparseAlias() {
 			(_boundXfbAndIBSparseAliasMask != 0u) ||
 			(_boundVBSparseAliasMask != 0u) ||
 			bdaActive ||
-			false;
+			hasBoundDescriptorBuffers();
 	}
 	if (_mtlCmdBuffer) {
 		_cmdBuffer->setMetalObjectDebugLabel(_mtlCmdBuffer);
@@ -1114,7 +1329,15 @@ void MVKCommandEncoder::splitMTLCommandBufferForSparseAlias() {
 void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
 	// VK_EXT_descriptor_buffer: descriptor buffer bindings are not inherited by secondary CBs
 	// and are disturbed on return to the primary CB.
-	const bool primaryHadDB = false; (void)primaryHadDB;
+	const bool primaryHadDB = hasBoundDescriptorBuffers();
+	if (primaryHadDB) {
+		_dbBoundBindPointMask = 0;
+		if (_pDeferredEncodeState && _pDeferredEncodeState->dbState) {
+			_pDeferredEncodeState->dbState->resetBindings();
+			_pDeferredEncodeState->dbState->boundBufferCount = 0;
+		}
+		_state.invalidateAllDescriptorSetsForDescriptorBuffer();
+	}
 	secondaryCmdBuffer->beginSecondaryEncoding(this);
 	MVKCommand* prevCmd = _currentEncodeCmd;
 	bool prevSec = _isEncodingSecondary;
@@ -1128,6 +1351,14 @@ void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
 	}
 	_isEncodingSecondary = prevSec;
 	_currentEncodeCmd = prevCmd;
+	if (primaryHadDB || hasBoundDescriptorBuffers()) {
+		_dbBoundBindPointMask = 0;
+		if (_pDeferredEncodeState && _pDeferredEncodeState->dbState) {
+			_pDeferredEncodeState->dbState->resetBindings();
+			_pDeferredEncodeState->dbState->boundBufferCount = 0;
+		}
+		_state.invalidateAllDescriptorSetsForDescriptorBuffer();
+	}
 	markSubpassModeNeedsSync();
 }
 
@@ -1740,7 +1971,7 @@ void MVKCommandEncoder::beginRendering(MVKCommand* rendCmd, const VkRenderingInf
 		if (_coalescedPassRemaining > 0u) { _coalescedPassRemaining--; }
 		if (_device->hasSparseAliasedResources() &&
 			(((_boundDescSetSparseAliasMask[0] | _boundVBSparseAliasMask | _boundXfbAndIBSparseAliasMask) != 0u) ||
-			 false)) {
+			 hasBoundDescriptorBuffers())) {
 			noteSparseAliasResourceTouched();
 			if (_pEncodingContext) { _pEncodingContext->activeCBHasUnsplitSparseAliasWrite = true; }
 		}
@@ -2027,6 +2258,9 @@ void MVKCommandEncoder::endMetalEncoding(T& mtlEnc) {
 	// Clear per-encoder DB IOSurface dedup unconditionally whenever dbState
 	// exists (never gated on _dbBoundBindPointMask, which can drop to 0 on mid-pass DB->classic
 	// switches), preventing Metal encoder pointer reuse (enc2 == enc1) from skipping useResource:.
+	if (_pDeferredEncodeState && _pDeferredEncodeState->dbState) {
+		_pDeferredEncodeState->dbState->clearIOSurfaceDedup();
+	}
 	[mtlEnc endEncoding];
 	if (_cmdBuffer->_immediateCmdEncoder) { [mtlEnc release]; }
 	mtlEnc = nil;
@@ -3252,7 +3486,7 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEnd
 		bool rpTouchesSparseAlias =
 			((_boundDescSetSparseAliasMask[0] | _boundXfbAndIBSparseAliasMask) != 0u) ||
 			(_boundVBSparseAliasMask != 0u) ||
-			false ||
+			hasBoundDescriptorBuffers() ||
 			_device->hasActiveSparseAliasedBDABuffers() ||
 			(_pEncodingContext && _pEncodingContext->submissionHasPendingWait && _device->hasSparseAliasedBDAResources());
 		if (!rpTouchesSparseAlias) {
@@ -3477,6 +3711,9 @@ void MVKCommandEncoder::bindPipeline(VkPipelineBindPoint pipelineBindPoint, MVKP
         case VK_PIPELINE_BIND_POINT_GRAPHICS: {
             auto* gfxPipeline = static_cast<MVKGraphicsPipeline*>(pipeline);
             _state.bindGraphicsPipeline(gfxPipeline);
+            if (hasAnyDescriptorBufferSet() && gfxPipeline->getLayout() && gfxPipeline->getLayout()->hasPushDescriptor()) [[unlikely]] {
+                clearDescriptorBufferSets(VK_PIPELINE_BIND_POINT_GRAPHICS, static_cast<uint32_t>(gfxPipeline->getLayout()->pushDescriptor()), 1u);
+            }
             _drawSamplerLoweringSlot = MVKSamplerLoweringSlot::Primary;
             markSubpassModeNeedsSync();
             gfxPipeline->wasBound(this);
@@ -3486,12 +3723,18 @@ void MVKCommandEncoder::bindPipeline(VkPipelineBindPoint pipelineBindPoint, MVKP
         case VK_PIPELINE_BIND_POINT_COMPUTE: {
             auto* compPipeline = static_cast<MVKComputePipeline*>(pipeline);
             _state.bindComputePipeline(compPipeline);
+            if (hasAnyDescriptorBufferSet() && compPipeline->getLayout() && compPipeline->getLayout()->hasPushDescriptor()) [[unlikely]] {
+                clearDescriptorBufferSets(VK_PIPELINE_BIND_POINT_COMPUTE, static_cast<uint32_t>(compPipeline->getLayout()->pushDescriptor()), 1u);
+            }
             break;
         }
 
         case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: {
             auto* rtPipeline = static_cast<MVKRayTracingPipeline*>(pipeline);
             _state.bindRayTracingPipeline(rtPipeline);
+            if (hasAnyDescriptorBufferSet() && rtPipeline->getLayout() && rtPipeline->getLayout()->hasPushDescriptor()) [[unlikely]] {
+                clearDescriptorBufferSets(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, static_cast<uint32_t>(rtPipeline->getLayout()->pushDescriptor()), 1u);
+            }
             break;
         }
 
@@ -7962,6 +8205,31 @@ void MVKCommandEncoder::flushRetainedMetalFXStateSlow() {
 	}
 }
 
+void MVKCommandEncoder::flushRetainedEmbeddedSlicesSlow() {
+	if (!_pDeferredEncodeState || !_pDeferredEncodeState->retainedEmbeddedSlices) { return; }
+	auto* vec = _pDeferredEncodeState->retainedEmbeddedSlices;
+	_pDeferredEncodeState->retainedEmbeddedSlices = nullptr;
+	maybeDeleteDeferredEncodeState();
+
+	if (_mtlCmdBuffer) {
+		const bool trackDrain = !false;
+		std::shared_ptr<std::atomic<MVKDevice*>> liveDev = trackDrain ? getDevice()->getLiveDeviceToken() : nullptr;
+		if (trackDrain) { beginAsyncCompletion(); }
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) {
+			MVKDevice* d = liveDev ? liveDev->load(std::memory_order_acquire) : nullptr;
+			for (MVKEmbeddedSamplerSlice* s : *vec) {
+				if (trackDrain && d) { s->release(); }
+				else { s->releaseDetachedAfterDeviceTeardown(); }
+			}
+			delete vec;
+			if (trackDrain && d) { d->endAsyncCompletion(); }
+		}];
+	} else {
+		for (MVKEmbeddedSamplerSlice* s : *vec) { s->release(); }
+		delete vec;
+	}
+}
+
 
 #pragma mark Construction
 
@@ -8025,6 +8293,17 @@ MVKCommandEncoder::~MVKCommandEncoder() {
 			delete _pDeferredEncodeState->retainedMetalFXState;
 			_pDeferredEncodeState->retainedMetalFXState = nullptr;
 		}
+		if (_pDeferredEncodeState->retainedEmbeddedSlices) {
+			for (MVKEmbeddedSamplerSlice* s : *_pDeferredEncodeState->retainedEmbeddedSlices) {
+				s->release();
+			}
+			delete _pDeferredEncodeState->retainedEmbeddedSlices;
+			_pDeferredEncodeState->retainedEmbeddedSlices = nullptr;
+		}
+		if (_pDeferredEncodeState->dbState) {
+			delete _pDeferredEncodeState->dbState;
+			_pDeferredEncodeState->dbState = nullptr;
+		}
 		delete _pDeferredEncodeState->deferredInPassBarrierPairs;
 		_pDeferredEncodeState->deferredInPassBarrierPairs = nullptr;
 		delete _pDeferredEncodeState->hoistedGSDraws;
@@ -8053,6 +8332,8 @@ void MVKCommandEncoder::maybeDeleteDeferredEncodeState() {
 		!_pDeferredEncodeState->queryHostCopies &&
 		!_pDeferredEncodeState->retainedIOSurfaceTextures &&
 		!_pDeferredEncodeState->retainedMetalFXState &&
+		!_pDeferredEncodeState->retainedEmbeddedSlices &&
+		!_pDeferredEncodeState->dbState &&
 		!_pDeferredEncodeState->deferredInPassBarrierPairs &&
 		!_pDeferredEncodeState->hoistedGSDraws &&
 		!_pDeferredEncodeState->outerPrimaryEncodeCmd &&

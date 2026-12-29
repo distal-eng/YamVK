@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKBaseObject.h"
@@ -118,6 +119,9 @@ protected:
 
 	MVKVulkanAPIObject* _apiObject;
 	uint32_t _count;
+	uint8_t _phaseReserve[112] = {};
 
 };
+static_assert(sizeof(MVKExtensionList) == 2856 && sizeof(MVKExtensionList) % 128 == 40,
+              "MVKExtensionList layout reserve mismatch.");
 

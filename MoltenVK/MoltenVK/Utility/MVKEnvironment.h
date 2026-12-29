@@ -892,3 +892,13 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #   define MVK_CONFIG_METALFX_UPSCALE_ENABLED MVK_USE_METALFX
 #endif
 
+/**
+ * Enable advertising VK_EXT_descriptor_buffer on Metal 3 argument-buffer devices with residency sets.
+ * Enabled by default (default-enabled); set to 0 to disable advertising VK_EXT_descriptor_buffer and
+ * restore classic descriptor limits. Sampler reduction and mipLodBias emulation are isolated per
+ * descriptor set layout (classic sets keep emulation; descriptor-buffer sets use native 8-byte
+ * hardware samplers); see Docs/MoltenVK_Configuration_Parameters.md.
+ */
+#ifndef MVK_CONFIG_ENABLE_DESCRIPTOR_BUFFER
+#   define MVK_CONFIG_ENABLE_DESCRIPTOR_BUFFER 1
+#endif

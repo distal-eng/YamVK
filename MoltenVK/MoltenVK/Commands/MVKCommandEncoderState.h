@@ -305,6 +305,8 @@ struct MVKVulkanCommonEncoderStateSizeBaseline {
 	MVKSmallVector<uint8_t, 16> _pushDescData;
 	MVKSmallVector<uint8_t, 16> _pushDescArgBufData;
 };
+static_assert(sizeof(MVKVulkanCommonEncoderState) == sizeof(MVKVulkanCommonEncoderStateSizeBaseline),
+              "MVKVulkanCommonEncoderState must not grow (+0 B for push sampler-record tail).");
 
 /** Tracks the state of a Vulkan render encoder. */
 struct MVKVulkanGraphicsCommandEncoderState: public MVKVulkanCommonEncoderState {
@@ -763,6 +765,10 @@ public:
 	                        const uint32_t* dynamicOffsets);
 	/** Invalidates Metal-side descriptor-set bindings for the set bits in `affected` on `bindPoint`. */
 	void invalidateDescriptorSetData(VkPipelineBindPoint bindPoint, MVKStaticBitSet<kMVKMaxDescriptorSetCount> affected);
+	/** Clears bound classic descriptor sets and invalidates Metal descriptor-set bindings for bits set in `changedMask`. */
+	void clearDescriptorSetsForDescriptorBuffer(VkPipelineBindPoint bindPoint, uint8_t changedMask);
+	/** Invalidates active graphics/compute descriptor-set bindings and specMemo fast-hits on secondary CB boundaries. */
+	void invalidateAllDescriptorSetsForDescriptorBuffer();
 	/** Applies the given descriptor set writes to the push descriptor set on bindPoint. */
 	void pushDescriptorSet(VkPipelineBindPoint bindPoint, MVKPipelineLayout* layout, uint32_t set, uint32_t writeCount, const VkWriteDescriptorSet* writes);
 	/** Applies the given descriptor update template to the push descriptor to its specified bindPoint. */

@@ -42,6 +42,13 @@
 #	define MVK_CMD_TYPE_POOL_LAST(cmdType) MVK_CMD_TYPE_POOL(cmdType)
 #endif
 
+#ifndef MVK_CMD_TYPE_POOL_TAIL
+#	define MVK_CMD_TYPE_POOL_TAIL(cmdType)
+#endif
+
+#ifndef MVK_CMD_TYPE_POOL_TAIL_CUSTOM_GET
+#	define MVK_CMD_TYPE_POOL_TAIL_CUSTOM_GET(cmdType) MVK_CMD_TYPE_POOL_TAIL(cmdType)
+#endif
 
 #define MVK_CMD_TYPE_POOLS_FROM_THRESHOLD(cmdType, threshold)	\
 	MVK_TMPLT_DECL MVK_CMD_TYPE_POOL(cmdType ##threshold)		\
@@ -167,7 +174,12 @@ MVK_CMD_TYPE_POOL(CopyAccelerationStructureToMemory)
 MVK_CMD_TYPE_POOL(CopyMemoryToAccelerationStructure)
 MVK_CMD_TYPE_POOL(MetalFXUpscale)
 MVK_CMD_TYPE_POOL_LAST(WriteAccelerationStructuresProperties)
+MVK_CMD_TYPE_POOL_TAIL(BindDescriptorBuffers)
+MVK_CMD_TYPE_POOL_TAIL(SetDescriptorBufferOffsets)
+MVK_CMD_TYPE_POOL_TAIL_CUSTOM_GET(BindDescriptorBufferEmbeddedSamplers)
 
 #undef MVK_CMD_TYPE_POOL
+#undef MVK_CMD_TYPE_POOL_TAIL
+#undef MVK_CMD_TYPE_POOL_TAIL_CUSTOM_GET
 #undef MVK_CMD_TYPE_POOL_LAST
 #undef MVK_TMPLT_DECL

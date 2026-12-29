@@ -523,6 +523,9 @@ static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceLock) == 80, "MV
 static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceCountHint) == 84, "MVKDescriptorSetSamplerRecords::ioSurfaceCountHint offset pinned.");
 static_assert(offsetof(MVKDescriptorSetSamplerRecords, gsCopyTainted) == 88, "MVKDescriptorSetSamplerRecords::gsCopyTainted offset pinned.");
 
+class MVKDescriptorPoolSamplerArena;
+class MVKDescriptorPoolGSCPUArena;
+
 #pragma mark - MVKDescriptorSetLayout
 
 /** Holds and manages the lifecycle of a MTLArgumentEncoder. */
@@ -579,6 +582,15 @@ public:
 	/** Returns whether this layout was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT`. */
 	bool isEmbeddedImmutableSamplers() const { return _flags.has(Flag::IsEmbeddedImmutableSamplers); }
 
+	/** Returns the device embedded-sampler table index for this layout, or ~0u if none/empty. */
+	uint32_t getEmbeddedSamplerIndex() const { return _embeddedSamplerIndex; }
+
+	/** Returns the descriptor buffer byte size (aligned to descriptorBufferOffsetAlignment) for vkGetDescriptorSetLayoutSizeEXT. */
+	VkDeviceSize getDescriptorBufferSize() const;
+
+	/** Returns the byte offset of `binding` within this layout's descriptor buffer for vkGetDescriptorSetLayoutBindingOffsetEXT. */
+	VkDeviceSize getDescriptorBufferBindingOffset(uint32_t binding) const;
+
 	/** Returns whether this push descriptor set layout can lazily create a Metal-3 argument-buffer twin (`argBufTwin()`). */
 	bool hasArgBufTwin() const { return _flags.has(Flag::HasArgBufTwin); }
 
@@ -595,6 +607,20 @@ public:
 	 * skip that walk.
 	 */
 	bool hasAccelStructBindings() const { return _flags.has(Flag::HasAccelStruct); }
+
+	/**
+	 * For a push descriptor set layout on a Metal-3 argument-buffer device, lazily creates and
+	 * caches a twin layout describing the same bindings in Metal-3 argument-buffer mode; null
+	 * for every other layout (and when the per-layout mode is not Metal3).
+	 *
+	 * Push descriptor sets are binding-based (`pickArgumentBufferMode` forces `Off`), which is
+	 * right for fitting discrete graphics and compute sets, while ray-tracing stages and
+	 * non-RT push sets that overflow the discrete binding tables (`pushUsesArgumentBuffer()`)
+	 * read the set through this Metal-3 argument-buffer twin. Deferring twin creation to first
+	 * `argBufTwin()` demand ensures fitting non-RT push layouts pay zero allocation cost, while
+	 * keeping `cpuSize()`/`gpuSize()` discrete for ordinary callers.
+	 */
+	MVKDescriptorSetLayout* argBufTwin() const;
 
 	/** Returns the argument encoder.  Returns null if you should be using direct writes. */
 	MVKMTLArgumentEncoder* mtlArgumentEncoder() { return _mtlArgumentEncoder.get(); }
@@ -627,6 +653,7 @@ public:
 	 * or that binding needs no records, which is what `Flag::IsSizeBufVariable` also says.
 	 */
 	uint32_t sizeBufSize(uint32_t numVariable) const { return _sizeBufSize + _sizeBufVariableStride * numVariable; }
+	uint64_t sizeBufSizeU64(uint32_t numVariable) const { return static_cast<uint64_t>(_sizeBufSize) + static_cast<uint64_t>(_sizeBufVariableStride) * numVariable; }
 	/** Returns whether a size buffer is needed. */
 	bool needsSizeBuf() const { return _sizeBufSize || _flags.has(Flag::IsSizeBufVariable); }
 
@@ -636,6 +663,7 @@ public:
 	uint32_t gpuAlignment() const { return _gpuAlignment; }
 	/** Returns the required CPU buffer size. */
 	uint32_t cpuSize(uint32_t numVariable = 0) const { return _cpuSize + numVariable * _cpuVariableElementSize; }
+	uint64_t cpuSizeU64(uint32_t numVariable = 0) const { return static_cast<uint64_t>(_cpuSize) + static_cast<uint64_t>(numVariable) * _cpuVariableElementSize; }
 	/**
 	 * The bytes a variable binding claims for `numVariable` descriptors.
 	 *
@@ -658,10 +686,15 @@ public:
 	uint32_t gpuVariableBytes(uint32_t numVariable) const {
 		return _gpuVariableFixedExtra + numVariable * _gpuVariableElementSize;
 	}
+	uint64_t gpuVariableBytesU64(uint32_t numVariable) const {
+		return static_cast<uint64_t>(_gpuVariableFixedExtra) + static_cast<uint64_t>(numVariable) * _gpuVariableElementSize;
+	}
 	/** Returns the required GPU buffer size.  For variable descriptor sets with argument encoders, returns zero; you must get the actual value from the encoder in that case. */
 	uint32_t gpuSize(uint32_t numVariable = 0) const { return _gpuSize + gpuVariableBytes(numVariable); }
+	uint64_t gpuSizeU64(uint32_t numVariable = 0) const { return static_cast<uint64_t>(_gpuSize) + gpuVariableBytesU64(numVariable); }
 	/** Returns the offset of the aux buffers in the GPU buffer.  For variable descriptor sets with argument encoders, returns zero; you must get the actual value from the encoder in that case. */
 	uint32_t gpuAuxBase(uint32_t numVariable = 0) const { return _gpuAuxBase + (isMainGPUBufferVariable() ? gpuVariableBytes(numVariable) : 0); }
+	uint64_t gpuAuxBaseU64(uint32_t numVariable = 0) const { return static_cast<uint64_t>(_gpuAuxBase) + (isMainGPUBufferVariable() ? gpuVariableBytesU64(numVariable) : 0ull); }
 	uint32_t dynamicOffsetCount(uint32_t numVariable) const { return _dynamicOffsetCount + (_flags.has(Flag::IsDynamicOffsetCountVariable) ? numVariable : 0); }
 	/** Returns the total number of dynamic-offset descriptor slots visible to any ray tracing stage in this layout. */
 	uint32_t computeRTDynamicOffsetCount() const;
@@ -741,6 +774,10 @@ public:
 		return info->fixedDynamicRecordCount + (info->hasVariableDynamicSampler ? variableCount : 0);
 	}
 
+private:
+	static MVKDescriptorSetLayout* CreateImpl(MVKDevice* device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo, bool isPushArgBufTwin);
+	MVKDescriptorSetLayout* createArgBufTwin() const;
+
 	enum class Flag {
 		IsPushDescriptorSetLayout,         /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
 		IsVariable,                        /**< Whether the descriptor set is variable length. */
@@ -769,6 +806,8 @@ public:
 	MVKInlinePointer<MVKMTLArgumentEncoderVariable> _mtlArgumentEncoderVariable;
 	/** Offsets into aux buffers, available on non-variable descriptor sets only.  Variable descriptor sets need a different one per variable descriptor count. */
 	uint32_t* _auxOffsets;
+	/** Boolean flags (kept in CL0/CL1 alongside hot binding lookup metadata). */
+	MVKFlagList<Flag> _flags;
 	/** The number of aux offsets needed. */
 	uint32_t _numAuxOffsets = 0;
 	/** The number of bindings where bindingID == offset in `_bindings` (optimization for avoiding binary search if possible). */
@@ -805,16 +844,18 @@ public:
 	MVKShaderResourceBinding _totalResourceCount = {};
 	/** The argument buffer mode for this layout. */
 	MVKArgumentBufferMode _argBufMode = MVKArgumentBufferMode::Off;
-	/** Boolean flags. */
-	MVKFlagList<Flag> _flags;
+	/** Device embedded-sampler slice table index (packed into [252..256) hole; ~0u when unused/empty). */
+	uint32_t _embeddedSamplerIndex = ~0u;
 	/** Lazily created argument-buffer twin of a push descriptor set layout.  Owned.  See `argBufTwin()`. */
 	mutable std::atomic<MVKDescriptorSetLayout*> _argBufTwin{nullptr};
 	/** Cold sampler-record classification (null unless device->usesSamplerRecords() and layout is Metal3 or Off with sampler bindings). */
 	std::unique_ptr<MVKDescriptorSetLayoutSamplerInfo> _samplerInfo;
 	friend class MVKInlineObjectConstructor<MVKDescriptorSetLayout>;
 	MVKDescriptorSetLayout(MVKDevice* device);
+	~MVKDescriptorSetLayout();
 	void propagateDebugName() override {}
 };
+static_assert(sizeof(MVKDescriptorSetLayout) <= 272, "MVKDescriptorSetLayout size budget");
 static_assert(std::atomic<MVKDescriptorSetLayout*>::is_always_lock_free,
               "MVKDescriptorSetLayout::_argBufTwin must be lock-free.");
 
@@ -861,6 +902,18 @@ struct MVKDescriptorSet {
 		cpuBufferSize = static_cast<uint32_t>(size);
 	}
 };
+static_assert(sizeof(MVKDescriptorSet) == 64, "MVKDescriptorSet is pinned to 64 bytes.");
+static_assert(offsetof(MVKDescriptorSet, layout) == 0, "MVKDescriptorSet::layout offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, argEnc) == 8, "MVKDescriptorSet::argEnc offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, samplerRecords) == 8, "MVKDescriptorSet::samplerRecords offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, cpuBuffer) == 16, "MVKDescriptorSet::cpuBuffer offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, gpuBuffer) == 24, "MVKDescriptorSet::gpuBuffer offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, auxIndices) == 32, "MVKDescriptorSet::auxIndices offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, gpuBufferObject) == 40, "MVKDescriptorSet::gpuBufferObject offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, gpuBufferOffset) == 48, "MVKDescriptorSet::gpuBufferOffset offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, gpuBufferSize) == 52, "MVKDescriptorSet::gpuBufferSize offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, cpuBufferSize) == 56, "MVKDescriptorSet::cpuBufferSize offset pinned.");
+static_assert(offsetof(MVKDescriptorSet, variableDescriptorCount) == 60, "MVKDescriptorSet::variableDescriptorCount offset pinned.");
 
 #pragma mark - MVKDescriptorPool
 
@@ -927,6 +980,17 @@ public:
 	/** Returns whether freeing descriptor sets is allowed. */
 	bool freeAllowed() const { return _freeAllowed; }
 
+	/** Lazily allocates a cold sampler-record side allocation for `set` from this pool's arena. */
+	MVKDescriptorSetSamplerRecords* allocateSamplerRecordsForSet(MVKDescriptorSet* set);
+
+	/** Serializes a dynamic sampler record slot mutation under the pool arena lock and bumps recordRevision. */
+	void updateSamplerRecordSlot(MVKDescriptorSetSamplerRecords* sr,
+	                             uint32_t dynOrdinal,
+	                             uint32_t recIdx,
+	                             MVKSamplerRecord newRec,
+	                             bool deviceUsesLodBias,
+	                             bool deviceUsesReduction);
+
 	/** Returns whether sets of `dsl` allocate their CPU descriptor shadow from this pool's lazy 16 B-aligned GS arena. */
 	bool usesGSCPUBufferArena(const MVKDescriptorSetLayout* dsl) const;
 
@@ -956,6 +1020,8 @@ private:
 	MVKDescriptorSetListItem* _firstFreeDescriptorSet = nullptr;
 	MVKDescriptorPoolFreeList _cpuBufferFreeList;
 	MVKDescriptorPoolFreeList _gpuBufferFreeList;
+	std::unique_ptr<MVKDescriptorPoolSamplerArena> _samplerRecordArena;
+	std::unique_ptr<MVKDescriptorPoolGSCPUArena> _gsCPUBufferArena;
 
 	friend class MVKInlineObjectConstructor<MVKDescriptorPool>;
 	MVKDescriptorPool(MVKDevice* device);
@@ -1015,6 +1081,12 @@ void mvkUpdateDescriptorSets(uint32_t writeCount,
 							uint32_t copyCount,
 							const VkCopyDescriptorSet* pDescriptorCopies);
 
+/** Encodes a self-contained descriptor payload for vkGetDescriptorEXT. */
+void mvkGetDescriptor(MVKDevice* device,
+					  const VkDescriptorGetInfoEXT* pDescriptorInfo,
+					  size_t dataSize,
+					  void* pDescriptor);
+
 /** Updates the resource bindings in the given descriptor set from the specified template. */
 void mvkUpdateDescriptorSetWithTemplate(VkDescriptorSet descriptorSet,
 										VkDescriptorUpdateTemplate updateTemplate,
@@ -1064,6 +1136,9 @@ void mvkPushDescriptorSetArgBuf(void* dst, MVKDescriptorSetLayout* twin,
 /** Template form of `mvkPushDescriptorSetArgBuf`. */
 void mvkPushDescriptorSetArgBufTemplate(void* dst, MVKDescriptorSetLayout* twin,
                                         MVKDescriptorUpdateTemplate* updateTemplate, const void* pData);
+
+/** Encodes an embedded immutable sampler layout's sampler descriptors into a Metal 3 device slab slice. */
+void mvkWriteArgBufMetal3EmbeddedSamplers(const MVKDescriptorSetLayout* layout, void* dst, size_t dstSize);
 
 /**
  * Copies `twin->gpuSize()` staged push descriptor bytes into the argument buffer at `dst` (GPU

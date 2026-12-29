@@ -282,6 +282,7 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures* features) {
 	} while (0)
 
 void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
+	MVKDiagLogPNextChain("vkGetPhysicalDeviceFeatures2", features->pNext);
 
 	// Create a SSOT for these Vulkan 1.1 features, which can be queried via two mechanisms here.
 	VkPhysicalDeviceVulkan11Features supportedFeats11 = {
@@ -310,7 +311,21 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 		.storageBuffer8BitAccess = true,
 		.uniformAndStorageBuffer8BitAccess = true,
 		.storagePushConstant8 = true,
-		.shaderBufferInt64Atomics = false,
+		// NATIVELY false on current Metal (previously, do not
+		// re-attempt): Metal's entire 64-bit atomic surface is void-returning UNSIGNED
+		// min/max on device memory (MSL spec 6.16.4.6 Table 6.28; Apple9). The Feature
+		// Set Tables' "full set of 64-bit atomic operations ... starting with Apple9"
+		// footnote means that min/max set on all PLATFORMS, not the full op list — the
+		// frontend rejects ulong for load/store/exchange/CAS/fetch-arith builtins, and
+		// the toolchain has no capability macro that could ever enable them. The
+		// converter still lowers the unused-result unsigned min/max shape for shaders
+		// that arrive despite this bit being false (supports_device_atomic64_min_max).
+		// MVK_CONFIG_EMULATE_INT64_ATOMICS instead lowers the FULL op set through a
+		// device-owned 32-bit-CAS lock table (internal architecture,
+		// Phase-0-proven; Apple7+ for solid simd_ballot; MVK_XCODE_16 for residency set,
+		// snapshotted once into _emulatesInt64Atomics in initFeatures()). Threadgroup
+		// 64-bit atomics have no emulation — shaderSharedInt64Atomics stays false.
+		.shaderBufferInt64Atomics = _emulatesInt64Atomics,
 		.shaderSharedInt64Atomics = false,
 		.shaderFloat16 = true,
 		.shaderInt8 = true,
@@ -449,6 +464,37 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				storageFeatures->storageBuffer8BitAccess = supportedFeats12.storagePushConstant8;
 				storageFeatures->uniformAndStorageBuffer8BitAccess = supportedFeats12.storagePushConstant8;
 				storageFeatures->storagePushConstant8 = supportedFeats12.storagePushConstant8;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: {
+				auto* accStructFeatures = (VkPhysicalDeviceAccelerationStructureFeaturesKHR*)next;
+				accStructFeatures->accelerationStructure = _metalFeatures.accelerationStructures;
+				accStructFeatures->accelerationStructureCaptureReplay = false;
+				accStructFeatures->accelerationStructureIndirectBuild = false;
+				accStructFeatures->accelerationStructureHostCommands = false;
+				accStructFeatures->descriptorBindingAccelerationStructureUpdateAfterBind = _metalFeatures.accelerationStructures;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: {
+				auto* rayQueryFeatures = (VkPhysicalDeviceRayQueryFeaturesKHR*)next;
+				rayQueryFeatures->rayQuery = _metalFeatures.accelerationStructures;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR: {
+				auto* rayTracingMaint1Features = (VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR*)next;
+				rayTracingMaint1Features->rayTracingMaintenance1 = _metalFeatures.accelerationStructures;
+				rayTracingMaint1Features->rayTracingPipelineTraceRaysIndirect2 =
+					_metalFeatures.accelerationStructures && getMVKConfig().enableRayTracingPipeline;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR: {
+				auto* rayTracingPipelineFeatures = (VkPhysicalDeviceRayTracingPipelineFeaturesKHR*)next;
+				bool rtPipelineSupported = _metalFeatures.accelerationStructures && getMVKConfig().enableRayTracingPipeline;
+				rayTracingPipelineFeatures->rayTracingPipeline = rtPipelineSupported;
+				rayTracingPipelineFeatures->rayTracingPipelineShaderGroupHandleCaptureReplay = false;
+				rayTracingPipelineFeatures->rayTracingPipelineShaderGroupHandleCaptureReplayMixed = false;
+				rayTracingPipelineFeatures->rayTracingPipelineTraceRaysIndirect = rtPipelineSupported;
+				rayTracingPipelineFeatures->rayTraversalPrimitiveCulling = rtPipelineSupported;
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
@@ -706,7 +752,7 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR: {
 				auto* barycentricFeatures = (VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR*)next;
-				barycentricFeatures->fragmentShaderBarycentric = true;
+				barycentricFeatures->fragmentShaderBarycentric = supportsFragmentShaderBarycentric();
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR: {
@@ -734,7 +780,7 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				portabilityFeatures->multisampleArrayImage = _metalFeatures.multisampleArrayTextures;
 				portabilityFeatures->mutableComparisonSamplers = _metalFeatures.depthSampleCompare;
 				portabilityFeatures->pointPolygons = false;
-				portabilityFeatures->samplerMipLodBias = _metalFeatures.samplerMipLodBias;
+				portabilityFeatures->samplerMipLodBias = _metalFeatures.samplerMipLodBias || _emulatesSamplerLodBias;
 				portabilityFeatures->separateStencilMaskRef = true;
 				portabilityFeatures->shaderSampleRateInterpolationFunctions = _metalFeatures.pullModelInterpolation;
 				portabilityFeatures->tessellationIsolines = false;
@@ -765,6 +811,11 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR: {
 				auto* robustness2Features = (VkPhysicalDeviceRobustness2FeaturesKHR*)next;
+				// back to upstream's two `false`s, byte for byte. Both bits were
+				// implemented and advertised for ONE reader — vkd3d-proton, which requires
+				// them at device creation — and that reader never reached the requirement: it fails a
+				// stage earlier, at instance creation, and put that permanently out of scope by
+				// decision.  `robustImageAccess2` is untouched and was never part of it.
 				robustness2Features->robustBufferAccess2 = false;
 				robustness2Features->robustImageAccess2 = _gpuCapabilities.isAppleGPU;
 				robustness2Features->nullDescriptor = false;
@@ -874,6 +925,11 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				extFeatures->sampler2DViewOf3D = _metalFeatures.placementHeaps;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT: {
+				auto* minLodFeatures = (VkPhysicalDeviceImageViewMinLodFeaturesEXT*)next;
+				minLodFeatures->minLod = _metalFeatures.textureViewMinLOD;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_DITHERING_FEATURES_EXT: {
 				auto* legacyDitheringFeatures = (VkPhysicalDeviceLegacyDitheringFeaturesEXT*)next;
 				legacyDitheringFeatures->legacyDithering = getMVKConfig().useMetalPrivateAPI;
@@ -898,13 +954,15 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT: {
 				auto* atomicFloatFeatures = (VkPhysicalDeviceShaderAtomicFloatFeaturesEXT*)next;
-				bool atomicFloatEnabled = _metalFeatures.mslVersion >= 030000;
+				bool atomicFloatEnabled = _metalFeatures.mslVersion >= 30000;	// decimal, = make_msl_version(3, 0); the leading-zero literal here was octal (12288)
 				atomicFloatFeatures->shaderBufferFloat32Atomics = atomicFloatEnabled;
 				atomicFloatFeatures->shaderBufferFloat32AtomicAdd = atomicFloatEnabled;
 				atomicFloatFeatures->shaderBufferFloat64Atomics = false;
 				atomicFloatFeatures->shaderBufferFloat64AtomicAdd = false;
 				atomicFloatFeatures->shaderSharedFloat32Atomics = atomicFloatEnabled;
-				atomicFloatFeatures->shaderSharedFloat32AtomicAdd = atomicFloatEnabled;
+				// Metal defines __HAVE_ATOMIC_THREADGROUP_FLOAT__ only for MSL 4.1 (metal_config `__METAL_VERSION__ == 410`); the converter lowers shared float load/store/exchange ("shaderSharedFloat32Atomics") by uint bitcast, but not
+				// "32-bit floating-point add atomic operations on shared and payload memory" (VkPhysicalDeviceShaderAtomicFloatFeaturesEXT). 40100 = make_msl_version(4, 1), decimal (as `30000` above is, since ).
+				atomicFloatFeatures->shaderSharedFloat32AtomicAdd = _metalFeatures.mslVersion >= 40100;
 				atomicFloatFeatures->shaderSharedFloat64Atomics = false;
 				atomicFloatFeatures->shaderSharedFloat64AtomicAdd = false;
 				atomicFloatFeatures->shaderImageFloat32Atomics = false;
@@ -918,9 +976,54 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				texelBuffAlignFeatures->texelBufferAlignment = true;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT: {
+				// Transform feedback: tier A emulates stream-out by running the last pre-raster stage as
+				// compute and storing the Xfb-decorated outputs to the bound capture buffers.
+				// geometryStreams: multi-stream GS SO on the mesh substrate — the
+				// rasterization stream's markers drive the mesh outputs, other streams store
+				// capture records directly at their emit sites (points-only class, matching
+				// transformFeedbackStreamsLinesTriangles = false).
+				auto* xfbFeatures = (VkPhysicalDeviceTransformFeedbackFeaturesEXT*)next;
+				xfbFeatures->transformFeedback = true;
+				xfbFeatures->geometryStreams = true;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: {
+				// Mesh shader (VK_EXT_mesh_shader): mesh pipelines ride the Metal mesh-shader substrate;
+				// the task stage is the Metal object stage. meshShader, taskShader
+				// (both keyed on the MSL-4.0/M3 gate, like geometryShader). meshShaderQueries
+				// stays false (Metal has no mesh pipeline statistics). multiviewMeshShader and
+				// primitiveFragmentShadingRateMeshShader stay false (multiview/VRS not exposed for mesh).
+				auto* meshFeatures = (VkPhysicalDeviceMeshShaderFeaturesEXT*)next;
+				const bool meshSupported = supportsMeshShaders();
+				meshFeatures->taskShader = meshSupported;
+				meshFeatures->meshShader = meshSupported;
+				meshFeatures->multiviewMeshShader = false;
+				meshFeatures->primitiveFragmentShadingRateMeshShader = false;
+				meshFeatures->meshShaderQueries = false;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_NV: {
+				// VK_NV_mesh_shader is advertised strictly for NVIDIA Turing+ capability probes
+				// when spoofVendorID == 0x10de && spoofDriverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+				// zero NV mesh features deterministically so apps fall back to VK_EXT_mesh_shader.
+				auto* nvMeshFeatures = (VkPhysicalDeviceMeshShaderFeaturesNV*)next;
+				nvMeshFeatures->taskShader = VK_FALSE;
+				nvMeshFeatures->meshShader = VK_FALSE;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_FUNCTIONS_2_FEATURES_INTEL: {
 				auto* shaderIntFuncsFeatures = (VkPhysicalDeviceShaderIntegerFunctions2FeaturesINTEL*)next;
 				shaderIntFuncsFeatures->shaderIntegerFunctions2 = true;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT: {
+				auto* dbFeatures = (VkPhysicalDeviceDescriptorBufferFeaturesEXT*)next;
+				const bool supported = supportsDescriptorBuffer();
+				dbFeatures->descriptorBuffer = supported ? VK_TRUE : VK_FALSE;
+				dbFeatures->descriptorBufferCaptureReplay = VK_FALSE;
+				dbFeatures->descriptorBufferImageLayoutIgnored = supported ? VK_TRUE : VK_FALSE;
+				dbFeatures->descriptorBufferPushDescriptors = supported ? VK_TRUE : VK_FALSE;
 				break;
 			}
 			default:
@@ -947,13 +1050,15 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties* properties) {
 
 void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 
+	MVKDiagLogPNextChain("vkGetPhysicalDeviceProperties2", properties->pNext);
+
 	properties->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 	getProperties(&properties->properties);
 
 	if ( !properties->pNext ) { return; }
 
 	uint32_t uintMax = std::numeric_limits<uint32_t>::max();
-	uint32_t maxSamplerCnt = getMaxSamplerCount();
+	const MVKDescriptorCapacity cap = getDescriptorCapacity();
 
 	// Create a SSOT for these Vulkan 1.1 properties, which can be queried via two mechanisms here.
 	VkPhysicalDeviceVulkan11Properties supportedProps11;
@@ -965,8 +1070,18 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 	supportedProps11.maxMultiviewViewCount = 32;
 	supportedProps11.maxMultiviewInstanceIndex = canUseInstancingForMultiview() ? uintMax / 32 : uintMax;
 	supportedProps11.protectedNoFault = false;
-	supportedProps11.maxPerSetDescriptors = getMaxPerSetDescriptorCount();
+	supportedProps11.maxPerSetDescriptors = cap.perSetDescriptors;
 	supportedProps11.maxMemoryAllocationSize = _metalFeatures.maxMTLBufferSize;
+
+	// Override the reported subgroup stage mask. Metal offers SIMD-group functions only in
+	// fragment and kernel functions, so MoltenVK legitimately reports a narrower set than a
+	// desktop GPU. Apps that require subgroup ops in, say, the vertex stage may refuse the
+	// device outright. See MVK_CONFIG_SPOOF_SUBGROUP_STAGES — this claims support MoltenVK
+	// cannot actually deliver, so shaders using subgroup ops in those stages may fail to
+	// compile. Diagnostic/compatibility use only.
+	if (getMVKConfig().spoofSubgroupStages) {
+		supportedProps11.subgroupSupportedStages = (VkShaderStageFlags)getMVKConfig().spoofSubgroupStages;
+	}
 
 	// Create a SSOT for these Vulkan 1.2 properties, which can be queried via two mechanisms here.
 	bool isTier2 = isTier2MetalArgumentBuffers();
@@ -974,7 +1089,10 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 	VkPhysicalDeviceVulkan12Properties supportedProps12;
 	supportedProps12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
 	supportedProps12.pNext = nullptr;
-	supportedProps12.driverID = VK_DRIVER_ID_MOLTENVK;
+	// See MVK_CONFIG_SPOOF_DRIVER_ID — for apps that gate on a known driverID.
+	supportedProps12.driverID = (getMVKConfig().spoofDriverID
+								 ? (VkDriverId)getMVKConfig().spoofDriverID
+								 : VK_DRIVER_ID_MOLTENVK);
 	strcpy(supportedProps12.driverName, kMVKMoltenVKDriverLayerName);
 	strcpy(supportedProps12.driverInfo, MVK_VERSION_STRING);
 	supportedProps12.conformanceVersion = testedCTSVer;
@@ -1003,20 +1121,20 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 	supportedProps12.shaderInputAttachmentArrayNonUniformIndexingNative		= _metalFeatures.arrayOfTextures;
 	supportedProps12.robustBufferAccessUpdateAfterBind						= _features.robustBufferAccess;
 	supportedProps12.quadDivergentImplicitLod								= false;
-	supportedProps12.maxPerStageDescriptorUpdateAfterBindSamplers			= isTier2 ? maxSamplerCnt : _properties.limits.maxPerStageDescriptorSamplers;
-	supportedProps12.maxPerStageDescriptorUpdateAfterBindUniformBuffers		= isTier2 ? 1e6 : _properties.limits.maxPerStageDescriptorUniformBuffers;
-	supportedProps12.maxPerStageDescriptorUpdateAfterBindStorageBuffers		= isTier2 ? 1e6 : _properties.limits.maxPerStageDescriptorStorageBuffers;
-	supportedProps12.maxPerStageDescriptorUpdateAfterBindSampledImages		= isTier2 ? 1e6 : _properties.limits.maxPerStageDescriptorSampledImages;
-	supportedProps12.maxPerStageDescriptorUpdateAfterBindStorageImages		= isTier2 ? 1e6 : _properties.limits.maxPerStageDescriptorStorageImages;
+	supportedProps12.maxPerStageDescriptorUpdateAfterBindSamplers			= isTier2 ? cap.argumentBuffer.samplers : _properties.limits.maxPerStageDescriptorSamplers;
+	supportedProps12.maxPerStageDescriptorUpdateAfterBindUniformBuffers		= isTier2 ? cap.argumentBuffer.uniformBuffers : _properties.limits.maxPerStageDescriptorUniformBuffers;
+	supportedProps12.maxPerStageDescriptorUpdateAfterBindStorageBuffers		= isTier2 ? cap.argumentBuffer.storageBuffers : _properties.limits.maxPerStageDescriptorStorageBuffers;
+	supportedProps12.maxPerStageDescriptorUpdateAfterBindSampledImages		= isTier2 ? cap.argumentBuffer.sampledImages : _properties.limits.maxPerStageDescriptorSampledImages;
+	supportedProps12.maxPerStageDescriptorUpdateAfterBindStorageImages		= isTier2 ? cap.argumentBuffer.storageImages : _properties.limits.maxPerStageDescriptorStorageImages;
 	supportedProps12.maxPerStageDescriptorUpdateAfterBindInputAttachments	= _properties.limits.maxPerStageDescriptorInputAttachments;
-	supportedProps12.maxPerStageUpdateAfterBindResources					= isTier2 ? 1e6 : _properties.limits.maxPerStageResources;
-	supportedProps12.maxDescriptorSetUpdateAfterBindSamplers				= isTier2 ? maxSamplerCnt : _properties.limits.maxDescriptorSetSamplers;
-	supportedProps12.maxDescriptorSetUpdateAfterBindUniformBuffers			= isTier2 ? 1e6 : _properties.limits.maxDescriptorSetUniformBuffers;
-	supportedProps12.maxDescriptorSetUpdateAfterBindUniformBuffersDynamic	= isTier2 ? 1e6 : _properties.limits.maxDescriptorSetUniformBuffersDynamic;
-	supportedProps12.maxDescriptorSetUpdateAfterBindStorageBuffers			= isTier2 ? 1e6 : _properties.limits.maxDescriptorSetStorageBuffers;
-	supportedProps12.maxDescriptorSetUpdateAfterBindStorageBuffersDynamic	= isTier2 ? 1e6 : _properties.limits.maxDescriptorSetStorageBuffersDynamic;
-	supportedProps12.maxDescriptorSetUpdateAfterBindSampledImages			= isTier2 ? 1e6 : _properties.limits.maxDescriptorSetSampledImages;
-	supportedProps12.maxDescriptorSetUpdateAfterBindStorageImages			= isTier2 ? 1e6 : _properties.limits.maxDescriptorSetStorageImages;
+	supportedProps12.maxPerStageUpdateAfterBindResources					= isTier2 ? cap.argumentBuffer.resources : _properties.limits.maxPerStageResources;
+	supportedProps12.maxDescriptorSetUpdateAfterBindSamplers				= isTier2 ? cap.argumentBuffer.samplers : _properties.limits.maxDescriptorSetSamplers;
+	supportedProps12.maxDescriptorSetUpdateAfterBindUniformBuffers			= isTier2 ? cap.argumentBuffer.uniformBuffers : _properties.limits.maxDescriptorSetUniformBuffers;
+	supportedProps12.maxDescriptorSetUpdateAfterBindUniformBuffersDynamic	= isTier2 ? cap.argumentBuffer.uniformBuffers : _properties.limits.maxDescriptorSetUniformBuffersDynamic;
+	supportedProps12.maxDescriptorSetUpdateAfterBindStorageBuffers			= isTier2 ? cap.argumentBuffer.storageBuffers : _properties.limits.maxDescriptorSetStorageBuffers;
+	supportedProps12.maxDescriptorSetUpdateAfterBindStorageBuffersDynamic	= isTier2 ? cap.argumentBuffer.storageBuffers : _properties.limits.maxDescriptorSetStorageBuffersDynamic;
+	supportedProps12.maxDescriptorSetUpdateAfterBindSampledImages			= isTier2 ? cap.argumentBuffer.sampledImages : _properties.limits.maxDescriptorSetSampledImages;
+	supportedProps12.maxDescriptorSetUpdateAfterBindStorageImages			= isTier2 ? cap.argumentBuffer.storageImages : _properties.limits.maxDescriptorSetStorageImages;
 	supportedProps12.maxDescriptorSetUpdateAfterBindInputAttachments		= _properties.limits.maxDescriptorSetInputAttachments;
 	supportedProps12.supportedDepthResolveModes = (_metalFeatures.depthResolve
 												   ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT
@@ -1024,8 +1142,8 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 	supportedProps12.supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;	// Metal allows you to set the stencil resolve filter to either Sample0 or the same sample used for depth resolve. This is impossible to express in Vulkan.
 	supportedProps12.independentResolveNone = true;
 	supportedProps12.independentResolve = true;
-	supportedProps12.filterMinmaxSingleComponentFormats = _gpuCapabilities.supportsSamplerReduction;
-	supportedProps12.filterMinmaxImageComponentMapping = _gpuCapabilities.supportsSamplerReduction;
+	supportedProps12.filterMinmaxSingleComponentFormats = advertisesSamplerReduction();
+	supportedProps12.filterMinmaxImageComponentMapping = advertisesSamplerReduction();
 	supportedProps12.maxTimelineSemaphoreValueDifference = std::numeric_limits<uint64_t>::max();
 	supportedProps12.framebufferIntegerColorSampleCounts = _metalFeatures.supportedSampleCounts;
 
@@ -1036,7 +1154,20 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 	supportedProps13.minSubgroupSize = _metalFeatures.minSubgroupSize;
 	supportedProps13.maxSubgroupSize = _metalFeatures.maxSubgroupSize;
 	supportedProps13.maxComputeWorkgroupSubgroups = _properties.limits.maxComputeWorkGroupInvocations / _metalFeatures.minSubgroupSize;
+	// With min == max, any requiredSubgroupSize an app can legally chain is exactly the
+	// width every kernel/object/mesh stage is compiled (fixed_subgroup_size) and executed at,
+	// so requiring a size is validation, not work. Advertised for compute plus task/mesh
+	// (when mesh shaders and subgroup permutes are supported; geometry stays excluded by
+	// design because GSToMeshTransform packs multiple primitives per simdgroup). Scoped to
+	// Apple GPUs — the AMD/Intel eGPU paths can't guarantee the Metal compiler's width choice.
 	supportedProps13.requiredSubgroupSizeStages = 0;
+	if (_properties.vendorID == kAppleVendorId &&
+		_metalFeatures.minSubgroupSize == _metalFeatures.maxSubgroupSize) {
+		supportedProps13.requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+		if (supportsMeshShaders() && (_metalFeatures.simdPermute || _metalFeatures.quadPermute)) {
+			supportedProps13.requiredSubgroupSizeStages |= (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT);
+		}
+	}
 	supportedProps13.maxInlineUniformBlockSize = _metalFeatures.dynamicMTLBufferSize;
 	supportedProps13.maxPerStageDescriptorInlineUniformBlocks = _metalFeatures.dynamicMTLBufferSize ? _metalFeatures.maxPerStageDynamicMTLBufferCount - 1 : 0;    // Less one for push constants
 	supportedProps13.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = supportedProps13.maxPerStageDescriptorInlineUniformBlocks;
@@ -1088,7 +1219,7 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 	supportedProps14.lineSubPixelPrecisionBits = 4;
 	supportedProps14.maxVertexAttribDivisor = kMVKUndefinedLargeUInt32;
 	supportedProps14.supportsNonZeroFirstInstance = true;
-	supportedProps14.maxPushDescriptors = _properties.limits.maxPerStageResources;
+	supportedProps14.maxPushDescriptors = cap.bindingTable.resources;
 	supportedProps14.dynamicRenderingLocalReadDepthStencilAttachments = true;
 	supportedProps14.dynamicRenderingLocalReadMultisampledAttachments = true;
 	supportedProps14.earlyFragmentMultisampleCoverageAfterSampleCounting = true;
@@ -1112,6 +1243,8 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 				auto* pProps11 = (VkPhysicalDeviceVulkan11Properties*)next;
 				supportedProps11.pNext = pProps11->pNext;
 				*pProps11 = supportedProps11;
+				// See MVK_CONFIG_SUPPRESS_DEVICE_LUID.
+				if (getMVKConfig().suppressDeviceLUID) { pProps11->deviceLUIDValid = VK_FALSE; }
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
@@ -1145,6 +1278,38 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 				populateHostImageCopyProperties((VkPhysicalDeviceHostImageCopyProperties*)next);
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR: {
+				auto* accStructProps = (VkPhysicalDeviceAccelerationStructurePropertiesKHR*)next;
+        accStructProps->maxGeometryCount = 1 << 24;
+        accStructProps->maxInstanceCount = 1 << 24;
+        accStructProps->maxPrimitiveCount = (1u << 29) - 1;   // Vulkan required minimum
+
+        accStructProps->maxPerStageDescriptorAccelerationStructures = _metalFeatures.maxPerStageBufferCount;
+        accStructProps->maxDescriptorSetAccelerationStructures = accStructProps->maxPerStageDescriptorAccelerationStructures * 5;
+        // Update-after-bind descriptors live in GPU-addressed argument buffers, so the
+        // UAB variants follow the descriptor-indexing convention (tier-aware, 1e6 on
+        // tier 2) rather than the per-stage Metal buffer-slot count — the spec floor
+        // for UAB limits is 500,000.
+        accStructProps->maxPerStageDescriptorUpdateAfterBindAccelerationStructures = supportedProps12.maxPerStageDescriptorUpdateAfterBindStorageBuffers;
+        accStructProps->maxDescriptorSetUpdateAfterBindAccelerationStructures = supportedProps12.maxDescriptorSetUpdateAfterBindStorageBuffers;
+        accStructProps->minAccelerationStructureScratchOffsetAlignment = std::max<uint32_t>((uint32_t)_metalFeatures.mtlBufferAlignment, 256u);
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR: {
+				// Values per internal architecture. Handles are 32 bytes (spec constant);
+				// recursion depth 4 is validated exactly by tests's rayShift=3
+				// phase (nested traces from closest-hit; spvTraceRay ctx save/restore).
+				auto* rayTracingPipelineProps = (VkPhysicalDeviceRayTracingPipelinePropertiesKHR*)next;
+				rayTracingPipelineProps->shaderGroupHandleSize = 32;
+				rayTracingPipelineProps->maxRayRecursionDepth = 4;
+				rayTracingPipelineProps->maxShaderGroupStride = 4096;
+				rayTracingPipelineProps->shaderGroupBaseAlignment = 64;
+				rayTracingPipelineProps->shaderGroupHandleCaptureReplaySize = 32;
+				rayTracingPipelineProps->maxRayDispatchInvocationCount = 1 << 30;
+				rayTracingPipelineProps->shaderGroupHandleAlignment = 32;
+				rayTracingPipelineProps->maxRayHitAttributeSize = 32;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
 				auto* dvcIDProps = (VkPhysicalDeviceIDProperties*)next;
 				mvkCopy(dvcIDProps->deviceUUID, supportedProps11.deviceUUID, VK_UUID_SIZE);
@@ -1152,6 +1317,8 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 				mvkCopy(dvcIDProps->deviceLUID, supportedProps11.deviceLUID, VK_LUID_SIZE);
 				dvcIDProps->deviceNodeMask = supportedProps11.deviceNodeMask;
 				dvcIDProps->deviceLUIDValid = supportedProps11.deviceLUIDValid;
+				// See MVK_CONFIG_SUPPRESS_DEVICE_LUID.
+				if (getMVKConfig().suppressDeviceLUID) { dvcIDProps->deviceLUIDValid = VK_FALSE; }
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
@@ -1436,6 +1603,98 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 				provokingVertexProps->transformFeedbackPreservesTriangleFanProvokingVertex = false;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT: {
+				// VK_EXT_mesh_shader: Spec minima unless Metal is provably better,
+				// using Vulkan spec minima unless Metal guarantees higher limits:
+				//  - Metal mesh<> compiles to 256 verts / 512 prims; advertise the spec minima 256/256.
+				//  - Payload cap is exactly 16384 (== spec min). TG-memory pool is one 32 KB region.
+				//  - The mesh-grid COUNT limits are the primary limit constraint: the real Metal ceiling is per-dim
+				//    65535 + a shape-dependent total (< the advertised 2^22); we advertise the spec
+				//    minima (required by the D3D12 DispatchMesh contract) and clamp/reject GPU-side.
+				auto* meshProps = (VkPhysicalDeviceMeshShaderPropertiesEXT*)next;
+				meshProps->maxTaskWorkGroupTotalCount = 4194304;               // 2^22 spec min
+				meshProps->maxTaskWorkGroupCount[0] = 65535;
+				meshProps->maxTaskWorkGroupCount[1] = 65535;
+				meshProps->maxTaskWorkGroupCount[2] = 65535;
+				meshProps->maxTaskWorkGroupInvocations = 1024;                 // Metal maxThreadsPerThreadgroup
+				meshProps->maxTaskWorkGroupSize[0] = 1024;
+				meshProps->maxTaskWorkGroupSize[1] = 1024;
+				meshProps->maxTaskWorkGroupSize[2] = 1024;
+				meshProps->maxTaskPayloadSize = 16384;                         // Metal payload cap == spec min
+				// Metal reserves 16 B of the object stage's threadgroup memory for the
+				// mesh_grid_properties store (measured: device probing — object-stage ceiling is
+				// maxThreadgroupMemoryLength - 16 with and without a payload arg; the mesh stage
+				// gets the full length). Advertise what a task shader can actually allocate;
+				// 16 B under the spec minimum, same hardware-limit deviation class.
+				const NSUInteger rawTGMem = _mtlDevice.maxThreadgroupMemoryLength;
+				meshProps->maxTaskSharedMemorySize = (rawTGMem >= 16) ? (uint32_t)(rawTGMem - 16) : 0u;
+				meshProps->maxTaskPayloadAndSharedMemorySize = std::max(32768u, meshProps->maxTaskSharedMemorySize);
+				meshProps->maxMeshWorkGroupTotalCount = 4194304;               // 2^22 spec min
+				meshProps->maxMeshWorkGroupCount[0] = 65535;                   // also vkd3d Max1DDispatchMeshSize
+				meshProps->maxMeshWorkGroupCount[1] = 65535;
+				meshProps->maxMeshWorkGroupCount[2] = 65535;
+				meshProps->maxMeshWorkGroupInvocations = 1024;
+				meshProps->maxMeshWorkGroupSize[0] = 1024;
+				meshProps->maxMeshWorkGroupSize[1] = 1024;
+				meshProps->maxMeshWorkGroupSize[2] = 1024;
+				meshProps->maxMeshSharedMemorySize = 28672;                    // spec min; budget-reject enforces reality
+				meshProps->maxMeshPayloadAndSharedMemorySize = 28672;
+				// Metal enforces a COMBINED "threadgroup memory + mesh size" budget of 61440 B at
+				// mesh PSO creation ("Threadgroup memory size and mesh size
+				// (32648 + 31104) exceed the maximum limit allowed (61440)"), and the emulation's
+				// copy-out stages every output in threadgroup memory — so output bytes count
+				// against BOTH halves. 29696 is the largest value whose CTS-shaped consumption
+				// (mesh_shader.ext.properties.max_mesh_output_size_*) fits: at 32768 the derived
+				// 18/19-location shapes measure 61832+; the 17-location shape fits with margin.
+				// 3 KB under the spec minimum — same hardware-limit deviation class.
+				meshProps->maxMeshOutputMemorySize = 29696;
+				meshProps->maxMeshPayloadAndOutputMemorySize = 48128;          // spec min; never binds (16384 payload + 29696 output = 46080)
+				// Metal's mesh->fragment varying budget is 124 scalar components (
+				// "Number of varying components(125) exceeds the limit (124)"); 4 under spec min.
+				meshProps->maxMeshOutputComponents = 124;
+				meshProps->maxMeshOutputVertices = 256;                        // Metal mesh<> vertex ceiling
+				meshProps->maxMeshOutputPrimitives = 256;                      // spec min (Metal allows 512)
+				meshProps->maxMeshOutputLayers = _properties.limits.maxFramebufferLayers;   // helps vkd3d options9
+				meshProps->maxMeshMultiviewViewCount = 1;                      // multiview feature 0
+				meshProps->meshOutputPerVertexGranularity = 32;
+				meshProps->meshOutputPerPrimitiveGranularity = 32;
+				meshProps->maxPreferredTaskWorkGroupInvocations = 32;          // Apple SIMD width
+				meshProps->maxPreferredMeshWorkGroupInvocations = 32;
+				meshProps->prefersLocalInvocationVertexOutput = true;          // backend copy pass is invocation-indexed
+				meshProps->prefersLocalInvocationPrimitiveOutput = true;
+				meshProps->prefersCompactVertexOutput = true;                  // tight SetMeshOutputs counts skip copies
+				meshProps->prefersCompactPrimitiveOutput = true;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_NV: {
+				auto* meshPropsNV = (VkPhysicalDeviceMeshShaderPropertiesNV*)next;
+				memset(&meshPropsNV->maxDrawMeshTasksCount, 0,
+					   sizeof(VkPhysicalDeviceMeshShaderPropertiesNV) - offsetof(VkPhysicalDeviceMeshShaderPropertiesNV, maxDrawMeshTasksCount));
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
+				// Transform feedback. maxTransformFeedbackStreams = 4 (multi-stream geometryStreams — D3D11's
+				// stream count). transformFeedbackDraw covers tier B's vkCmdDrawIndirectByteCountEXT;
+				// transformFeedbackQueries covers VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT on any
+				// stream index. streamsLinesTriangles stays FALSE: the spec then REQUIRES
+				// multi-stream geometry shaders to be OutputPoints
+				// (VUID-RuntimeSpirv-transformFeedbackStreamsLinesTriangles-06311), which is the
+				// supported class. rasterizationStreamSelect is nearly free on this emulation —
+				// the GS->mesh transform simply picks which stream's markers drive the mesh
+				// outputs. Data-size/stride limits match D3D11 stream-out requirements.
+				auto* xfbProps = (VkPhysicalDeviceTransformFeedbackPropertiesEXT*)next;
+				xfbProps->maxTransformFeedbackStreams = 4;
+				xfbProps->maxTransformFeedbackBuffers = kMVKMaxTransformFeedbackBuffers;
+				xfbProps->maxTransformFeedbackBufferSize = _metalFeatures.maxMTLBufferSize;
+				xfbProps->maxTransformFeedbackStreamDataSize = 512;
+				xfbProps->maxTransformFeedbackBufferDataSize = 512;
+				xfbProps->maxTransformFeedbackBufferDataStride = 2048;
+				xfbProps->transformFeedbackQueries = true;
+				xfbProps->transformFeedbackStreamsLinesTriangles = false;
+				xfbProps->transformFeedbackRasterizationStreamSelect = true;
+				xfbProps->transformFeedbackDraw = true;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT: {
 				auto* sampLocnProps = (VkPhysicalDeviceSampleLocationsPropertiesEXT*)next;
 				sampLocnProps->sampleLocationSampleCounts = _metalFeatures.supportedSamplePosCounts;
@@ -1452,8 +1711,94 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 				divisorProps->maxVertexAttribDivisor = supportedProps14.maxVertexAttribDivisor;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT: {
+				auto* dbProps = (VkPhysicalDeviceDescriptorBufferPropertiesEXT*)next;
+				dbProps->combinedImageSamplerDescriptorSingleArray = VK_FALSE;
+				dbProps->bufferlessPushDescriptors = VK_TRUE;
+				dbProps->allowSamplerImageViewPostSubmitCreation = VK_FALSE;
+				dbProps->descriptorBufferOffsetAlignment = std::max<VkDeviceSize>(16, _metalFeatures.mtlConstantBufferAlignment);
+				dbProps->maxDescriptorBufferBindings = 32;
+				dbProps->maxResourceDescriptorBufferBindings = 32;
+				dbProps->maxSamplerDescriptorBufferBindings = 32;
+				dbProps->maxEmbeddedImmutableSamplerBindings = kMVKMaxDescriptorSetCount;
+				dbProps->maxEmbeddedImmutableSamplers = getMaxSamplerCount();
+				dbProps->bufferCaptureReplayDescriptorDataSize = 0;
+				dbProps->imageCaptureReplayDescriptorDataSize = 0;
+				dbProps->imageViewCaptureReplayDescriptorDataSize = 0;
+				dbProps->samplerCaptureReplayDescriptorDataSize = 0;
+				dbProps->accelerationStructureCaptureReplayDescriptorDataSize = 0;
+				dbProps->samplerDescriptorSize = 8;
+				dbProps->combinedImageSamplerDescriptorSize = 16;
+				dbProps->sampledImageDescriptorSize = 8;
+				dbProps->storageImageDescriptorSize = 8;
+				dbProps->uniformTexelBufferDescriptorSize = 8;
+				dbProps->robustUniformTexelBufferDescriptorSize = 8;
+				dbProps->storageTexelBufferDescriptorSize = 8;
+				dbProps->robustStorageTexelBufferDescriptorSize = 8;
+				dbProps->uniformBufferDescriptorSize = 16;
+				dbProps->robustUniformBufferDescriptorSize = 16;
+				dbProps->storageBufferDescriptorSize = 16;
+				dbProps->robustStorageBufferDescriptorSize = 16;
+				dbProps->inputAttachmentDescriptorSize = 8;
+				dbProps->accelerationStructureDescriptorSize = 8;
+				const VkDeviceSize maxRange = std::min<VkDeviceSize>(_metalFeatures.maxMTLBufferSize, _memoryProperties.memoryHeaps[0].size);
+				dbProps->maxSamplerDescriptorBufferRange = maxRange;
+				dbProps->maxResourceDescriptorBufferRange = maxRange;
+				dbProps->samplerDescriptorBufferAddressSpaceSize = _memoryProperties.memoryHeaps[0].size;
+				dbProps->resourceDescriptorBufferAddressSpaceSize = _memoryProperties.memoryHeaps[0].size;
+				dbProps->descriptorBufferAddressSpaceSize = _memoryProperties.memoryHeaps[0].size;
+				break;
+			}
 			default:
 				break;
+		}
+	}
+
+	// Diagnostic second pass: dump the VALUES we just handed back for the property structs
+	// that apps most often gate on. An app that inspects these and then refuses the device
+	// without ever calling vkCreateDevice is reacting to one of these numbers.
+	if (getMVKConfig().debugMode) {
+		for (auto* next = (VkBaseOutStructure*)properties->pNext; next; next = next->pNext) {
+			switch (next->sType) {
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
+					auto* p = (VkPhysicalDeviceDriverProperties*)next;
+					MVKLogInfo("[diag] DRIVER_PROPERTIES driverID=%u name='%s' info='%s' conformance=%u.%u.%u.%u",
+							   p->driverID, p->driverName, p->driverInfo,
+							   p->conformanceVersion.major, p->conformanceVersion.minor,
+							   p->conformanceVersion.subminor, p->conformanceVersion.patch);
+					break;
+				}
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
+					auto* p = (VkPhysicalDeviceSubgroupProperties*)next;
+					MVKLogInfo("[diag] SUBGROUP_PROPERTIES size=%u supportedStages=0x%x supportedOps=0x%x quadAllStages=%u",
+							   p->subgroupSize, p->supportedStages, p->supportedOperations,
+							   p->quadOperationsInAllStages);
+					break;
+				}
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES: {
+					auto* p = (VkPhysicalDeviceDescriptorIndexingProperties*)next;
+					MVKLogInfo("[diag] DESCRIPTOR_INDEXING maxUpdateAfterBindDescriptorsInAllPools=%u",
+							   p->maxUpdateAfterBindDescriptorsInAllPools);
+					MVKLogInfo("[diag]   maxPerStageUpdateAfterBindResources=%u maxPerStageDescriptorUpdateAfterBindSampledImages=%u",
+							   p->maxPerStageUpdateAfterBindResources,
+							   p->maxPerStageDescriptorUpdateAfterBindSampledImages);
+					MVKLogInfo("[diag]   maxDescriptorSetUpdateAfterBindSampledImages=%u maxDescriptorSetUpdateAfterBindStorageBuffers=%u",
+							   p->maxDescriptorSetUpdateAfterBindSampledImages,
+							   p->maxDescriptorSetUpdateAfterBindStorageBuffers);
+					MVKLogInfo("[diag]   shaderSampledImageArrayNonUniformIndexingNative=%u runtimeDescriptorArrayNonUniform(sampled)=%u",
+							   p->shaderSampledImageArrayNonUniformIndexingNative,
+							   p->shaderStorageBufferArrayNonUniformIndexingNative);
+					break;
+				}
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
+					auto* p = (VkPhysicalDeviceIDProperties*)next;
+					MVKLogInfo("[diag] ID_PROPERTIES deviceLUIDValid=%u deviceNodeMask=%u",
+							   p->deviceLUIDValid, p->deviceNodeMask);
+					break;
+				}
+				default:
+					break;
+			}
 		}
 	}
 }
@@ -3481,35 +3826,50 @@ void MVKPhysicalDevice::initLimits() {
 	_properties.limits.maxSamplerLodBias = 15.999;
 	_properties.limits.maxSamplerAnisotropy = 16;
 
-    _properties.limits.maxVertexInputAttributes = 31;
-    _properties.limits.maxVertexInputBindings = 31;
+    _properties.limits.maxVertexInputAttributes = kMVKMaxVertexInputAttributes;	// also sizes bindVertexInputBounds' table
+    _properties.limits.maxVertexInputBindings = kMVKMaxBufferCount;	// a binding occupies a Metal buffer slot
 
     _properties.limits.maxVertexInputBindingStride = supportsMTLGPUFamily(Apple2) ? kMVKUndefinedLargeUInt32 : (4 * KIBI);
 	_properties.limits.maxVertexInputAttributeOffset = _properties.limits.maxVertexInputBindingStride - 1;
 
-	_properties.limits.maxPerStageDescriptorSamplers = _metalFeatures.maxPerStageSamplerCount;
-	_properties.limits.maxPerStageDescriptorUniformBuffers = _metalFeatures.maxPerStageBufferCount;
-	_properties.limits.maxPerStageDescriptorStorageBuffers = _metalFeatures.maxPerStageBufferCount;
-	_properties.limits.maxPerStageDescriptorSampledImages = _metalFeatures.maxPerStageTextureCount;
-	_properties.limits.maxPerStageDescriptorStorageImages = _metalFeatures.maxPerStageStorageTextureCount;
-	_properties.limits.maxPerStageDescriptorInputAttachments = _metalFeatures.maxPerStageTextureCount;
+	const MVKDescriptorCapacity cap = getDescriptorCapacity();
+	const bool useArgBufPlain = supportsDescriptorBuffer();
+	const MVKDescriptorCapacity::Counts& plainStage = useArgBufPlain ? cap.argumentBuffer : cap.bindingTable;
+	const MVKDescriptorCapacity::Counts& plainSet = useArgBufPlain ? cap.argumentBuffer : cap.bindingTablePerSet;
 
-    _properties.limits.maxPerStageResources = (_metalFeatures.maxPerStageBufferCount + _metalFeatures.maxPerStageTextureCount);
-    _properties.limits.maxFragmentCombinedOutputResources = _properties.limits.maxPerStageResources;
+	_properties.limits.maxPerStageDescriptorSamplers = plainStage.samplers;
+	_properties.limits.maxPerStageDescriptorUniformBuffers = plainStage.uniformBuffers;
+	_properties.limits.maxPerStageDescriptorStorageBuffers = plainStage.storageBuffers;
+	_properties.limits.maxPerStageDescriptorSampledImages = plainStage.sampledImages;
+	_properties.limits.maxPerStageDescriptorStorageImages = plainStage.storageImages;
+	_properties.limits.maxPerStageDescriptorInputAttachments = cap.bindingTable.sampledImages;
 
-	_properties.limits.maxDescriptorSetSamplers = (_properties.limits.maxPerStageDescriptorSamplers * 5);
-	_properties.limits.maxDescriptorSetUniformBuffers = (_properties.limits.maxPerStageDescriptorUniformBuffers * 5);
-	_properties.limits.maxDescriptorSetUniformBuffersDynamic = (_properties.limits.maxPerStageDescriptorUniformBuffers * 5);
-	_properties.limits.maxDescriptorSetStorageBuffers = (_properties.limits.maxPerStageDescriptorStorageBuffers * 5);
-	_properties.limits.maxDescriptorSetStorageBuffersDynamic = (_properties.limits.maxPerStageDescriptorStorageBuffers * 5);
-	_properties.limits.maxDescriptorSetSampledImages = (_properties.limits.maxPerStageDescriptorSampledImages * 5);
-	_properties.limits.maxDescriptorSetStorageImages = (_properties.limits.maxPerStageDescriptorStorageImages * 5);
-	_properties.limits.maxDescriptorSetInputAttachments = (_properties.limits.maxPerStageDescriptorInputAttachments * 5);
+    _properties.limits.maxPerStageResources = plainStage.resources;
+    _properties.limits.maxFragmentCombinedOutputResources = cap.bindingTable.resources;
+
+	// The maxDescriptorSet* aggregate limits are perStage × (number of supported programmable
+	// stages sharing a set). Emulated geometry shader adds the geometry stage, so the multiplier is 6
+	// (vertex, tessControl, tessEval, geometry, fragment, compute) — not 5. This also keeps the
+	// values above CTS's shaderStages-scaled minima: with geometryShader advertised, deqp-VK
+	// info.device_properties requires maxDescriptorSetSamplers >= 6·maxPerStageDescriptorSamplers,
+	// which the old ×5 (80) violated (ground rule 5 in the dEQP runbook).
+	_properties.limits.maxDescriptorSetSamplers = plainSet.samplers;
+	_properties.limits.maxDescriptorSetUniformBuffers = plainSet.uniformBuffers;
+	_properties.limits.maxDescriptorSetUniformBuffersDynamic = cap.bindingTablePerSet.uniformBuffers;
+	_properties.limits.maxDescriptorSetStorageBuffers = plainSet.storageBuffers;
+	_properties.limits.maxDescriptorSetStorageBuffersDynamic = cap.bindingTablePerSet.storageBuffers;
+	_properties.limits.maxDescriptorSetSampledImages = plainSet.sampledImages;
+	_properties.limits.maxDescriptorSetStorageImages = plainSet.storageImages;
+	_properties.limits.maxDescriptorSetInputAttachments = cap.bindingTablePerSet.sampledImages;
 
 	_properties.limits.maxClipDistances = 8;	// Per Apple engineers.
-	_properties.limits.maxCullDistances = 0;	// unsupported
+	// Cull-to-clip lowering: cull distances are lowered onto the clip-distance hardware (plain
+	// pipelines) or the mesh per-primitive cull (GS pipelines), so they share clip's 8 slots —
+	// the combined limit stays max(), not the sum (matches D3D11's 8 combined, which is what
+	// DXVK exposes).
+	_properties.limits.maxCullDistances = _features.shaderCullDistance ? 8 : 0;
 	_properties.limits.maxCombinedClipAndCullDistances = max(_properties.limits.maxClipDistances,
-															 _properties.limits.maxCullDistances);  // If supported, these consume the same slots.
+															 _properties.limits.maxCullDistances);  // These consume the same slots.
 
 	// Whether handled as a real texture buffer or a 2D texture, this value is likely nowhere near the size of a buffer,
 	// needs to fit in 32 bits, and some apps (I'm looking at you, CTS), assume it is low when doing 32-bit math.
@@ -3525,7 +3885,17 @@ void MVKPhysicalDevice::initLimits() {
     _properties.limits.minMemoryMapAlignment = max(_metalFeatures.mtlBufferAlignment, (VkDeviceSize)64);	// Vulkan spec requires MIN of 64
     _properties.limits.minUniformBufferOffsetAlignment = _metalFeatures.mtlBufferAlignment;
     _properties.limits.minStorageBufferOffsetAlignment = 16;
-    _properties.limits.bufferImageGranularity = _metalFeatures.mtlBufferAlignment;
+    // On placement-heap GPUs, align bufferImageGranularity to MTLHeap buffer placement alignment (256 B on Apple Silicon)
+    // so adjacent buffers and optimal/linear images do not alias within a heap placement granule (<= 4096 B Roadmap 2022).
+    VkDeviceSize bufImgGranularity = _metalFeatures.mtlBufferAlignment;
+    if (_metalFeatures.placementHeaps) {
+        MTLSizeAndAlign heapBufSA = [_mtlDevice heapBufferSizeAndAlignWithLength: _metalFeatures.mtlBufferAlignment
+                                                                         options: MTLResourceStorageModePrivate];
+        if (heapBufSA.align > 0) {
+            bufImgGranularity = std::max<VkDeviceSize>(bufImgGranularity, mvkEnsurePowerOfTwo(heapBufSA.align));
+        }
+    }
+    _properties.limits.bufferImageGranularity = bufImgGranularity;
     _properties.limits.nonCoherentAtomSize = _metalFeatures.mtlBufferAlignment;
 
     // Figure out the greatest alignment required by all supported formats, and whether
@@ -3570,6 +3940,14 @@ void MVKPhysicalDevice::initLimits() {
                 break;
             }
         }
+        // back to upstream's test, which is Metal's alignment against the
+        // format's texel size and nothing else. added a `residualOK` escape here so both
+        // properties could be advertised TRUE while MVKBufferView carried the leftover bytes as a
+        // per-descriptor residual the converter added to every texel-buffer coordinate.  That was
+        // built for ONE reader, vkd3d-proton, which requires single-texel alignment at device
+        // creation -- and it never created a device on this driver . On this hardware every
+        // alignment is 16 and most formats are narrower, so both properties now read FALSE, as
+        // upstream MoltenVK reports them.
         if (mvkAreAllFlagsEnabled(props.bufferFeatures, VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT)) {
             maxUniform = max(maxUniform, uint32_t(alignment));
             if (alignment > texelSize) { singleTexelUniform = false; }
@@ -3585,6 +3963,8 @@ void MVKPhysicalDevice::initLimits() {
     _texelBuffAlignProperties.storageTexelBufferOffsetSingleTexelAlignment = singleTexelStorage;
     _texelBuffAlignProperties.uniformTexelBufferOffsetAlignmentBytes = maxUniform;
     _texelBuffAlignProperties.uniformTexelBufferOffsetSingleTexelAlignment = singleTexelUniform;
+    // `_useTexelBufferResidual` used to be derived here and drove the texture
+    // construction, the published metadata and the MSL option together.  All three are gone.
     _properties.limits.minTexelBufferOffsetAlignment = max(maxStorage, maxUniform);
 
     if (supportsMTLGPUFamily(Apple3)) {
@@ -3691,14 +4071,14 @@ void MVKPhysicalDevice::initLimits() {
     _properties.limits.maxComputeWorkGroupCount[2] = kMVKMaxComputeWorkGroupCount;
 
     _properties.limits.maxDrawIndexedIndexValue = numeric_limits<uint32_t>::max();
-    _properties.limits.maxDrawIndirectCount = kMVKUndefinedLargeUInt32;
+    _properties.limits.maxDrawIndirectCount = kMVKMaxIndirectDrawCount; // 1u << 20 (1,048,576; reconciled with ICB/clamp cap)
 
 
     // Features with unknown limits - default to Vulkan required limits
 
     _properties.limits.subPixelPrecisionBits = 8;
     _properties.limits.subTexelPrecisionBits = 8;
-    _properties.limits.mipmapPrecisionBits = 8;
+    _properties.limits.mipmapPrecisionBits = 6;
     _properties.limits.viewportSubPixelBits = 0;
 
     _properties.limits.discreteQueuePriorities = 2;
@@ -3710,13 +4090,30 @@ void MVKPhysicalDevice::initLimits() {
 
     // Unsupported features - set to zeros generally
 
-    _properties.limits.sparseAddressSpaceSize = 0;
+    if (_metalFeatures.placementSparse) {
+        _properties.limits.sparseAddressSpaceSize = std::max<VkDeviceSize>(16ULL * GIBI, (VkDeviceSize)_metalFeatures.maxMTLBufferSize * 4ULL);
+        _properties.sparseProperties.residencyStandard2DBlockShape = VK_TRUE;
+        _properties.sparseProperties.residencyStandard2DMultisampleBlockShape = VK_FALSE;
+        _properties.sparseProperties.residencyStandard3DBlockShape = VK_FALSE;
+        _properties.sparseProperties.residencyAlignedMipSize = VK_FALSE;
+        _properties.sparseProperties.residencyNonResidentStrict = VK_FALSE;
+    } else {
+        _properties.limits.sparseAddressSpaceSize = 0;
+    }
 
-    _properties.limits.maxGeometryShaderInvocations = 0;
-    _properties.limits.maxGeometryInputComponents = 0;
-    _properties.limits.maxGeometryOutputComponents = 0;
-    _properties.limits.maxGeometryOutputVertices = 0;
-    _properties.limits.maxGeometryTotalOutputComponents = 0;
+    // Emulated geometry shader: geometryShader is advertised (each GS invocation is lowered to a Metal
+    // mesh/object pipeline — ). The limits must therefore meet
+    // the spec minima for a geometry-capable device; report honest values the GS→mesh path
+    // can actually carry. Ceilings come from the mesh substrate (256 vertices == Metal mesh<>
+    // vertex cap; per-vertex components ride the vertex/fragment IO width); the Vulkan spec
+    // minima (32/64/64/256/1024) are the floor so the advertised feature bit stays legal on
+    // every GPU family. (Leaving these 0 while geometryShader=VK_TRUE fails CTS
+    // dEQP-VK.info.device_properties — ground rule 5 in the dEQP runbook.)
+    _properties.limits.maxGeometryShaderInvocations     = 32;   // spec min; GS instancing via the per-invocation loop
+    _properties.limits.maxGeometryInputComponents       = std::max(_properties.limits.maxVertexOutputComponents, 64u);
+    _properties.limits.maxGeometryOutputComponents      = std::max(_properties.limits.maxFragmentInputComponents, 64u);
+    _properties.limits.maxGeometryOutputVertices        = 256;  // Metal mesh<> vertex ceiling (== spec min)
+    _properties.limits.maxGeometryTotalOutputComponents = 1024; // spec min; bounded by the mesh threadgroup output budget
 }
 
 #if MVK_MACOS
@@ -4130,11 +4527,40 @@ uint32_t MVKPhysicalDevice::getMaxSamplerCount() const {
 	}
 }
 
-// Vulkan imposes a minimum maximum of 1024 descriptors per set.
-uint32_t MVKPhysicalDevice::getMaxPerSetDescriptorCount() {
-	return max(4 * (_metalFeatures.maxPerStageBufferCount +
-					_metalFeatures.maxPerStageTextureCount +
-					_metalFeatures.maxPerStageSamplerCount), 1024u);
+MVKDescriptorCapacity MVKPhysicalDevice::getDescriptorCapacity() const {
+	MVKDescriptorCapacity cap = {};
+
+	cap.bindingTable.samplers = _metalFeatures.maxPerStageSamplerCount;
+	cap.bindingTable.uniformBuffers = _metalFeatures.maxPerStageBufferCount;
+	cap.bindingTable.storageBuffers = _metalFeatures.maxPerStageBufferCount;
+	cap.bindingTable.sampledImages = _metalFeatures.maxPerStageTextureCount;
+	cap.bindingTable.storageImages = _metalFeatures.maxPerStageStorageTextureCount;
+	cap.bindingTable.resources = _metalFeatures.maxPerStageBufferCount + _metalFeatures.maxPerStageTextureCount;
+
+	const uint32_t descriptorSetStageCount = 6u;
+	cap.bindingTablePerSet.samplers = descriptorSetStageCount * cap.bindingTable.samplers;
+	cap.bindingTablePerSet.uniformBuffers = descriptorSetStageCount * cap.bindingTable.uniformBuffers;
+	cap.bindingTablePerSet.storageBuffers = descriptorSetStageCount * cap.bindingTable.storageBuffers;
+	cap.bindingTablePerSet.sampledImages = descriptorSetStageCount * cap.bindingTable.sampledImages;
+	cap.bindingTablePerSet.storageImages = descriptorSetStageCount * cap.bindingTable.storageImages;
+	cap.bindingTablePerSet.resources = descriptorSetStageCount * cap.bindingTable.resources;
+
+	cap.argumentBuffer.samplers = getMaxSamplerCount();
+	cap.argumentBuffer.uniformBuffers = 1000000u;
+	cap.argumentBuffer.storageBuffers = 1000000u;
+	cap.argumentBuffer.sampledImages = 1000000u;
+	cap.argumentBuffer.storageImages = 1000000u;
+	cap.argumentBuffer.resources = 1000000u;
+
+	// Vulkan imposes a minimum maximum of 1024 descriptors per set.
+	if (supportsDescriptorBuffer()) {
+		cap.perSetDescriptors = std::max(std::min(cap.argumentBuffer.samplers, cap.argumentBuffer.resources), 1024u);
+	} else {
+		cap.perSetDescriptors = std::max(4u * (_metalFeatures.maxPerStageBufferCount +
+											   _metalFeatures.maxPerStageTextureCount +
+											   _metalFeatures.maxPerStageSamplerCount), 1024u);
+	}
+	return cap;
 }
 
 void MVKPhysicalDevice::initExternalMemoryProperties() {
@@ -4209,17 +4635,29 @@ void MVKPhysicalDevice::initExtensions() {
 		pWritableExtns->vk_EXT_shader_subgroup_ballot.enabled = false;
 		pWritableExtns->vk_EXT_shader_subgroup_vote.enabled = false;
 	}
-	if (!_metalFeatures.shaderBarycentricCoordinates) {
+	if (!supportsFragmentShaderBarycentric()) {
 		pWritableExtns->vk_KHR_fragment_shader_barycentric.enabled = false;
 		pWritableExtns->vk_NV_fragment_shader_barycentric.enabled = false;
 	}
+	if (!supportsMeshShaders()) {
+		pWritableExtns->vk_EXT_mesh_shader.enabled = false;
+	}
 	if (!_metalFeatures.arrayOfTextures || !_metalFeatures.arrayOfSamplers) {
 		pWritableExtns->vk_EXT_descriptor_indexing.enabled = false;
+
+		// Depends on descriptor indexing
+		pWritableExtns->vk_KHR_acceleration_structure.enabled = false;
 	}
 	if (!_metalFeatures.placementHeaps) {
 		pWritableExtns->vk_EXT_image_2d_view_of_3d.enabled = false;
 	}
-	if (!_gpuCapabilities.supportsSamplerReduction) {
+	if (!_metalFeatures.textureViewMinLOD) {
+		pWritableExtns->vk_EXT_image_view_min_lod.enabled = false;
+	}
+	if (!_metalFeatures.accelerationStructures) {
+		pWritableExtns->vk_KHR_acceleration_structure.enabled = false;
+	}
+	if (!advertisesSamplerReduction()) {
 		pWritableExtns->vk_EXT_sampler_filter_minmax.enabled = false;
 	}
 
@@ -4227,6 +4665,25 @@ void MVKPhysicalDevice::initExtensions() {
     if (_metalFeatures.argumentBuffersTier < MTLArgumentBuffersTier2) {
 		pWritableExtns->vk_KHR_buffer_device_address.enabled = false;
 		pWritableExtns->vk_EXT_buffer_device_address.enabled = false;
+
+        // Depends on device address
+        pWritableExtns->vk_KHR_acceleration_structure.enabled = false;
+	}
+
+	// Ray queries depend on acceleration structures.
+	if (!pWritableExtns->vk_KHR_acceleration_structure.enabled) {
+		pWritableExtns->vk_KHR_ray_query.enabled = false;
+		pWritableExtns->vk_KHR_ray_tracing_maintenance1.enabled = false;
+	}
+
+	// Ray tracing pipelines depend on acceleration structures, and stay config-gated
+	// while under development.
+	if (!pWritableExtns->vk_KHR_acceleration_structure.enabled || !getMVKConfig().enableRayTracingPipeline) {
+		pWritableExtns->vk_KHR_ray_tracing_pipeline.enabled = false;
+	}
+
+	if (!_emulatesInt64Atomics) {
+		pWritableExtns->vk_KHR_shader_atomic_int64.enabled = false;
 	}
 
 	if (!_gpuCapabilities.isAppleGPU) {
@@ -4242,6 +4699,46 @@ void MVKPhysicalDevice::initExtensions() {
 		pWritableExtns->vk_EXT_primitive_topology_list_restart.enabled = false;
 		pWritableExtns->vk_EXT_provoking_vertex.enabled = false;
 #if MVK_USE_METAL_PRIVATE_API
+	}
+#endif
+
+	// Descriptor buffer requires Metal 3 argument buffers (tier 2), residency sets, native texture
+	// swizzle & atomics, Vulkan spec minimums (using getVRAMSize() since initMemoryProperties()
+	// runs after initExtensions()), and explicit user opt-in (the single read of enableDescriptorBuffer).
+	if (
+#if !MVK_XCODE_16
+		true ||
+#endif
+		!_isUsingMetalArgumentBuffers ||
+		_metalFeatures.needsArgumentBufferEncoders ||
+		_metalFeatures.argumentBuffersTier < MTLArgumentBuffersTier2 ||
+		!_metalFeatures.residencySets ||
+		!_metalFeatures.nativeTextureSwizzle ||
+		!_metalFeatures.nativeTextureAtomics ||
+		getMaxSamplerCount() < 2032u ||
+		_metalFeatures.maxMTLBufferSize < (((1ull << 20) - (1ull << 15)) * 16ull) ||
+		getVRAMSize() < (1ull << 27) ||
+		std::max<VkDeviceSize>(16u, _metalFeatures.mtlConstantBufferAlignment) > 256u ||
+		!getMVKConfig().enableDescriptorBuffer) {
+		pWritableExtns->vk_EXT_descriptor_buffer.enabled = false;
+	}
+
+#if MVK_USE_METALFX
+	// Streamline 2.x Vulkan DLSS plugins statically request VK_NVX_binary_import and
+	// VK_NVX_image_view_handle at device creation while routing DLSS execution through our
+	// MetalFX NGX provider. Advertise both strictly when NVIDIA vendor spoofing + MetalFX
+	// are explicitly enabled on a MetalFX-capable device; invisible to CTS and native apps.
+	if (mvkIsAnyFlagEnabled(getMVKConfig().advertiseExtensions, MVK_CONFIG_ADVERTISE_EXTENSIONS_ALL) &&
+		getMVKConfig().metalFXUpscaleEnabled &&
+		getMVKConfig().spoofVendorID == 0x10de &&
+		MVKMetalFXManager::isSupportedMTLDevice(_mtlDevice)) {
+		pWritableExtns->vk_NVX_binary_import.enabled = true;
+		pWritableExtns->vk_NVX_image_view_handle.enabled = true;
+		// When NVIDIA proprietary driver spoofing is also armed (Streamline/RTX capability probe),
+		// advertise VK_NV_mesh_shader so Turing+ RTX detection succeeds while drawing uses VK_EXT_mesh_shader.
+		if (getMVKConfig().spoofDriverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY) {
+			pWritableExtns->vk_NV_mesh_shader.enabled = true;
+		}
 	}
 #endif
 }
@@ -4678,23 +5175,56 @@ void MVKDevice::getDescriptorSetLayoutSupport(const VkDescriptorSetLayoutCreateI
 	//   "If the descriptor set layout satisfies the VkPhysicalDeviceMaintenance3Properties::maxPerSetDescriptors
 	//   limit, this command is guaranteed to return VK_TRUE in VkDescriptorSetLayout::supported...
 	//   "This command does not consider other limits such as maxPerStageDescriptor*..."
-	uint32_t descriptorCount = 0;
-	for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
-		descriptorCount += pCreateInfo->pBindings[i].descriptorCount;
+	const VkDescriptorSetLayoutBindingFlagsCreateInfo* pBindingFlags = nullptr;
+	for (const auto* next = (const VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+			pBindingFlags = (const VkDescriptorSetLayoutBindingFlagsCreateInfo*)next;
+			break;
+		}
 	}
-	pSupport->supported = (descriptorCount < _physicalDevice->getMaxPerSetDescriptorCount());
+	const uint32_t flagCnt = (pBindingFlags && pBindingFlags->pBindingFlags)
+		? std::min(pBindingFlags->bindingCount, pCreateInfo->bindingCount)
+		: 0u;
+
+	int32_t varBindingIdx = -1;
+	uint64_t descriptorCount = 0;
+	for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+		const auto& b = pCreateInfo->pBindings[i];
+		const bool isVar = (i < flagCnt) &&
+			mvkIsAnyFlagEnabled(pBindingFlags->pBindingFlags[i], VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT);
+		if (isVar && varBindingIdx < 0) {
+			varBindingIdx = static_cast<int32_t>(i);
+		}
+		uint64_t bCount = (b.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+			? ((isVar || b.descriptorCount > 0) ? 1u : 0u)
+			: ((isVar && b.descriptorCount == 0) ? 1u : static_cast<uint64_t>(b.descriptorCount));
+		descriptorCount += bCount;
+	}
+	const MVKDescriptorCapacity cap = _physicalDevice->getDescriptorCapacity();
+	const bool isPush = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+	const uint32_t maxLayoutDescriptors = isPush ? cap.bindingTable.resources : cap.perSetDescriptors;
+	pSupport->supported = (descriptorCount <= maxLayoutDescriptors);
 
 	// Check whether the layout has a variable-count descriptor, and if so, whether we can support it.
+	VkDescriptorSetVariableDescriptorCountLayoutSupport* pVarDescSetCountSupport = nullptr;
 	for (auto* next = (VkBaseOutStructure*)pSupport->pNext; next; next = next->pNext) {
-		switch (next->sType) {
-			case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT: {
-				auto* pVarDescSetCountSupport = (VkDescriptorSetVariableDescriptorCountLayoutSupport*)next;
-				getDescriptorVariableDescriptorCountLayoutSupport(pCreateInfo, pSupport, pVarDescSetCountSupport);
-				break;
-			}
-			default:
-				break;
+		if (next->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT) {
+			pVarDescSetCountSupport = (VkDescriptorSetVariableDescriptorCountLayoutSupport*)next;
+			break;
 		}
+	}
+	if (varBindingIdx >= 0) {
+		VkDescriptorSetVariableDescriptorCountLayoutSupport localVarSupport = {
+			VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT,
+			nullptr,
+			0
+		};
+		getDescriptorVariableDescriptorCountLayoutSupport(
+			pCreateInfo,
+			pSupport,
+			pVarDescSetCountSupport ? pVarDescSetCountSupport : &localVarSupport);
+	} else if (pVarDescSetCountSupport) {
+		pVarDescSetCountSupport->maxVariableDescriptorCount = 0;
 	}
 }
 
@@ -4706,21 +5236,21 @@ void MVKDevice::getDescriptorVariableDescriptorCountLayoutSupport(const VkDescri
 	pVarDescSetCountSupport->maxVariableDescriptorCount = 0;
 
 	// Look for a variable length descriptor and remember its index.
+	const VkDescriptorSetLayoutBindingFlagsCreateInfo* pBindingFlags = nullptr;
+	for (const auto* next = (const VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+			pBindingFlags = (const VkDescriptorSetLayoutBindingFlagsCreateInfo*)next;
+			break;
+		}
+	}
+	const uint32_t flagCnt = (pBindingFlags && pBindingFlags->pBindingFlags)
+		? std::min(pBindingFlags->bindingCount, pCreateInfo->bindingCount)
+		: 0u;
 	int32_t varBindingIdx = -1;
-	for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
-		switch (next->sType) {
-			case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: {
-				auto* pDescSetLayoutBindingFlags = (VkDescriptorSetLayoutBindingFlagsCreateInfo*)next;
-				for (uint32_t bindIdx = 0; bindIdx < pDescSetLayoutBindingFlags->bindingCount; bindIdx++) {
-					if (mvkIsAnyFlagEnabled(pDescSetLayoutBindingFlags->pBindingFlags[bindIdx], VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) {
-						varBindingIdx = bindIdx;
-						break;
-					}
-				}
-				break;
-			}
-			default:
-				break;
+	for (uint32_t bindIdx = 0; bindIdx < flagCnt; bindIdx++) {
+		if (mvkIsAnyFlagEnabled(pBindingFlags->pBindingFlags[bindIdx], VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) {
+			varBindingIdx = static_cast<int32_t>(bindIdx);
+			break;
 		}
 	}
 
@@ -4729,14 +5259,24 @@ void MVKDevice::getDescriptorVariableDescriptorCountLayoutSupport(const VkDescri
 
 	// Device does not support variable descriptor counts but it has been requested.
 	if ( !_enabledDescriptorIndexingFeatures.descriptorBindingVariableDescriptorCount ) {
-		pSupport->supported = false;
+		pSupport->supported = VK_FALSE;
 		return;
 	}
 
-	uint32_t mtlBuffCnt = 0;
-	uint32_t mtlTexCnt = 0;
-	uint32_t mtlSampCnt = 0;
-	uint32_t requestedCount = 0;
+	const MVKDescriptorCapacity cap = _physicalDevice->getDescriptorCapacity();
+	const bool isPush = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+	const bool useArgBufPlain = _physicalDevice->supportsDescriptorBuffer() && !isPush;
+	const MVKDescriptorCapacity::Counts& plainStage = useArgBufPlain ? cap.argumentBuffer : cap.bindingTable;
+	const uint32_t maxLayoutDescriptors = isPush ? cap.bindingTable.resources : cap.perSetDescriptors;
+	auto& mtlFeats = _physicalDevice->_metalFeatures;
+
+	uint64_t otherDescCnt = 0;
+	uint64_t mtlBuffCnt = 0;
+	uint64_t mtlDynBuffCnt = 0;
+	uint64_t mtlTexCnt = 0;
+	uint64_t mtlInputAttCnt = 0;
+	uint64_t mtlSampCnt = 0;
+	uint64_t requestedCount = 0;
 	uint32_t maxVarDescCount = 0;
 
 	// Determine the number of descriptors available for use by the variable descriptor by
@@ -4746,81 +5286,112 @@ void MVKDevice::getDescriptorVariableDescriptorCountLayoutSupport(const VkDescri
 	// anticipate that here. The variable descriptor must have the highest binding number,
 	// but it may not be the last descriptor in the array. The handling here accommodates that.
 	for (uint32_t bindIdx = 0; bindIdx < pCreateInfo->bindingCount; bindIdx++) {
-		auto* pBind = &pCreateInfo->pBindings[bindIdx];
-		if (bindIdx == varBindingIdx) {
-			requestedCount = std::max(pBind->descriptorCount, 1u);
+		const auto* pBind = &pCreateInfo->pBindings[bindIdx];
+		if (static_cast<int32_t>(bindIdx) == varBindingIdx) {
+			if (pBind->descriptorCount == 0) {
+				requestedCount = (pBind->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) ? 4u : 1u;
+			} else {
+				requestedCount = pBind->descriptorCount;
+			}
 		} else {
+			const uint64_t bCount = pBind->descriptorCount;
+			otherDescCnt += (pBind->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+				? (bCount > 0 ? 1u : 0u)
+				: bCount;
 			switch (pBind->descriptorType) {
 				case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
 				case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+				case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+					mtlBuffCnt += bCount;
+					break;
 				case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
 				case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-					mtlBuffCnt += pBind->descriptorCount;
+					mtlBuffCnt += bCount;
+					mtlDynBuffCnt += bCount;
 					break;
 				case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
 					break;
 				case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
 				case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+					mtlTexCnt += bCount;
+					break;
 				case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-					mtlTexCnt += pBind->descriptorCount;
+					mtlTexCnt += bCount;
+					mtlInputAttCnt += bCount;
 					break;
 				case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
 				case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-					mtlTexCnt += pBind->descriptorCount;
-					if (_physicalDevice->_metalFeatures.nativeTextureAtomics) {
-						mtlBuffCnt += pBind->descriptorCount;
+					mtlTexCnt += bCount;
+					if (!mtlFeats.nativeTextureAtomics) {
+						mtlBuffCnt += bCount;
 					}
 					break;
 				case VK_DESCRIPTOR_TYPE_SAMPLER:
-					mtlSampCnt += pBind->descriptorCount;
+					mtlSampCnt += bCount;
 					break;
 				case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-					mtlTexCnt += pBind->descriptorCount;
-					mtlSampCnt += pBind->descriptorCount;
+					mtlTexCnt += bCount;
+					mtlSampCnt += bCount;
 					break;
 				default:
 					break;
 			}
 		}
 	}
-	auto& mtlFeats = _physicalDevice->_metalFeatures;
-	switch (pCreateInfo->pBindings[varBindingIdx].descriptorType) {
+
+	const VkDescriptorType varType = pCreateInfo->pBindings[varBindingIdx].descriptorType;
+	switch (varType) {
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+			maxVarDescCount = mvkSubClampU32(plainStage.uniformBuffers, mtlBuffCnt);
+			break;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+			maxVarDescCount = mvkSubClampU32(cap.bindingTable.uniformBuffers, useArgBufPlain ? mtlDynBuffCnt : mtlBuffCnt);
+			break;
+		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+		case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+			maxVarDescCount = mvkSubClampU32(plainStage.storageBuffers, mtlBuffCnt);
+			break;
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-			maxVarDescCount = mtlFeats.maxPerStageBufferCount - mtlBuffCnt;
+			maxVarDescCount = mvkSubClampU32(cap.bindingTable.storageBuffers, useArgBufPlain ? mtlDynBuffCnt : mtlBuffCnt);
 			break;
 		case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
 			maxVarDescCount = (uint32_t)min<VkDeviceSize>(mtlFeats.maxMTLBufferSize, numeric_limits<uint32_t>::max());
 			break;
 		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
 		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+			maxVarDescCount = mvkSubClampU32(plainStage.sampledImages, mtlTexCnt);
+			break;
 		case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-			maxVarDescCount = mtlFeats.maxPerStageTextureCount - mtlTexCnt;
+			maxVarDescCount = mvkSubClampU32(cap.bindingTable.sampledImages, useArgBufPlain ? mtlInputAttCnt : mtlTexCnt);
 			break;
 		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
 		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-				maxVarDescCount = min(mtlFeats.maxPerStageTextureCount - mtlTexCnt,
-						    		  mtlFeats.maxPerStageBufferCount - mtlBuffCnt);
+			maxVarDescCount = mvkSubClampU32(plainStage.storageImages, mtlTexCnt);
+			if (!mtlFeats.nativeTextureAtomics) {
+				maxVarDescCount = min(maxVarDescCount, mvkSubClampU32(plainStage.storageBuffers, mtlBuffCnt));
+			}
 			break;
 		case VK_DESCRIPTOR_TYPE_SAMPLER:
-				maxVarDescCount = mtlFeats.maxPerStageSamplerCount - mtlSampCnt;
+			maxVarDescCount = mvkSubClampU32(plainStage.samplers, mtlSampCnt);
 			break;
 		case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-				maxVarDescCount = min(mtlFeats.maxPerStageTextureCount - mtlTexCnt,
-						    		  mtlFeats.maxPerStageSamplerCount - mtlSampCnt);
+			maxVarDescCount = min(mvkSubClampU32(plainStage.sampledImages, mtlTexCnt),
+								  mvkSubClampU32(plainStage.samplers, mtlSampCnt));
 			break;
 		default:
 			break;
 	}
-	
-	// If there is enough room for the requested size, indicate the amount available,
-	// otherwise indicate that the requested size cannot be supported.
-	if (requestedCount <= maxVarDescCount) {
-		pVarDescSetCountSupport->maxVariableDescriptorCount = maxVarDescCount;
+
+	if (varType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+		maxVarDescCount = min(maxVarDescCount, mvkSubClampU32(maxLayoutDescriptors, otherDescCnt));
+	}
+
+	if (!pSupport->supported || requestedCount > maxVarDescCount) {
+		pSupport->supported = VK_FALSE;
+		pVarDescSetCountSupport->maxVariableDescriptorCount = 0;
 	} else {
-		pSupport->supported = false;
+		pSupport->supported = VK_TRUE;
+		pVarDescSetCountSupport->maxVariableDescriptorCount = maxVarDescCount;
 	}
 }
 
@@ -4934,7 +5505,39 @@ void MVKDevice::trackBufferAddress(MVKBuffer* mvkBuff, bool track) {
 	MVKDeviceMemory* mvkMem = mvkBuff->getDeviceMemory();
 	id<MTLHeap> mtlHeap = mvkMem ? mvkMem->getMTLHeap() : nil;
 
-	{
+	if (hasEnabledDescriptorBuffers()) {
+		// Gate whole-heap exportMTLBuffer() strictly on descriptor-buffer
+		// devices so non-DB apps (non-descriptor-buffer workloads) never allocate whole slabs.
+		id<MTLBuffer> mtlBuf = mvkBuff->getMTLBuffer();
+		id<MTLBuffer> backingBuf = nil;
+		uint64_t backingOffset = 0;
+		uint64_t backingLength = 0;
+		const bool isPlacementSparse = mvkBuff->usePlacementSparse();
+
+		if (mtlHeap && !mvkBuff->requiresTrackedMetalResource() && !isPlacementSparse) {
+			id<MTLBuffer> wholeBuf = mvkMem->exportMTLBuffer();
+			const uint64_t memOffset = mvkBuff->getDeviceMemoryOffset();
+			const uint64_t bufSize = mvkBuff->getByteCount();
+			if (wholeBuf && mtlBuf &&
+			    ([wholeBuf gpuAddress] + memOffset == [mtlBuf gpuAddress]) &&
+			    bufSize <= wholeBuf.length && memOffset <= wholeBuf.length - bufSize) {
+				backingBuf = wholeBuf;
+				backingOffset = memOffset;
+				backingLength = wholeBuf.length;
+			}
+		}
+		if (!backingBuf && mtlBuf) {
+			backingBuf = mtlBuf;
+			backingOffset = mvkBuff->getMTLBufferOffset();
+			backingLength = mtlBuf.length;
+		}
+
+		entry.mtlBuffer = (__bridge const void*)backingBuf;
+		entry.mtlHeap = (__bridge const void*)mtlHeap;
+		entry.mtlBufOffset = backingOffset;
+		entry.mtlBufLength = backingLength;
+		entry.isPlacementSparse = isPlacementSparse;
+	} else {
 		// Non-DB device — record only zero-Metal-call C++ pointers so
 		// ~MVKDeviceMemory() can purge stale address-map entries on concurrent free with zero
 		// whole-slab allocations and zero objc_msgSend.
@@ -4950,6 +5553,34 @@ void MVKDevice::trackBufferAddress(MVKBuffer* mvkBuff, bool track) {
 		fprintf(stderr, "ADRMAP track=1 size=%zu\n", _gpuBufferAddressMap->size());
 		fflush(stderr);
 	}
+}
+
+void MVKDevice::untrackAddressMapBackingBuffer(id<MTLBuffer> mtlBuff) {
+	if (!mtlBuff || !_gpuBufferAddressMap) { return; }
+	_gpuBufferAddressMap->removeEntriesByBackingBuffer((__bridge const void*)mtlBuff);
+}
+
+void MVKDevice::untrackAndPurgeAddressMapBackingHeap(id<MTLHeap> mtlHeap) {
+	if (!mtlHeap || !_gpuBufferAddressMap) { return; }
+	MVKSmallVector<id<MTLBuffer>, 4> retainedBackingBufs;
+	_gpuBufferAddressMap->removeEntriesByBackingHeap((__bridge const void*)mtlHeap, [&](const MVKAddressMap::Entry& e) {
+		// Retain non-null fallback e.mtlBuffer INSIDE MVKAddressMap::_lock to prevent
+		// pointer-recycling ABA before purgeDescriptorBufferTexelViews() runs outside _lock.
+		if (e.mtlBuffer) {
+			id<MTLBuffer> b = (__bridge id<MTLBuffer>)e.mtlBuffer;
+			if (!mvkContains(retainedBackingBufs, b)) {
+				retainedBackingBufs.push_back([b retain]);
+			}
+		}
+	});
+	for (id<MTLBuffer> b : retainedBackingBufs) {
+		purgeDescriptorBufferTexelViews(b);
+		[b release];
+	}
+}
+
+uint64_t MVKDevice::resolveDescriptorBufferRemainingSize(uint64_t address) const {
+	return (address && _gpuBufferAddressMap) ? _gpuBufferAddressMap->resolveMaxRemainingBytes(address) : 0u;
 }
 
 MVKBuffer* MVKDevice::getBufferAtAddress(uint64_t address)
@@ -5419,6 +6050,12 @@ void MVKDevice::destroyDescriptorSetLayout(MVKDescriptorSetLayout* mvkDSL,
 	if (mvkDSL) { mvkDSL->destroy(); }
 }
 
+void MVKDevice::getDescriptor(const VkDescriptorGetInfoEXT* pDescriptorInfo,
+							  size_t dataSize,
+							  void* pDescriptor) {
+	mvkGetDescriptor(this, pDescriptorInfo, dataSize, pDescriptor);
+}
+
 MVKDescriptorPool* MVKDevice::createDescriptorPool(const VkDescriptorPoolCreateInfo* pCreateInfo,
                                                    const VkAllocationCallbacks* pAllocator) {
 	return MVKDescriptorPool::Create(this, pCreateInfo);
@@ -5574,6 +6211,880 @@ void MVKDevice::encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVK
 	_bdaUseResourceBuffers.fetch_add(_gpuAddressableBuffers.size(), std::memory_order_relaxed);
 	for (auto& buff : _gpuAddressableBuffers) {
 		resources.add(buff->getMTLBuffer(), stage, true);
+	}
+}
+
+void MVKDevice::registerDescriptorBufferIOSurface(MVKImageView* view, uint8_t planeIndex, id<MTLTexture> tex, bool isWritable) {
+	if (!_descriptorBufferState || !view || !tex) { return; }
+	MVKImage* img = view->getImage();
+	const MVKDBIOSurfaceKey key{ view, planeIndex };
+	id<MTLTexture> oldTex = nil;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->ioSurfaceLock);
+		const uint64_t regSeq = _descriptorBufferState->ioSurfaceRegSeq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+		auto& map = _descriptorBufferState->ioSurfaceMap;
+		auto it = map.find(key);
+		if (it != map.end()) {
+			if (it->second.mtlTexture == tex) {
+				it->second.regSeq = regSeq;
+				if (isWritable && !it->second.isWritable) {
+					it->second.isWritable = 1;
+					_descriptorBufferState->ioSurfaceGen.fetch_add(1, std::memory_order_release);
+				}
+				return;
+			}
+			oldTex = it->second.mtlTexture;
+			MVKImage* prevImg = it->second.image;
+			if (prevImg != img) {
+				if (prevImg) {
+					auto imgIt = _descriptorBufferState->ioSurfaceByImage.find(prevImg);
+					if (imgIt != _descriptorBufferState->ioSurfaceByImage.end()) {
+						auto& vec = imgIt->second;
+						for (size_t i = 0; i < vec.size(); i++) {
+							if (vec[i] == key) { vec.erase(vec.begin() + i); break; }
+						}
+						if (vec.empty()) { _descriptorBufferState->ioSurfaceByImage.erase(imgIt); }
+					}
+				}
+				if (img) { _descriptorBufferState->ioSurfaceByImage[img].push_back(key); }
+			}
+			it->second.mtlTexture = [tex retain];
+			it->second.image = img;
+			it->second.regSeq = regSeq;
+			// Latch writability so subsequent read-only descriptors on the same (view, planeIndex) keep MTLResourceUsageWrite.
+			it->second.isWritable = (it->second.isWritable || isWritable) ? 1 : 0;
+		} else {
+			MVKDBIOSurfaceVal val;
+			val.image = img;
+			val.mtlTexture = [tex retain];
+			val.regSeq = regSeq;
+			val.isWritable = isWritable ? 1 : 0;
+			map.emplace(key, val);
+			if (img) { _descriptorBufferState->ioSurfaceByImage[img].push_back(key); }
+		}
+		_descriptorBufferState->activeIOSurfaceCount.store(static_cast<uint32_t>(map.size()), std::memory_order_release);
+		_descriptorBufferState->ioSurfaceGen.fetch_add(1, std::memory_order_release);
+	}
+	if (oldTex) { [oldTex release]; }
+}
+
+void MVKDevice::purgeDescriptorBufferIOSurfaceView(MVKImageView* view) {
+	if (!_descriptorBufferState || !view ||
+	    _descriptorBufferState->activeIOSurfaceCount.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	MVKSmallVector<id<MTLTexture>, 4> toRelease;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->ioSurfaceLock);
+		auto& map = _descriptorBufferState->ioSurfaceMap;
+		auto& byImg = _descriptorBufferState->ioSurfaceByImage;
+		bool removed = false;
+		for (uint8_t planeIdx = 0; planeIdx < 3; planeIdx++) {
+			const MVKDBIOSurfaceKey key{ view, planeIdx };
+			auto it = map.find(key);
+			if (it == map.end()) { continue; }
+			if (it->second.mtlTexture) { toRelease.push_back(it->second.mtlTexture); }
+			if (MVKImage* img = it->second.image) {
+				auto imgIt = byImg.find(img);
+				if (imgIt != byImg.end()) {
+					auto& vec = imgIt->second;
+					for (size_t i = 0; i < vec.size(); i++) {
+						if (vec[i] == key) { vec.erase(vec.begin() + i); break; }
+					}
+					if (vec.empty()) { byImg.erase(imgIt); }
+				}
+			}
+			map.erase(it);
+			removed = true;
+		}
+		if (removed) {
+			_descriptorBufferState->activeIOSurfaceCount.store(static_cast<uint32_t>(map.size()), std::memory_order_release);
+			_descriptorBufferState->ioSurfaceGen.fetch_add(1, std::memory_order_release);
+		}
+	}
+	for (id<MTLTexture> tex : toRelease) { [tex release]; }
+}
+
+void MVKDevice::purgeDescriptorBufferIOSurfaceImage(MVKImage* image) {
+	if (!_descriptorBufferState || !image ||
+	    _descriptorBufferState->activeIOSurfaceCount.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	MVKSmallVector<id<MTLTexture>, 4> toRelease;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->ioSurfaceLock);
+		auto& map = _descriptorBufferState->ioSurfaceMap;
+		auto& byImg = _descriptorBufferState->ioSurfaceByImage;
+		auto imgIt = byImg.find(image);
+		if (imgIt != byImg.end()) {
+			for (const MVKDBIOSurfaceKey& key : imgIt->second) {
+				auto it = map.find(key);
+				if (it != map.end()) {
+					if (it->second.mtlTexture) { toRelease.push_back(it->second.mtlTexture); }
+					map.erase(it);
+				}
+			}
+			byImg.erase(imgIt);
+			_descriptorBufferState->activeIOSurfaceCount.store(static_cast<uint32_t>(map.size()), std::memory_order_release);
+			_descriptorBufferState->ioSurfaceGen.fetch_add(1, std::memory_order_release);
+		}
+	}
+	for (id<MTLTexture> tex : toRelease) { [tex release]; }
+}
+
+void MVKDevice::purgeDescriptorBufferIOSurfaceTexture(MVKImage* image, const void* targetTex, uint64_t maxRegSeq) {
+	if (!_descriptorBufferState || !image || !targetTex ||
+	    _descriptorBufferState->activeIOSurfaceCount.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	MVKSmallVector<id<MTLTexture>, 4> toRelease;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->ioSurfaceLock);
+		auto& map = _descriptorBufferState->ioSurfaceMap;
+		auto& byImg = _descriptorBufferState->ioSurfaceByImage;
+		auto imgIt = byImg.find(image);
+		if (imgIt != byImg.end()) {
+			auto& vec = imgIt->second;
+			size_t writeIdx = 0;
+			bool removed = false;
+			for (size_t i = 0; i < vec.size(); i++) {
+				const MVKDBIOSurfaceKey& key = vec[i];
+				auto it = map.find(key);
+				if (it != map.end() &&
+				    static_cast<const void*>(it->second.mtlTexture) == targetTex &&
+				    it->second.regSeq <= maxRegSeq) {
+					toRelease.push_back(it->second.mtlTexture);
+					map.erase(it);
+					removed = true;
+				} else if (it != map.end()) {
+					if (writeIdx != i) { vec[writeIdx] = key; }
+					writeIdx++;
+				}
+			}
+			if (writeIdx == 0) {
+				byImg.erase(imgIt);
+			} else if (writeIdx != vec.size()) {
+				vec.resize(writeIdx);
+			}
+			if (removed) {
+				_descriptorBufferState->activeIOSurfaceCount.store(static_cast<uint32_t>(map.size()), std::memory_order_release);
+				_descriptorBufferState->ioSurfaceGen.fetch_add(1, std::memory_order_release);
+			}
+		}
+	}
+	for (id<MTLTexture> tex : toRelease) { [tex release]; }
+}
+
+uint64_t MVKDevice::snapshotDescriptorBufferIOSurfaces(MVKSmallVector<MVKDBIOSurfaceSnapshot, 8>& outSnapshot) {
+	if (!_descriptorBufferState ||
+	    _descriptorBufferState->activeIOSurfaceCount.load(std::memory_order_acquire) == 0) {
+		return 0;
+	}
+	lock_guard<mutex> lock(_descriptorBufferState->ioSurfaceLock);
+	const auto& map = _descriptorBufferState->ioSurfaceMap;
+	outSnapshot.reserve(map.size());
+	for (const auto& kv : map) {
+		if (kv.second.mtlTexture) {
+			outSnapshot.push_back({ [kv.second.mtlTexture retain], kv.second.isWritable != 0 });
+		}
+	}
+	return _descriptorBufferState->ioSurfaceGen.load(std::memory_order_acquire);
+}
+
+namespace {
+
+// Tier 1 (L1): dlclose-safe lazy heap per-thread 64-set x 4-way texel-view cache
+// (mirrors MVKSync.mm:347-368). Only 24 B in __DATA,__thread_bss; 0 B heap and 0 _tlv_atexit
+// registrations on non-DB / DB=0 threads.
+struct alignas(32) MVKDBTexelTLSSlot {
+	uint64_t address;
+	uint64_t range;
+	uint64_t resID;     // MTLResourceID._impl (never 0 when valid)
+	uint32_t vkFormat;  // static_cast<uint32_t>(VkFormat)
+	uint8_t  isStorage; // 0 or 1
+	uint8_t  _pad[3];
+};
+static_assert(sizeof(MVKDBTexelTLSSlot) == 32, "4 ways == 128B Apple Silicon L1D line");
+
+struct alignas(128) MVKDBTexelTLSCache {
+	static constexpr uint32_t kNumSets = 64u;
+	static constexpr uint32_t kNumWays = 4u;
+	uint64_t stateId;              // +0   (8 B)
+	uint64_t addrMapGen;           // +8   (8 B)
+	uint64_t backingGen;           // +16  (8 B)
+	uint64_t validBits[4];         // +24  (32 B: 4 bits/set * 64 sets = 256 bits)
+	uint8_t  replaceWay[kNumSets]; // +56  (64 B: per-set 2-bit FIFO cursor)
+	alignas(128) MVKDBTexelTLSSlot sets[kNumSets][kNumWays]; // 64 x 128 B = 8,192 B
+};
+static_assert(std::is_trivially_copyable_v<MVKDBTexelTLSCache>, "POD TLS cache");
+static_assert(std::is_trivially_destructible_v<MVKDBTexelTLSCache>, "POD TLS cache");
+static_assert(sizeof(MVKDBTexelTLSCache) == 8320, "128B header + 64 * 128B sets");
+
+static thread_local MVKDBTexelTLSCache* sTexelTLSCache = nullptr;
+static thread_local bool sTexelTLSCacheRetired = false;
+
+struct MVKDBTexelTLSTeardown {
+	~MVKDBTexelTLSTeardown() {
+		sTexelTLSCacheRetired = true;
+		if (MVKDBTexelTLSCache* p = sTexelTLSCache) {
+			sTexelTLSCache = nullptr;
+			std::free(p);
+		}
+	}
+};
+static thread_local MVKDBTexelTLSTeardown sTexelTLSTeardown;
+
+static inline MTLResourceID mvkDBTexelTLSLookup(uint64_t stateId,
+                                                uint64_t curAddrMapGen,
+                                                uint64_t curBackingGen,
+                                                const MVKDBTexelAddrKey& key) {
+	MVKDBTexelTLSCache* c = sTexelTLSCache;
+	if (__builtin_expect(!c, 0)) { return MTLResourceID{0}; }
+	if (__builtin_expect(c->stateId != stateId ||
+	                     c->addrMapGen != curAddrMapGen ||
+	                     c->backingGen != curBackingGen, 0)) {
+		return MTLResourceID{0};
+	}
+	const uint32_t setIdx = static_cast<uint32_t>(mvkDBTexelAddrHash64(key)) & (MVKDBTexelTLSCache::kNumSets - 1u);
+	const uint32_t wordIdx = setIdx >> 4;
+	const uint32_t bitShift = (setIdx & 15u) << 2;
+	const uint32_t vmask = static_cast<uint32_t>((c->validBits[wordIdx] >> bitShift) & 0xFu);
+	if (vmask == 0u) { return MTLResourceID{0}; }
+	const MVKDBTexelTLSSlot* ways = c->sets[setIdx];
+	const uint32_t fmtU32 = static_cast<uint32_t>(key.vkFormat);
+	for (uint32_t w = 0u; w < MVKDBTexelTLSCache::kNumWays; ++w) {
+		if ((vmask & (1u << w)) == 0u) { continue; }
+		const MVKDBTexelTLSSlot& s = ways[w];
+		if (s.address == key.address &&
+		    s.range == key.range &&
+		    s.vkFormat == fmtU32 &&
+		    s.isStorage == key.isStorage) {
+			return MTLResourceID{ s.resID };
+		}
+	}
+	return MTLResourceID{0};
+}
+
+static inline void mvkDBTexelTLSInsert(uint64_t stateId,
+                                       uint64_t snapAddrMapGen,
+                                       uint64_t snapBackingGen,
+                                       const MVKDBTexelAddrKey& key,
+                                       MTLResourceID resID,
+                                       const MVKAddressMap* addrMap,
+                                       const MVKDescriptorBufferDeviceState* dbState) {
+	if (snapAddrMapGen == 0 || snapBackingGen == 0 || resID._impl == 0 || !addrMap || !dbState) { return; }
+	// Never clobber a newer TLS epoch with a superseded snapshot.
+	if (addrMap->generation() != snapAddrMapGen ||
+	    dbState->texelBackingGen.load(std::memory_order_acquire) != snapBackingGen) {
+		return;
+	}
+	MVKDBTexelTLSCache* c = sTexelTLSCache;
+	if (__builtin_expect(!c, 0)) {
+		if (__builtin_expect(sTexelTLSCacheRetired, 0)) { return; }
+		(void)&sTexelTLSTeardown; // ODR-use registers dlclose-safe _tlv_atexit strictly on DB texel threads.
+		void* raw = nullptr;
+		if (::posix_memalign(&raw, 128u, sizeof(MVKDBTexelTLSCache)) != 0 || !raw) { return; }
+		std::memset(raw, 0, sizeof(MVKDBTexelTLSCache));
+		c = static_cast<MVKDBTexelTLSCache*>(raw);
+		sTexelTLSCache = c;
+	}
+	if (__builtin_expect(c->stateId != stateId ||
+	                     c->addrMapGen != snapAddrMapGen ||
+	                     c->backingGen != snapBackingGen, 0)) {
+		c->validBits[0] = 0ull;
+		c->validBits[1] = 0ull;
+		c->validBits[2] = 0ull;
+		c->validBits[3] = 0ull;
+		c->stateId = stateId;
+		c->addrMapGen = snapAddrMapGen;
+		c->backingGen = snapBackingGen;
+	}
+	const uint32_t setIdx = static_cast<uint32_t>(mvkDBTexelAddrHash64(key)) & (MVKDBTexelTLSCache::kNumSets - 1u);
+	const uint32_t wordIdx = setIdx >> 4;
+	const uint32_t bitShift = (setIdx & 15u) << 2;
+	const uint32_t vmask = static_cast<uint32_t>((c->validBits[wordIdx] >> bitShift) & 0xFu);
+	MVKDBTexelTLSSlot* ways = c->sets[setIdx];
+	const uint32_t fmtU32 = static_cast<uint32_t>(key.vkFormat);
+	uint32_t targetWay = MVKDBTexelTLSCache::kNumWays;
+	for (uint32_t w = 0u; w < MVKDBTexelTLSCache::kNumWays; ++w) {
+		if (vmask & (1u << w)) {
+			if (ways[w].address == key.address &&
+			    ways[w].range == key.range &&
+			    ways[w].vkFormat == fmtU32 &&
+			    ways[w].isStorage == key.isStorage) {
+				ways[w].resID = resID._impl;
+				return;
+			}
+		} else if (targetWay == MVKDBTexelTLSCache::kNumWays) {
+			targetWay = w;
+		}
+	}
+	if (targetWay == MVKDBTexelTLSCache::kNumWays) {
+		targetWay = c->replaceWay[setIdx]++ & (MVKDBTexelTLSCache::kNumWays - 1u);
+	}
+	MVKDBTexelTLSSlot& dst = ways[targetWay];
+	dst.address = key.address;
+	dst.range = key.range;
+	dst.resID = resID._impl;
+	dst.vkFormat = fmtU32;
+	dst.isStorage = key.isStorage;
+	c->validBits[wordIdx] |= (1ull << (bitShift + targetWay));
+}
+
+} // namespace
+
+MTLResourceID MVKDevice::getOrCreateDescriptorBufferTexelView(const VkDescriptorAddressInfoEXT* pAddrInfo, bool isStorage) {
+	if (!_descriptorBufferState || !pAddrInfo || pAddrInfo->address == 0 || pAddrInfo->format == VK_FORMAT_UNDEFINED) {
+		return MTLResourceID{0};
+	}
+
+	const MVKDBTexelAddrKey addrKey{
+		pAddrInfo->address,
+		pAddrInfo->range,
+		pAddrInfo->format,
+		isStorage ? uint8_t(1) : uint8_t(0)
+	};
+
+	// Fast paths (Tier 1 lock-free lazy TLS -> Tier 2 shared-lock flat open-addressed table).
+	if (_gpuBufferAddressMap && !_descriptorBufferState->disableTexelFastPath) {
+		const uint64_t curAddrMapGen = _gpuBufferAddressMap->generation();
+		if (curAddrMapGen != 0) {
+			const uint64_t curBackingGen = _descriptorBufferState->texelBackingGen.load(std::memory_order_acquire);
+			if (MTLResourceID l1ID = mvkDBTexelTLSLookup(_descriptorBufferState->stateId, curAddrMapGen, curBackingGen, addrKey);
+			    l1ID._impl != 0) {
+				return l1ID;
+			}
+			if (_descriptorBufferState->activeTexelViewCount.load(std::memory_order_acquire) != 0) {
+				uint64_t l2BackingGen = 0;
+				MTLResourceID l2ID{0};
+				{
+					std::shared_lock<MVKSharedMutex> lk(_descriptorBufferState->texelViewLock);
+					MVKSharedLockCapability cap(lk, _descriptorBufferState->texelViewLock);
+					l2ID = _descriptorBufferState->lookupTexelViewByAddrLocked(addrKey, curAddrMapGen, l2BackingGen);
+				}
+				if (l2ID._impl != 0) {
+					mvkDBTexelTLSInsert(_descriptorBufferState->stateId, curAddrMapGen, l2BackingGen, addrKey, l2ID,
+					                    _gpuBufferAddressMap, _descriptorBufferState);
+					return l2ID;
+				}
+			}
+		}
+	}
+
+
+	MVKPixelFormats* pixFmts = &_physicalDevice->_pixelFormats;
+	const VkFormat vkFmt = pAddrInfo->format;
+	const MTLPixelFormat mtlFmt = pixFmts->getMTLPixelFormat(vkFmt);
+	const VkFormatFeatureFlags2 reqBufFeat = isStorage
+		? VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT
+		: VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+	const VkFormatFeatureFlags2 bufFeats = pixFmts->getVkFormatProperties3(vkFmt).bufferFeatures;
+	if (mtlFmt == MTLPixelFormatInvalid || !mvkIsAnyFlagEnabled(bufFeats, reqBufFeat)) {
+		reportError(VK_ERROR_FORMAT_NOT_SUPPORTED,
+		            "vkGetDescriptorEXT(): texel buffer format %s (%d) is not supported on this device.",
+		            pixFmts->getName(vkFmt), (int)vkFmt);
+		return MTLResourceID{0};
+	}
+	const VkExtent2D fmtBlockSize = pixFmts->getBlockTexelSize(vkFmt);
+	const size_t bytesPerBlock = pixFmts->getBytesPerBlock(vkFmt);
+	if (bytesPerBlock == 0 || fmtBlockSize.width == 0) { return MTLResourceID{0}; }
+
+	const MVKMTLFmtCaps mtlCaps = pixFmts->getCapabilities(mtlFmt);
+	const bool allowStorage = isStorage && mvkIsAnyFlagEnabled(mtlCaps, kMVKMTLFmtCapsWrite);
+
+	// Resolve backing MTLBuffer & immutable Entry geometry under MVKAddressMap shared lock
+	// (0 objc_msgSend under _lock; underflow guard; 0 releases under _lock;
+	// Separate maxLogicalBytes from maxPhysicalBytes so effRange/width respects VkBuffer bounds
+	// while bytesPerRow alignment clamps strictly against physical MTLBuffer capacity).
+	id<MTLBuffer> mtlBuf = nil;
+	VkDeviceSize mtlBufOffset = 0;
+	VkDeviceSize maxLogicalBytes = 0;
+	VkDeviceSize maxPhysicalBytes = 0;
+	bool isPlacementSparse = false;
+	uint64_t backingGen = 0;
+	uint64_t snapAddrMapGen = 0;
+	MVKSmallVector<id<MTLBuffer>, 2> supersededBufs;
+	if (_gpuBufferAddressMap) {
+		_gpuBufferAddressMap->withEntrySharedLockedWithGen(pAddrInfo->address, snapAddrMapGen, [&](const MVKAddressMap::Entry& e) -> bool {
+			if (!e.mtlBuffer) { return false; }
+			const uint64_t delta = pAddrInfo->address - e.baseAddress;
+			const uint64_t offset = e.mtlBufOffset + delta;
+			if (offset < e.mtlBufOffset || offset >= e.mtlBufLength) { return false; }
+			const uint64_t physAvail = e.mtlBufLength - offset;
+			const uint64_t logicalAvail = std::min<uint64_t>(e.size - delta, physAvail);
+			if (!mtlBuf || logicalAvail > maxLogicalBytes ||
+			    (logicalAvail == maxLogicalBytes && physAvail > maxPhysicalBytes)) {
+				id<MTLBuffer> candidate = (__bridge id<MTLBuffer>)e.mtlBuffer;
+				if (candidate != mtlBuf) {
+					if (mtlBuf) { supersededBufs.push_back(mtlBuf); }
+					mtlBuf = [candidate retain];
+				}
+				mtlBufOffset = offset;
+				maxLogicalBytes = logicalAvail;
+				maxPhysicalBytes = physAvail;
+				isPlacementSparse = e.isPlacementSparse;
+				backingGen = _descriptorBufferState->texelBackingGen.load(std::memory_order_acquire);
+			}
+			return false; // scan all covering entries (1 iteration when non-overlapping)
+		});
+	}
+	for (id<MTLBuffer> oldBuf : supersededBufs) { [oldBuf release]; }
+	if (!mtlBuf) {
+		reportError(VK_ERROR_UNKNOWN,
+		            "vkGetDescriptorEXT(): Could not resolve texel buffer device address 0x%llx to a backing VkBuffer.",
+		            (unsigned long long)pAddrInfo->address);
+		return MTLResourceID{0};
+	}
+
+	const NSUInteger mtlAlign = _descriptorBufferState->getCachedTexelBufferAlignment(_physicalDevice->_mtlDevice, mtlFmt);
+	const bool isMisaligned = (mtlAlign > 1 && (mtlBufOffset % mtlAlign) != 0);
+	if (isMisaligned) {
+		reportWarning(VK_ERROR_UNKNOWN,
+		              "vkGetDescriptorEXT(): texel buffer address 0x%llx (Metal buffer offset %llu) of format %s is not a multiple of Metal's %lu-byte texture buffer alignment; Metal truncates the base address, so this view reads and writes the wrong texels.",
+		              (unsigned long long)pAddrInfo->address, (unsigned long long)mtlBufOffset,
+		              pixFmts->getName(vkFmt), (unsigned long)mtlAlign);
+	}
+	const bool canCacheByAddr = !isMisaligned && !_descriptorBufferState->disableTexelFastPath && snapAddrMapGen != 0;
+
+	const VkDeviceSize fmtAlign = mtlAlign
+		? static_cast<VkDeviceSize>(mtlAlign)
+		: _physicalDevice->_properties.limits.minTexelBufferOffsetAlignment;
+	// Defensive tolerance: VUID-VkDescriptorAddressInfoEXT-nullDescriptor-08939 forbids VK_WHOLE_SIZE when address != 0.
+	VkDeviceSize effRange = pAddrInfo->range;
+	if (effRange == VK_WHOLE_SIZE || effRange > maxLogicalBytes) {
+		effRange = maxLogicalBytes;
+	}
+	if (effRange < bytesPerBlock) {
+		[mtlBuf release];
+		return MTLResourceID{0};
+	}
+
+	// Clamp blockCount to [1, maxTexelBufferElements / fmtBlockSize.width] BEFORE uint32_t cast
+	// AND clamp aligned bytesPerRow ONLY against maxPhysicalBytes (never maxLogicalBytes, preserving small unaligned-size CTS buffers).
+	const uint64_t maxTexels = std::max<uint64_t>(1ull, static_cast<uint64_t>(_physicalDevice->_properties.limits.maxTexelBufferElements));
+	const uint64_t maxBlocksByLimit = std::max<uint64_t>(1ull, maxTexels / fmtBlockSize.width);
+	uint64_t blockCount = effRange / bytesPerBlock;
+	if (blockCount > maxBlocksByLimit) { blockCount = maxBlocksByLimit; }
+	if (blockCount == 0) {
+		[mtlBuf release];
+		return MTLResourceID{0};
+	}
+
+	VkDeviceSize viewByteCount = blockCount * bytesPerBlock;
+	NSUInteger bytesPerRow = static_cast<NSUInteger>(mvkAlignByteCount(viewByteCount, fmtAlign));
+	if (bytesPerRow > maxPhysicalBytes) {
+		const uint64_t alignedPhysAvail = (fmtAlign > 1) ? ((maxPhysicalBytes / fmtAlign) * fmtAlign) : maxPhysicalBytes;
+		blockCount = alignedPhysAvail / bytesPerBlock;
+		if (blockCount > maxBlocksByLimit) { blockCount = maxBlocksByLimit; }
+		if (blockCount == 0) {
+			[mtlBuf release];
+			return MTLResourceID{0};
+		}
+		viewByteCount = blockCount * bytesPerBlock;
+		bytesPerRow = static_cast<NSUInteger>(mvkAlignByteCount(viewByteCount, fmtAlign));
+	}
+	const uint32_t width = static_cast<uint32_t>(blockCount * fmtBlockSize.width);
+
+	const MVKDBTexelViewKey key{
+		(__bridge const void*)mtlBuf,
+		mtlBufOffset,
+		width,
+		bytesPerRow,
+		mtlFmt,
+		allowStorage ? uint8_t(1) : uint8_t(0),
+		isPlacementSparse ? uint8_t(1) : uint8_t(0)
+	};
+
+	// Step A: Parallel shared-lock canonical lookup (const MVK_REQUIRES_SHARED; 0 objc_msgSend under lock).
+	MTLResourceID hitID{0};
+	uint64_t hitBackingGen = 0;
+	bool promoteL2 = false;
+	{
+		std::shared_lock<MVKSharedMutex> lk(_descriptorBufferState->texelViewLock);
+		MVKSharedLockCapability cap(lk, _descriptorBufferState->texelViewLock);
+		hitID = _descriptorBufferState->lookupTexelViewLocked(key);
+		if (hitID._impl != 0) {
+			hitBackingGen = _descriptorBufferState->texelBackingGen.load(std::memory_order_relaxed);
+			promoteL2 = canCacheByAddr && _descriptorBufferState->shouldPromoteTexelViewByAddrLocked(addrKey, snapAddrMapGen);
+		}
+	}
+	if (hitID._impl) {
+		bool canPopulateL1 = canCacheByAddr;
+		{
+			MVKSmallVector<std::vector<MVKDBTexelAddrL2Slot>, 2> oldL2Slots;
+			if (promoteL2 && _gpuBufferAddressMap && _gpuBufferAddressMap->generation() == snapAddrMapGen) {
+				std::lock_guard<MVKSharedMutex> lk(_descriptorBufferState->texelViewLock);
+				// Re-verify canonical key is STILL live under exclusive lock to prevent purged-view resurrection.
+				if (_descriptorBufferState->lookupTexelViewLocked(key)._impl == hitID._impl &&
+				    _gpuBufferAddressMap->generation() == snapAddrMapGen) {
+					_descriptorBufferState->insertTexelViewByAddrLocked(addrKey, hitID, snapAddrMapGen, oldL2Slots);
+					hitBackingGen = _descriptorBufferState->texelBackingGen.load(std::memory_order_relaxed);
+				} else {
+					canPopulateL1 = false;
+				}
+			}
+		} // oldL2Slots freed strictly outside texelViewLock
+		if (canPopulateL1) {
+			mvkDBTexelTLSInsert(_descriptorBufferState->stateId, snapAddrMapGen, hitBackingGen, addrKey, hitID,
+			                    _gpuBufferAddressMap, _descriptorBufferState);
+		}
+		[mtlBuf release];
+		return hitID;
+	}
+
+	// Step B: Create Metal texture buffer strictly outside all locks (via shared factory).
+	id<MTLTexture> newTex = mvkNewTexelBufferMTLTexture(this, pixFmts, mtlBuf, mtlBufOffset, width, bytesPerRow, mtlFmt, allowStorage, isPlacementSparse);
+	if (!newTex) {
+		[mtlBuf release];
+		return MTLResourceID{0};
+	}
+	const MTLResourceID newResID = newTex.gpuResourceID;
+
+	// Step C: Exclusive-lock ABA-safe insert (0 objc_msgSend under lock).
+	MTLResourceID resID{0};
+	id<MTLTexture> texToRelease = nil;
+	bool didReverify = false;
+	uint64_t pubBackingGen = 0;
+	{
+		MVKSmallVector<std::vector<MVKDBTexelAddrL2Slot>, 2> oldL2Slots;
+		for (;;) {
+			bool needReverify = false;
+			{
+				std::lock_guard<MVKSharedMutex> lk(_descriptorBufferState->texelViewLock);
+				if (_descriptorBufferState->texelBackingGen.load(std::memory_order_acquire) != backingGen) {
+					needReverify = true;
+				} else {
+					// Always returns canonical winner resID (never a duplicate resID).
+					resID = _descriptorBufferState->insertTexelViewLocked(key, newTex, newResID, texToRelease);
+					if (resID._impl != 0 && canCacheByAddr && !didReverify &&
+					    _gpuBufferAddressMap && _gpuBufferAddressMap->generation() == snapAddrMapGen) {
+						_descriptorBufferState->insertTexelViewByAddrLocked(addrKey, resID, snapAddrMapGen, oldL2Slots);
+						pubBackingGen = _descriptorBufferState->texelBackingGen.load(std::memory_order_relaxed);
+					}
+					break;
+				}
+			}
+			if (needReverify) {
+				didReverify = true;
+				bool stillLive = false;
+				uint64_t nextGen = 0;
+				if (_gpuBufferAddressMap) {
+					_gpuBufferAddressMap->withEntrySharedLocked(pAddrInfo->address, [&](const MVKAddressMap::Entry& e) -> bool {
+						if (e.mtlBuffer != (__bridge const void*)mtlBuf) { return false; }
+						const uint64_t delta = pAddrInfo->address - e.baseAddress;
+						const uint64_t off = e.mtlBufOffset + delta;
+						if (off == mtlBufOffset && off < e.mtlBufLength && (e.mtlBufLength - off) >= bytesPerRow &&
+						    e.isPlacementSparse == isPlacementSparse) {
+							stillLive = true;
+							nextGen = _descriptorBufferState->texelBackingGen.load(std::memory_order_acquire);
+							return true;
+						}
+						return false;
+					});
+				}
+				if (!stillLive) {
+					texToRelease = newTex;
+					resID = MTLResourceID{0};
+					break;
+				}
+				backingGen = nextGen;
+			}
+		}
+	} // oldL2Slots freed strictly outside texelViewLock
+
+	if (texToRelease) {
+		getLiveResources().remove(texToRelease);
+		releaseResidencyAllocation(texToRelease);
+	}
+	if (pubBackingGen != 0) {
+		mvkDBTexelTLSInsert(_descriptorBufferState->stateId, snapAddrMapGen, pubBackingGen, addrKey, resID,
+		                    _gpuBufferAddressMap, _descriptorBufferState);
+	}
+	[mtlBuf release];
+	return resID;
+}
+
+void MVKDevice::purgeDescriptorBufferTexelViews(id<MTLBuffer> mtlBuf) {
+	if (!_descriptorBufferState || !mtlBuf) { return; }
+	MVKSmallVector<id<MTLTexture>, 4> toRelease;
+	{
+		// Acquire texelViewLock BEFORE bumping texelBackingGen, invalidating L2,
+		// and checking activeTexelViewCount so a Step C insert that already passed the gen check
+		// cannot race with an unlocked empty-cache early return and orphan a dead-buffer view.
+		std::lock_guard<MVKSharedMutex> lk(_descriptorBufferState->texelViewLock);
+		_descriptorBufferState->bumpTexelBackingGenLocked();
+		_descriptorBufferState->invalidateTexelViewsByAddrLocked();
+		if (_descriptorBufferState->activeTexelViewCount.load(std::memory_order_relaxed) != 0) {
+			_descriptorBufferState->stealTexelViewsForBufferLocked((__bridge const void*)mtlBuf, toRelease);
+		}
+	}
+	for (id<MTLTexture> tex : toRelease) {
+		getLiveResources().remove(tex);
+		releaseResidencyAllocation(tex);
+	}
+}
+
+static void releaseDetachedEmbeddedSamplerSlice(MVKEmbeddedSamplerSlice* slice) {
+	id<MTLDevice> mtlDev = slice->mtlDevice;
+	slice->mtlDevice = nil;
+	if (!slice->samplers.empty()) {
+		if (mtlDev) {
+			@synchronized (mtlDev) {
+				for (id<MTLSamplerState> s : slice->samplers) { [s release]; }
+			}
+		} else {
+			for (id<MTLSamplerState> s : slice->samplers) { [s release]; }
+		}
+		slice->samplers.clear();
+	}
+	if (mtlDev) { [mtlDev release]; }
+	delete slice;
+}
+
+void MVKEmbeddedSamplerSlice::release() {
+	if (refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+		MVKDevice* dev = liveDevice ? liveDevice->load(std::memory_order_acquire) : nullptr;
+		if (dev) {
+			dev->reclaimEmbeddedSamplerSlice(this);
+		} else {
+			releaseDetachedEmbeddedSamplerSlice(this);
+		}
+	}
+}
+
+void MVKEmbeddedSamplerSlice::releaseDetachedAfterDeviceTeardown() {
+	if (refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+		releaseDetachedEmbeddedSamplerSlice(this);
+	}
+}
+
+bool MVKDevice::allocateEmbeddedSamplerSlice(const MVKDescriptorSetLayout* layout,
+											 uint32_t sliceBytes,
+											 uint32_t alignBytes,
+											 uint32_t& outEntryIndex) {
+	outEntryIndex = ~0u;
+	if (!_descriptorBufferState || !layout) { return false; }
+	if (sliceBytes == 0u) { return true; }
+
+	const uint32_t effAlign = std::max<uint32_t>(16u, alignBytes);
+	const uint64_t alignedSize64 = mvkAlignByteCount(static_cast<uint64_t>(sliceBytes), static_cast<uint64_t>(effAlign));
+	const uint64_t maxBufBytes = std::min<uint64_t>(_physicalDevice->_metalFeatures.maxMTLBufferSize,
+	                                                static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()));
+	if (alignedSize64 == 0u || alignedSize64 > maxBufBytes) { return false; }
+	const uint32_t alignedSize = static_cast<uint32_t>(alignedSize64);
+
+	// Collect, sort, and deduplicate MTLSamplerStates outside @synchronized,
+	// then retain the unique set under @synchronized (mtlDev) strictly outside embeddedSamplerLock.
+	MVKSmallVector<id<MTLSamplerState>, 4> retainedSamplers;
+	{
+		const auto immSamps = layout->immutableSamplers();
+		MVKSmallVector<uintptr_t, 4> rawSamplers;
+		rawSamplers.reserve(immSamps.size());
+		for (MVKSampler* samp : immSamps) {
+			if (!samp) { continue; }
+			if (id<MTLSamplerState> mtlSamp = samp->getMTLSamplerState()) {
+				rawSamplers.push_back(reinterpret_cast<uintptr_t>(mtlSamp));
+			}
+		}
+		if (rawSamplers.size() > 1) {
+			uintptr_t* rawBeg = rawSamplers.data();
+			uintptr_t* rawEnd = rawBeg + rawSamplers.size();
+			std::sort(rawBeg, rawEnd);
+			rawSamplers.resize(static_cast<size_t>(std::unique(rawBeg, rawEnd) - rawBeg));
+		}
+		if (!rawSamplers.empty()) {
+			retainedSamplers.reserve(rawSamplers.size());
+			id<MTLDevice> mtlDev = _physicalDevice->_mtlDevice;
+			@synchronized (mtlDev) {
+				for (uintptr_t raw : rawSamplers) {
+					id<MTLSamplerState> mtlSamp = reinterpret_cast<id<MTLSamplerState>>(raw);
+					retainedSamplers.push_back([mtlSamp retain]);
+				}
+			}
+		}
+	}
+
+	uint32_t slabIdx = 0;
+	uint32_t sliceOffset = 0;
+	id<MTLBuffer> slabBuf = nil;
+	char* slabContents = nullptr;
+	bool allocated = false;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->embeddedSamplerLock);
+		allocated = _descriptorBufferState->tryAllocEmbeddedSlabLocked(alignedSize, effAlign, slabIdx, sliceOffset, slabBuf, slabContents);
+	}
+
+	if (!allocated) {
+		// 2-step unlocked slab creation (resident via makeResident, NOT in _liveResources).
+		constexpr uint64_t kMinEmbeddedSlabBytes = 64ull * 1024ull;
+		const uint64_t slabCap64 = std::max<uint64_t>(kMinEmbeddedSlabBytes, mvkAlignByteCount(alignedSize64, 4096ull));
+		id<MTLBuffer> newSlabBuf = nil;
+		if (slabCap64 <= maxBufBytes) {
+			newSlabBuf = [_physicalDevice->_mtlDevice newBufferWithLength: static_cast<NSUInteger>(slabCap64)
+			                                                      options: MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked];
+		}
+		if (!newSlabBuf || !newSlabBuf.contents) {
+			if (newSlabBuf) { [newSlabBuf release]; }
+			id<MTLDevice> mtlDev = _physicalDevice->_mtlDevice;
+			@synchronized (mtlDev) {
+				for (id<MTLSamplerState> s : retainedSamplers) { [s release]; }
+			}
+			return false;
+		}
+		makeResident(newSlabBuf);
+		id<MTLBuffer> unusedNewSlab = nil;
+		{
+			lock_guard<mutex> lock(_descriptorBufferState->embeddedSamplerLock);
+			if (_descriptorBufferState->tryAllocEmbeddedSlabLocked(alignedSize, effAlign, slabIdx, sliceOffset, slabBuf, slabContents)) {
+				unusedNewSlab = newSlabBuf;
+			} else {
+				MVKEmbeddedSamplerSlab newSlab;
+				newSlab.buffer = newSlabBuf;
+				newSlab.contents = static_cast<char*>(newSlabBuf.contents);
+				newSlab.capacity = static_cast<uint32_t>(slabCap64);
+				newSlab.bumpCursor = alignedSize;
+				newSlab.liveBytes = alignedSize;
+				slabIdx = static_cast<uint32_t>(_descriptorBufferState->embeddedSlabs.size());
+				sliceOffset = 0u;
+				slabBuf = newSlab.buffer;
+				slabContents = newSlab.contents;
+				_descriptorBufferState->embeddedSlabs.push_back(std::move(newSlab));
+			}
+		}
+		if (unusedNewSlab) {
+			removeResidency(unusedNewSlab);
+			[unusedNewSlab release];
+		}
+	}
+
+	// Populate argument-buffer sampler slots strictly outside lock via shared Metal3 fixup writer.
+	mvkWriteArgBufMetal3EmbeddedSamplers(layout, slabContents + sliceOffset, alignedSize);
+
+	auto* slice = new MVKEmbeddedSamplerSlice();
+	slice->liveDevice = getLiveDeviceToken();
+	slice->mtlDevice = [_physicalDevice->_mtlDevice retain];
+	slice->slabBuffer = slabBuf;
+	slice->slabIndex = slabIdx;
+	slice->offset = sliceOffset;
+	slice->size = alignedSize;
+	slice->samplers = std::move(retainedSamplers);
+
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->embeddedSamplerLock);
+		if (!_descriptorBufferState->embeddedFreeIndices.empty()) {
+			outEntryIndex = _descriptorBufferState->embeddedFreeIndices.back();
+			_descriptorBufferState->embeddedFreeIndices.pop_back();
+			_descriptorBufferState->embeddedEntries[outEntryIndex] = slice;
+		} else {
+			outEntryIndex = static_cast<uint32_t>(_descriptorBufferState->embeddedEntries.size());
+			_descriptorBufferState->embeddedEntries.push_back(slice);
+		}
+	}
+	return true;
+}
+
+MVKEmbeddedSamplerSlice* MVKDevice::retainEmbeddedSamplerSlice(uint32_t entryIndex) {
+	if (!_descriptorBufferState || entryIndex == ~0u) { return nullptr; }
+	lock_guard<mutex> lock(_descriptorBufferState->embeddedSamplerLock);
+	if (entryIndex >= _descriptorBufferState->embeddedEntries.size()) { return nullptr; }
+	MVKEmbeddedSamplerSlice* slice = _descriptorBufferState->embeddedEntries[entryIndex];
+	if (slice) { slice->retain(); }
+	return slice;
+}
+
+void MVKDevice::detachEmbeddedSamplerSlice(uint32_t entryIndex) {
+	if (!_descriptorBufferState || entryIndex == ~0u) { return; }
+	MVKEmbeddedSamplerSlice* detached = nullptr;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->embeddedSamplerLock);
+		if (entryIndex < _descriptorBufferState->embeddedEntries.size()) {
+			detached = _descriptorBufferState->embeddedEntries[entryIndex];
+			_descriptorBufferState->embeddedEntries[entryIndex] = nullptr;
+			_descriptorBufferState->embeddedFreeIndices.push_back(entryIndex);
+		}
+	}
+	if (detached) { detached->release(); }
+}
+
+void MVKDevice::reclaimEmbeddedSamplerSlice(MVKEmbeddedSamplerSlice* slice) {
+	if (!slice) { return; }
+	id<MTLDevice> mtlDev = slice->mtlDevice;
+	slice->mtlDevice = nil;
+	// Release retained MTLSamplerStates strictly outside embeddedSamplerLock.
+	if (!slice->samplers.empty()) {
+		id<MTLDevice> syncDev = mtlDev ? mtlDev : _physicalDevice->_mtlDevice;
+		@synchronized (syncDev) {
+			for (id<MTLSamplerState> s : slice->samplers) { [s release]; }
+		}
+		slice->samplers.clear();
+	}
+	if (_descriptorBufferState) {
+		lock_guard<mutex> lock(_descriptorBufferState->embeddedSamplerLock);
+		_descriptorBufferState->freeEmbeddedSlabRangeLocked(slice->slabIndex, slice->offset, slice->size);
+	}
+	if (mtlDev) { [mtlDev release]; }
+	delete slice;
+}
+
+void MVKDevice::tearDownDescriptorBufferResources() {
+	if (!_descriptorBufferState) { return; }
+	MVKSmallVector<id<MTLTexture>, 4> leftoverIOSurfaces;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->ioSurfaceLock);
+		auto& map = _descriptorBufferState->ioSurfaceMap;
+		leftoverIOSurfaces.reserve(map.size());
+		for (const auto& kv : map) {
+			if (kv.second.mtlTexture) { leftoverIOSurfaces.push_back(kv.second.mtlTexture); }
+		}
+		map.clear();
+		_descriptorBufferState->ioSurfaceByImage.clear();
+		_descriptorBufferState->activeIOSurfaceCount.store(0, std::memory_order_release);
+		_descriptorBufferState->ioSurfaceGen.fetch_add(1, std::memory_order_release);
+	}
+	for (id<MTLTexture> tex : leftoverIOSurfaces) { [tex release]; }
+
+	MVKSmallVector<id<MTLTexture>, 8> leftoverTexelViews;
+	std::vector<MVKDBTexelAddrL2Slot> deadL2Slots;
+	{
+		std::lock_guard<MVKSharedMutex> lk(_descriptorBufferState->texelViewLock);
+		_descriptorBufferState->bumpTexelBackingGenLocked();
+		_descriptorBufferState->releaseTexelViewsByAddrLocked(deadL2Slots);
+		_descriptorBufferState->stealAllTexelViewsLocked(leftoverTexelViews);
+	}
+	deadL2Slots.clear();
+	deadL2Slots.shrink_to_fit();
+	for (id<MTLTexture> tex : leftoverTexelViews) {
+		getLiveResources().remove(tex);
+		releaseResidencyAllocation(tex);
+	}
+
+	MVKSmallVector<MVKEmbeddedSamplerSlice*, 8> leftoverEmbeddedSlices;
+	MVKSmallVector<id<MTLBuffer>, 4> leftoverEmbeddedSlabs;
+	{
+		lock_guard<mutex> lock(_descriptorBufferState->embeddedSamplerLock);
+		for (MVKEmbeddedSamplerSlice*& entry : _descriptorBufferState->embeddedEntries) {
+			if (entry) {
+				leftoverEmbeddedSlices.push_back(entry);
+				entry = nullptr;
+			}
+		}
+		_descriptorBufferState->embeddedEntries.clear();
+		_descriptorBufferState->embeddedFreeIndices.clear();
+		for (auto& slab : _descriptorBufferState->embeddedSlabs) {
+			if (slab.buffer) {
+				leftoverEmbeddedSlabs.push_back(slab.buffer);
+				slab.buffer = nil;
+				slab.contents = nullptr;
+			}
+		}
+		_descriptorBufferState->embeddedSlabs.clear();
+	}
+	for (MVKEmbeddedSamplerSlice* slice : leftoverEmbeddedSlices) {
+		slice->releaseDetachedAfterDeviceTeardown();
+	}
+	for (id<MTLBuffer> slabBuf : leftoverEmbeddedSlabs) {
+		removeResidency(slabBuf);
+		[slabBuf release];
 	}
 }
 
@@ -6815,6 +8326,7 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 		return;
 	}
 
+	_atomic64LockFreeUnsafe = mvkAtomic64LockFreeUnsafe();
 	_disableIndirectCountICB = mvkTestKnobOn(getenv("MVK_DISABLE_INDIRECT_COUNT_ICB"));
 	_supportsApple7 = physicalDevice->getMTLDeviceCapabilities().supportsApple7;
 	mvkRefreshSamplerObsLogPath();
@@ -6839,6 +8351,14 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	}
 	initRobustnessMachinery();
 	initQueues(pCreateInfo);
+	if (_enabledDescriptorBufferFeatures.descriptorBuffer && !hasResidencySet()) {
+		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+										   "vkCreateDevice(): %s requires an active Metal residency set.",
+										   VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME));
+	}
+	if (_enabledDescriptorBufferFeatures.descriptorBuffer && getConfigurationResult() == VK_SUCCESS) {
+		_descriptorBufferState = new MVKDescriptorBufferDeviceState(false, false);
+	}
 	if (usesDescriptorSetColdRecords()) {
 		_descriptorPoolDirectory = std::make_unique<MVKDescriptorPoolDirectory>();
 	}
@@ -7531,6 +9051,7 @@ MVKDevice::~MVKDevice() {
 		dispatch_sync(_sparseEventQueue, ^{});
 	}
 
+	tearDownDescriptorBufferResources();
 
 	for (auto& queues : _queuesByQueueFamilyIndex) {
 		mvkDestroyContainerContents(queues);
@@ -7630,6 +9151,20 @@ MVKDevice::~MVKDevice() {
 
 	mvkDestroyContainerContents(_privateDataSlots);
 
+	if (false) {
+		const uint64_t bound = _descriptorBufferState ? _descriptorBufferState->boundBuffers.load(std::memory_order_relaxed) : 0ull;
+		const uint64_t offsets = _descriptorBufferState ? _descriptorBufferState->setOffsets.load(std::memory_order_relaxed) : 0ull;
+		const uint64_t writes = _descriptorBufferState ? _descriptorBufferState->descriptorWrites.load(std::memory_order_relaxed) : 0ull;
+		fprintf(stderr, "DBIDLE state=%d bound=%llu offsets=%llu writes=%llu\n",
+				_descriptorBufferState ? 1 : 0,
+				(unsigned long long)bound,
+				(unsigned long long)offsets,
+				(unsigned long long)writes);
+	}
+	if (_descriptorBufferState) {
+		delete _descriptorBufferState;
+		_descriptorBufferState = nullptr;
+	}
 
 	// LR record: the live-resource ledger's closing balance, emitted LAST so every other release in
 	// this destructor has already run.

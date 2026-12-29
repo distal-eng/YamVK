@@ -2444,7 +2444,7 @@ struct MVKScopedDBIOSurfacePurge {
 	bool active = false;
 	~MVKScopedDBIOSurfacePurge() {
 		if (active && device && image) {
-			(void)device; (void)image;
+			device->purgeDescriptorBufferIOSurfaceImage(image);
 		}
 	}
 };
@@ -3361,6 +3361,7 @@ void MVKImage::unregisterMetalFXImage() {
 }
 
 void MVKImage::destroy() {
+	if (_device) { _device->purgeDescriptorBufferIOSurfaceImage(this); }
 	unregisterMetalFXImage();
 	for (MVKImageMemoryBinding* binding : _memoryBindings) {
 		if (binding) { MVKDeviceMemory::detachDedicatedDonor(&binding->_deviceMemory, this); }
@@ -3549,6 +3550,7 @@ MVKSwapchainImage::MVKSwapchainImage(MVKDevice* device,
 									 uint32_t swapchainIndex) : MVKImage(device, pCreateInfo) {
 	_swapchain = swapchain;
 	_swapchainIndex = swapchainIndex;
+	_hasDescriptorBufferDevice = (device && device->isDescriptorBufferEnabled());
 	_isSwapchainImage = true;
 	if (!swapchain || !swapchain->isHeadless()) { markMayHaveIOSurface(); }
 }
@@ -3571,6 +3573,7 @@ void MVKSwapchainImage::destroy() {
 	if ( !mvkImagePlaneSkipPreDetachRelease() ) {
 		for (MVKImagePlane* plane : _planes) { plane->releaseMTLTexture(); }
 	}
+	if (_device) { _device->purgeDescriptorBufferIOSurfaceImage(this); }
 	detachSwapchain();
 	MVKImage::destroy();
 }
@@ -3660,6 +3663,16 @@ VkResult MVKPresentableSwapchainImage::acquireAndSignalWhenAvailable(MVKSemaphor
 	}
 
 	if (oldDrwbl) {
+		if (_hasDescriptorBufferDevice) {
+			MVKDevice* dev = nullptr;
+			bool hasActive = false;
+			{
+				lock_guard<mutex> dlock(_detachmentLock);
+				dev = _device;
+				hasActive = (dev && dev->hasActiveDescriptorBufferIOSurfaces());
+			}
+			if (hasActive) { dev->purgeDescriptorBufferIOSurfaceTexture(this, (const void*)oldDrwbl.texture); }
+		}
 		[oldDrwbl release];
 	}
 
@@ -4376,10 +4389,16 @@ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffe
 	MVKDevice* presentDev = presentInfo.queue ? presentInfo.queue->getDevice() : _device;
 	const void* presentedTexPtr = nullptr;
 	uint64_t presentRegSeq = 0;
-	(void)presentDev; (void)presentedTexPtr; (void)presentRegSeq;
+	if (mtlDrwbl && _hasDescriptorBufferDevice && presentDev && presentDev->hasActiveDescriptorBufferIOSurfaces()) {
+		presentedTexPtr = (const void*)mtlDrwbl.texture;
+		presentRegSeq = presentDev->getDescriptorBufferIOSurfaceRegSeq();
+	}
 	MVKSwapchainSignaler signaler = getPresentationSignaler();
 
 	if ( !mtlCmdBuff ) {
+		if (presentedTexPtr) {
+			presentDev->purgeDescriptorBufferIOSurfaceTexture(this, presentedTexPtr, presentRegSeq);
+		}
 		[mtlDrwbl release];
 		releaseMetalDrawable();
 		releaseUnreadyBinarySignal(signaler);
@@ -4531,6 +4550,7 @@ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffe
 		}
 		signal(fence);
 		if (fence) { fence->release(); }
+		if (mvkDev && presentedTexPtr) { mvkDev->purgeDescriptorBufferIOSurfaceTexture(this, presentedTexPtr, presentRegSeq); }
 		[cbHeldDrwbl release];
 		{
 			lock_guard<mutex> lock(_detachmentLock);
@@ -4642,6 +4662,16 @@ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& pr
 void MVKPresentableSwapchainImage::releaseMetalDrawable() {
 	id<CAMetalDrawable> drwbl = takeExistingCAMetalDrawable();
 	if (drwbl) {
+		if (_hasDescriptorBufferDevice) {
+			MVKDevice* dev = nullptr;
+			bool hasActive = false;
+			{
+				lock_guard<mutex> dlock(_detachmentLock);
+				dev = _device;
+				hasActive = (dev && dev->hasActiveDescriptorBufferIOSurfaces());
+			}
+			if (hasActive) { dev->purgeDescriptorBufferIOSurfaceTexture(this, (const void*)drwbl.texture); }
+		}
 		[drwbl release];
 	}
 }
@@ -4717,6 +4747,7 @@ void MVKPresentableSwapchainImage::destroy() {
 		detachedHeadless = _mtlTextureHeadless;
 		_mtlTextureHeadless = nil;
 	}
+	if (_device) { _device->purgeDescriptorBufferIOSurfaceImage(this); }
 	[detachedDrawable release];
 	[detachedHeadless release];
 	MVKSwapchainImage::destroy();
@@ -5841,6 +5872,7 @@ void MVKImageView::destroy() {
 
 // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
 void MVKImageView::detachMemory() {
+	if (_device) { _device->purgeDescriptorBufferIOSurfaceView(this); }
 	if (_metalFXRegistrySlot.load(std::memory_order_acquire) != ~0u && _device) {
 		if (auto* mfx = _device->getMetalFXManagerIfExists()) {
 			mfx->unregisterImageView(this);

@@ -210,7 +210,8 @@ MVK_EXTENSION(MVK_moltenvk,                             MVK_MOLTENVK,           
 MVK_EXTENSION(NV_fragment_shader_barycentric,           NV_FRAGMENT_SHADER_BARYCENTRIC,           DEVICE,   10.15, 14.0,  1.0)
 MVK_EXTENSION(NV_mesh_shader,                           NV_MESH_SHADER,                           DEVICE,   MVK_NA, MVK_NA, MVK_NA)
 MVK_EXTENSION(NVX_binary_import,                        NVX_BINARY_IMPORT,                        DEVICE,   MVK_NA, MVK_NA, MVK_NA)
-MVK_EXTENSION_LAST(NVX_image_view_handle,                    NVX_IMAGE_VIEW_HANDLE,                    DEVICE,   MVK_NA, MVK_NA, MVK_NA)
+MVK_EXTENSION(NVX_image_view_handle,                    NVX_IMAGE_VIEW_HANDLE,                    DEVICE,   MVK_NA, MVK_NA, MVK_NA)
+MVK_EXTENSION_LAST(EXT_descriptor_buffer,               EXT_DESCRIPTOR_BUFFER,                    DEVICE,   15.0,  18.0,  2.0)
 
 #undef MVK_EXTENSION
 #undef MVK_EXTENSION_LAST

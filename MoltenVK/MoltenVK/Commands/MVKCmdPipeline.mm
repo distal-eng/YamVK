@@ -385,7 +385,7 @@ bool MVKCmdPipelineBarrier<N>::provablyConsolidatesIntoOpenCompute(MVKCommandEnc
 			// Conservative on Memory barriers: an intermediate scanned bind could touch a SPARSE_ALIASED set.
 			if (b.type == MVKPipelineBarrier::Memory) {
 				if (mvkBarrierCoversSparseAlias(b, false, mvkDvc, cmdEncoder->_pEncodingContext, true)) { return false; }
-			} else if (mvkBarrierCoversSparseAlias(b, barrierHasLayoutChange(i), mvkDvc, cmdEncoder->_pEncodingContext, false, false, false)) {
+			} else if (mvkBarrierCoversSparseAlias(b, barrierHasLayoutChange(i), mvkDvc, cmdEncoder->_pEncodingContext, false, false, cmdEncoder->hasBoundDescriptorBuffers())) {
 				return false;
 			}
 		}
@@ -508,7 +508,7 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 		if (false && mvkDvc->hasSparseAliasedResources()) {
 			hasSparseAliasBarrier = true;
 		} else if (canHitSparseAlias) {
-			const bool hasBoundDB = false;
+			const bool hasBoundDB = cmdEncoder->hasBoundDescriptorBuffers();
 			for (size_t i = 0; i < _barriers.size(); ++i) {
 				if (mvkBarrierCoversSparseAlias(_barriers[i], barrierHasLayoutChange(i), mvkDvc, ctx, false, false, hasBoundDB)) {
 					hasSparseAliasBarrier = true;
@@ -1256,6 +1256,9 @@ void MVKCmdBindDescriptorSetsStatic<N>::encode(MVKCommandEncoder* cmdEncoder) {
 
 template <size_t N>
 void MVKCmdBindDescriptorSetsStatic<N>::encode(MVKCommandEncoder* cmdEncoder, MVKArrayRef<uint32_t> dynamicOffsets) {
+	if (cmdEncoder->hasAnyDescriptorBufferSet()) [[unlikely]] {
+		cmdEncoder->clearDescriptorBufferSets(_pipelineBindPoint, _firstSet, static_cast<uint32_t>(_descriptorSets.size()));
+	}
 	cmdEncoder->noteBoundDescriptorSetsSparseAlias(_pipelineBindPoint, _firstSet, static_cast<uint32_t>(_descriptorSets.size()), _descriptorSets.data());
 	cmdEncoder->getState().bindDescriptorSets(_pipelineBindPoint, _pipelineLayout, _firstSet, static_cast<uint32_t>(_descriptorSets.size()), _descriptorSets.data(), static_cast<uint32_t>(dynamicOffsets.size()), dynamicOffsets.data());
 }
@@ -1560,6 +1563,9 @@ void MVKCmdPushDescriptorSet::encode(MVKCommandEncoder* cmdEncoder) {
 		}
 		cmdEncoder->noteBoundPushDescriptorSparseAlias(_pipelineBindPoint, _set, touchedSA);
 	}
+	if (cmdEncoder->hasAnyDescriptorBufferSet()) [[unlikely]] {
+		cmdEncoder->clearDescriptorBufferSets(_pipelineBindPoint, _set, 1u);
+	}
 	cmdEncoder->getState().pushDescriptorSet(_pipelineBindPoint, _pipelineLayout, _set, static_cast<uint32_t>(_descriptorWrites.size()), _descriptorWrites.data());
 }
 
@@ -1704,6 +1710,9 @@ void MVKCmdPushDescriptorSetWithTemplate::encode(MVKCommandEncoder* cmdEncoder) 
 			}
 		}
 		cmdEncoder->noteBoundPushDescriptorSparseAlias(_descUpdateTemplate->getBindPoint(), _set, touchedSA);
+	}
+	if (cmdEncoder->hasAnyDescriptorBufferSet() && _descUpdateTemplate) [[unlikely]] {
+		cmdEncoder->clearDescriptorBufferSets(_descUpdateTemplate->getBindPoint(), _set, 1u);
 	}
 	cmdEncoder->getState().pushDescriptorSet(_descUpdateTemplate, _pipelineLayout, _set, _pData);
 }
@@ -1890,7 +1899,7 @@ void MVKCmdWaitEvents<N>::encode(MVKCommandEncoder* cmdEncoder) {
 								   mvkSparseAliasNeedsConservativeCheck(mvkDvc, cmdEncoder->_pEncodingContext) ||
 								   (false && mvkDvc->hasSparseAliasedResources()));
 	bool hasSparseAliasedTarget = checkSparseAlias && false && mvkDvc->hasSparseAliasedResources();
-	const bool hasBoundDB = false;
+	const bool hasBoundDB = cmdEncoder->hasBoundDescriptorBuffers();
 	for (size_t i = 0; i < _barriers.size(); ++i) {
 		auto& b = _barriers[i];
 		if (checkSparseAlias && !hasSparseAliasedTarget && mvkBarrierCoversSparseAlias(b, barrierHasLayoutChange(i), mvkDvc, cmdEncoder->_pEncodingContext, false, false, hasBoundDB)) {
@@ -1926,3 +1935,112 @@ void MVKCmdWaitEvents<N>::encode(MVKCommandEncoder* cmdEncoder) {
 template class MVKCmdWaitEvents<1>;
 template class MVKCmdWaitEvents<8>;
 
+
+#pragma mark -
+#pragma mark MVKCmdBindDescriptorBuffers
+
+VkResult MVKCmdBindDescriptorBuffers::setContent(MVKCommandBuffer* cmdBuff,
+												 uint32_t bufferCount,
+												 const VkDescriptorBufferBindingInfoEXT* pBindingInfos) {
+	(void)cmdBuff;
+	_bindingInfos.clear();
+	if (bufferCount && pBindingInfos) {
+		_bindingInfos.reserve(bufferCount);
+		for (uint32_t i = 0; i < bufferCount; i++) {
+			VkDescriptorBufferBindingInfoEXT info = pBindingInfos[i];
+			info.pNext = nullptr;
+			_bindingInfos.push_back(info);
+		}
+	}
+	return VK_SUCCESS;
+}
+
+void MVKCmdBindDescriptorBuffers::encode(MVKCommandEncoder* cmdEncoder) {
+	cmdEncoder->bindDescriptorBuffers(static_cast<uint32_t>(_bindingInfos.size()), _bindingInfos.data());
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdSetDescriptorBufferOffsets
+
+VkResult MVKCmdSetDescriptorBufferOffsets::setContent(MVKCommandBuffer* cmdBuff,
+													  VkPipelineBindPoint pipelineBindPoint,
+													  VkPipelineLayout layout,
+													  uint32_t firstSet,
+													  uint32_t setCount,
+													  const uint32_t* pBufferIndices,
+													  const VkDeviceSize* pOffsets) {
+	(void)cmdBuff;
+	(void)layout;
+	_pipelineBindPoint = pipelineBindPoint;
+	_firstSet = firstSet;
+	_bufferIndices.clear();
+	_offsets.clear();
+	if (setCount) {
+		_bufferIndices.reserve(setCount);
+		_offsets.reserve(setCount);
+		for (uint32_t i = 0; i < setCount; i++) {
+			_bufferIndices.push_back(pBufferIndices ? pBufferIndices[i] : ~0u);
+			_offsets.push_back(pOffsets ? pOffsets[i] : 0);
+		}
+	}
+	return VK_SUCCESS;
+}
+
+void MVKCmdSetDescriptorBufferOffsets::encode(MVKCommandEncoder* cmdEncoder) {
+	cmdEncoder->setDescriptorBufferOffsets(_pipelineBindPoint,
+										   _firstSet,
+										   static_cast<uint32_t>(_bufferIndices.size()),
+										   _bufferIndices.data(),
+										   _offsets.data());
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdBindDescriptorBufferEmbeddedSamplers
+
+VkResult MVKCmdBindDescriptorBufferEmbeddedSamplers::setContent(MVKCommandBuffer* cmdBuff,
+																VkPipelineBindPoint pipelineBindPoint,
+																VkPipelineLayout layout,
+																uint32_t set) {
+	_pipelineBindPoint = pipelineBindPoint;
+	_set = set;
+
+	MVKEmbeddedSamplerSlice* newSlice = nullptr;
+	MVKPipelineLayout* mvkPL = reinterpret_cast<MVKPipelineLayout*>(layout);
+	if (!mvkPL || set >= mvkPL->getDescriptorSetCount() || set >= kMVKMaxDescriptorSetCount) {
+		_set = ~0u;
+		cmdBuff->getDevice()->reportError(VK_ERROR_UNKNOWN,
+										  "vkCmdBindDescriptorBufferEmbeddedSamplersEXT(): invalid pipeline layout or set index %u.",
+										  set);
+	} else {
+		MVKDescriptorSetLayout* dsl = mvkPL->getDescriptorSetLayout(set);
+		if (!dsl || !dsl->isEmbeddedImmutableSamplers()) {
+			_set = ~0u;
+			cmdBuff->getDevice()->reportError(VK_ERROR_UNKNOWN,
+											  "vkCmdBindDescriptorBufferEmbeddedSamplersEXT(): descriptor set layout at set %u was not created with VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT (VUID-vkCmdBindDescriptorBufferEmbeddedSamplersEXT-set-08070).",
+											  set);
+		} else {
+			const uint32_t sliceIdx = dsl->getEmbeddedSamplerIndex();
+			if (sliceIdx != ~0u) {
+				newSlice = cmdBuff->getDevice()->retainEmbeddedSamplerSlice(sliceIdx);
+			}
+		}
+	}
+
+	if (_slice) { _slice->release(); }
+	_slice = newSlice;
+	return VK_SUCCESS;
+}
+
+void MVKCmdBindDescriptorBufferEmbeddedSamplers::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_set >= kMVKMaxDescriptorSetCount) { return; }
+	cmdEncoder->bindDescriptorBufferEmbeddedSamplers(_pipelineBindPoint, _set, _slice);
+}
+
+MVKCmdBindDescriptorBufferEmbeddedSamplers::~MVKCmdBindDescriptorBufferEmbeddedSamplers() {
+	if (_slice) {
+		_slice->release();
+		_slice = nullptr;
+	}
+}

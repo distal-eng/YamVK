@@ -706,6 +706,7 @@ protected:
 	std::mutex _detachmentLock;
 	MVKSwapchain* _swapchain;
 	uint32_t _swapchainIndex;
+	bool _hasDescriptorBufferDevice = false;
 };
 
 

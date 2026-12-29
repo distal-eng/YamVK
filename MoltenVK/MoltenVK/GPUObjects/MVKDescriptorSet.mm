@@ -50,6 +50,28 @@ static inline uint32_t mvkClampDescriptorBufferByteSize(VkDeviceSize bufByteCoun
 	return mvkClampByteSizeToUInt32(effectiveRange);
 }
 
+static inline uint64_t mvkAddCheckedU64(uint64_t a, uint64_t b, bool& overflowed) {
+	if (a > std::numeric_limits<uint64_t>::max() - b) {
+		overflowed = true;
+		return std::numeric_limits<uint64_t>::max();
+	}
+	return a + b;
+}
+
+static inline uint64_t mvkMulCheckedU64(uint64_t a, uint64_t b, bool& overflowed) {
+	if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+		overflowed = true;
+		return std::numeric_limits<uint64_t>::max();
+	}
+	return a * b;
+}
+
+static inline uint64_t mvkAlignCheckedU64(uint64_t offset, uint64_t align, bool& overflowed) {
+	if (overflowed || align <= 1) { return offset; }
+	const uint64_t rem = offset % align;
+	return rem ? mvkAddCheckedU64(offset, align - rem, overflowed) : offset;
+}
+
 static constexpr uint32_t descriptorCPUAlign(MVKDescriptorCPULayout layout) {
 	switch (layout) {
 		case MVKDescriptorCPULayout::None:
@@ -75,19 +97,23 @@ static constexpr uint32_t descriptorGPUSizeMetal3(MVKDescriptorGPULayout layout)
 		case MVKDescriptorGPULayout::Texture:       return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::Sampler:       return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::Buffer:        return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::AccelStruct:   return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::InlineData:    return 1;
 		case MVKDescriptorGPULayout::TexBufSoA:     return sizeof(uint64_t) * 2;
 		case MVKDescriptorGPULayout::TexSampSoA:    return sizeof(uint64_t) * 2;
-		case MVKDescriptorGPULayout::Tex2SampSoA:   return sizeof(uint64_t) * 3;
-		case MVKDescriptorGPULayout::Tex3SampSoA:   return sizeof(uint64_t) * 4;
-		case MVKDescriptorGPULayout::BufferAuxSize: return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::Tex2SampSoA:       return sizeof(uint64_t) * 3;
+		case MVKDescriptorGPULayout::Tex3SampSoA:       return sizeof(uint64_t) * 4;
+		case MVKDescriptorGPULayout::BufferAuxSize:     return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::OutlinedData:  return sizeof(uint64_t);
 	}
 }
 
-/** The number of bytes to advance for a descriptor with the given layout and descriptor count. */
-static constexpr uint32_t descriptorGPUSizeMetal3(MVKDescriptorGPULayout layout, uint32_t descriptorCount) {
-	return (layout == MVKDescriptorGPULayout::OutlinedData ? 1 : descriptorCount) * descriptorGPUSizeMetal3(layout);
+static inline uint64_t descriptorGPUSizeMetal3U64(MVKDescriptorGPULayout layout, uint32_t descriptorCount, bool& overflowed) {
+	if (layout == MVKDescriptorGPULayout::InlineData) {
+		return mvkAlignCheckedU64(static_cast<uint64_t>(descriptorCount), 16u, overflowed);
+	}
+	const uint64_t count = (layout == MVKDescriptorGPULayout::OutlinedData) ? 1ull : static_cast<uint64_t>(descriptorCount);
+	return mvkMulCheckedU64(count, descriptorGPUSizeMetal3(layout), overflowed);
 }
 
 /** The number of bytes to advance when moving within a descriptor. */
@@ -99,12 +125,13 @@ static constexpr uint32_t descriptorGPUStrideMetal3(MVKDescriptorGPULayout layou
 		case MVKDescriptorGPULayout::Texture:       return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::Sampler:       return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::Buffer:        return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::AccelStruct:   return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::InlineData:    return 1;
 		case MVKDescriptorGPULayout::TexBufSoA:     return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::TexSampSoA:    return sizeof(uint64_t);
-		case MVKDescriptorGPULayout::Tex2SampSoA:   return sizeof(uint64_t);
-		case MVKDescriptorGPULayout::Tex3SampSoA:   return sizeof(uint64_t);
-		case MVKDescriptorGPULayout::BufferAuxSize: return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::Tex2SampSoA:       return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::Tex3SampSoA:       return sizeof(uint64_t);
+		case MVKDescriptorGPULayout::BufferAuxSize:     return sizeof(uint64_t);
 		case MVKDescriptorGPULayout::OutlinedData:  return 1;
 	}
 }
@@ -115,12 +142,13 @@ static constexpr uint32_t descriptorGPUBindingCount(MVKDescriptorGPULayout layou
 		case MVKDescriptorGPULayout::Texture:       return 1;
 		case MVKDescriptorGPULayout::Sampler:       return 1;
 		case MVKDescriptorGPULayout::Buffer:        return 1;
+		case MVKDescriptorGPULayout::AccelStruct:   return 1;
 		case MVKDescriptorGPULayout::InlineData:    return 1;
 		case MVKDescriptorGPULayout::TexBufSoA:     return 2;
 		case MVKDescriptorGPULayout::TexSampSoA:    return 2;
-		case MVKDescriptorGPULayout::Tex2SampSoA:   return 3;
-		case MVKDescriptorGPULayout::Tex3SampSoA:   return 4;
-		case MVKDescriptorGPULayout::BufferAuxSize: return 1;
+		case MVKDescriptorGPULayout::Tex2SampSoA:       return 3;
+		case MVKDescriptorGPULayout::Tex3SampSoA:       return 4;
+		case MVKDescriptorGPULayout::BufferAuxSize:     return 1;
 		case MVKDescriptorGPULayout::OutlinedData:  return 1;
 	}
 }
@@ -132,12 +160,13 @@ static constexpr uint32_t descriptorGPUBindingStride(MVKDescriptorGPULayout layo
 		case MVKDescriptorGPULayout::Texture:       return 1;
 		case MVKDescriptorGPULayout::Sampler:       return 1;
 		case MVKDescriptorGPULayout::Buffer:        return 1;
+		case MVKDescriptorGPULayout::AccelStruct:   return 1;
 		case MVKDescriptorGPULayout::InlineData:    return 1;
 		case MVKDescriptorGPULayout::TexBufSoA:     return 1;
 		case MVKDescriptorGPULayout::TexSampSoA:    return 1;
-		case MVKDescriptorGPULayout::Tex2SampSoA:   return 1;
-		case MVKDescriptorGPULayout::Tex3SampSoA:   return 1;
-		case MVKDescriptorGPULayout::BufferAuxSize: return 1;
+		case MVKDescriptorGPULayout::Tex2SampSoA:       return 1;
+		case MVKDescriptorGPULayout::Tex3SampSoA:       return 1;
+		case MVKDescriptorGPULayout::BufferAuxSize:     return 1;
 		case MVKDescriptorGPULayout::OutlinedData:  return 1;
 	}
 }
@@ -147,7 +176,7 @@ static uint32_t descriptorGPUAlignMetal3(MVKDescriptorGPULayout layout) {
 		case MVKDescriptorGPULayout::None:
 			return 1;
 		case MVKDescriptorGPULayout::InlineData:
-			return 4;
+			return 16;
 		default:
 			return sizeof(uint64_t); // Not alignof, the GPU's alignment requirement may be higher than the CPU's
 	}
@@ -316,7 +345,7 @@ public:
 		assert(planeCount() <= 3 && "Max plane count of any supported type is 3");
 	}
 	void add(ImmutableSamplerPlaneInfo other) {
-		data = (data + (other.data & 0xfffffffe)) | (other.data & 1);
+		data = std::max(data & ~1u, other.data & ~1u) | ((data | other.data) & 1u);
 	}
 	/** Returns the worst case size, when the full details are unknown. */
 	static ImmutableSamplerPlaneInfo MaxSize() {
@@ -350,6 +379,7 @@ static MVKDescriptorResourceCount perDescriptorResourceCount(VkDescriptorType ty
 				break;
 			case MVKDescriptorGPULayout::Buffer:
 			case MVKDescriptorGPULayout::BufferAuxSize:
+			case MVKDescriptorGPULayout::AccelStruct:
 			case MVKDescriptorGPULayout::InlineData:
 			case MVKDescriptorGPULayout::OutlinedData:
 				count.buffer = 1;
@@ -396,6 +426,7 @@ static MVKDescriptorResourceCount perDescriptorResourceCount(VkDescriptorType ty
 			case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
 			case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
 			case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+			case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:	// Consumes a [[buffer(n)]] slot when bound directly
 				count.buffer = 1;
 				break;
 			default:
@@ -406,13 +437,20 @@ static MVKDescriptorResourceCount perDescriptorResourceCount(VkDescriptorType ty
 	return count;
 }
 
+
 static MVKDescriptorCPULayout pickCPULayout(
   VkDescriptorType type,
   uint32_t count,
   MVKArgumentBufferMode argBuf,
   MVKDevice* dev,
-  ImmutableSamplerPlaneInfo planes = ImmutableSamplerPlaneInfo::MaxSize()) {
+  ImmutableSamplerPlaneInfo planes = ImmutableSamplerPlaneInfo::MaxSize(),
+  bool retainCPUForGSDirectBind = false) {
 	if (count == 0)
+		return MVKDescriptorCPULayout::None;
+	if (!retainCPUForGSDirectBind &&
+	    argBuf == MVKArgumentBufferMode::Metal3 && dev->hasResidencySet() &&
+	    !mayDisableArgumentBuffers(dev) && dev->getPhysicalDevice()->getMetalFeatures()->nativeTextureSwizzle &&
+	    !false)
 		return MVKDescriptorCPULayout::None;
 	bool nativeTAtomic = dev->getPhysicalDevice()->getMetalFeatures()->nativeTextureAtomics;
 	bool nativeTextureSwizzle = dev->getPhysicalDevice()->getMetalFeatures()->nativeTextureSwizzle;
@@ -430,6 +468,9 @@ static MVKDescriptorCPULayout pickCPULayout(
 		case VK_DESCRIPTOR_TYPE_SAMPLER:                return planes.hasImmutableSamplers() ? MVKDescriptorCPULayout::None : MVKDescriptorCPULayout::OneID;
 		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:          return nativeTextureSwizzle ? MVKDescriptorCPULayout::OneID : MVKDescriptorCPULayout::OneIDMeta;
 		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:          return nativeTAtomic ? MVKDescriptorCPULayout::OneID : MVKDescriptorCPULayout::TwoID2Meta;
+		// ⚠ : back to the plain 8-byte descriptor. grew this to a meta word because a
+		// texel buffer carried a residual texel offset and, with argument buffers OFF, the CPU
+		// descriptor was the only place to put it.  The residual is gone.
 		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:   return MVKDescriptorCPULayout::OneID;
 		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:   return nativeTAtomic ? MVKDescriptorCPULayout::OneID : MVKDescriptorCPULayout::TwoID2Meta;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:         return MVKDescriptorCPULayout::OneID2Meta;
@@ -437,7 +478,8 @@ static MVKDescriptorCPULayout pickCPULayout(
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return MVKDescriptorCPULayout::OneID2Meta;
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return MVKDescriptorCPULayout::OneID2Meta;
 		case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:       return MVKDescriptorCPULayout::OneID;
-		case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:   return argBuf == MVKArgumentBufferMode::Off ? MVKDescriptorCPULayout::InlineData : MVKDescriptorCPULayout::None;
+		case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:   return (argBuf == MVKArgumentBufferMode::Off || retainCPUForGSDirectBind) ? MVKDescriptorCPULayout::InlineData : MVKDescriptorCPULayout::None;
+		case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: return MVKDescriptorCPULayout::OneID;
 		default:                                        return MVKDescriptorCPULayout::None;
 	}
 }
@@ -447,6 +489,7 @@ static MVKDescriptorGPULayout pickGPULayout(
   uint32_t count,
   MVKArgumentBufferMode argBuf,
   MVKDevice* dev,
+  bool selfContained = false,
   ImmutableSamplerPlaneInfo planes = ImmutableSamplerPlaneInfo::MaxSize()) {
 	if (argBuf == MVKArgumentBufferMode::Off || count == 0)
 		return MVKDescriptorGPULayout::None;
@@ -454,22 +497,30 @@ static MVKDescriptorGPULayout pickGPULayout(
 	MVKDescriptorGPULayout storageImg = nativeTAtomic ? MVKDescriptorGPULayout::Texture : MVKDescriptorGPULayout::TexBufSoA;
 	switch (type) {
 		case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-			if (planes.planeCount() > 2)
+			if (planes.planeCount() > 2) {
 				return MVKDescriptorGPULayout::Tex3SampSoA;
-			if (planes.planeCount() == 2)
+			}
+			if (planes.planeCount() == 2) {
 				return MVKDescriptorGPULayout::Tex2SampSoA;
+			}
 			return MVKDescriptorGPULayout::TexSampSoA;
 		case VK_DESCRIPTOR_TYPE_SAMPLER:                return MVKDescriptorGPULayout::Sampler;
 		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:          return MVKDescriptorGPULayout::Texture;
 		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:          return storageImg;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:   return MVKDescriptorGPULayout::Texture;
 		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:   return storageImg;
-		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:         return MVKDescriptorGPULayout::BufferAuxSize;
-		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:         return MVKDescriptorGPULayout::BufferAuxSize;
+		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+			return MVKDescriptorGPULayout::BufferAuxSize;
+		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+			return MVKDescriptorGPULayout::BufferAuxSize;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return MVKDescriptorGPULayout::BufferAuxSize;
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return MVKDescriptorGPULayout::BufferAuxSize;
 		case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:       return MVKDescriptorGPULayout::Texture;
-		case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:   return MVKDescriptorGPULayout::OutlinedData;
+		case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+			if (selfContained)
+				return MVKDescriptorGPULayout::InlineData;
+			return MVKDescriptorGPULayout::OutlinedData;
+		case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: return MVKDescriptorGPULayout::AccelStruct;
 		default:                                        return MVKDescriptorGPULayout::None;
 	}
 }
@@ -543,6 +594,13 @@ static id<MTLArgumentEncoder> createArgumentEncoder(MVKArrayRef<const MVKDescrip
 					break;
 				}
 
+				// inline-header layout: an AccelStruct slot holds the structure's
+				// Vulkan device address, a ulong — the converter declares the member as `ulong`
+				// and derives the Metal structure from the header word behind it.
+				case MVKDescriptorGPULayout::AccelStruct:
+					[list addObject:argumentDescriptor(index, access, MTLDataTypeULong, count)];
+					break;
+
 				case MVKDescriptorGPULayout::OutlinedData:
 					[list addObject:argumentDescriptor(index, access, MTLDataTypePointer)];
 					break;
@@ -567,6 +625,7 @@ static id<MTLArgumentEncoder> createArgumentEncoder(MVKArrayRef<const MVKDescrip
 					break;
 				}
 
+
 				case MVKDescriptorGPULayout::None:
 					break;
 			}
@@ -575,28 +634,61 @@ static id<MTLArgumentEncoder> createArgumentEncoder(MVKArrayRef<const MVKDescrip
 	}
 }
 
-static uint32_t writeAuxOffsets(uint32_t* write, MVKArrayRef<const MVKDescriptorBinding> bindings, uint32_t base, uint32_t auxSize) {
-	uint32_t end = base + auxSize;
-	uint32_t sizeBufIdx = 1; // First is taken by the pointer to the size buf itself
+// ⚠ `base` MUST be 8-aligned. The metadata array's element is the 8-byte
+// `MVKDescriptorGPUMeta` record, which the shader reads as `uint2` — an 8-byte-aligned MSL vector
+// load.  The callers align it; this asserts it, because a misaligned `uint2` load is undefined
+// rather than slow and would be invisible in a review.
+static uint64_t writeAuxOffsetsU64(uint32_t* write, uint32_t numAuxOffsets, MVKArrayRef<const MVKDescriptorBinding> bindings, uint64_t base, uint64_t auxSize, bool& overflowed) {
+	assert((base % alignof(uint64_t)) == 0 && "the spvDescMeta array must be 8-byte aligned");
+	const uint64_t maxU32 = std::numeric_limits<uint32_t>::max();
+	// the array end of the aux-index bound. `write` has `numAuxOffsets` slots, the count the
+	// layout pass summed with the same numAuxOffsetsFor() that assigned every auxIndex, so the two
+	// disagree only through a defect — the legacy path did, and its wild store here left no diagnostic at
+	// all.  The layout pass refuses such a layout (the other end); this keeps the store itself from
+	// landing while that refusal is still on its way back to the caller.
+	auto put = [&](uint32_t idx, uint64_t v) {
+		if (v > maxU32) { overflowed = true; return; }
+		if (idx < numAuxOffsets) { write[idx] = static_cast<uint32_t>(v); return; }
+		assert(!"Descriptor layout aux index past aux array");
+	};
+	uint64_t end = mvkAddCheckedU64(base, auxSize, overflowed);
+	uint64_t sizeBufIdx = 1; // First is taken by the pointer to the size buf itself
 	for (auto& binding : bindings) {
 		auto layout = binding.gpuLayout;
+		// a texel-buffer binding's record sits at its TEXTURE resource index, which is
+		// `sizeBufIdx` here (a TexBufSoA binding lays its textures out first, its atomic buffers
+		// after, so the texture sub-array starts at the binding's base index either way).
+		// Widens the same rule from texel buffers to every image class that carries a null
+		// bit.  ⚠ : the test is the binding's HAS_IMAGE_META flag, which the layout pass sets
+		// from the layout pass.  It used to be `auxIndex != ~0u`, which is not a test for
+		// an aux slot at all — `auxIndex` shared storage with `immSamplerIndex`, so every
+		// immutable-sampler binding took this branch and wrote past the aux array.
 		if (needsAuxOffset(layout)) {
+			const uint64_t recOff = mvkAddCheckedU64(base, mvkMulCheckedU64(sizeBufIdx, sizeof(MVKDescriptorGPUMeta), overflowed), overflowed);
 			switch (layout) {
 				case MVKDescriptorGPULayout::BufferAuxSize:
-					write[binding.auxIndex] = base + sizeBufIdx * sizeof(uint32_t);
+					put(binding.auxIndex, recOff);
 					break;
 				case MVKDescriptorGPULayout::OutlinedData:
-					end = alignDescriptorOffset(end, 16);
-					write[binding.auxIndex] = end;
-					end += binding.descriptorCount;
+					// an inline uniform block with a metadata record claims TWO slots —
+					// [auxIndex] the offset of its DATA, [auxIndex + 1] the offset of its
+					// `spvDescMeta` record, at the same argument-buffer resource index every other
+					// class's record sits at.  The flag, not `numAuxOffsets`, says whether the
+					// second slot exists, so the two halves can never disagree.
+					if (binding.hasIUBMeta())
+						put(binding.auxIndex + 1, recOff);
+					end = mvkAlignCheckedU64(end, 16, overflowed);
+					put(binding.auxIndex, end);
+					end = mvkAddCheckedU64(end, binding.descriptorCount, overflowed);
 					break;
 				default:
 					assert(0);
 			}
 		}
-		uint32_t count = descriptorGPUBindingCount(layout) * binding.descriptorCount;
-		sizeBufIdx += binding.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? 1 : count;
+		const uint64_t count = mvkMulCheckedU64(descriptorGPUBindingCount(layout), binding.descriptorCount, overflowed);
+		sizeBufIdx = mvkAddCheckedU64(sizeBufIdx, (binding.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) ? 1ull : count, overflowed);
 	}
+	if (end > maxU32) { overflowed = true; }
 	return end;
 }
 
@@ -619,26 +711,142 @@ static std::atomic<uint32_t> sActiveMetalFXInteropLayoutCount{0};
 
 MVKDescriptorSetLayout::MVKDescriptorSetLayout(MVKDevice* device): MVKVulkanAPIDeviceObject(device) {}
 
+MVKDescriptorSetLayout::~MVKDescriptorSetLayout() {
+	if (_embeddedSamplerIndex != ~0u) {
+		_device->detachEmbeddedSamplerSlice(_embeddedSamplerIndex);
+		_embeddedSamplerIndex = ~0u;
+	}
+	if (isMetalFXInteropLayout()) {
+		sActiveMetalFXInteropLayoutCount.fetch_sub(1u, std::memory_order_acq_rel);
+	}
+	if (MVKDescriptorSetLayout* twin = _argBufTwin.load(std::memory_order_acquire)) {
+		twin->destroy();
+	}
+}
+
 MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo) {
+	return CreateImpl(device, pCreateInfo, false);
+}
+
+static MVKDescriptorSetLayout* createRefusedDescriptorSetLayout(MVKDevice* device, VkResult err = VK_ERROR_UNKNOWN) {
+	VkDescriptorSetLayoutCreateInfo emptyInfo = {
+		VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		nullptr,
+		0,
+		0,
+		nullptr
+	};
+	MVKDescriptorSetLayout* errRet = MVKDescriptorSetLayout::Create(device, &emptyInfo);
+	if (errRet) {
+		errRet->setConfigurationResult(err);
+	}
+	return errRet;
+}
+
+MVKDescriptorSetLayout* MVKDescriptorSetLayout::CreateImpl(MVKDevice* device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo, bool isPushArgBufTwin) {
 	using Constructor = MVKInlineObjectConstructor<MVKDescriptorSetLayout>;
 	const VkDescriptorBindingFlags* flagList = getBindingFlags(pCreateInfo);
+	const bool isDescriptorBuffer = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+	const bool isPush = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+	const bool isEmbeddedImmutableSamplers = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT);
+	const uint64_t maxU32 = std::numeric_limits<uint32_t>::max();
 	uint32_t numBindings = pCreateInfo->bindingCount;
-	uint32_t numImmutableSamplers = 0;
-	uint32_t numAuxOffsets = 0;
+	uint64_t numImmutableSamplersU64 = 0;
+	uint64_t numAuxOffsetsU64 = 0;
+	bool pass1Overflow = false;
 	const VkDescriptorSetLayoutBinding* variableDesc = nullptr;
 	bool needsSizeBuf = false;
 	bool hasAnyBindings = false;
 
-	MVKArgumentBufferMode argBufMode = pickArgumentBufferMode(device, pCreateInfo);
+	if (isEmbeddedImmutableSamplers) {
+		if (!isDescriptorBuffer) {
+			device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT requires VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT (VUID-VkDescriptorSetLayoutCreateInfo-flags-08001).");
+			return createRefusedDescriptorSetLayout(device);
+		}
+		if (isPush) {
+			device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT cannot be combined with VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT.");
+			return createRefusedDescriptorSetLayout(device);
+		}
+		if (!device->hasEnabledDescriptorBuffers()) {
+			device->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT requires descriptorBuffer feature enabled on the device.");
+			return createRefusedDescriptorSetLayout(device, VK_ERROR_FEATURE_NOT_PRESENT);
+		}
+		for (uint32_t i = 0; i < numBindings; i++) {
+			const VkDescriptorSetLayoutBinding& bind = pCreateInfo->pBindings[i];
+			if (bind.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
+				device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT requires all bindings to have descriptorType VK_DESCRIPTOR_TYPE_SAMPLER (VUID-VkDescriptorSetLayoutBinding-flags-08005).");
+				return createRefusedDescriptorSetLayout(device);
+			}
+			if (bind.descriptorCount > 1u) {
+				device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT requires descriptorCount <= 1 on all bindings (VUID-VkDescriptorSetLayoutBinding-flags-08006).");
+				return createRefusedDescriptorSetLayout(device);
+			}
+			if (bind.descriptorCount == 1u && (!bind.pImmutableSamplers || bind.pImmutableSamplers[0] == VK_NULL_HANDLE)) {
+				device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT requires a valid immutable sampler for every binding with descriptorCount == 1 (VUID-VkDescriptorSetLayoutBinding-flags-08007).");
+				return createRefusedDescriptorSetLayout(device);
+			}
+			if (flagList && mvkIsAnyFlagEnabled(flagList[i], VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) {
+				device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT cannot use VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT.");
+				return createRefusedDescriptorSetLayout(device);
+			}
+		}
+	}
+
+	if (isDescriptorBuffer) {
+		// Defensive VUID-08002 / VUID-08003 rejection.
+		if (mvkIsAnyFlagEnabled(pCreateInfo->flags,
+		                        VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT |
+		                        VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT)) {
+			device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT cannot be combined with UPDATE_AFTER_BIND_POOL_BIT or HOST_ONLY_POOL_BIT_EXT.");
+			return createRefusedDescriptorSetLayout(device);
+		}
+		for (uint32_t i = 0; i < numBindings; i++) {
+			const VkDescriptorSetLayoutBinding& bind = pCreateInfo->pBindings[i];
+			if (bind.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+			    bind.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+				device->reportError(VK_ERROR_UNKNOWN, "vkCreateDescriptorSetLayout(): dynamic buffer descriptors cannot be used with VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT (VUID-VkDescriptorSetLayoutCreateInfo-flags-08000).");
+				return createRefusedDescriptorSetLayout(device);
+			}
+			if (bind.descriptorCount == 0) { continue; }
+			switch (bind.descriptorType) {
+				case VK_DESCRIPTOR_TYPE_SAMPLER:
+				case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+					if (bind.pImmutableSamplers) {
+						for (uint32_t sIdx = 0; sIdx < bind.descriptorCount; sIdx++) {
+							MVKSampler* immSamp = reinterpret_cast<MVKSampler*>(bind.pImmutableSamplers[sIdx]);
+							if (device->usesSamplerReductionLowering() && immSamp &&
+								immSamp->getSamplerRecord().loweringMask(false, true) != 0u) {
+								device->reportError(VK_ERROR_UNKNOWN,
+													"vkCreateDescriptorSetLayout(): %s layout embeds an immutable min/max reduction sampler, which requires shader emulation on %s and cannot be encoded into 8-byte descriptor buffer descriptors.",
+													VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
+													device->getPhysicalDevice()->getMTLDevice().name.UTF8String);
+								return createRefusedDescriptorSetLayout(device);
+							}
+						}
+					}
+					break;
+				default:
+					break;
+			}
+		}
+	}
+
+	MVKArgumentBufferMode argBufMode = (isDescriptorBuffer && !isPush) ? MVKArgumentBufferMode::Metal3 : pickArgumentBufferMode(device, pCreateInfo);
+	// whether texel-buffer descriptors carry a `spvDescMeta` record (their residual texel
+	// offset). One device-level predicate, the same one that decides the advertised properties and
+	// the MSL option the pipelines compile with.
+	const bool iubMeta   = device->usesInlineUniformBlockMeta();	//
 
 	for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
 		const VkDescriptorSetLayoutBinding& bind = pCreateInfo->pBindings[i];
 		if (canUseImmutableSamplers(bind.descriptorType) && bind.pImmutableSamplers)
-			numImmutableSamplers += bind.descriptorCount;
-		auto layout = pickGPULayout(bind.descriptorType, bind.descriptorCount, argBufMode, device);
-		if (needsAuxOffset(layout))
-			numAuxOffsets++;
-		needsSizeBuf |= needsAuxBuf(layout);
+			numImmutableSamplersU64 = mvkAddCheckedU64(numImmutableSamplersU64, bind.descriptorCount, pass1Overflow);
+		auto layout = pickGPULayout(bind.descriptorType, bind.descriptorCount, argBufMode, device, isDescriptorBuffer);
+		if (!isDescriptorBuffer) {
+			// an inline uniform block with a record claims TWO slots; every other binding one.
+			numAuxOffsetsU64 = mvkAddCheckedU64(numAuxOffsetsU64, numAuxOffsetsFor(layout, bind.descriptorType, iubMeta), pass1Overflow);
+			needsSizeBuf |= needsAuxBuf(layout, bind.descriptorType, iubMeta);
+		}
 		if (bind.descriptorCount > 0) {
 			if (flagList && mvkIsAnyFlagEnabled(flagList[i], VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
 				variableDesc = &bind;
@@ -646,10 +854,23 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const 
 		}
 	}
 
-	if (!hasAnyBindings)
-		argBufMode = MVKArgumentBufferMode::Off; // Metal doesn't like argument encoders with no elements
+	// guard immutable-sampler & aux-offset array allocations before Constructor::Create
+	// so huge descriptorCounts cannot wrap uint32_t and under-allocate inline arrays.
+	const uint64_t immSamplerBytes = mvkMulCheckedU64(numImmutableSamplersU64, sizeof(MVKSampler*), pass1Overflow);
+	const uint64_t auxOffsetBytes  = mvkMulCheckedU64(numAuxOffsetsU64, sizeof(uint32_t), pass1Overflow);
+	if (pass1Overflow || numImmutableSamplersU64 > maxU32 || numAuxOffsetsU64 > maxU32 ||
+		immSamplerBytes > maxU32 || auxOffsetBytes > maxU32) {
+		return createRefusedDescriptorSetLayout(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+	}
+	const uint32_t numImmutableSamplers = static_cast<uint32_t>(numImmutableSamplersU64);
+	const uint32_t numAuxOffsets = static_cast<uint32_t>(numAuxOffsetsU64);
 
-	bool isVariable = variableDesc && pickGPULayout(variableDesc->descriptorType, 1, argBufMode, device) != MVKDescriptorGPULayout::OutlinedData;
+	if (!hasAnyBindings && !isDescriptorBuffer)
+		argBufMode = MVKArgumentBufferMode::Off; // Metal doesn't like argument encoders with no elements
+	if (isDescriptorBuffer)
+		assert(argBufMode == MVKArgumentBufferMode::Metal3 || isPush);
+
+	bool isVariable = variableDesc && pickGPULayout(variableDesc->descriptorType, 1, argBufMode, device, isDescriptorBuffer) != MVKDescriptorGPULayout::OutlinedData;
 	void* auxOffsets;
 
 	MVKDescriptorSetLayout* ret = Constructor::Create(
@@ -663,21 +884,159 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const 
 		device
 	);
 
-	bool isPush = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
 	ret->_auxOffsets = static_cast<uint32_t*>(auxOffsets);
 	ret->_numAuxOffsets = numAuxOffsets;
 	ret->_argBufMode = argBufMode;
 	ret->_flags |= MVKFlagList<Flag>(Flag::IsPushDescriptorSetLayout, isPush);
 	ret->_flags |= MVKFlagList<Flag>(Flag::IsVariable,                isVariable);
+	ret->_flags |= MVKFlagList<Flag>(Flag::IsDescriptorBuffer,        isDescriptorBuffer);
+	ret->_flags |= MVKFlagList<Flag>(Flag::IsEmbeddedImmutableSamplers, isEmbeddedImmutableSamplers);
 
 
+	bool hasAccelStruct = false;
+	bool hasIOSurfCandidates = false;
+	bool hasUpdateAfterBind = false;
+	bool hasAnyGeometryStageBinding = false;
+	bool hasDynamicLifetimeFlags = device->getMVKConfig().liveCheckAllResources;
+	bool hasVariableBinding = false;
+	uint64_t gsBufSlots = 0, gsTexSlots = 0, gsSampSlots = 0, maxGSInlineBytes = 0;
+	const bool nativeTexAtomics = device->getPhysicalDevice()->getMetalFeatures()->nativeTextureAtomics;
 	for (uint32_t i = 0; i < numBindings; i++) {
 		ret->_bindings[i].populate(pCreateInfo->pBindings[i]);
-		if (flagList)
+		if (flagList) {
 			ret->_bindings[i].flags |= flagList[i] & MVK_DESCRIPTOR_BINDING_ALL_VULKAN_FLAG_BITS;
+			if (mvkIsAnyFlagEnabled(flagList[i], VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)) {
+				hasUpdateAfterBind = true;
+			}
+			if (mvkIsAnyFlagEnabled(flagList[i],
+			                        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+			                        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+			                        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT)) {
+				hasDynamicLifetimeFlags = true;
+			}
+			if (mvkIsAnyFlagEnabled(flagList[i], VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) {
+				hasVariableBinding = true;
+			}
+		}
+		if (pCreateInfo->pBindings[i].descriptorCount) {
+			const uint64_t cnt = pCreateInfo->pBindings[i].descriptorCount;
+			if (mvkIsAnyFlagEnabled(pCreateInfo->pBindings[i].stageFlags, VK_SHADER_STAGE_GEOMETRY_BIT)) {
+				hasAnyGeometryStageBinding = true;
+				switch (pCreateInfo->pBindings[i].descriptorType) {
+					case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+					case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+					case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+					case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+					case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+						gsBufSlots += cnt;
+						break;
+					case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+						gsBufSlots += 1u;
+						maxGSInlineBytes = std::max<uint64_t>(maxGSInlineBytes, cnt);
+						break;
+					case VK_DESCRIPTOR_TYPE_SAMPLER:
+						gsSampSlots += cnt;
+						break;
+					case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+					case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+					case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+						gsTexSlots += cnt;
+						break;
+					case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+					case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+						gsTexSlots += cnt;
+						if (!nativeTexAtomics) { gsBufSlots += cnt; }
+						break;
+					case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+						uint64_t planes = 1u;
+						if (pCreateInfo->pBindings[i].pImmutableSamplers) {
+							for (uint32_t sIdx = 0; sIdx < pCreateInfo->pBindings[i].descriptorCount; sIdx++) {
+								MVKSampler* immS = reinterpret_cast<MVKSampler*>(pCreateInfo->pBindings[i].pImmutableSamplers[sIdx]);
+								if (immS) { planes = std::max<uint64_t>(planes, immS->getPlaneCount()); }
+							}
+						}
+						gsTexSlots += cnt * planes;
+						gsSampSlots += cnt;
+						break;
+					}
+					default:
+						gsBufSlots += cnt;
+						gsTexSlots += cnt;
+						gsSampSlots += cnt;
+						break;
+				}
+			}
+			switch (pCreateInfo->pBindings[i].descriptorType) {
+				case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+					hasAccelStruct = true;
+					break;
+				case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+				case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+				case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+				case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+					hasIOSurfCandidates = true;
+					break;
+				default:
+					break;
+			}
+		}
 	}
+	const auto* gsMtlFeats = device->getPhysicalDevice()->getMetalFeatures();
+	const bool fitsGSDirectBindCaps =
+		gsBufSlots <= kMVKMaxBufferCount &&
+		gsTexSlots <= std::min<uint32_t>(gsMtlFeats->maxPerStageTextureCount, kMVKMaxTextureCount) &&
+		gsSampSlots <= std::min<uint32_t>(gsMtlFeats->maxPerStageSamplerCount, kMVKMaxSamplerCount) &&
+		maxGSInlineBytes <= 4096u;
+	const bool hasGeometryDirectBind =
+		!isPushArgBufTwin &&
+		!isDescriptorBuffer &&
+		!mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT) &&
+		argBufMode == MVKArgumentBufferMode::Metal3 &&
+		ret->getEnabledFeatures().geometryShader &&
+		hasAnyGeometryStageBinding &&
+		fitsGSDirectBindCaps &&
+		!hasDynamicLifetimeFlags &&
+		!hasVariableBinding &&
+		!mvkIsAnyFlagEnabled(pCreateInfo->flags,
+		                     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT |
+		                     VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT) &&
+		!false;
+	// sets of this layout pre-fill their acceleration-structure slots (initDescriptorSet).
+	ret->_flags |= MVKFlagList<Flag>(Flag::HasAccelStruct, hasAccelStruct);
+	ret->_flags |= MVKFlagList<Flag>(Flag::HasIOSurfaceCandidateBindings, hasIOSurfCandidates);
+	ret->_flags |= MVKFlagList<Flag>(Flag::HasUpdateAfterBindBindings, hasUpdateAfterBind);
+	ret->_flags |= MVKFlagList<Flag>(Flag::HasGeometryDirectBindBindings, hasGeometryDirectBind);
 
 	qsort(ret->_bindings.data(), ret->_bindings.size(), sizeof(_bindings[0]), bindingCompare);
+
+	if (device->getMVKConfig().metalFXUpscaleEnabled &&
+	    !isPush && !isPushArgBufTwin &&
+	    pCreateInfo->flags == 0 &&
+	    numImmutableSamplers == 0u &&
+	    !hasUpdateAfterBind && !hasVariableBinding &&
+	    numBindings == 3u) {
+		const auto& b0 = ret->_bindings[0];
+		const auto& b1 = ret->_bindings[1];
+		const auto& b2 = ret->_bindings[2];
+		const bool noBindingFlags =
+			((b0.flags | b1.flags | b2.flags) & MVK_DESCRIPTOR_BINDING_ALL_VULKAN_FLAG_BITS) == 0u;
+		if (noBindingFlags &&
+		    b0.binding == MVK_METALFX_BINDING_UNIFORM &&
+		    b0.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+		    b0.descriptorCount == 1u &&
+		    b0.stageFlags == VK_SHADER_STAGE_COMPUTE_BIT &&
+		    b1.binding == MVK_METALFX_BINDING_SAMPLED &&
+		    b1.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+		    b1.descriptorCount == MVK_METALFX_SLOT_COUNT &&
+		    b1.stageFlags == VK_SHADER_STAGE_COMPUTE_BIT &&
+		    b2.binding == MVK_METALFX_BINDING_STORAGE &&
+		    b2.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+		    b2.descriptorCount == MVK_METALFX_SLOT_COUNT &&
+		    b2.stageFlags == VK_SHADER_STAGE_COMPUTE_BIT) {
+			ret->_flags.add(Flag::IsMetalFXInteropLayout);
+			sActiveMetalFXInteropLayoutCount.fetch_add(1u, std::memory_order_release);
+		}
+	}
 
 	// Gather immutable samplers
 	if (numImmutableSamplers) {
@@ -700,23 +1059,32 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const 
 			break;
 	}
 
-	// Initialize binding layouts
-	uint32_t gpuOffset = 0;
-	uint32_t bindingCount = 0;
-	uint32_t cpuOffset = 0;
+	// Initialize binding layouts (checked 64-bit accumulators to prevent 32-bit wrap
+	// in ABI-pinned MVKDescriptorBinding/MVKDescriptorSet offsets and getDescriptorBufferSize()).
+	uint64_t gpuOffset = 0;
+	uint64_t bindingCount = 0;
+	uint64_t cpuOffset = 0;
 	uint32_t auxOffset = 0;
 	uint32_t cpuAlign = 1;
 	uint32_t gpuAlign = 1;
-	uint32_t sizeBufSize = 0;
+	uint64_t sizeBufSize = 0;
+	uint64_t dynamicOffsetCount64 = 0;
+	uint64_t stageBufCnt[kMVKShaderStageCount] = {};
+	uint64_t stageTexCnt[kMVKShaderStageCount] = {};
+	uint64_t stageSampCnt[kMVKShaderStageCount] = {};
+	uint64_t stageDynCnt[kMVKShaderStageCount] = {};
+	bool layoutOverflow = false;
 	bool hasOutlinedData = false;
+	uint64_t fixedOutlinedBytes64 = 0;
 	if (needsSizeBuf && argBufMode != MVKArgumentBufferMode::Off) {
 		gpuOffset += descriptorGPUSizeMetal3(MVKDescriptorGPULayout::Buffer);
 		bindingCount += 1;
 	}
+	bool auxOverflowPlanted = false;	// Diagnostic toggle; see the loop body
 	for (auto& binding : ret->_bindings) {
 		ImmutableSamplerPlaneInfo planes = getPlaneCount(binding, ret->_immutableSamplers.data());
-		MVKDescriptorCPULayout cpu = pickCPULayout(binding.descriptorType, binding.descriptorCount, argBufMode, device, planes);
-		MVKDescriptorGPULayout gpu = pickGPULayout(binding.descriptorType, binding.descriptorCount, argBufMode, device, planes);
+		MVKDescriptorCPULayout cpu = pickCPULayout(binding.descriptorType, binding.descriptorCount, argBufMode, device, planes, hasGeometryDirectBind);
+		MVKDescriptorGPULayout gpu = pickGPULayout(binding.descriptorType, binding.descriptorCount, argBufMode, device, isDescriptorBuffer, planes);
 		binding.perDescriptorResourceCount = perDescriptorResourceCount(binding.descriptorType, gpu, argBufMode, device, planes);
 		binding.cpuLayout = cpu;
 		binding.gpuLayout = gpu;
@@ -727,39 +1095,110 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const 
 			binding.auxIndex = ~0u;
 			continue;
 		}
-		MVKShaderStageResourceBinding resourceCount = binding.totalResourceCount();
+		const uint64_t bindDescCnt = binding.getDescriptorCount(binding.descriptorCount);
+		const uint64_t bindBufCnt  = mvkMulCheckedU64(binding.perDescriptorResourceCount.buffer, bindDescCnt, layoutOverflow);
+		const uint64_t bindTexCnt  = mvkMulCheckedU64(binding.perDescriptorResourceCount.texture, bindDescCnt, layoutOverflow);
+		const uint64_t bindSampCnt = mvkMulCheckedU64(binding.perDescriptorResourceCount.sampler, bindDescCnt, layoutOverflow);
+		const uint64_t bindDynCnt  = mvkMulCheckedU64(binding.perDescriptorResourceCount.dynamicOffset, bindDescCnt, layoutOverflow);
+		if (bindBufCnt > maxU32 || bindTexCnt > maxU32 || bindSampCnt > maxU32 || bindDynCnt > maxU32) {
+			layoutOverflow = true;
+		}
+		MVKShaderStageResourceBinding resourceCount = layoutOverflow ? MVKShaderStageResourceBinding{} : binding.totalResourceCount();
 		for (uint32_t i = 0; i < kMVKShaderStageCount; i++) {
 			auto stage = static_cast<MVKShaderStage>(i);
-			if (mvkIsAnyFlagEnabled(binding.stageFlags, mvkVkShaderStageFlagBitsFromMVKShaderStage(stage)))
-				ret->_totalResourceCount.stages[stage] += resourceCount;
+			// Use the stage-mask form so a mesh-only or task-only binding is counted on the
+			// slot that executes it (Geometry / Vertex). With the single-bit form its resources
+			// and stride.dynamicOffsetBufferIndex remained 0, silently discarding dynamic offsets.
+			if (mvkIsAnyFlagEnabled(binding.stageFlags, mvkVkShaderStageFlagsFromMVKShaderStage(stage))) {
+				stageBufCnt[i]  = mvkAddCheckedU64(stageBufCnt[i], bindBufCnt, layoutOverflow);
+				stageTexCnt[i]  = mvkAddCheckedU64(stageTexCnt[i], bindTexCnt, layoutOverflow);
+				stageSampCnt[i] = mvkAddCheckedU64(stageSampCnt[i], bindSampCnt, layoutOverflow);
+				stageDynCnt[i]  = mvkAddCheckedU64(stageDynCnt[i], bindDynCnt, layoutOverflow);
+				if (stageBufCnt[i] > maxU32 || stageTexCnt[i] > maxU32 || stageSampCnt[i] > maxU32 || stageDynCnt[i] > maxU32) {
+					layoutOverflow = true;
+				}
+				if (!layoutOverflow) {
+					ret->_totalResourceCount.stages[stage] += resourceCount;
+				}
+			}
 		}
-		if (!binding.isVariable())
-			ret->_dynamicOffsetCount += resourceCount.dynamicOffsetBufferIndex;
+		if (!binding.isVariable()) {
+			dynamicOffsetCount64 = mvkAddCheckedU64(dynamicOffsetCount64, bindDynCnt, layoutOverflow);
+			if (dynamicOffsetCount64 > maxU32) { layoutOverflow = true; }
+		}
 		hasOutlinedData |= gpu == MVKDescriptorGPULayout::OutlinedData;
-		cpuOffset = alignDescriptorOffset(cpuOffset, descriptorCPUAlign(cpu));
+		if (gpu == MVKDescriptorGPULayout::OutlinedData && !binding.isVariable()) {
+			fixedOutlinedBytes64 = mvkAddCheckedU64(mvkAlignCheckedU64(fixedOutlinedBytes64, 16, layoutOverflow), binding.descriptorCount, layoutOverflow);
+		}
+		cpuOffset = mvkAlignCheckedU64(cpuOffset, descriptorCPUAlign(cpu), layoutOverflow);
 		cpuAlign = std::max(cpuAlign, descriptorCPUAlign(cpu));
 		if (argBufMode != MVKArgumentBufferMode::ArgEncoder) {
-			gpuOffset = alignDescriptorOffset(gpuOffset, descriptorGPUAlignMetal3(gpu));
+			gpuOffset = mvkAlignCheckedU64(gpuOffset, descriptorGPUAlignMetal3(gpu), layoutOverflow);
 			gpuAlign = std::max(gpuAlign, descriptorGPUAlignMetal3(gpu));
 		}
-		binding.cpuOffset = cpuOffset;
+		if (cpuOffset > maxU32 || gpuOffset > maxU32 || bindingCount > maxU32) {
+			layoutOverflow = true;
+		}
+		binding.cpuOffset = layoutOverflow ? 0u : static_cast<uint32_t>(cpuOffset);
 		uint32_t count = binding.descriptorCount;
 		if (binding.isVariable())
 			count = 0; // Variable size will be added later
-		cpuOffset += descriptorCPUSize(cpu) * count;
+		cpuOffset = mvkAddCheckedU64(cpuOffset, mvkMulCheckedU64(descriptorCPUSize(cpu), count, layoutOverflow), layoutOverflow);
 		if (argBufMode == MVKArgumentBufferMode::ArgEncoder) {
-			binding.argBufID = bindingCount;
+			binding.argBufID = layoutOverflow ? 0u : static_cast<uint32_t>(bindingCount);
 		} else {
-			binding.gpuOffset = gpuOffset;
-			gpuOffset += descriptorGPUSizeMetal3(gpu, count);
+			binding.gpuOffset = layoutOverflow ? 0u : static_cast<uint32_t>(gpuOffset);
+			gpuOffset = mvkAddCheckedU64(gpuOffset, descriptorGPUSizeMetal3U64(gpu, count, layoutOverflow), layoutOverflow);
 		}
-		bindingCount += binding.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? 1 : descriptorGPUBindingCount(gpu) * count;
-		if (needsAuxBuf(binding.gpuLayout))
+		const uint64_t bindDelta = (binding.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+			? 1ull
+			: mvkMulCheckedU64(descriptorGPUBindingCount(gpu), count, layoutOverflow);
+		bindingCount = mvkAddCheckedU64(bindingCount, bindDelta, layoutOverflow);
+		if (cpuOffset > maxU32 || gpuOffset > maxU32 || bindingCount > maxU32) {
+			layoutOverflow = true;
+		}
+		if (!isDescriptorBuffer && needsAuxBuf(binding.gpuLayout, binding.descriptorType, iubMeta))
 			sizeBufSize = bindingCount;
-		if (needsAuxOffset(binding.gpuLayout))
-			binding.auxIndex = auxOffset++;
-		else if (!binding.hasImmutableSamplers())
+		// ⚠ : NO image-class binding claims a `spvDescMeta` record any more, so the image-metadata
+		// FLAG is never set and the write paths that read it are gone.  It existed because
+		// `auxIndex != ~0u` is not a test for one — `auxIndex` used to share storage with
+		// `immSamplerIndex`, so it read "assigned" for every immutable-sampler binding and crashed
+		// the write paths.
+		// the inline uniform block is the one binding that claims TWO aux slots — a BUFFER
+		// layout that needs its DATA offset and its record offset at the same time.
+		bool iubRecord = !isDescriptorBuffer && needsIUBMeta(binding.gpuLayout, binding.descriptorType, iubMeta);
+		if (iubRecord)
+			binding.flags |= MVK_DESCRIPTOR_BINDING_HAS_IUB_META_BIT;
+		uint32_t auxSlots = isDescriptorBuffer ? 0u : numAuxOffsetsFor(binding.gpuLayout, binding.descriptorType, iubMeta);
+		if (auxSlots) {
+			binding.auxIndex = auxOffset;
+			auxOffset += auxSlots;
+			// the first binding that owns a slot, so the bound below has a defect to catch.
+			if (false && !auxOverflowPlanted) {
+				binding.auxIndex = numAuxOffsets;
+				auxOverflowPlanted = true;
+			}
+			// the layout-time end of the aux-index bound. `numAuxOffsets` was summed by the
+			// first pass with this same numAuxOffsetsFor(), so a slot past it can only come from a
+			// defect like the prior issue, whose wild store produced no diagnostic and took a six-dylib
+			// bisect and an 86,412-case CTS run to attribute.  Refuse the layout instead; the array
+			// end (writeAuxOffsets) declines the store while this refusal is on its way back.
+			// Wrap-free: `auxIndex + auxSlots` is the shape the unsigned-range overflow invariant sweeps for.
+			if (binding.auxIndex > numAuxOffsets || auxSlots > numAuxOffsets - binding.auxIndex) {
+				ret->setConfigurationResult(device->reportError(VK_ERROR_INITIALIZATION_FAILED,
+					"Descriptor layout binding %u (descriptor type %d) claims aux slots %u..%u of a %u-slot aux array; "
+					"the layout is refused rather than written past its array.",
+					binding.binding, (int)binding.descriptorType, binding.auxIndex,
+					binding.auxIndex + auxSlots - 1, numAuxOffsets));
+			}
+		} else {
 			binding.auxIndex = ~0u;
+		}
+	}
+
+	if (layoutOverflow) {
+		ret->setConfigurationResult(VK_ERROR_OUT_OF_HOST_MEMORY);
+		return ret;
 	}
 
 	assert(needsSizeBuf == !!sizeBufSize);
@@ -768,37 +1207,108 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const 
 	if (hasOutlinedData)
 		gpuAlign = std::max(gpuAlign, 16u);
 
-	ret->_sizeBufSize = sizeBufSize;
-	ret->_cpuSize = cpuOffset;
+	const uint64_t dbSizeAlign = std::max<uint64_t>(16u, device->getPhysicalDevice()->getMetalFeatures()->mtlConstantBufferAlignment);
+
+	ret->_dynamicOffsetCount = static_cast<uint32_t>(dynamicOffsetCount64);
+	ret->_sizeBufSize = static_cast<uint32_t>(sizeBufSize);
+	ret->_cpuSize = static_cast<uint32_t>(cpuOffset);
 	ret->_cpuAlignment = cpuAlign;
 
 	if (isVariable) {
 		MVKDescriptorBinding& variable = ret->_bindings.back();
 		assert(variable.isVariable());
-		ret->_flags |= MVKFlagList<Flag>(Flag::IsSizeBufVariable,            needsAuxBuf(variable.gpuLayout));
+		ret->_flags |= MVKFlagList<Flag>(Flag::IsSizeBufVariable,            !isDescriptorBuffer && needsAuxBuf(variable.gpuLayout, variable.descriptorType));
+		// records per VARIABLE DESCRIPTOR, which is the binding's GPU binding count — the
+		// same multiplier `writeAuxOffsets` and the fixed-part accumulator above both use.  See
+		// MVKDescriptorSetLayout::sizeBufSize for why one-apiece was short.
+		if (!isDescriptorBuffer && needsAuxBuf(variable.gpuLayout, variable.descriptorType)) {
+			ret->_sizeBufVariableStride = variable.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+			                                  ? 1 : descriptorGPUBindingCount(variable.gpuLayout);
+		}
 		ret->_flags |= MVKFlagList<Flag>(Flag::IsDynamicOffsetCountVariable, needsDynamicOffset(variable.descriptorType));
 		ret->_cpuVariableElementSize = descriptorCPUSize(variable.cpuLayout);
 		ret->_gpuAlignment = gpuAlign;
+		// validate max-variable CPU/dynamic/sizeBuf spans in checked 64-bit.
+		const uint64_t maxVarCPU = mvkAddCheckedU64(cpuOffset, mvkMulCheckedU64(variable.descriptorCount, ret->_cpuVariableElementSize, layoutOverflow), layoutOverflow);
+		const uint64_t maxVarCPUAligned = mvkAlignCheckedU64(mvkAddCheckedU64(maxVarCPU, auxOffsetBytes, layoutOverflow), std::max<uint64_t>(cpuAlign, alignof(id)), layoutOverflow);
+		const uint64_t maxVarDyn = mvkAddCheckedU64(dynamicOffsetCount64, needsDynamicOffset(variable.descriptorType) ? static_cast<uint64_t>(variable.descriptorCount) : 0ull, layoutOverflow);
+		const uint64_t maxVarSizeBuf = mvkAddCheckedU64(sizeBufSize, mvkMulCheckedU64(ret->_sizeBufVariableStride, variable.descriptorCount, layoutOverflow), layoutOverflow);
+		const uint64_t maxVarSizeBufBytes = mvkMulCheckedU64(maxVarSizeBuf, sizeof(MVKDescriptorGPUMeta), layoutOverflow);
+		if (maxVarCPUAligned > maxU32 || maxVarDyn > maxU32 || maxVarSizeBuf > maxU32 || maxVarSizeBufBytes > maxU32) {
+			layoutOverflow = true;
+		}
 		if (argBufMode != MVKArgumentBufferMode::ArgEncoder) {
-			ret->_gpuAuxBase = gpuOffset;
-			ret->_gpuSize = gpuOffset;
-			ret->_gpuVariableElementSize = descriptorGPUSizeMetal3(variable.gpuLayout);
-			if (needsAuxBuf(variable.gpuLayout))
-				ret->_gpuVariableElementSize += sizeof(uint32_t);
+			gpuOffset = mvkAlignCheckedU64(gpuOffset, sizeof(uint64_t), layoutOverflow); // see the non-variable path
+			gpuAlign = std::max(gpuAlign, static_cast<uint32_t>(sizeof(uint64_t)));
+			// ⚠ : an SoA layout's sub-arrays after the first are addressed at the binding's
+			// MAXIMUM descriptor count by both the shader (SPIRV-Cross is told `descriptorCount`)
+			// and this driver's own writer (`enc.setSampler(…, binding.descriptorCount)`), so the
+			// area a variable binding claims is
+			//     (bindingCount - 1) * descriptorCount * stride   +   numVariable * stride
+			// and NOT numVariable * descriptorGPUSizeMetal3(), which is what this used to reserve.
+			// With one COMBINED_IMAGE_SAMPLER binding of MAX 8 allocated at 3, the old arithmetic
+			// put the aux metadata array 24 bytes INSIDE the sampler sub-array, so two sampler
+			// handles overwrote two spvDescMeta records — one of them another binding's. See
+			// MVKDescriptorSetLayout::gpuVariableBytes.
+			const uint32_t varStride = descriptorGPUStrideMetal3(variable.gpuLayout);
+			const uint32_t varBindings = descriptorGPUBindingCount(variable.gpuLayout);
+			const uint64_t fixedExtra64 = (varBindings > 1)
+				? mvkMulCheckedU64(mvkMulCheckedU64(varBindings - 1, variable.descriptorCount, layoutOverflow), varStride, layoutOverflow)
+				: 0ull;
+			uint32_t varElemSize = varStride;
+			if (!isDescriptorBuffer && needsAuxBuf(variable.gpuLayout, variable.descriptorType))
+				varElemSize += sizeof(MVKDescriptorGPUMeta);
+			const uint64_t maxVarMainGPU = mvkAddCheckedU64(fixedExtra64, mvkMulCheckedU64(variable.descriptorCount, varStride, layoutOverflow), layoutOverflow);
+			const uint64_t maxVarAuxGPU = mvkAddCheckedU64(maxVarSizeBufBytes, fixedOutlinedBytes64, layoutOverflow);
+			const uint64_t maxTotalGPU = mvkAddCheckedU64(mvkAddCheckedU64(gpuOffset, maxVarMainGPU, layoutOverflow), maxVarAuxGPU, layoutOverflow);
+			const uint64_t maxTotalGPUAligned = mvkAlignCheckedU64(maxTotalGPU, std::max<uint64_t>(gpuAlign, dbSizeAlign), layoutOverflow);
+			if (gpuOffset > maxU32 || fixedExtra64 > maxU32 || maxTotalGPUAligned > maxU32) {
+				layoutOverflow = true;
+			}
+			if (layoutOverflow) {
+				ret->setConfigurationResult(VK_ERROR_OUT_OF_HOST_MEMORY);
+				return ret;
+			}
+			ret->_gpuAlignment = gpuAlign;
+			ret->_gpuAuxBase = static_cast<uint32_t>(gpuOffset);
+			ret->_gpuSize = static_cast<uint32_t>(gpuOffset);
+			ret->_gpuVariableFixedExtra = static_cast<uint32_t>(fixedExtra64);
+			ret->_gpuVariableElementSize = varElemSize;
+		} else if (layoutOverflow) {
+			ret->setConfigurationResult(VK_ERROR_OUT_OF_HOST_MEMORY);
+			return ret;
 		}
 	} else {
 		if (argBufMode == MVKArgumentBufferMode::ArgEncoder) {
 			id<MTLArgumentEncoder> enc = createArgumentEncoder(ret->_bindings, device, sizeBufSize != 0, 0);
 			ret->_mtlArgumentEncoder->init(enc, std::memory_order_relaxed);
-			gpuOffset = static_cast<uint32_t>(ret->_mtlArgumentEncoder->getEncodedLength());
+			gpuOffset = ret->_mtlArgumentEncoder->getEncodedLength();
 			gpuAlign = std::max(gpuAlign, static_cast<uint32_t>([enc alignment]));
 		}
-		ret->_gpuAuxBase = gpuOffset;
-		ret->_gpuSize = gpuOffset;
+		// The metadata records are 8-byte `uint2`s to the shader, so the aux area starts 8-aligned
+		// (an InlineData binding advances gpuOffset by single bytes, and an argument encoder's
+		// encodedLength carries no promise either).
+		gpuOffset = mvkAlignCheckedU64(gpuOffset, sizeof(uint64_t), layoutOverflow);
+		gpuAlign = std::max(gpuAlign, static_cast<uint32_t>(sizeof(uint64_t)));
+		const uint64_t cpuAligned = mvkAlignCheckedU64(cpuOffset, std::max<uint64_t>(cpuAlign, alignof(id)), layoutOverflow);
+		if (gpuOffset > maxU32 || cpuAligned > maxU32) {
+			layoutOverflow = true;
+		}
+		uint64_t finalGpuSize = gpuOffset;
+		if (!layoutOverflow && numAuxOffsets) {
+			const uint64_t auxBytes64 = mvkMulCheckedU64(sizeBufSize, sizeof(MVKDescriptorGPUMeta), layoutOverflow);
+			finalGpuSize = writeAuxOffsetsU64(ret->_auxOffsets, numAuxOffsets, ret->_bindings, gpuOffset, auxBytes64, layoutOverflow);
+		}
+		const uint64_t finalGpuAligned = mvkAlignCheckedU64(finalGpuSize, std::max<uint64_t>(gpuAlign, dbSizeAlign), layoutOverflow);
+		if (layoutOverflow || finalGpuAligned > maxU32) {
+			ret->setConfigurationResult(VK_ERROR_OUT_OF_HOST_MEMORY);
+			return ret;
+		}
+		ret->_gpuAuxBase = static_cast<uint32_t>(gpuOffset);
+		ret->_gpuSize = static_cast<uint32_t>(finalGpuSize);
 		ret->_gpuAlignment = gpuAlign;
 
 		if (numAuxOffsets) {
-			ret->_gpuSize = writeAuxOffsets(ret->_auxOffsets, ret->_bindings, gpuOffset, sizeBufSize * sizeof(uint32_t));
 			MVKDescriptorBinding& last = ret->_bindings.back();
 			if (last.descriptorCount > 0 && last.isVariable()) {
 				assert(last.gpuLayout == MVKDescriptorGPULayout::OutlinedData); // Otherwise it would be handled as variable
@@ -810,7 +1320,253 @@ MVKDescriptorSetLayout* MVKDescriptorSetLayout::Create(MVKDevice* device, const 
 		}
 	}
 
+	if (device->usesSamplerRecords() && !isDescriptorBuffer) {
+		if (argBufMode == MVKArgumentBufferMode::Metal3 || argBufMode == MVKArgumentBufferMode::Off) {
+			auto sInfo = std::make_unique<MVKDescriptorSetLayoutSamplerInfo>();
+			sInfo->bindingIndexToSamplerInfo.assign(ret->_bindings.size(), ~0u);
+			uint64_t maxDynRec64 = 0;
+			uint64_t fixedDynRec64 = 0;
+			bool samplerInfoOverflow = false;
+			for (size_t bIdx = 0, bEnd = ret->_bindings.size(); bIdx < bEnd; bIdx++) {
+				const MVKDescriptorBinding& b = ret->_bindings[bIdx];
+				if (!b.descriptorCount) { continue; }
+				if (b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
+				    b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) { continue; }
+				if (b.gpuLayout == MVKDescriptorGPULayout::Tex2SampSoA ||
+				    b.gpuLayout == MVKDescriptorGPULayout::Tex3SampSoA ||
+				    b.perDescriptorResourceCount.texture > 1) { continue; }
+
+				MVKDescriptorSetLayoutSamplerBindingInfo sb;
+				sb.binding = b.binding;
+				sb.stageFlags = b.stageFlags;
+				sb.descriptorCount = b.descriptorCount;
+				sb.isVariable = b.isVariable();
+				if (b.hasImmutableSamplers() && b.descriptorCount == 1 && !b.isVariable()) {
+					MVKSampler* samp = ret->_immutableSamplers[b.immSamplerIndex];
+					sb.isConstant = true;
+					sb.constantRecord = samp ? samp->getSamplerRecord() : MVKSamplerRecord{};
+					sb.immutableLoweringMask = sb.constantRecord.loweringMask(ret->getDevice()->usesSamplerLodBiasLowering(),
+																			  ret->getDevice()->usesSamplerReductionLowering());
+					if (sb.constantRecord.isNonZero()) {
+						sInfo->nonZeroImmutableStageFlags |= b.stageFlags;
+						ret->_flags.add(Flag::HasNonZeroImmutableSamplerRecord);
+					}
+				} else if (b.hasImmutableSamplers()) {
+					sb.isImmutableArray = true;
+					sb.dynamicOrdinal = sInfo->dynamicBindingCount++;
+					sb.localRecordOffset = static_cast<uint32_t>(maxDynRec64);
+					maxDynRec64 = mvkAddCheckedU64(maxDynRec64, b.descriptorCount, samplerInfoOverflow);
+					if (b.isVariable()) {
+						assert(!sInfo->hasVariableDynamicSampler);
+						sInfo->hasVariableDynamicSampler = true;
+					} else {
+						fixedDynRec64 = mvkAddCheckedU64(fixedDynRec64, b.descriptorCount, samplerInfoOverflow);
+					}
+					if (samplerInfoOverflow || maxDynRec64 > maxU32 || fixedDynRec64 > maxU32) {
+						ret->setConfigurationResult(VK_ERROR_OUT_OF_HOST_MEMORY);
+						return ret;
+					}
+					sInfo->maxDynamicRecordCount = static_cast<uint32_t>(maxDynRec64);
+					sInfo->fixedDynamicRecordCount = static_cast<uint32_t>(fixedDynRec64);
+					MVKSampler*const* imm = &ret->_immutableSamplers[b.immSamplerIndex];
+					const bool usesLodBias = ret->getDevice()->usesSamplerLodBiasLowering();
+					const bool usesRed = ret->getDevice()->usesSamplerReductionLowering();
+					for (uint32_t elemIdx = 0; elemIdx < b.descriptorCount; elemIdx++) {
+						if (imm[elemIdx]) {
+							const MVKSamplerRecord& rec = imm[elemIdx]->getSamplerRecord();
+							sb.immutableLoweringMask |= rec.loweringMask(usesLodBias, usesRed);
+							if (rec.isNonZero()) {
+								sInfo->hasNonZeroImmutableArray = true;
+								sInfo->nonZeroImmutableStageFlags |= b.stageFlags;
+								ret->_flags.add(Flag::HasNonZeroImmutableSamplerRecord);
+							}
+						}
+					}
+				} else {
+					sb.dynamicOrdinal = sInfo->dynamicBindingCount++;
+					sb.localRecordOffset = static_cast<uint32_t>(maxDynRec64);
+					maxDynRec64 = mvkAddCheckedU64(maxDynRec64, b.descriptorCount, samplerInfoOverflow);
+					if (b.isVariable()) {
+						assert(!sInfo->hasVariableDynamicSampler);
+						sInfo->hasVariableDynamicSampler = true;
+					} else {
+						fixedDynRec64 = mvkAddCheckedU64(fixedDynRec64, b.descriptorCount, samplerInfoOverflow);
+					}
+					if (samplerInfoOverflow || maxDynRec64 > maxU32 || fixedDynRec64 > maxU32) {
+						ret->setConfigurationResult(VK_ERROR_OUT_OF_HOST_MEMORY);
+						return ret;
+					}
+					sInfo->maxDynamicRecordCount = static_cast<uint32_t>(maxDynRec64);
+					sInfo->fixedDynamicRecordCount = static_cast<uint32_t>(fixedDynRec64);
+				}
+				sInfo->bindingIndexToSamplerInfo[bIdx] = static_cast<uint32_t>(sInfo->bindings.size());
+				sInfo->bindings.push_back(sb);
+			}
+			if (!sInfo->bindings.empty()) {
+				auto fnvMix64 = [](uint64_t& h, uint64_t val) {
+					for (uint32_t byteIdx = 0; byteIdx < 8; byteIdx++) {
+						h ^= (val >> (byteIdx * 8u)) & 0xFFull;
+						h *= 1099511628211ULL;
+					}
+				};
+				uint64_t h = 14695981039346656037ULL;
+				fnvMix64(h, sInfo->bindings.size());
+				for (size_t bIdx = 0, bEnd = ret->_bindings.size(); bIdx < bEnd; bIdx++) {
+					uint32_t sbIdx = sInfo->bindingIndexToSamplerInfo[bIdx];
+					if (sbIdx == ~0u) { continue; }
+					const MVKDescriptorBinding& b = ret->_bindings[bIdx];
+					const MVKDescriptorSetLayoutSamplerBindingInfo& sb = sInfo->bindings[sbIdx];
+					fnvMix64(h, sb.binding);
+					fnvMix64(h, static_cast<uint64_t>(b.descriptorType));
+					fnvMix64(h, sb.descriptorCount);
+					fnvMix64(h, static_cast<uint64_t>(sb.stageFlags));
+					fnvMix64(h, sb.dynamicOrdinal);
+					fnvMix64(h, sb.localRecordOffset);
+					fnvMix64(h, static_cast<uint64_t>((sb.isConstant ? 1u : 0u) |
+					                                  (sb.isImmutableArray ? 2u : 0u) |
+					                                  (sb.isVariable ? 4u : 0u)));
+					fnvMix64(h, sb.constantRecord.x);
+					fnvMix64(h, sb.constantRecord.y);
+				}
+				sInfo->samplerLayoutHash = (h != 0ull) ? h : 1ull;
+				ret->_flags.add(Flag::HasSamplerRecordBindings);
+				if (!isPushArgBufTwin) {
+					ret->MVKLogDebug("Sampler emulation layout %p (%s): %zu sampler binding(s), %u dynamic (%u max records), nonZeroImm=%d.",
+					                 ret, argBufMode == MVKArgumentBufferMode::Metal3 ? "Metal3" : (isPush ? "push-descriptor" : "discrete"),
+					                 sInfo->bindings.size(), sInfo->dynamicBindingCount,
+					                 sInfo->maxDynamicRecordCount, ret->hasNonZeroImmutableSamplerRecord() ? 1 : 0);
+				}
+				ret->_samplerInfo = std::move(sInfo);
+			}
+		} else {
+			bool hasSamplerBinding = false;
+			for (const auto& b : ret->_bindings) {
+				if (b.descriptorCount &&
+				    (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+				     b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+					hasSamplerBinding = true;
+					break;
+				}
+			}
+			if (hasSamplerBinding) {
+				ret->MVKLogDebug("Sampler emulation layout %p (ArgEncoder): sampler bindings use NONE record source (not lowered).",
+				                 ret);
+			}
+		}
+	}
+
+	// Push descriptor sets may need a Metal-3 argument-buffer view (`argBufTwin()`) for ray
+	// tracing (or overflowing discrete push sets). Probe cheaply whether a twin without the push
+	// bit would land in Metal3 mode, and defer creating it until first `argBufTwin()` demand so
+	// non-RT discrete push layouts pay zero allocation cost.
+	// Restricted to Metal3: the ArgEncoder path can only be written through a live
+	// MTLArgumentEncoder bound to a real buffer, and a non-Metal3 twin cannot be staged in plain
+	// host memory.
+	if (!isPushArgBufTwin && isPush && hasAnyBindings) {
+		// A push descriptor set layout may not declare a variable-count binding
+		// (VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-flags-03003), so the twin is never
+		// variable and its gpuSize()/auxOffsets() are exact constants.
+		// ⚠ This cited -flags-02208 until . The claim was true; the citation was not —
+		// 02208 forbids INLINE_UNIFORM_BLOCK in a push layout, not a variable-count binding.
+		// Read out of External/Vulkan-Headers/registry/validusage.json, not from memory.
+		assert(!isVariable);
+		VkDescriptorSetLayoutCreateInfo twinCreateInfo = *pCreateInfo;
+		twinCreateInfo.flags &= ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
+		if (pickArgumentBufferMode(device, &twinCreateInfo) == MVKArgumentBufferMode::Metal3) {
+			ret->_flags.add(Flag::HasArgBufTwin);
+			constexpr uint32_t kMaxPushDiscreteBuffers = kMVKMaxBufferCount - kMVKMaxDescriptorSetCount - 1;
+			for (uint32_t i = 0; i < kMVKShaderStageCount; i++) {
+				const MVKShaderStageResourceBinding& s = ret->_totalResourceCount.stages[i];
+				if (s.samplerIndex > kMVKMaxSamplerCount ||
+				    s.textureIndex > kMVKMaxTextureCount ||
+				    s.bufferIndex > kMaxPushDiscreteBuffers) {
+					ret->_flags.add(Flag::PushUsesArgumentBuffer);
+					break;
+				}
+			}
+		}
+	}
+
+	if (isEmbeddedImmutableSamplers && hasAnyBindings && ret->getConfigurationResult() == VK_SUCCESS) {
+		const uint32_t alignBytes = std::max<uint32_t>(
+			ret->_gpuAlignment,
+			static_cast<uint32_t>(std::max<VkDeviceSize>(16, device->getPhysicalDevice()->getMetalFeatures()->mtlConstantBufferAlignment)));
+		uint32_t entryIdx = ~0u;
+		if (!device->allocateEmbeddedSamplerSlice(ret, ret->_gpuSize, alignBytes, entryIdx)) {
+			ret->setConfigurationResult(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+			return ret;
+		}
+		ret->_embeddedSamplerIndex = entryIdx;
+	}
+
 	return ret;
+}
+
+MVKDescriptorSetLayout* MVKDescriptorSetLayout::createArgBufTwin() const {
+	static_assert(static_cast<uint32_t>(Flag::Count) == 15,
+	              "Update createArgBufTwin() if new VkDescriptorSetLayoutCreateFlags map into Flag");
+	if (!hasArgBufTwin()) { return nullptr; }
+
+	const uint32_t n = static_cast<uint32_t>(_bindings.size());
+	if (!n) { return nullptr; }
+
+	MVKSmallVector<VkDescriptorSetLayoutBinding, 16> vkBindings;
+	MVKSmallVector<VkDescriptorBindingFlags, 16> vkBindFlags;
+	vkBindings.resize(n);
+	vkBindFlags.resize(n);
+	bool anyBindingFlags = false;
+	for (uint32_t i = 0; i < n; i++) {
+		const MVKDescriptorBinding& b = _bindings[i];
+		VkDescriptorSetLayoutBinding& dst = vkBindings[i];
+		dst.binding = b.binding;
+		dst.descriptorType = b.descriptorType;
+		dst.descriptorCount = b.descriptorCount;
+		dst.stageFlags = b.stageFlags;
+		// Guard descriptorCount == 0 with non-null pImmutableSamplers where CreateImpl leaves immSamplerIndex == ~0u.
+		dst.pImmutableSamplers = (b.hasImmutableSamplers() && b.descriptorCount > 0 && b.immSamplerIndex != ~0u)
+		    ? reinterpret_cast<const VkSampler*>(&_immutableSamplers[b.immSamplerIndex])
+		    : nullptr;
+
+		VkDescriptorBindingFlags bf = b.flags & MVK_DESCRIPTOR_BINDING_ALL_VULKAN_FLAG_BITS;
+		vkBindFlags[i] = bf;
+		if (bf) { anyBindingFlags = true; }
+	}
+
+	VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo = {};
+	flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+	VkDescriptorSetLayoutCreateInfo vkCreateInfo = {};
+	vkCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	if (anyBindingFlags) {
+		flagsInfo.bindingCount = n;
+		flagsInfo.pBindingFlags = vkBindFlags.data();
+		vkCreateInfo.pNext = &flagsInfo;
+	}
+	vkCreateInfo.flags = isDescriptorBuffer() ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0;
+	vkCreateInfo.bindingCount = n;
+	vkCreateInfo.pBindings = vkBindings.data();
+
+	MVKDescriptorSetLayout* twin = CreateImpl(_device, &vkCreateInfo, /*isPushArgBufTwin=*/true);
+	if (twin && (twin->getConfigurationResult() != VK_SUCCESS || twin->argBufMode() != MVKArgumentBufferMode::Metal3)) {
+		twin->destroy();
+		return nullptr;
+	}
+	return twin;
+}
+
+MVKDescriptorSetLayout* MVKDescriptorSetLayout::argBufTwin() const {
+	if (!hasArgBufTwin()) { return nullptr; }
+	MVKDescriptorSetLayout* twin = _argBufTwin.load(std::memory_order_acquire);
+	if (twin) { return twin; }
+	MVKDescriptorSetLayout* created = createArgBufTwin();
+	if (!created) { return nullptr; }
+	MVKDescriptorSetLayout* expected = nullptr;
+	if (!_argBufTwin.compare_exchange_strong(expected, created,
+	                                         std::memory_order_release,
+	                                         std::memory_order_acquire)) {
+		created->destroy();
+		return expected;
+	}
+	return created;
 }
 
 uint32_t MVKDescriptorSetLayout::getBindingIndex(uint32_t binding) const {
@@ -829,6 +1585,23 @@ uint32_t MVKDescriptorSetLayout::getBindingIndex(uint32_t binding) const {
 			end = mid;
 	}
 	return static_cast<uint32_t>(_bindings.size());
+}
+
+VkDeviceSize MVKDescriptorSetLayout::getDescriptorBufferSize() const {
+	uint32_t varMaxCount = (isMainGPUBufferVariable() && _bindings.size() > 0)
+		? _bindings[_bindings.size() - 1].descriptorCount
+		: 0u;
+	VkDeviceSize rawSize = gpuSizeU64(varMaxCount);
+	VkDeviceSize align = std::max<VkDeviceSize>(16, _device->getPhysicalDevice()->getMetalFeatures()->mtlConstantBufferAlignment);
+	return mvkAlignByteCount(rawSize, align);
+}
+
+VkDeviceSize MVKDescriptorSetLayout::getDescriptorBufferBindingOffset(uint32_t binding) const {
+	uint32_t idx = getBindingIndex(binding);
+	if (idx >= _bindings.size() || !_bindings[idx].descriptorCount || _bindings[idx].gpuOffset == ~0u) {
+		return 0;
+	}
+	return _bindings[idx].gpuOffset;
 }
 
 MVKMTLArgumentEncoder& MVKDescriptorSetLayout::getVariableArgumentEncoder(uint32_t variableCount) const {
@@ -941,6 +1714,7 @@ static bool canUseFastPathUpdate(MVKDescriptorGPULayout layout, MVKArgumentBuffe
 		case MVKDescriptorGPULayout::Sampler:
 		case MVKDescriptorGPULayout::Buffer:
 		case MVKDescriptorGPULayout::BufferAuxSize:
+		case MVKDescriptorGPULayout::AccelStruct:
 		case MVKDescriptorGPULayout::InlineData:
 			return true;
 		case MVKDescriptorGPULayout::TexBufSoA:
@@ -953,7 +1727,7 @@ static bool canUseFastPathUpdate(MVKDescriptorGPULayout layout, MVKArgumentBuffe
 }
 
 /** Get the MTLTexture stored at the given image-representing source Vulkan update pointer. */
-static id<MTLTexture> getTexture(const void* src, MVKDescriptorUpdateSourceType type) {
+[[maybe_unused]] static id<MTLTexture> getTexture(const void* src, MVKDescriptorUpdateSourceType type) {
 	switch (type) {
 		case MVKDescriptorUpdateSourceType::Image: {
 			auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
@@ -1010,30 +1784,71 @@ struct MVKResolvedIOSurfTex {
 };
 using MVKResolvedIOSurfTexList = MVKSmallVector<MVKResolvedIOSurfTex, 4>;
 
-template <MVKArgumentBufferMode Layout> struct MVKArgBufEncoder;
+static inline MVKDescriptorGPUMeta mvkBufferDescriptorMeta(uint32_t byteSize) {
+	return { false ? UINT32_MAX : byteSize, 0 };
+}
+
+static void writeArgBufMetal3Fixups(const MVKDescriptorSetLayout* layout, char* base, uint64_t gpuAddress,
+                                    const uint32_t* auxIndices, uint32_t gpuAuxBase);
 
 /** Argument buffer encoder for Metal 3 encoding */
 template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> {
 	MVKGPUResource* dst;
-	MVKArgBufEncoder(id<MTLArgumentEncoder> enc, char* base): dst(reinterpret_cast<MVKGPUResource*>(base)) {}
+	MVKResolvedIOSurfTexList* ioSurfCache;
+	MVKArgBufEncoder(id<MTLArgumentEncoder> enc, char* base, MVKResolvedIOSurfTexList* ioSurfCache_ = nullptr)
+		: dst(reinterpret_cast<MVKGPUResource*>(base)), ioSurfCache(ioSurfCache_) {}
 	void advance(size_t stride) { dst = reinterpret_cast<MVKGPUResource*>(reinterpret_cast<char*>(dst) + stride); }
 	void* constantData(size_t index) { return reinterpret_cast<char*>(dst) + index; }
 	void setTexture(id<MTLTexture> tex,       size_t index = 0) { dst[index].resource = tex.gpuResourceID; }
-	void setSampler(id<MTLSamplerState> samp, size_t index = 0) { dst[index].resource = samp.gpuResourceID; }
 	void setBuffer(id<MTLBuffer> buf, uint64_t offset, size_t index = 0) {
 		dst[index].gpuAddress = buf.gpuAddress + offset;
 	}
+	void setRawGPUAddress(uint64_t gpuAddress, size_t index = 0) { dst[index].gpuAddress = gpuAddress; }
 	void setNullTexture(size_t index = 0) { dst[index].resource = {}; }
 	void setNullSampler(size_t index = 0) { dst[index].resource = {}; }
 	void setNullBuffer (size_t index = 0) { dst[index].gpuAddress = 0; }
-	void setTexture(MVKImageView* img, size_t index = 0) { setTexture(img ? img->getMTLTexture() : nil, index); }
-	void setSampler(MVKSampler* samp, size_t index = 0) { setSampler(samp ? samp->getMTLSamplerState() : nil, index); }
+	id<MTLTexture> setTexture(MVKImageView* img, uint8_t planeIndex = 0, size_t index = 0) {
+		if (!img) {
+			dst[index].resource = MTLResourceID{0};
+			return nil;
+		}
+		if (__builtin_expect(ioSurfCache != nullptr && img->mayHaveIOSurface(), 0)) {
+			id<MTLTexture> tex = img->getMTLTexture(planeIndex);
+			dst[index].resource = tex ? tex.gpuResourceID : MTLResourceID{0};
+			ioSurfCache->push_back({ img, planeIndex, tex });
+			return tex;
+		}
+		dst[index].resource = img->getMTLResourceID(planeIndex);
+		return nil;
+	}
+	void setTexture(MVKBufferView* bufView, size_t index = 0) {
+		dst[index].resource = bufView ? bufView->getMTLResourceID() : MTLResourceID{0};
+	}
+	void setSampler(MVKSampler* samp, size_t index = 0) {
+		dst[index].resource = samp ? samp->getMTLResourceID() : MTLResourceID{0};
+	}
+	void setBuffer(MVKBuffer* buf, uint64_t offset, size_t index = 0) {
+		dst[index].gpuAddress = buf ? (buf->getMTLBufferGPUAddress() + offset) : 0;
+	}
 	void setBuffer(const VkDescriptorBufferInfo* info, size_t index = 0) {
 		uint64_t addr = 0;
 		if (MVKBuffer* buf = reinterpret_cast<MVKBuffer*>(info->buffer))
-			addr = buf->getMTLBuffer().gpuAddress + buf->getMTLBufferOffset() + info->offset;
+			addr = buf->getMTLBufferGPUAddress() + info->offset;
 		dst[index].gpuAddress = addr;
 	}
+	// inline-header layout: the 8-byte slot holds the structure's Vulkan
+	// device address. ⚠ NEVER 0: every trace and ray query loads the structure's
+	// header through this slot UNCONDITIONALLY, so a null descriptor (nullDescriptor, VU 03580)
+	// holds `nullAS`, the address of the device's resident zeroed null range, whose header word
+	// is Metal's null structure — a miss. So does a structure whose own address still reads 0
+	// (its buffer is not bound yet): wrong to use, but it must miss rather than fault.
+	void setAccelStruct(MVKAccelerationStructure* as, uint64_t nullAS, size_t index = 0) {
+		dst[index].gpuAddress = mvkAccelStructSlotAddress(as, nullAS);
+	}
+private:
+	friend void writeArgBufMetal3Fixups(const MVKDescriptorSetLayout*, char*, uint64_t, const uint32_t*, uint32_t);
+	// Single-writer invariant (I5): external callers must supply MVKSampler*, never raw id<MTLSamplerState>.
+	void setSampler(id<MTLSamplerState> samp, size_t index = 0) { dst[index].resource = samp.gpuResourceID; }
 };
 
 /** Argument buffer encoder for argument encoder encoding */
@@ -1093,19 +1908,31 @@ static constexpr size_t descriptorGPUStride(MVKArgumentBufferMode argBufMode, MV
 
 template <MVKArgumentBufferMode ArgBufMode, MVKDescriptorGPULayout Layout>
 static void writeDescriptorSetGPUBuffer(
+	const MVKDescriptorSetLayout* dsLayout,	// read ONLY on the AccelStruct branch, for the device's null range
 	const MVKDescriptorBinding& binding,
 	id<MTLArgumentEncoder> enc_, char* base, const uint32_t* auxOffsets,
 	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
-	uint32_t start, uint32_t count)
+	uint32_t start, uint32_t count,
+	MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
 {
 	constexpr size_t dstStride = descriptorGPUStride(ArgBufMode, Layout);
 	size_t startOffset = start * dstStride;
-	MVKArgBufEncoder<ArgBufMode> enc(enc_, base);
+	MVKArgBufEncoder<ArgBufMode> enc(enc_, base, ioSurfCache);
 	uint32_t baseOffset = ArgBufMode == MVKArgumentBufferMode::ArgEncoder ? binding.argBufID : binding.gpuOffset;
 
 	if (Layout == MVKDescriptorGPULayout::OutlinedData || Layout == MVKDescriptorGPULayout::InlineData) {
 		assert(srcType == MVKDescriptorUpdateSourceType::InlineUniform);
 		if (Layout == MVKDescriptorGPULayout::OutlinedData) {
+			// the block's `spvDescMeta` record — its byte SIZE, which is the range the
+			// robustBufferAccess2 clamps bound every access to it against.  `descriptorCount` IS the
+			// byte count for this descriptor type, and it is a LAYOUT constant, so a partial update
+			// (`dstArrayElement` is a byte offset here) republishes the same whole-block range:
+			// correct and idempotent.  ⚠ Written BEFORE `base` is advanced to the data.
+			// The discriminator applies here exactly as it does to a uniform buffer's record.
+			if (binding.hasIUBMeta()) {
+				auto* meta = reinterpret_cast<MVKDescriptorGPUMeta*>(base + auxOffsets[binding.auxIndex + 1]);
+				*meta = mvkBufferDescriptorMeta(binding.descriptorCount);
+			}
 			base += auxOffsets[binding.auxIndex];
 		} else {
 			base = static_cast<char*>(enc.constantData(baseOffset));
@@ -1119,9 +1946,17 @@ static void writeDescriptorSetGPUBuffer(
 	enc.advance(baseOffset + startOffset);
 	for (uint32_t i = 0; i < count; i++) {
 		switch (Layout) {
-			case MVKDescriptorGPULayout::Texture:
-				enc.setTexture(getTexture(src, srcType));
+			case MVKDescriptorGPULayout::Texture: {
+				if (srcType == MVKDescriptorUpdateSourceType::TexelBuffer) {
+					enc.setTexture(*reinterpret_cast<MVKBufferView*const*>(src));
+				} else {
+					enc.setTexture(reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView), 0);
+				}
+				// a texel buffer shares this layout with sampled images; only it has a
+				// residual to publish, and only when the layout gave the binding an aux slot.
+				// a sampled image gets a record too, carrying only its null bit.
 				break;
+			}
 
 			case MVKDescriptorGPULayout::Sampler:
 				assert(srcType == MVKDescriptorUpdateSourceType::Sampler);
@@ -1134,63 +1969,127 @@ static void writeDescriptorSetGPUBuffer(
 				enc.setBuffer(static_cast<const VkDescriptorBufferInfo*>(src));
 				break;
 
-			case MVKDescriptorGPULayout::TexBufSoA:
-				if (id<MTLTexture> tex = getTexture(src, srcType)) {
-					enc.setTexture(tex);
-					enc.setBuffer([tex buffer], [tex bufferOffset], binding.descriptorCount);
-				} else {
-					enc.setNullTexture();
-					enc.setNullBuffer(binding.descriptorCount);
-				}
+			case MVKDescriptorGPULayout::AccelStruct: {
+				assert(srcType == MVKDescriptorUpdateSourceType::AccelStruct);
+				auto* mvkAccStruct = reinterpret_cast<MVKAccelerationStructure*>(*static_cast<const VkAccelerationStructureKHR*>(src));
+				enc.setAccelStruct(mvkAccStruct, mvkNullAccelStructAddress(dsLayout));
 				break;
+			}
+
+			case MVKDescriptorGPULayout::TexBufSoA: {
+				if constexpr (ArgBufMode == MVKArgumentBufferMode::Metal3) {
+					if (srcType == MVKDescriptorUpdateSourceType::TexelBuffer) {
+						auto* bufView = *reinterpret_cast<MVKBufferView*const*>(src);
+						if (bufView) {
+							enc.setTexture(bufView);
+							uint64_t bufAddr = bufView->getMTLTexelBufferGPUAddress();
+							if (bufAddr) { enc.setRawGPUAddress(bufAddr, binding.descriptorCount); }
+							else { enc.setNullBuffer(binding.descriptorCount); }
+						} else {
+							enc.setNullTexture();
+							enc.setNullBuffer(binding.descriptorCount);
+						}
+					} else {
+						auto* imgView = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
+						if (imgView) {
+							id<MTLTexture> resolvedTex = enc.setTexture(imgView, 0);
+							uint64_t bufAddr = resolvedTex
+								? ([resolvedTex buffer] ? ([[resolvedTex buffer] gpuAddress] + [resolvedTex bufferOffset]) : 0)
+								: imgView->getMTLTexelBufferGPUAddress(0);
+							if (bufAddr) { enc.setRawGPUAddress(bufAddr, binding.descriptorCount); }
+							else { enc.setNullBuffer(binding.descriptorCount); }
+						} else {
+							enc.setNullTexture();
+							enc.setNullBuffer(binding.descriptorCount);
+						}
+					}
+				} else {
+					id<MTLTexture> tex = getTexture(src, srcType);
+					if (tex) {
+						enc.setTexture(tex);
+						enc.setBuffer([tex buffer], [tex bufferOffset], binding.descriptorCount);
+					} else {
+						enc.setNullTexture();
+						enc.setNullBuffer(binding.descriptorCount);
+					}
+				}
+				// the record sits at the TEXTURE resource index, which is this binding's
+				// base index — the textures come first in the struct-of-arrays, the atomic buffers
+				// after them.  (A storage image also uses this layout, hence the type test.)
+				// the storage image gets a record here too, for its null bit.
+				break;
+			}
 
 			case MVKDescriptorGPULayout::TexSampSoA: {
 				assert(srcType == MVKDescriptorUpdateSourceType::ImageSampler);
 				auto* info = static_cast<const VkDescriptorImageInfo*>(src);
-				enc.setTexture(reinterpret_cast<MVKImageView*>(info->imageView));
+				auto* imgView = reinterpret_cast<MVKImageView*>(info->imageView);
+				enc.setTexture(imgView);
 				if (!binding.hasImmutableSamplers())
 					enc.setSampler(reinterpret_cast<MVKSampler*>(info->sampler), binding.descriptorCount);
+				// the record rides the TEXTURE sub-array, which starts at the binding's base
+				// index (the samplers follow it), so it is `start + i` exactly as above.
 				break;
 			}
 
-			case MVKDescriptorGPULayout::Tex2SampSoA:
+			case MVKDescriptorGPULayout::Tex2SampSoA: {
 				assert(srcType == MVKDescriptorUpdateSourceType::ImageSampler);
 				assert(binding.hasImmutableSamplers());
-				if (auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView)) {
-					enc.setTexture(img->getMTLTexture(0), binding.descriptorCount * 0ull);
-					enc.setTexture(img->getMTLTexture(1), binding.descriptorCount * 1ull);
+				auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
+				if (img) {
+					enc.setTexture(img, 0, binding.descriptorCount * 0ull);
+					enc.setTexture(img, 1, binding.descriptorCount * 1ull);
 				} else {
 					enc.setNullTexture(binding.descriptorCount * 0ull);
 					enc.setNullTexture(binding.descriptorCount * 1ull);
 				}
+				// one record per PLANE, because each plane owns an argument-buffer resource
+				// index and the shader reads the record at the index of the plane it samples.
 				break;
+			}
 
-			case MVKDescriptorGPULayout::Tex3SampSoA:
+			case MVKDescriptorGPULayout::Tex3SampSoA: {
 				assert(srcType == MVKDescriptorUpdateSourceType::ImageSampler);
 				assert(binding.hasImmutableSamplers());
-				if (auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView)) {
+				auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
+				if (img) {
 					for (size_t j = 0; j < 3; j++)
-						enc.setTexture(img->getMTLTexture(j), binding.descriptorCount * j);
+						enc.setTexture(img, static_cast<uint8_t>(j), binding.descriptorCount * j);
 				} else {
 					for (size_t j = 0; j < 3; j++)
 						enc.setNullTexture(binding.descriptorCount * j);
 				}
 				break;
+			}
+
+
 
 			case MVKDescriptorGPULayout::BufferAuxSize: {
 				assert(srcType == MVKDescriptorUpdateSourceType::Buffer);
 				auto* info = static_cast<const VkDescriptorBufferInfo*>(src);
 				auto* buf = reinterpret_cast<MVKBuffer*>(info->buffer);
+				// ⚠ `start + i`, not `i`.  `auxOffsets[auxIndex]` is the offset of the binding's
+				// FIRST descriptor's record, and `startOffset` above only advanced the argument
+				// buffer.  Writing `[i]` put a partial update (`dstArrayElement > 0`) into the
+				// wrong element, which the descriptor COPY path has always got right
+				// (`srcArrayElement * sizeof(...)`, below). Inherited defect, , gated by
+				// regression arm `elem`.
+				auto* meta = reinterpret_cast<MVKDescriptorGPUMeta*>(base + auxOffsets[binding.auxIndex]) +
+				             (false ? i : start + i);
 				if (buf) {
-					enc.setBuffer(buf->getMTLBuffer(), buf->getMTLBufferOffset() + info->offset);
-					VkDeviceSize size = info->range == VK_WHOLE_SIZE ? buf->getByteCount() - info->offset : info->range;
-					reinterpret_cast<uint32_t*>(base + auxOffsets[binding.auxIndex])[i] = static_cast<uint32_t>(size);
+					enc.setBuffer(buf, info->offset);
+					uint32_t clampedSize = mvkClampDescriptorBufferByteSize(buf->getByteCount(), info->offset, info->range);
+					// Diagnostic toggle: publish an unbounded range so every emitted clamp
+					// predicate is TRUE at run time while the MSL stays byte-identical. See
+					// mvkRobustBufferAccessTestUnboundedSizes() in MVKDevice.h.
+					*meta = mvkBufferDescriptorMeta(clampedSize);
 				} else {
 					enc.setNullBuffer();
-					reinterpret_cast<uint32_t*>(base + auxOffsets[binding.auxIndex])[i] = 0;
+					*meta = { 0, 0 };
 				}
 				break;
 			}
+
 
 			case MVKDescriptorGPULayout::None:
 			case MVKDescriptorGPULayout::InlineData:
@@ -1212,21 +2111,22 @@ static void advanceBinding(const MVKDescriptorBinding** binding) {
 
 template <MVKArgumentBufferMode ArgBufMode>
 static void writeDescriptorSetGPUBuffer(
-	const MVKDescriptorBinding* binding, const MVKDescriptorSet* set,
+	const MVKDescriptorSetLayout* dsLayout,
+	const MVKDescriptorBinding* binding, char* base, const uint32_t* auxOffsets,
 	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
 	id<MTLArgumentEncoder> enc,
-	uint32_t start, uint32_t count)
+	uint32_t start, uint32_t count,
+	MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
 {
-	char* base = set->gpuBuffer;
-	const uint32_t* auxOffsets = set->auxIndices;
 	if (canUseFastPathUpdate(binding->gpuLayout, ArgBufMode)) {
 		switch (binding->gpuLayout) {
-#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(*binding, enc, base, auxOffsets, src, srcStride, srcType, start, count)
+#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(dsLayout, *binding, enc, base, auxOffsets, src, srcStride, srcType, start, count, ioSurfCache)
 			case MVKDescriptorGPULayout::None:          break;
 			case MVKDescriptorGPULayout::Texture:       DISPATCH(Texture);       break;
 			case MVKDescriptorGPULayout::Sampler:       DISPATCH(Sampler);       break;
 			case MVKDescriptorGPULayout::Buffer:        DISPATCH(Buffer);        break;
 			case MVKDescriptorGPULayout::BufferAuxSize: DISPATCH(BufferAuxSize); break;
+			case MVKDescriptorGPULayout::AccelStruct:   DISPATCH(AccelStruct);   break;
 
 			case MVKDescriptorGPULayout::InlineData:
 				if (ArgBufMode != MVKArgumentBufferMode::ArgEncoder)
@@ -1251,12 +2151,12 @@ static void writeDescriptorSetGPUBuffer(
 		while (true) {
 			uint32_t numWrite = std::min(count, binding->descriptorCount - start);
 			switch (binding->gpuLayout) {
-#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(*binding, enc, base, auxOffsets, src, srcStride, srcType, start, numWrite)
+#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(dsLayout, *binding, enc, base, auxOffsets, src, srcStride, srcType, start, numWrite, ioSurfCache)
 				case MVKDescriptorGPULayout::TexBufSoA:     DISPATCH(TexBufSoA);    break;
 				case MVKDescriptorGPULayout::TexSampSoA:    DISPATCH(TexSampSoA);   break;
-				case MVKDescriptorGPULayout::Tex2SampSoA:   DISPATCH(Tex2SampSoA);  break;
-				case MVKDescriptorGPULayout::Tex3SampSoA:   DISPATCH(Tex3SampSoA);  break;
-				case MVKDescriptorGPULayout::OutlinedData:  DISPATCH(OutlinedData); break;
+				case MVKDescriptorGPULayout::Tex2SampSoA:       DISPATCH(Tex2SampSoA);       break;
+				case MVKDescriptorGPULayout::Tex3SampSoA:       DISPATCH(Tex3SampSoA);       break;
+				case MVKDescriptorGPULayout::OutlinedData:      DISPATCH(OutlinedData);      break;
 
 				case MVKDescriptorGPULayout::InlineData:
 					if (ArgBufMode == MVKArgumentBufferMode::ArgEncoder)
@@ -1270,6 +2170,7 @@ static void writeDescriptorSetGPUBuffer(
 				case MVKDescriptorGPULayout::Sampler:
 				case MVKDescriptorGPULayout::Buffer:
 				case MVKDescriptorGPULayout::BufferAuxSize:
+				case MVKDescriptorGPULayout::AccelStruct:
 					assert(0); // Fast path
 #undef DISPATCH
 			}
@@ -1282,6 +2183,19 @@ static void writeDescriptorSetGPUBuffer(
 				;
 		}
 	}
+}
+
+template <MVKArgumentBufferMode ArgBufMode>
+static void writeDescriptorSetGPUBuffer(
+	const MVKDescriptorSetLayout* dsLayout,
+	const MVKDescriptorBinding* binding, const MVKDescriptorSet* set,
+	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
+	id<MTLArgumentEncoder> enc,
+	uint32_t start, uint32_t count,
+	MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
+{
+	writeDescriptorSetGPUBuffer<ArgBufMode>(dsLayout, binding, set->gpuBuffer, set->auxIndices,
+	                                        src, srcStride, srcType, enc, start, count, ioSurfCache);
 }
 
 static inline id<MTLTexture> resolveImageViewTexWithCache(MVKImageView* img,
@@ -1513,12 +2427,13 @@ static void writeDescriptorSetCPUBufferDispatch(
 	const MVKDescriptorBinding& binding,
 	char* dst,
 	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
-	uint32_t start, uint32_t count)
+	uint32_t start, uint32_t count,
+	const MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
 {
 	switch (binding.cpuLayout) {
 #define CASE(x) case MVKDescriptorCPULayout::x: \
 			writeDescriptorSetCPUBuffer<MVKDescriptorCPULayout::x>( \
-				layout, binding, dst, src, srcStride, srcType, start, count); \
+				layout, binding, dst, src, srcStride, srcType, start, count, ioSurfCache); \
 			break;
 		case MVKDescriptorCPULayout::None: break;
 		CASE(OneID)
@@ -1627,6 +2542,324 @@ void mvkRecordIOSurfWriterLockAcquired() {
 	}
 }
 
+/** Cold slab arena owned by MVKDescriptorPool for lazy per-set MVKDescriptorSetSamplerRecords allocations. */
+class MVKDescriptorPoolSamplerArena {
+public:
+	~MVKDescriptorPoolSamplerArena() {
+		reset();
+	}
+
+	MVKDescriptorSetSamplerRecords* getOrAllocateForSet(MVKDescriptorSet* set, MVKDevice* device) MVK_EXCLUDES(_lock) {
+		MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire);
+		if (sr) { return sr; }
+		std::lock_guard<std::mutex> guard(_lock);
+		sr = set->samplerRecords.load(std::memory_order_relaxed);
+		if (sr) { return sr; }
+		const MVKDescriptorSetLayoutSamplerInfo* info = set->layout->samplerInfo();
+		uint32_t dynBindings = info ? info->dynamicBindingCount : 0;
+		uint32_t recCount = (dynBindings > 0) ? set->layout->dynamicSamplerRecordCount(set->variableDescriptorCount) : 0;
+		sr = allocateLocked(dynBindings, recCount, device->nextSamplerRecordRevision());
+		set->samplerRecords.store(sr, std::memory_order_release);
+		return sr;
+	}
+
+	void updateSlot(MVKDescriptorSetSamplerRecords* sr,
+	                uint32_t dynOrdinal,
+	                uint32_t recIdx,
+	                MVKSamplerRecord newRec,
+	                bool deviceUsesLodBias,
+	                bool deviceUsesReduction,
+	                uint64_t newRevision) MVK_EXCLUDES(_lock) {
+		std::lock_guard<std::mutex> guard(_lock);
+		mvkApplySamplerRecordSlotUpdate(sr, dynOrdinal, recIdx, newRec, deviceUsesLodBias, deviceUsesReduction, newRevision);
+	}
+
+	void recycle(MVKDescriptorSetSamplerRecords* blk, uint64_t newRevision) MVK_EXCLUDES(_lock, blk->ioSurfaceLock) {
+		if (!blk) { return; }
+		blk->reset(newRevision);
+		std::lock_guard<std::mutex> guard(_lock);
+		_freeBlocks.push_back(blk);
+	}
+
+	void reset() MVK_EXCLUDES(_lock) {
+		std::vector<MVKDescriptorSetSamplerRecords*> allBlocks;
+		std::vector<std::unique_ptr<uint8_t[]>> slabs;
+		{
+			std::lock_guard<std::mutex> guard(_lock);
+			allBlocks.swap(_allBlocks);
+			slabs.swap(_slabs);
+			_freeBlocks.clear();
+			_cur = nullptr;
+			_rem = 0;
+		}
+		for (auto* blk : allBlocks) {
+			blk->releaseIOSurfaceEntries();
+		}
+	}
+
+private:
+	MVKDescriptorSetSamplerRecords* allocateLocked(uint32_t dynBindings, uint32_t recCount, uint64_t initialRevision) MVK_REQUIRES(_lock) {
+		for (size_t i = 0, n = _freeBlocks.size(); i < n; i++) {
+			MVKDescriptorSetSamplerRecords* blk = _freeBlocks[i];
+			if (blk->dynamicBindingCount == dynBindings && blk->recordCount == recCount) {
+				_freeBlocks[i] = _freeBlocks.back();
+				_freeBlocks.pop_back();
+				blk->ioSurfaceStageMask.store(false ? kMVKIOSurfForceReaderLockBit : 0u, std::memory_order_release);
+				blk->gsCopyTainted.store(0, std::memory_order_release);
+				blk->recordRevision.store(initialRevision, std::memory_order_release);
+				return blk;
+			}
+		}
+
+		const size_t hdrSize = (sizeof(MVKDescriptorSetSamplerRecords) + 7u) & ~size_t(7u);
+		const size_t countsSize = (static_cast<size_t>(dynBindings) * 2u * sizeof(uint32_t) + 7u) & ~size_t(7u);
+		const size_t recsSize = (static_cast<size_t>(recCount) * sizeof(std::atomic<uint64_t>) + 7u) & ~size_t(7u);
+		const size_t blockBytes = hdrSize + countsSize + recsSize;
+
+		if (_rem < blockBytes) {
+			const size_t slabSize = std::max<size_t>(4096u, blockBytes);
+			auto slab = std::make_unique<uint8_t[]>(slabSize);
+			_cur = slab.get();
+			_rem = slabSize;
+			_slabs.push_back(std::move(slab));
+		}
+
+		uint8_t* raw = _cur;
+		_cur += blockBytes;
+		_rem -= blockBytes;
+
+		auto* hdr = new (raw) MVKDescriptorSetSamplerRecords();
+		hdr->dynamicBindingCount = dynBindings;
+		hdr->recordCount = recCount;
+		hdr->nonZeroElementCounts = dynBindings ? reinterpret_cast<uint32_t*>(raw + hdrSize) : nullptr;
+		if (hdr->nonZeroElementCounts) {
+			memset(hdr->nonZeroElementCounts, 0, static_cast<size_t>(dynBindings) * 2u * sizeof(uint32_t));
+		}
+		hdr->records = recCount ? new (raw + hdrSize + countsSize) std::atomic<uint64_t>[recCount]() : nullptr;
+		if (hdr->records) {
+			for (uint32_t i = 0; i < recCount; i++) {
+				hdr->records[i].store(0, std::memory_order_relaxed);
+			}
+		}
+		if (false) {
+			hdr->ioSurfaceStageMask.store(kMVKIOSurfForceReaderLockBit, std::memory_order_release);
+		}
+		hdr->recordRevision.store(initialRevision, std::memory_order_release);
+		_allBlocks.push_back(hdr);
+		return hdr;
+	}
+
+	std::mutex _lock;
+	std::vector<std::unique_ptr<uint8_t[]>> _slabs MVK_GUARDED_BY(_lock);
+	std::vector<MVKDescriptorSetSamplerRecords*> _allBlocks MVK_GUARDED_BY(_lock);
+	std::vector<MVKDescriptorSetSamplerRecords*> _freeBlocks MVK_GUARDED_BY(_lock);
+	uint8_t* _cur MVK_GUARDED_BY(_lock) = nullptr;
+	size_t _rem MVK_GUARDED_BY(_lock) = 0;
+};
+
+/**
+ * Lazy on-demand 16 B-aligned CPU descriptor shadow arena owned by MVKDescriptorPool for
+ * stage-scoped GS direct-bind Metal 3 sets . Zero bytes allocated on non-GS pools.
+ */
+class MVKDescriptorPoolGSCPUArena {
+public:
+	~MVKDescriptorPoolGSCPUArena() {
+		reset();
+	}
+
+	char* allocate(size_t size) MVK_EXCLUDES(_lock) {
+		if (!size || size > SIZE_MAX - 15u) { return nullptr; }
+		const size_t alignedSize = (size + 15u) & ~size_t(15u);
+		std::lock_guard<std::mutex> guard(_lock);
+		for (auto& bucket : _freeBuckets) {
+			if (bucket.size == alignedSize && !bucket.ptrs.empty()) {
+				char* ptr = bucket.ptrs.back();
+				bucket.ptrs.pop_back();
+				return ptr;
+			}
+		}
+		if (_rem < alignedSize) {
+			const size_t slabSize = std::max<size_t>(4096u, alignedSize);
+			char* raw = static_cast<char*>(::operator new(slabSize, std::align_val_t(16), std::nothrow));
+			if (!raw) { return nullptr; }
+			_slabs.push_back(raw);
+			_cur = raw;
+			_rem = slabSize;
+		}
+		char* ptr = _cur;
+		_cur += alignedSize;
+		_rem -= alignedSize;
+		return ptr;
+	}
+
+	void recycle(char* ptr, size_t size) MVK_EXCLUDES(_lock) {
+		if (!ptr || !size) { return; }
+		const size_t alignedSize = (size + 15u) & ~size_t(15u);
+		std::lock_guard<std::mutex> guard(_lock);
+		for (auto& bucket : _freeBuckets) {
+			if (bucket.size == alignedSize) {
+				bucket.ptrs.push_back(ptr);
+				return;
+			}
+		}
+		_freeBuckets.push_back({ alignedSize, { ptr } });
+	}
+
+	void reset() MVK_EXCLUDES(_lock) {
+		std::vector<char*> slabsToFree;
+		{
+			std::lock_guard<std::mutex> guard(_lock);
+			slabsToFree.swap(_slabs);
+			_freeBuckets.clear();
+			_cur = nullptr;
+			_rem = 0;
+		}
+		for (char* raw : slabsToFree) {
+			::operator delete(raw, std::align_val_t(16));
+		}
+	}
+
+private:
+	struct FreeBucket {
+		size_t size = 0;
+		std::vector<char*> ptrs;
+	};
+	std::mutex _lock;
+	std::vector<char*> _slabs MVK_GUARDED_BY(_lock);
+	std::vector<FreeBucket> _freeBuckets MVK_GUARDED_BY(_lock);
+	char* _cur MVK_GUARDED_BY(_lock) = nullptr;
+	size_t _rem MVK_GUARDED_BY(_lock) = 0;
+};
+
+static void setDynamicSamplerRecordElement(
+	const MVKDescriptorSetLayout* layout,
+	MVKDescriptorSet* set,
+	const MVKDescriptorSetLayoutSamplerBindingInfo& sb,
+	uint32_t elemIdx,
+	MVKSamplerRecord newRec,
+	MVKDescriptorPool*& knownPool,
+	MVKPushSamplerRecordsAllocFn pushAllocFn = nullptr,
+	void* pushAllocCtx = nullptr)
+{
+	uint32_t maxElem = sb.isVariable ? set->variableDescriptorCount : sb.descriptorCount;
+	if (elemIdx >= maxElem) {
+		return;
+	}
+	MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire);
+	if (!sr) {
+		if (!newRec.isNonZero()) {
+			return;
+		}
+		if (pushAllocFn) {
+			sr = pushAllocFn(pushAllocCtx, layout, set);
+		} else {
+			if (!knownPool) { knownPool = layout->getDevice()->findDescriptorPool(set); }
+			if (knownPool) {
+				sr = knownPool->allocateSamplerRecordsForSet(set);
+			}
+		}
+		if (!sr) {
+			return;
+		}
+	}
+
+	uint32_t recIdx = sb.localRecordOffset + elemIdx;
+	if (recIdx >= sr->recordCount || sb.dynamicOrdinal >= sr->dynamicBindingCount) {
+		return;
+	}
+
+	if (sr->loadRecord(recIdx, std::memory_order_acquire) == newRec) {
+		return;
+	}
+
+	MVKDevice* device = layout->getDevice();
+	const bool usesLodBias = device->usesSamplerLodBiasLowering();
+	const bool usesRed = device->usesSamplerReductionLowering();
+	const bool hitBias = usesLodBias && ((newRec.loweringMask(true, false) & kMVKSamplerLowerLodBias) != 0);
+	const bool hitRed = usesRed && ((newRec.loweringMask(false, true) & kMVKSamplerLowerReduction) != 0);
+	if ((hitBias || hitRed) && !sb.isImmutableArray) {
+		if (const auto* sInfo = layout->samplerInfo()) {
+			const uint64_t bitMask = uint64_t(1) << std::min<uint32_t>(sb.dynamicOrdinal, 63u);
+			if (hitBias) { device->noteObservedLodBiasBinding(sInfo->samplerLayoutHash, bitMask); }
+			if (hitRed) { device->noteObservedReductionBinding(sInfo->samplerLayoutHash, bitMask); }
+		}
+	}
+	if (pushAllocFn) {
+		mvkApplySamplerRecordSlotUpdate(sr, sb.dynamicOrdinal, recIdx, newRec,
+		                                usesLodBias, usesRed, device->nextSamplerRecordRevision());
+		return;
+	}
+	if (!knownPool) { knownPool = device->findDescriptorPool(set); }
+	if (knownPool) {
+		knownPool->updateSamplerRecordSlot(sr, sb.dynamicOrdinal, recIdx, newRec, usesLodBias, usesRed);
+	} else {
+		mvkApplySamplerRecordSlotUpdate(sr, sb.dynamicOrdinal, recIdx, newRec,
+		                                usesLodBias, usesRed, device->nextSamplerRecordRevision());
+	}
+}
+
+static void writeDescriptorSetSamplerRecords(
+	const MVKDescriptorSetLayout* layout,
+	const MVKDescriptorBinding* binding,
+	MVKDescriptorSet* set,
+	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
+	uint32_t start, uint32_t count,
+	MVKPushSamplerRecordsAllocFn pushAllocFn = nullptr,
+	void* pushAllocCtx = nullptr)
+{
+	if (srcType != MVKDescriptorUpdateSourceType::Sampler &&
+	    srcType != MVKDescriptorUpdateSourceType::ImageSampler) {
+		return;
+	}
+	if (!layout->getDevice()->hasCreatedNonZeroSamplerRecord()) {
+		return;
+	}
+	const MVKDescriptorSetLayoutSamplerInfo* sInfo = layout->samplerInfo();
+	if (!sInfo || sInfo->dynamicBindingCount == 0 || !count) {
+		return;
+	}
+
+	MVKDescriptorPool* knownPool = nullptr;
+	const MVKDescriptorBinding* bindingsBegin = layout->bindings().data();
+	const size_t numBindings = layout->bindings().size();
+	size_t bIdx = static_cast<size_t>(binding - bindingsBegin);
+	while (bIdx < numBindings && start >= bindingsBegin[bIdx].descriptorCount) {
+		start -= bindingsBegin[bIdx].descriptorCount;
+		bIdx++;
+	}
+	while (bIdx < numBindings && count > 0) {
+		const MVKDescriptorBinding& curBind = bindingsBegin[bIdx];
+		if (!curBind.descriptorCount) {
+			bIdx++;
+			continue;
+		}
+		uint32_t avail = curBind.descriptorCount - start;
+		uint32_t numWrite = std::min(count, avail);
+		if (!curBind.hasImmutableSamplers()) {
+			uint32_t sbIdx = sInfo->bindingIndexToSamplerInfo[bIdx];
+			if (sbIdx != ~0u) {
+				const auto& sb = sInfo->bindings[sbIdx];
+				if (!sb.isConstant) {
+					const char* curSrc = static_cast<const char*>(src);
+					for (uint32_t i = 0; i < numWrite; i++, curSrc += srcStride) {
+						auto* imgInfo = reinterpret_cast<const VkDescriptorImageInfo*>(curSrc);
+						auto* samp = reinterpret_cast<MVKSampler*>(imgInfo->sampler);
+						MVKSamplerRecord rec = samp ? samp->getSamplerRecord() : MVKSamplerRecord{};
+						setDynamicSamplerRecordElement(layout, set, sb, start + i, rec, knownPool, pushAllocFn, pushAllocCtx);
+					}
+				}
+			}
+		}
+		if (count <= numWrite) {
+			break;
+		}
+		src = static_cast<const char*>(src) + numWrite * srcStride;
+		count -= numWrite;
+		start = 0;
+		bIdx++;
+	}
+}
+
 static inline id<MTLTexture> mvkGetRootIOSurfaceMTLTexture(id<MTLTexture> tex) {
 	while (tex) {
 		id<MTLTexture> parent = tex.parentTexture;
@@ -1701,23 +2934,410 @@ static inline id<MTLTexture> copyIOSurfaceEntryTextureRetained(
 	return nil;
 }
 
+static void upsertOrEraseIOSurfaceEntry(
+	const MVKDescriptorSetLayout* layout,
+	MVKDescriptorSet* set,
+	uint32_t binding,
+	uint32_t elemIdx,
+	uint8_t planeIdx,
+	VkShaderStageFlags stageFlags,
+	uint8_t isWritable,
+	id<MTLTexture> newTex,
+	MVKPushSamplerRecordsAllocFn pushAllocFn,
+	void* pushAllocCtx)
+{
+	MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire);
+	const VkShaderStageFlags forceBit = false ? kMVKIOSurfForceReaderLockBit : 0u;
+	if (!newTex) {
+		if (!sr || sr->ioSurfaceCountHint.load(std::memory_order_acquire) == 0) {
+			return;
+		}
+		id<MTLTexture> oldTex = nil;
+		{
+			MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+			mvkRecordIOSurfWriterLockAcquired();
+			if (sr->ioSurfaceCount == 0 || !sr->ioSurfaceEntries) {
+				return;
+			}
+			uint32_t lo = 0, hi = sr->ioSurfaceCount;
+			while (lo < hi) {
+				uint32_t mid = lo + ((hi - lo) >> 1);
+				const auto& e = sr->ioSurfaceEntries[mid];
+				int cmp = mvkCompareIOSurfaceEntryKey(e.binding, e.elementIndex, e.planeIndex, binding, elemIdx, planeIdx);
+				if (cmp < 0) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
+			}
+			if (lo < sr->ioSurfaceCount) {
+				auto& e = sr->ioSurfaceEntries[lo];
+				if (e.binding == binding && e.elementIndex == elemIdx && e.planeIndex == planeIdx) {
+					oldTex = e.mtlTexture;
+					uint32_t tail = sr->ioSurfaceCount - lo - 1;
+					if (tail > 0) {
+						memmove(&sr->ioSurfaceEntries[lo], &sr->ioSurfaceEntries[lo + 1],
+						        tail * sizeof(MVKDescriptorSetIOSurfaceEntry));
+					}
+					sr->ioSurfaceCount--;
+					VkShaderStageFlags mask = forceBit;
+					for (uint32_t i = 0; i < sr->ioSurfaceCount; i++) {
+						mask |= (sr->ioSurfaceEntries[i].stageFlags & ~kMVKIOSurfForceReaderLockBit);
+					}
+					sr->ioSurfaceCountHint.store(sr->ioSurfaceCount, std::memory_order_release);
+					sr->ioSurfaceStageMask.store(mask, std::memory_order_release);
+				}
+			}
+		}
+		if (oldTex) {
+			[oldTex release];
+		}
+		return;
+	}
+
+	if (!sr) {
+		if (pushAllocFn) {
+			sr = pushAllocFn(pushAllocCtx, layout, set);
+		} else if (MVKDescriptorPool* pool = layout->getDevice()->findDescriptorPool(set)) {
+			sr = pool->allocateSamplerRecordsForSet(set);
+		}
+		if (!sr) {
+			return;
+		}
+	}
+
+	const VkShaderStageFlags cleanStageFlags = stageFlags & ~kMVKIOSurfForceReaderLockBit;
+	[newTex retain];
+	id<MTLTexture> texToRelease = nil;
+	{
+		MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+		mvkRecordIOSurfWriterLockAcquired();
+		uint32_t lo = 0, hi = sr->ioSurfaceCount;
+		while (lo < hi) {
+			uint32_t mid = lo + ((hi - lo) >> 1);
+			const auto& e = sr->ioSurfaceEntries[mid];
+			int cmp = mvkCompareIOSurfaceEntryKey(e.binding, e.elementIndex, e.planeIndex, binding, elemIdx, planeIdx);
+			if (cmp < 0) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		if (lo < sr->ioSurfaceCount &&
+		    sr->ioSurfaceEntries[lo].binding == binding &&
+		    sr->ioSurfaceEntries[lo].elementIndex == elemIdx &&
+		    sr->ioSurfaceEntries[lo].planeIndex == planeIdx) {
+			auto& e = sr->ioSurfaceEntries[lo];
+			texToRelease = e.mtlTexture;
+			e.mtlTexture = newTex;
+			e.stageFlags = cleanStageFlags;
+			e.isWritable = isWritable;
+			VkShaderStageFlags mask = forceBit;
+			for (uint32_t i = 0; i < sr->ioSurfaceCount; i++) {
+				mask |= (sr->ioSurfaceEntries[i].stageFlags & ~kMVKIOSurfForceReaderLockBit);
+			}
+			sr->ioSurfaceCountHint.store(sr->ioSurfaceCount, std::memory_order_release);
+			sr->ioSurfaceStageMask.store(mask, std::memory_order_release);
+		} else {
+			if (sr->ioSurfaceCount == sr->ioSurfaceCapacity) {
+				uint32_t newCap = sr->ioSurfaceCapacity ? sr->ioSurfaceCapacity * 2u : 4u;
+				auto* grown = static_cast<MVKDescriptorSetIOSurfaceEntry*>(
+					std::realloc(sr->ioSurfaceEntries, static_cast<size_t>(newCap) * sizeof(MVKDescriptorSetIOSurfaceEntry)));
+				if (!grown) {
+					texToRelease = newTex;
+				} else {
+					sr->ioSurfaceEntries = grown;
+					sr->ioSurfaceCapacity = newCap;
+				}
+			}
+			if (!texToRelease) {
+				uint32_t tail = sr->ioSurfaceCount - lo;
+				if (tail > 0) {
+					memmove(&sr->ioSurfaceEntries[lo + 1], &sr->ioSurfaceEntries[lo],
+					        tail * sizeof(MVKDescriptorSetIOSurfaceEntry));
+				}
+				sr->ioSurfaceEntries[lo] = {
+					newTex,
+					binding,
+					elemIdx,
+					cleanStageFlags,
+					planeIdx,
+					isWritable,
+					0
+				};
+				sr->ioSurfaceCount++;
+				sr->ioSurfaceCountHint.store(sr->ioSurfaceCount, std::memory_order_release);
+				sr->ioSurfaceStageMask.store(sr->ioSurfaceStageMask.load(std::memory_order_relaxed) | cleanStageFlags | forceBit, std::memory_order_release);
+			}
+		}
+	}
+	if (texToRelease) {
+		[texToRelease release];
+	}
+}
+
+static void syncDescriptorSetIOSurfaceEntries(
+	const MVKDescriptorSetLayout* layout,
+	const MVKDescriptorBinding* binding,
+	MVKDescriptorSet* set,
+	const void* src,
+	size_t srcStride,
+	MVKDescriptorUpdateSourceType srcType,
+	uint32_t start,
+	uint32_t count,
+	MVKPushSamplerRecordsAllocFn pushAllocFn = nullptr,
+	void* pushAllocCtx = nullptr,
+	const MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
+{
+	if (!layout || !set || !count ||
+	    !layout->hasIOSurfaceCandidateBindings() || !layout->getDevice()->hasResidencySet()) {
+		return;
+	}
+	assert(layout->argBufMode() != MVKArgumentBufferMode::ArgEncoder);
+
+	const MVKDescriptorBinding* bindingsBegin = layout->bindings().data();
+	const size_t numBindings = layout->bindings().size();
+	size_t bIdx = static_cast<size_t>(binding - bindingsBegin);
+	while (bIdx < numBindings && start >= bindingsBegin[bIdx].descriptorCount) {
+		start -= bindingsBegin[bIdx].descriptorCount;
+		bIdx++;
+	}
+	const bool hasImageSrc = (src != nullptr) &&
+	    (srcType == MVKDescriptorUpdateSourceType::Image ||
+	     srcType == MVKDescriptorUpdateSourceType::ImageSampler);
+	size_t ioSurfCacheIdx = 0;
+	while (bIdx < numBindings && count > 0) {
+		const MVKDescriptorBinding& curBind = bindingsBegin[bIdx];
+		if (!curBind.descriptorCount) {
+			bIdx++;
+			continue;
+		}
+		uint32_t avail = curBind.descriptorCount - start;
+		uint32_t numWrite = std::min(count, avail);
+		const bool hasCPUBuf = (curBind.cpuLayout != MVKDescriptorCPULayout::None) && (set->cpuBuffer != nullptr);
+		if (mvkIsIOSurfaceCandidateDescriptorType(curBind.descriptorType) && (hasImageSrc || hasCPUBuf)) {
+			const uint32_t maxElem = (curBind.isVariable() && !layout->isPushDescriptorSetLayout())
+				? set->variableDescriptorCount
+				: curBind.descriptorCount;
+			const size_t cpuStride = hasCPUBuf ? descriptorCPUSize(curBind.cpuLayout) : 0;
+			const uint32_t maxSlots = hasCPUBuf
+				? std::min<uint32_t>(3u, static_cast<uint32_t>(cpuStride / sizeof(id<MTLTexture>)))
+				: 3u;
+			const uint8_t writable = mvkIsWritableDescriptorType(curBind.descriptorType);
+			const char* curSrc = hasImageSrc ? static_cast<const char*>(src) : nullptr;
+			for (uint32_t i = 0; i < numWrite; i++) {
+				uint32_t elemIdx = start + i;
+				if (elemIdx >= maxElem) {
+					break;
+				}
+				MVKImageView* imgView = nullptr;
+				bool elemMayHaveIOSurf = true;
+				if (hasImageSrc) {
+					const auto* imgInfo = reinterpret_cast<const VkDescriptorImageInfo*>(curSrc + static_cast<size_t>(i) * srcStride);
+					imgView = reinterpret_cast<MVKImageView*>(imgInfo->imageView);
+					elemMayHaveIOSurf = imgView ? imgView->mayHaveIOSurface() : false;
+				}
+				if (!elemMayHaveIOSurf) {
+					MVKDescriptorSetSamplerRecords* curSR = set->samplerRecords.load(std::memory_order_acquire);
+					if (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0) {
+						for (uint32_t p = 0; p < 3u; p++) {
+							upsertOrEraseIOSurfaceEntry(layout, set, curBind.binding, elemIdx, static_cast<uint8_t>(p),
+							                            0, 0, nil, pushAllocFn, pushAllocCtx);
+						}
+					}
+					continue;
+				}
+				// Recompute slots per plane: pushAllocFn on p==0 can resize _pushDescData.
+				uint32_t elemPlaneCount = 1u;
+				if (curBind.hasImmutableSamplers()) {
+					MVKSampler* const* imm = layout->getImmutableSampler(curBind, elemIdx);
+					if (imm && *imm && (*imm)->isYCBCR()) {
+						elemPlaneCount = std::min<uint32_t>((*imm)->getPlaneCount(), maxSlots);
+					}
+				}
+				elemPlaneCount = std::min<uint32_t>(elemPlaneCount, maxSlots);
+				for (uint32_t p = 0; p < elemPlaneCount; p++) {
+					id<MTLTexture> tex = nil;
+					if (hasCPUBuf) {
+						const char* elemPtr = set->cpuBuffer + curBind.cpuOffset + elemIdx * cpuStride;
+						tex = reinterpret_cast<id<MTLTexture> const*>(elemPtr)[p];
+					} else if (imgView) {
+						bool foundCached = false;
+						if (ioSurfCache) {
+							for (size_t k = ioSurfCacheIdx, n = ioSurfCache->size(); k < n; k++) {
+								const auto& entry = (*ioSurfCache)[k];
+								if (entry.view == imgView && entry.plane == static_cast<uint8_t>(p)) {
+									tex = entry.tex;
+									ioSurfCacheIdx = k + 1;
+									foundCached = true;
+									break;
+								}
+							}
+						}
+						if (!foundCached) {
+							tex = imgView->getMTLTexture(static_cast<uint8_t>(p));
+						}
+					}
+					upsertOrEraseIOSurfaceEntry(layout, set, curBind.binding, elemIdx, static_cast<uint8_t>(p),
+					                            curBind.stageFlags, writable,
+					                            mvkIsIOSurfaceBackedTexture(tex) ? tex : nil,
+					                            pushAllocFn, pushAllocCtx);
+				}
+				MVKDescriptorSetSamplerRecords* curSR = set->samplerRecords.load(std::memory_order_acquire);
+				if (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0) {
+					for (uint32_t p = elemPlaneCount; p < 3u; p++) {
+						upsertOrEraseIOSurfaceEntry(layout, set, curBind.binding, elemIdx, static_cast<uint8_t>(p),
+						                            0, 0, nil, pushAllocFn, pushAllocCtx);
+					}
+				}
+			}
+		}
+		if (count <= numWrite) {
+			break;
+		}
+		if (src) {
+			src = static_cast<const char*>(src) + numWrite * srcStride;
+		}
+		count -= numWrite;
+		start = 0;
+		bIdx++;
+	}
+}
+
+static void copyDescriptorSetIOSurfaceEntries(
+	const MVKDescriptorSetLayout* srcLayout,
+	const MVKDescriptorBinding* origSrcBinding,
+	const MVKDescriptorSet* srcSet,
+	uint32_t srcArrayElement,
+	const MVKDescriptorSetLayout* dstLayout,
+	const MVKDescriptorBinding* origDstBinding,
+	MVKDescriptorSet* dstSet,
+	uint32_t dstArrayElement,
+	uint32_t origCount)
+{
+	if (!srcLayout || !dstLayout || !srcSet || !dstSet || !origCount ||
+	    !dstLayout->hasIOSurfaceCandidateBindings() || !dstLayout->getDevice()->hasResidencySet()) {
+		return;
+	}
+	assert(dstLayout->argBufMode() != MVKArgumentBufferMode::ArgEncoder);
+
+	const MVKDescriptorSetSamplerRecords* initSrcSR = srcSet->samplerRecords.load(std::memory_order_acquire);
+	const MVKDescriptorSetSamplerRecords* initDstSR = dstSet->samplerRecords.load(std::memory_order_acquire);
+	if ((!initSrcSR || initSrcSR->ioSurfaceCountHint.load(std::memory_order_acquire) == 0) &&
+	    (!initDstSR || initDstSR->ioSurfaceCountHint.load(std::memory_order_acquire) == 0)) {
+		return;
+	}
+
+	const MVKDescriptorBinding* srcBegin = srcLayout->bindings().data();
+	const size_t srcNumBindings = srcLayout->bindings().size();
+	const MVKDescriptorBinding* dstBegin = dstLayout->bindings().data();
+	const size_t dstNumBindings = dstLayout->bindings().size();
+	size_t sIdx = static_cast<size_t>(origSrcBinding - srcBegin);
+	size_t dIdx = static_cast<size_t>(origDstBinding - dstBegin);
+	uint32_t sStart = srcArrayElement;
+	uint32_t dStart = dstArrayElement;
+	uint32_t remCount = origCount;
+	while (sIdx < srcNumBindings && sStart >= srcBegin[sIdx].descriptorCount) {
+		sStart -= srcBegin[sIdx].descriptorCount;
+		sIdx++;
+	}
+	while (dIdx < dstNumBindings && dStart >= dstBegin[dIdx].descriptorCount) {
+		dStart -= dstBegin[dIdx].descriptorCount;
+		dIdx++;
+	}
+	while (sIdx < srcNumBindings && dIdx < dstNumBindings && remCount > 0) {
+		while (sIdx < srcNumBindings && !srcBegin[sIdx].descriptorCount) { sIdx++; }
+		while (dIdx < dstNumBindings && !dstBegin[dIdx].descriptorCount) { dIdx++; }
+		if (sIdx >= srcNumBindings || dIdx >= dstNumBindings) { break; }
+
+		const MVKDescriptorBinding& sBind = srcBegin[sIdx];
+		const MVKDescriptorBinding& dBind = dstBegin[dIdx];
+		uint32_t sRem = sBind.descriptorCount - sStart;
+		uint32_t dRem = dBind.descriptorCount - dStart;
+		uint32_t step = std::min(remCount, std::min(sRem, dRem));
+
+		const bool dstCand = mvkIsIOSurfaceCandidateDescriptorType(dBind.descriptorType);
+		const MVKDescriptorSetSamplerRecords* curDstSR = dstSet->samplerRecords.load(std::memory_order_acquire);
+		if (dstCand || (curDstSR && curDstSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0)) {
+			const bool srcCand = mvkIsIOSurfaceCandidateDescriptorType(sBind.descriptorType);
+			const uint8_t dstWritable = mvkIsWritableDescriptorType(dBind.descriptorType);
+			const uint32_t dstMaxElem = (dBind.isVariable() && !dstLayout->isPushDescriptorSetLayout())
+				? dstSet->variableDescriptorCount
+				: dBind.descriptorCount;
+			for (uint32_t i = 0; i < step; i++) {
+				uint32_t dstElem = dStart + i;
+				if (dstElem >= dstMaxElem) {
+					break;
+				}
+				for (uint8_t p = 0; p < 3u; p++) {
+					id<MTLTexture> srcTex = (dstCand && srcCand)
+						? copyIOSurfaceEntryTextureRetained(srcSet, sBind.binding, sStart + i, p)
+						: nil;
+					upsertOrEraseIOSurfaceEntry(dstLayout, dstSet, dBind.binding, dstElem, p,
+					                            dBind.stageFlags, dstWritable, srcTex, nullptr, nullptr);
+					if (srcTex) {
+						[srcTex release];
+					}
+				}
+			}
+		}
+
+		remCount -= step;
+		if (!remCount) { break; }
+		sStart += step;
+		if (step == sRem) { sStart = 0; sIdx++; }
+		dStart += step;
+		if (step == dRem) { dStart = 0; dIdx++; }
+	}
+}
+
 static void writeDescriptorSetBinding(
 	const MVKDescriptorSetLayout* layout,
 	const MVKDescriptorBinding* binding, const MVKDescriptorSet* set, id<MTLArgumentEncoder> enc,
 	const void* src, MVKDescriptorUpdateSourceType type, size_t stride,
 	uint32_t start, uint32_t count)
 {
-	char* cpuBuffer = set->cpuBuffer + binding->cpuOffset;
-	writeDescriptorSetCPUBufferDispatch(layout, *binding, cpuBuffer, src, stride, type, start, count);
+	const bool hasCPU = (binding->cpuLayout != MVKDescriptorCPULayout::None) && (set->cpuBuffer != nullptr);
+	const bool gsMetal3IOSurfDedup = hasCPU &&
+	                                 layout->argBufMode() == MVKArgumentBufferMode::Metal3 &&
+	                                 layout->hasGeometryDirectBindBindings() &&
+	                                 !false &&
+	                                 (type == MVKDescriptorUpdateSourceType::Image || type == MVKDescriptorUpdateSourceType::ImageSampler);
+	if (hasCPU && !gsMetal3IOSurfDedup) {
+		char* cpuBuffer = set->cpuBuffer + binding->cpuOffset;
+		writeDescriptorSetCPUBufferDispatch(layout, *binding, cpuBuffer, src, stride, type, start, count);
+	}
 	switch (layout->argBufMode()) {
 		case MVKArgumentBufferMode::Off:
+			if (layout->hasSamplerRecordBindings()) {
+				writeDescriptorSetSamplerRecords(layout, binding, const_cast<MVKDescriptorSet*>(set), src, stride, type, start, count);
+			}
 			break; // No GPU buffer
 		case MVKArgumentBufferMode::ArgEncoder:
-			writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::ArgEncoder>(binding, set, src, stride, type, enc, start, count);
+			writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::ArgEncoder>(layout, binding, set, src, stride, type, enc, start, count);
 			break;
-		case MVKArgumentBufferMode::Metal3:
-			writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::Metal3    >(binding, set, src, stride, type, enc, start, count);
+		case MVKArgumentBufferMode::Metal3: {
+			const bool syncIOSurf = layout->hasIOSurfaceCandidateBindings() && layout->getDevice()->hasResidencySet();
+			MVKResolvedIOSurfTexList ioSurfCache;
+			MVKResolvedIOSurfTexList* pIOSurfCache =
+				((gsMetal3IOSurfDedup || (syncIOSurf && !hasCPU)) &&
+				 (type == MVKDescriptorUpdateSourceType::Image || type == MVKDescriptorUpdateSourceType::ImageSampler))
+				? &ioSurfCache : nullptr;
+			writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::Metal3    >(layout, binding, set, src, stride, type, enc, start, count, pIOSurfCache);
+			if (gsMetal3IOSurfDedup) {
+				char* cpuBuffer = set->cpuBuffer + binding->cpuOffset;
+				writeDescriptorSetCPUBufferDispatch(layout, *binding, cpuBuffer, src, stride, type, start, count, pIOSurfCache);
+			}
+			if (layout->hasSamplerRecordBindings()) {
+				writeDescriptorSetSamplerRecords(layout, binding, const_cast<MVKDescriptorSet*>(set), src, stride, type, start, count);
+			}
+			if (syncIOSurf) {
+				syncDescriptorSetIOSurfaceEntries(layout, binding, const_cast<MVKDescriptorSet*>(set),
+				                                  src, stride, type, start, count,
+				                                  nullptr, nullptr, pIOSurfCache);
+			}
 			break;
+		}
 	}
 }
 
@@ -1770,17 +3390,28 @@ static void copyDescriptorSetBinding(
 	const MVKDescriptorBinding* dstBinding, const MVKDescriptorSet* dstSet, id<MTLArgumentEncoder> dstEnc,
 	uint32_t srcArrayElement, uint32_t dstArrayElement, uint32_t count)
 {
-	assert(srcBinding->cpuLayout == dstBinding->cpuLayout);
+	const MVKDescriptorBinding* origSrcBinding = srcBinding, *origDstBinding = dstBinding; const uint32_t origCount = count;
+	MVKArgumentBufferMode argBufMode = dstLayout->argBufMode();
+	assert(argBufMode == MVKArgumentBufferMode::Metal3 ||
+	       srcBinding->cpuLayout == dstBinding->cpuLayout ||
+	       srcBinding->cpuLayout == MVKDescriptorCPULayout::None ||
+	       dstBinding->cpuLayout == MVKDescriptorCPULayout::None);
 	assert(srcBinding->gpuLayout == dstBinding->gpuLayout);
 	MVKDescriptorCPULayout cpu = srcBinding->cpuLayout;
-	if (cpu != MVKDescriptorCPULayout::None) {
+	const bool singleBindingCopy =
+		srcArrayElement <= origSrcBinding->descriptorCount &&
+		origCount <= origSrcBinding->descriptorCount - srcArrayElement &&
+		dstArrayElement <= origDstBinding->descriptorCount &&
+		origCount <= origDstBinding->descriptorCount - dstArrayElement;
+	bool cpuCopied = false;
+	if ((argBufMode != MVKArgumentBufferMode::Metal3 || singleBindingCopy) && cpu != MVKDescriptorCPULayout::None && cpu == origDstBinding->cpuLayout && srcSet->cpuBuffer && dstSet->cpuBuffer) {
 		size_t stride = descriptorCPUSize(cpu);
 		char* src = srcSet->cpuBuffer + srcBinding->cpuOffset + srcArrayElement * stride;
 		char* dst = dstSet->cpuBuffer + dstBinding->cpuOffset + dstArrayElement * stride;
 		memcpy(dst, src, count * stride);
+		cpuCopied = true;
 	}
 	MVKDescriptorGPULayout gpu = srcBinding->gpuLayout;
-	MVKArgumentBufferMode argBufMode = dstLayout->argBufMode();
 	if (gpu != MVKDescriptorGPULayout::None) {
 		if (canUseFastPathUpdate(gpu, argBufMode)) {
 			if (argBufMode != MVKArgumentBufferMode::ArgEncoder) {
@@ -1825,6 +3456,11 @@ static void copyDescriptorSetBinding(
 						break;
 					}
 
+					case MVKDescriptorGPULayout::AccelStruct:
+						assert(cpu == MVKDescriptorCPULayout::OneID);
+						copyArgBuf<MVKDescriptorGPULayout::AccelStruct>(dev, dstEnc, src, cpuStride, dst, count);
+						break;
+
 					case MVKDescriptorGPULayout::InlineData:
 					case MVKDescriptorGPULayout::TexBufSoA:
 					case MVKDescriptorGPULayout::TexSampSoA:
@@ -1834,11 +3470,15 @@ static void copyDescriptorSetBinding(
 						assert(0); // Not fast path
 				}
 			}
+			// a texel-buffer binding carries a `spvDescMeta` record too (the residual texel
+			// ⚠ : the image-class half of this is gone. A texel buffer's residual and
+			// every image's null bit each gave an image-class binding a record a COPY had to
+			// bring across; neither feature exists now, so only BUFFER layouts carry one.
 			if (needsAuxBuf(gpu)) {
 				// Copy aux buffer data
-				char* src = srcSet->gpuBuffer + srcSet->auxIndices[srcBinding->auxIndex] + srcArrayElement * sizeof(uint32_t);
-				char* dst = dstSet->gpuBuffer + dstSet->auxIndices[dstBinding->auxIndex] + dstArrayElement * sizeof(uint32_t);
-				memcpy(dst, src, count * sizeof(uint32_t));
+				char* src = srcSet->gpuBuffer + srcSet->auxIndices[srcBinding->auxIndex] + srcArrayElement * sizeof(MVKDescriptorGPUMeta);
+				char* dst = dstSet->gpuBuffer + dstSet->auxIndices[dstBinding->auxIndex] + dstArrayElement * sizeof(MVKDescriptorGPUMeta);
+				memcpy(dst, src, count * sizeof(MVKDescriptorGPUMeta));
 			}
 		} else {
 			uint32_t srcStart = srcArrayElement;
@@ -1860,6 +3500,14 @@ static void copyDescriptorSetBinding(
 					char* src = srcSet->gpuBuffer + srcSet->auxIndices[srcBinding->auxIndex] + srcStart;
 					char* dst = dstSet->gpuBuffer + dstSet->auxIndices[dstBinding->auxIndex] + dstStart;
 					memcpy(dst, src, copyCount);
+					// and the destination's `spvDescMeta` record. It is WRITTEN from the
+					// destination binding's own byte count rather than copied from the source,
+					// because the two layouts are only required to agree on the descriptor TYPE.
+					if (dstBinding->hasIUBMeta()) {
+						auto* meta = reinterpret_cast<MVKDescriptorGPUMeta*>(
+							dstSet->gpuBuffer + dstSet->auxIndices[dstBinding->auxIndex + 1]);
+						*meta = mvkBufferDescriptorMeta(dstBinding->descriptorCount);
+					}
 				} else if (gpu == MVKDescriptorGPULayout::InlineData) {
 					assert(argBufMode == MVKArgumentBufferMode::ArgEncoder); // Otherwise this would be fast path
 					char* dst = static_cast<char*>([dstEnc constantDataAtIndex:dstBinding->argBufID]) + dstStart;
@@ -1882,13 +3530,14 @@ static void copyDescriptorSetBinding(
 					switch (gpu) {
 						case MVKDescriptorGPULayout::TexBufSoA:   elems = 2; break;
 						case MVKDescriptorGPULayout::TexSampSoA:  elems = 2; break;
-						case MVKDescriptorGPULayout::Tex2SampSoA: elems = 3; break;
-						case MVKDescriptorGPULayout::Tex3SampSoA: elems = 4; break;
+						case MVKDescriptorGPULayout::Tex2SampSoA:       elems = 3; break;
+						case MVKDescriptorGPULayout::Tex3SampSoA:       elems = 4; break;
 
 						case MVKDescriptorGPULayout::None:
 						case MVKDescriptorGPULayout::Texture:
 						case MVKDescriptorGPULayout::Sampler:
 						case MVKDescriptorGPULayout::Buffer:
+						case MVKDescriptorGPULayout::AccelStruct:
 						case MVKDescriptorGPULayout::InlineData:
 						case MVKDescriptorGPULayout::BufferAuxSize:
 						case MVKDescriptorGPULayout::OutlinedData:
@@ -1915,6 +3564,7 @@ static void copyDescriptorSetBinding(
 						case MVKDescriptorGPULayout::Texture:
 						case MVKDescriptorGPULayout::Sampler:
 						case MVKDescriptorGPULayout::Buffer:
+						case MVKDescriptorGPULayout::AccelStruct:
 						case MVKDescriptorGPULayout::InlineData:
 						case MVKDescriptorGPULayout::BufferAuxSize:
 						case MVKDescriptorGPULayout::OutlinedData:
@@ -1955,6 +3605,118 @@ static void copyDescriptorSetBinding(
 					for (advanceBinding(&dstBinding); !dstBinding->descriptorCount; advanceBinding(&dstBinding))
 						;
 				}
+			}
+		}
+	}
+
+	if (argBufMode != MVKArgumentBufferMode::ArgEncoder && dstLayout->hasSamplerRecordBindings() && origCount > 0) {
+		const MVKDescriptorSetLayout* srcLayout = srcSet->layout;
+		const MVKDescriptorSetLayoutSamplerInfo* srcInfo = srcLayout->samplerInfo();
+		const MVKDescriptorSetLayoutSamplerInfo* dstInfo = dstLayout->samplerInfo();
+		if (dstInfo && dstInfo->dynamicBindingCount > 0) {
+			MVKDescriptorSet* mutableDstSet = const_cast<MVKDescriptorSet*>(dstSet);
+			MVKDescriptorPool* dstPool = nullptr;
+			const MVKDescriptorSetSamplerRecords* srcSR = srcSet->samplerRecords.load(std::memory_order_acquire);
+			bool copiedDynamicSampler = false;
+			const MVKDescriptorBinding* srcBegin = srcLayout->bindings().data();
+			const size_t srcNumBindings = srcLayout->bindings().size();
+			const MVKDescriptorBinding* dstBegin = dstLayout->bindings().data();
+			const size_t dstNumBindings = dstLayout->bindings().size();
+			size_t sIdx = static_cast<size_t>(origSrcBinding - srcBegin);
+			size_t dIdx = static_cast<size_t>(origDstBinding - dstBegin);
+			uint32_t sStart = srcArrayElement;
+			uint32_t dStart = dstArrayElement;
+			uint32_t remCount = origCount;
+			while (sIdx < srcNumBindings && sStart >= srcBegin[sIdx].descriptorCount) {
+				sStart -= srcBegin[sIdx].descriptorCount;
+				sIdx++;
+			}
+			while (dIdx < dstNumBindings && dStart >= dstBegin[dIdx].descriptorCount) {
+				dStart -= dstBegin[dIdx].descriptorCount;
+				dIdx++;
+			}
+			while (sIdx < srcNumBindings && dIdx < dstNumBindings && remCount > 0) {
+				while (sIdx < srcNumBindings && !srcBegin[sIdx].descriptorCount) { sIdx++; }
+				while (dIdx < dstNumBindings && !dstBegin[dIdx].descriptorCount) { dIdx++; }
+				if (sIdx >= srcNumBindings || dIdx >= dstNumBindings) { break; }
+
+				const MVKDescriptorBinding& sBind = srcBegin[sIdx];
+				const MVKDescriptorBinding& dBind = dstBegin[dIdx];
+				uint32_t sRem = sBind.descriptorCount - sStart;
+				uint32_t dRem = dBind.descriptorCount - dStart;
+				uint32_t step = std::min(remCount, std::min(sRem, dRem));
+
+				if (!dBind.hasImmutableSamplers()) {
+					uint32_t dstSbIdx = dstInfo->bindingIndexToSamplerInfo[dIdx];
+					if (dstSbIdx != ~0u) {
+						const auto& dstSb = dstInfo->bindings[dstSbIdx];
+						if (!dstSb.isConstant) {
+							copiedDynamicSampler = true;
+							uint32_t srcSbIdx = srcInfo ? srcInfo->bindingIndexToSamplerInfo[sIdx] : ~0u;
+							for (uint32_t i = 0; i < step; i++) {
+								MVKSamplerRecord srcRec{};
+								if (srcSbIdx != ~0u) {
+									const auto& srcSb = srcInfo->bindings[srcSbIdx];
+									if (srcSb.isConstant) {
+										srcRec = srcSb.constantRecord;
+									} else if (srcSb.isImmutableArray) {
+										uint32_t elem = sStart + i;
+										if (elem < sBind.descriptorCount) {
+											MVKSampler* immSamp = srcLayout->immutableSamplers()[sBind.immSamplerIndex + elem];
+											if (immSamp) { srcRec = immSamp->getSamplerRecord(); }
+										}
+									} else if (srcSR && srcSR->records) {
+										uint32_t srcRecIdx = srcSb.localRecordOffset + sStart + i;
+										if (srcRecIdx < srcSR->recordCount) {
+											srcRec = srcSR->loadRecord(srcRecIdx, std::memory_order_acquire);
+										}
+									}
+								}
+								setDynamicSamplerRecordElement(dstLayout, mutableDstSet, dstSb, dStart + i, srcRec, dstPool);
+							}
+						}
+					}
+				}
+
+				remCount -= step;
+				if (!remCount) { break; }
+				sStart += step;
+				if (step == sRem) { sStart = 0; sIdx++; }
+				dStart += step;
+				if (step == dRem) { dStart = 0; dIdx++; }
+			}
+			if (copiedDynamicSampler) {
+				if (MVKDescriptorSetSamplerRecords* dstSR = mutableDstSet->samplerRecords.load(std::memory_order_acquire)) {
+					dstSR->recordRevision.store(dstLayout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+				}
+			}
+		}
+	}
+	if (argBufMode == MVKArgumentBufferMode::Metal3 && origCount > 0 &&
+	    dstLayout->hasIOSurfaceCandidateBindings() && dstLayout->getDevice()->hasResidencySet()) {
+		copyDescriptorSetIOSurfaceEntries(srcSet->layout, origSrcBinding, srcSet, srcArrayElement,
+		                                  dstLayout, origDstBinding, const_cast<MVKDescriptorSet*>(dstSet),
+		                                  dstArrayElement, origCount);
+	}
+	if (argBufMode == MVKArgumentBufferMode::Metal3 && origCount > 0 &&
+	    dstLayout->hasGeometryDirectBindBindings()) {
+		const MVKDescriptorSetSamplerRecords* srcSR =
+			(srcSet->layout->argBufMode() != MVKArgumentBufferMode::ArgEncoder)
+				? srcSet->samplerRecords.load(std::memory_order_acquire)
+				: nullptr;
+		const bool srcTainted = (srcSR != nullptr) && (srcSR->gsCopyTainted.load(std::memory_order_acquire) != 0);
+		if ((!cpuCopied || srcTainted) &&
+		    !(singleBindingCopy && origDstBinding->cpuLayout == MVKDescriptorCPULayout::None)) {
+			MVKDescriptorSet* mutableDstSet = const_cast<MVKDescriptorSet*>(dstSet);
+			MVKDescriptorSetSamplerRecords* dstSR = mutableDstSet->samplerRecords.load(std::memory_order_acquire);
+			if (!dstSR) {
+				if (MVKDescriptorPool* pool = dstLayout->getDevice()->findDescriptorPool(mutableDstSet)) {
+					dstSR = pool->allocateSamplerRecordsForSet(mutableDstSet);
+				}
+			}
+			if (dstSR) {
+				dstSR->gsCopyTainted.store(1u, std::memory_order_release);
+				dstLayout->getDevice()->noteGSCopyTaintedSet();
 			}
 		}
 	}
@@ -2352,6 +4114,197 @@ static bool mvkDispatchMetalFXInteropBatch(MVKDevice* dvc,
 		static_cast<uint32_t>(normalCopies.size()), normalCopies.empty() ? nullptr : normalCopies.data());
 }
 
+static void validateDescriptorBufferSampler(MVKDevice* device, MVKSampler* sampler) {
+	if (!device || !sampler) { return; }
+	const MVKSamplerRecord& rec = sampler->getSamplerRecord();
+	if (device->usesSamplerReductionLowering() && rec.loweringMask(false, true) != 0u) {
+		device->reportError(VK_ERROR_FEATURE_NOT_PRESENT,
+							"vkGetDescriptorEXT(): Sampler min/max reduction mode requires shader emulation on %s and cannot be encoded into an 8-byte %s descriptor.",
+							device->getPhysicalDevice()->getMTLDevice().name.UTF8String,
+							VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+	}
+	if (device->usesSamplerLodBiasLowering() && rec.loweringMask(true, false) != 0u) {
+		if (auto* dbState = device->descriptorBufferState()) {
+			if (!dbState->warnedLodBiasIncompatible.exchange(true, std::memory_order_relaxed)) {
+				MVKBaseObject::reportMessage(device, MVK_CONFIG_LOG_LEVEL_WARNING,
+											 "vkGetDescriptorEXT(): Sampler mipLodBias requires shader emulation on %s and cannot be encoded into an 8-byte %s descriptor; hardware sampler ignores mipLodBias (subsequent warnings suppressed on this device).",
+											 device->getPhysicalDevice()->getMTLDevice().name.UTF8String,
+											 VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+			}
+		}
+	}
+}
+
+void mvkGetDescriptor(MVKDevice* device,
+					  const VkDescriptorGetInfoEXT* pDescriptorInfo,
+					  size_t dataSize,
+					  void* pDescriptor) {
+	if (!device || !pDescriptorInfo || !pDescriptor || !dataSize) {
+		return;
+	}
+	const bool skipPreZero = (pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+	                          pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+	                          pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+	                          pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+	                          pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+	if (!skipPreZero) {
+		memset(pDescriptor, 0, dataSize);
+	}
+	if (auto* dbState = device->descriptorBufferState()) {
+		if (__builtin_expect(dbState->trackIdleCounters, 0)) {
+			dbState->descriptorWrites.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	switch (pDescriptorInfo->type) {
+		case VK_DESCRIPTOR_TYPE_SAMPLER: {
+			if (dataSize < sizeof(uint64_t)) { return; }
+			MVKGPUResource slots[1] = {};
+			MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> enc(nil, reinterpret_cast<char*>(slots));
+			MVKSampler* sampler = (pDescriptorInfo->data.pSampler && *pDescriptorInfo->data.pSampler)
+				? reinterpret_cast<MVKSampler*>(*pDescriptorInfo->data.pSampler)
+				: nullptr;
+			if (sampler) {
+				enc.setSampler(sampler, 0);
+				validateDescriptorBufferSampler(device, sampler);
+			}
+			memcpy(pDescriptor, &slots[0], sizeof(uint64_t));
+			break;
+		}
+		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+		case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+			if (dataSize < sizeof(uint64_t)) { return; }
+			MVKGPUResource slots[1] = {};
+			MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> enc(nil, reinterpret_cast<char*>(slots));
+			const VkDescriptorImageInfo* imgInfo =
+				(pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ? pDescriptorInfo->data.pSampledImage :
+				(pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ? pDescriptorInfo->data.pStorageImage :
+				pDescriptorInfo->data.pInputAttachmentImage;
+			MVKImageView* imgView = (imgInfo && imgInfo->imageView) ? reinterpret_cast<MVKImageView*>(imgInfo->imageView) : nullptr;
+			id<MTLTexture> tex = imgView ? imgView->getMTLTexture(0) : nil;
+			if (tex) {
+				enc.setTexture(tex, 0);
+				if (__builtin_expect(imgView->mayHaveIOSurface(), 0) && device->hasResidencySet() && mvkIsIOSurfaceBackedTexture(tex)) {
+					device->registerDescriptorBufferIOSurface(imgView, 0, tex, pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+				}
+			}
+			memcpy(pDescriptor, &slots[0], sizeof(uint64_t));
+			break;
+		}
+		case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+			MVKGPUResource slots[6] = {};
+			MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> enc(nil, reinterpret_cast<char*>(slots));
+			const VkDescriptorImageInfo* imgInfo = pDescriptorInfo->data.pCombinedImageSampler;
+			MVKImageView* imgView = (imgInfo && imgInfo->imageView) ? reinterpret_cast<MVKImageView*>(imgInfo->imageView) : nullptr;
+			MVKSampler* sampler = (imgInfo && imgInfo->sampler) ? reinterpret_cast<MVKSampler*>(imgInfo->sampler) : nullptr;
+			if (!imgInfo || !imgView) {
+				// VUID-vkGetDescriptorEXT-pDescriptorInfo-09507: null combined image sampler or
+				// null imageView zeroes dataSize (while preserving non-YCbCr sampler encoding).
+				memset(pDescriptor, 0, dataSize);
+				if (sampler && !sampler->isYCBCR() && dataSize >= sizeof(uint64_t) * 2) {
+					enc.setSampler(sampler, 1);
+					validateDescriptorBufferSampler(device, sampler);
+					memcpy(pDescriptor, slots, sizeof(uint64_t) * 2);
+				}
+				break;
+			}
+			const uint32_t viewPlanes = imgView->getPlaneCount();
+			const uint32_t planeCount = std::clamp<uint32_t>(viewPlanes, 1u, 3u);
+			const size_t requiredBytes = sizeof(uint64_t) * 2u * planeCount;
+			if (dataSize < requiredBytes) {
+				memset(pDescriptor, 0, dataSize);
+				if (planeCount > 1u || (sampler && sampler->isYCBCR())) {
+					device->reportError(VK_ERROR_UNKNOWN,
+										"vkGetDescriptorEXT: dataSize (%zu) < %zu for %u-plane YCbCr descriptor (VUID-vkGetDescriptorEXT-descriptorType-09469).",
+										dataSize, requiredBytes, planeCount);
+				}
+				return;
+			}
+			const bool trackIOSurf = __builtin_expect(imgView->mayHaveIOSurface(), 0) && device->hasResidencySet();
+			for (uint32_t p = 0; p < planeCount; p++) {
+				id<MTLTexture> tex = (p < viewPlanes) ? imgView->getMTLTexture(static_cast<uint8_t>(p)) : nil;
+				if (tex) {
+					enc.setTexture(tex, p);
+					if (trackIOSurf && mvkIsIOSurfaceBackedTexture(tex)) {
+						device->registerDescriptorBufferIOSurface(imgView, static_cast<uint8_t>(p), tex, false);
+					}
+				}
+			}
+			if (sampler) {
+				enc.setSampler(sampler, planeCount);
+				validateDescriptorBufferSampler(device, sampler);
+			}
+			memcpy(pDescriptor, slots, requiredBytes);
+			if (__builtin_expect(dataSize > requiredBytes, 0)) {
+				memset(static_cast<uint8_t*>(pDescriptor) + requiredBytes, 0, dataSize - requiredBytes);
+			}
+			break;
+		}
+		case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+			if (dataSize < sizeof(uint64_t)) { return; }
+			VkDeviceAddress asAddr = pDescriptorInfo->data.accelerationStructure;
+			uint64_t asVal = asAddr ? asAddr : device->getNullAccelerationStructureAddress();
+			memcpy(pDescriptor, &asVal, sizeof(uint64_t));
+			break;
+		}
+		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+			if (dataSize < sizeof(uint64_t)) {
+				memset(pDescriptor, 0, dataSize);
+				return;
+			}
+			const bool isStorage = (pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+			const VkDescriptorAddressInfoEXT* pAddrInfo = isStorage
+				? pDescriptorInfo->data.pStorageTexelBuffer
+				: pDescriptorInfo->data.pUniformTexelBuffer;
+			if (!pAddrInfo || pAddrInfo->address == 0 || pAddrInfo->format == VK_FORMAT_UNDEFINED) {
+				memset(pDescriptor, 0, dataSize);
+				return;
+			}
+			MTLResourceID resID = device->getOrCreateDescriptorBufferTexelView(pAddrInfo, isStorage);
+			if (resID._impl) {
+				memcpy(pDescriptor, &resID._impl, sizeof(uint64_t));
+				if (__builtin_expect(dataSize > sizeof(uint64_t), 0)) {
+					memset(static_cast<uint8_t*>(pDescriptor) + sizeof(uint64_t), 0, dataSize - sizeof(uint64_t));
+				}
+			} else {
+				memset(pDescriptor, 0, dataSize);
+			}
+			break;
+		}
+		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+			if (dataSize < sizeof(uint64_t) * 2) {
+				memset(pDescriptor, 0, dataSize);
+				return;
+			}
+			const VkDescriptorAddressInfoEXT* pAddrInfo =
+				(pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+					? pDescriptorInfo->data.pUniformBuffer
+					: pDescriptorInfo->data.pStorageBuffer;
+			uint64_t bufDesc[2] = { 0u, 0u };
+			if (pAddrInfo && pAddrInfo->address != 0) {
+				uint64_t effRange = (pAddrInfo->range == VK_WHOLE_SIZE)
+					? device->resolveDescriptorBufferRemainingSize(pAddrInfo->address)
+					: pAddrInfo->range;
+				uint32_t byteSize = false
+					? UINT32_MAX
+					: mvkClampByteSizeToUInt32(effRange);
+				bufDesc[0] = pAddrInfo->address;
+				bufDesc[1] = static_cast<uint64_t>(byteSize);
+			}
+			memcpy(pDescriptor, bufDesc, sizeof(bufDesc));
+			if (__builtin_expect(dataSize > sizeof(bufDesc), 0)) {
+				memset(static_cast<uint8_t*>(pDescriptor) + sizeof(bufDesc), 0, dataSize - sizeof(bufDesc));
+			}
+			break;
+		}
+		default:
+			device->reportError(VK_ERROR_UNKNOWN, "vkGetDescriptorEXT(): unsupported descriptor type %d.", (int)pDescriptorInfo->type);
+			break;
+	}
+}
+
 void mvkUpdateDescriptorSets(uint32_t numWrites, const VkWriteDescriptorSet* pDescriptorWrites,
                              uint32_t numCopies, const VkCopyDescriptorSet* pDescriptorCopies)
 {
@@ -2445,6 +4398,155 @@ void mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout, MVK
 	}
 }
 
+void mvkPushDescriptorSetSamplerRecords(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                        uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites,
+                                        MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx) {
+	if (!layout || !layout->hasSamplerRecordBindings()) {
+		return;
+	}
+	for (uint32_t i = 0; i < writeCount; i++) {
+		const VkWriteDescriptorSet& write = pDescriptorWrites[i];
+		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(write.descriptorType);
+		if (type != MVKDescriptorUpdateSourceType::Sampler &&
+		    type != MVKDescriptorUpdateSourceType::ImageSampler) {
+			continue;
+		}
+		uint32_t stride = getDescriptorUpdateStride(type);
+		const void* src = getDescriptorWriteSource(write, type);
+		if (!src) {
+			continue;
+		}
+		const MVKDescriptorBinding* binding = layout->getBinding(write.dstBinding);
+		if (!binding) {
+			continue;
+		}
+		writeDescriptorSetSamplerRecords(layout, binding, set, src, stride, type,
+		                                 write.dstArrayElement, write.descriptorCount,
+		                                 allocFn, allocCtx);
+	}
+	if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+		sr->recordRevision.store(layout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+	}
+}
+
+void mvkPushDescriptorSetTemplateSamplerRecords(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                                MVKDescriptorUpdateTemplate* updateTemplate, const void* pData,
+                                                MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx) {
+	if (!layout || !layout->hasSamplerRecordBindings()) {
+		return;
+	}
+	for (uint32_t i = 0; i < updateTemplate->getNumberOfEntries(); i++) {
+		const VkDescriptorUpdateTemplateEntry* pEntry = updateTemplate->getEntry(i);
+		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
+		if (type != MVKDescriptorUpdateSourceType::Sampler &&
+		    type != MVKDescriptorUpdateSourceType::ImageSampler) {
+			continue;
+		}
+		const char* pCurData = static_cast<const char*>(pData) + pEntry->offset;
+		const MVKDescriptorBinding* binding = layout->getBinding(pEntry->dstBinding);
+		if (!binding) {
+			continue;
+		}
+		writeDescriptorSetSamplerRecords(layout, binding, set, pCurData, pEntry->stride, type,
+		                                 pEntry->dstArrayElement, pEntry->descriptorCount,
+		                                 allocFn, allocCtx);
+	}
+	if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+		sr->recordRevision.store(layout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+	}
+}
+
+void mvkPushDescriptorSetIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                          uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites,
+                                          MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx) {
+	if (!layout || !set || !layout->hasIOSurfaceCandidateBindings() || !layout->getDevice()->hasResidencySet()) {
+		return;
+	}
+	for (uint32_t i = 0; i < writeCount; i++) {
+		const VkWriteDescriptorSet& write = pDescriptorWrites[i];
+		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(write.descriptorType);
+		if (type != MVKDescriptorUpdateSourceType::Image &&
+		    type != MVKDescriptorUpdateSourceType::ImageSampler) {
+			continue;
+		}
+		uint32_t stride = getDescriptorUpdateStride(type);
+		const void* src = getDescriptorWriteSource(write, type);
+		if (!src) {
+			continue;
+		}
+		const MVKDescriptorBinding* binding = layout->getBinding(write.dstBinding);
+		if (!binding) {
+			continue;
+		}
+		syncDescriptorSetIOSurfaceEntries(layout, binding, set,
+		                                  src, stride, type,
+		                                  write.dstArrayElement, write.descriptorCount,
+		                                  allocFn, allocCtx);
+	}
+}
+
+void mvkPushDescriptorSetTemplateIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                                  MVKDescriptorUpdateTemplate* updateTemplate, const void* pData,
+                                                  MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx) {
+	if (!layout || !set || !updateTemplate || !layout->hasIOSurfaceCandidateBindings() || !layout->getDevice()->hasResidencySet()) {
+		return;
+	}
+	for (uint32_t i = 0; i < updateTemplate->getNumberOfEntries(); i++) {
+		const VkDescriptorUpdateTemplateEntry* pEntry = updateTemplate->getEntry(i);
+		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
+		if (type != MVKDescriptorUpdateSourceType::Image &&
+		    type != MVKDescriptorUpdateSourceType::ImageSampler) {
+			continue;
+		}
+		const char* pCurData = pData ? (static_cast<const char*>(pData) + pEntry->offset) : nullptr;
+		const MVKDescriptorBinding* binding = layout->getBinding(pEntry->dstBinding);
+		if (!binding) {
+			continue;
+		}
+		syncDescriptorSetIOSurfaceEntries(layout, binding, set,
+		                                  pCurData, pEntry->stride, type,
+		                                  pEntry->dstArrayElement, pEntry->descriptorCount,
+		                                  allocFn, allocCtx);
+	}
+}
+
+// Ray-tracing push descriptors: the same writes that fill the CPU buffer above also fill a
+// host-side staging copy of the set's Metal 3 argument buffer, laid out by the push layout's
+// `argBufTwin()`. A Metal 3 argument buffer is plain memory (resource IDs and GPU addresses), so
+// it can be built with no MTLBuffer in hand; the encoder copies the staged bytes into a temp
+// buffer at trace-rays time and passes its address in the scheduler params. Writes accumulate
+// exactly like the CPU buffer's, so a push that touches one binding leaves the rest standing.
+void mvkPushDescriptorSetArgBuf(void* dst, MVKDescriptorSetLayout* twin, uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites) {
+	assert(twin->argBufMode() == MVKArgumentBufferMode::Metal3);
+	for (uint32_t i = 0; i < writeCount; i++) {
+		const VkWriteDescriptorSet& write = pDescriptorWrites[i];
+		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(write.descriptorType);
+		uint32_t stride = getDescriptorUpdateStride(type);
+		const void* src = getDescriptorWriteSource(write, type);
+		if (!src)
+			continue;
+
+		const MVKDescriptorBinding* binding = twin->getBinding(write.dstBinding);
+		writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::Metal3>(
+			twin, binding, static_cast<char*>(dst), twin->auxOffsets(),
+			src, stride, type, nil, write.dstArrayElement, write.descriptorCount);
+	}
+}
+
+void mvkPushDescriptorSetArgBufTemplate(void* dst, MVKDescriptorSetLayout* twin, MVKDescriptorUpdateTemplate* updateTemplate, const void* pData) {
+	assert(twin->argBufMode() == MVKArgumentBufferMode::Metal3);
+	for (uint32_t i = 0; i < updateTemplate->getNumberOfEntries(); i++) {
+		const VkDescriptorUpdateTemplateEntry* pEntry = updateTemplate->getEntry(i);
+		const char* pCurData = static_cast<const char*>(pData) + pEntry->offset;
+
+		const MVKDescriptorBinding* binding = twin->getBinding(pEntry->dstBinding);
+		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
+		writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::Metal3>(
+			twin, binding, static_cast<char*>(dst), twin->auxOffsets(),
+			pCurData, pEntry->stride, type, nil, pEntry->dstArrayElement, pEntry->descriptorCount);
+	}
+}
+
 #pragma mark - MVKDescriptorPoolFreeList
 
 void MVKDescriptorPoolFreeList::add(size_t item, size_t size) {
@@ -2482,23 +4584,39 @@ std::vector<MVKDescriptorPoolFreeList::Entry>::iterator MVKDescriptorPoolFreeLis
 
 #pragma mark - MVKDescriptorPool
 
-static uint32_t maxGPUSize(MVKDescriptorGPULayout layout, const MVKPhysicalDeviceArgumentBufferSizes& sizes) {
-	switch (layout) {
-		case MVKDescriptorGPULayout::None:          return 0;
-		case MVKDescriptorGPULayout::Texture:       return sizes.texture.size;
-		case MVKDescriptorGPULayout::Sampler:       return sizes.sampler.size;
-		case MVKDescriptorGPULayout::Buffer:        return sizes.pointer.size;
-		case MVKDescriptorGPULayout::TexBufSoA:     return sizes.texture.size + sizes.pointer.size;
-		case MVKDescriptorGPULayout::TexSampSoA:    return sizes.texture.size + sizes.sampler.size;
-		case MVKDescriptorGPULayout::Tex2SampSoA:   return sizes.texture.size * 2 + sizes.sampler.size;
-		case MVKDescriptorGPULayout::Tex3SampSoA:   return sizes.texture.size * 3 + sizes.sampler.size;
-		case MVKDescriptorGPULayout::BufferAuxSize: return sizes.pointer.size; // Aux is handled separately
-		case MVKDescriptorGPULayout::InlineData:
-		case MVKDescriptorGPULayout::OutlinedData:
-			// Should be handled separately
-			assert(0);
-			return 0;
+/**
+ * Writes the parts of a Metal 3 argument buffer that do not come from descriptor writes: the
+ * pointers to the buffer's own aux regions (which depend on where the argument buffer lives) and
+ * the immutable samplers (SPIRV-Cross does not emit constexpr samplers with argument buffers).
+ *
+ * `base` is the host-visible start of the argument buffer and `gpuAddress` the GPU address of
+ * that same byte. Shared by pool-allocated sets and by the ray-tracing push descriptor path,
+ * which stages its argument buffer in host memory and only learns its GPU address at encode time.
+ */
+static void writeArgBufMetal3Fixups(const MVKDescriptorSetLayout* layout, char* base, uint64_t gpuAddress,
+                                    const uint32_t* auxIndices, uint32_t gpuAuxBase) {
+	if (layout->needsSizeBuf())
+		*reinterpret_cast<uint64_t*>(base) = gpuAddress + gpuAuxBase;
+	for (const auto& binding : layout->bindings()) {
+		if (binding.gpuLayout == MVKDescriptorGPULayout::OutlinedData)
+			*reinterpret_cast<uint64_t*>(base + binding.gpuOffset) = gpuAddress + auxIndices[binding.auxIndex];
+		if (binding.hasImmutableSamplers() && binding.descriptorCount > 0) {
+			uint32_t count = binding.descriptorCount;
+			uint32_t sampBase = descriptorTextureCount(binding.gpuLayout) * count;
+			uint32_t sampStride = descriptorGPUBindingStride(binding.gpuLayout);
+			MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> enc(nil, base + binding.gpuOffset);
+			MVKSampler*const* samp = &layout->immutableSamplers()[binding.immSamplerIndex];
+			for (uint32_t i = 0; i < count; i++)
+				enc.setSampler(samp[i], sampBase + i * sampStride);
+		}
 	}
+}
+
+void mvkWriteArgBufMetal3EmbeddedSamplers(const MVKDescriptorSetLayout* layout, void* dst, size_t dstSize) {
+	assert(layout && layout->isEmbeddedImmutableSamplers() && layout->argBufMode() == MVKArgumentBufferMode::Metal3);
+	assert(dst && dstSize >= layout->gpuSize());
+	memset(dst, 0, dstSize);
+	writeArgBufMetal3Fixups(layout, static_cast<char*>(dst), 0, nullptr, 0);
 }
 
 
@@ -2541,14 +4659,76 @@ static void writeArgBufMetal3NullAccelStructs(const MVKDescriptorSetLayout* layo
 	}
 }
 
+void mvkFinalizePushDescriptorArgBuf(const MVKDescriptorSetLayout* twin, void* dst, uint64_t dstGPUAddress,
+                                     const void* staged, size_t stagedSize) {
+	assert(twin->argBufMode() == MVKArgumentBufferMode::Metal3);
+	assert(!twin->isGPUAllocationVariable()); // Push descriptor set layouts cannot be variable
+	uint32_t gpuSize = twin->gpuSize();
+	assert(stagedSize <= gpuSize);
+	char* base = static_cast<char*>(dst);
+	if (staged && stagedSize) { memcpy(base, staged, stagedSize); }
+	memset(base + stagedSize, 0, gpuSize - stagedSize);
+	writeArgBufMetal3Fixups(twin, base, dstGPUAddress, twin->auxOffsets(), twin->gpuAuxBase());
+	// an acceleration-structure binding that was never pushed is still zero here — in the
+	// staged bytes or in the tail just cleared — and must trace as a miss like any other
+	// unwritten slot ("a well-formed argument buffer of null resources", MVKCmdDispatch.mm).
+	if (twin->hasAccelStructBindings()) {
+		uint64_t nullAS = mvkNullAccelStructAddress(twin);
+		if ( !false ) { writeArgBufMetal3NullAccelStructs(twin, base, 0, nullAS, true); }
+		if (false) { mvkASPrefillObsLog("push", twin, base, 0, nullAS); }
+	}
+}
+
+const MVKMTLBufferAllocation* mvkUploadPushDescriptorArgBuf(
+	MVKCommandEncoder* cmdEncoder,
+	const MVKDescriptorSetLayout* twin,
+	const void* staged,
+	size_t stagedBytes,
+	const char* siteFile,
+	int siteLine) {
+	if (!cmdEncoder || !twin) { return nullptr; }
+	uint32_t argBufSize = twin->gpuSize();
+	if (!argBufSize) { return nullptr; }
+	const MVKMTLBufferAllocation* pdBuf = cmdEncoder->getTempMTLBuffer(argBufSize, false, false, siteFile, siteLine);
+	if (!pdBuf || !pdBuf->_mtlBuffer || pdBuf->_length < argBufSize) { return nullptr; }
+	void* contents = pdBuf->getContents();
+	if (!contents) { return nullptr; }
+	size_t copyBytes = staged ? std::min<size_t>(stagedBytes, argBufSize) : 0;
+	uint64_t pdAddress = pdBuf->_mtlBuffer.gpuAddress + pdBuf->_offset;
+	mvkFinalizePushDescriptorArgBuf(twin, contents, pdAddress, staged, copyBytes);
+	return pdBuf;
+}
+
+static uint32_t maxGPUSize(MVKDescriptorGPULayout layout, const MVKPhysicalDeviceArgumentBufferSizes& sizes) {
+	switch (layout) {
+		case MVKDescriptorGPULayout::None:          return 0;
+		case MVKDescriptorGPULayout::Texture:       return sizes.texture.size;
+		case MVKDescriptorGPULayout::Sampler:       return sizes.sampler.size;
+		case MVKDescriptorGPULayout::Buffer:        return sizes.pointer.size;
+		case MVKDescriptorGPULayout::AccelStruct:   return sizes.ulong.size;   // inline-header layout: the slot is a ulong address, measured per device
+		case MVKDescriptorGPULayout::TexBufSoA:     return sizes.texture.size + sizes.pointer.size;
+		case MVKDescriptorGPULayout::TexSampSoA:    return sizes.texture.size + sizes.sampler.size;
+		case MVKDescriptorGPULayout::Tex2SampSoA:       return sizes.texture.size * 2 + sizes.sampler.size;
+		case MVKDescriptorGPULayout::Tex3SampSoA:       return sizes.texture.size * 3 + sizes.sampler.size;
+		case MVKDescriptorGPULayout::BufferAuxSize:     return sizes.pointer.size; // Aux is handled separately
+		case MVKDescriptorGPULayout::InlineData:
+		case MVKDescriptorGPULayout::OutlinedData:
+			// Should be handled separately
+			assert(0);
+			return 0;
+	}
+}
+
 /**
  * If you need to be able to allocate up to `groups` groups of `elemAlign`-aligned elements totalling `size` bytes from a buffer
  * where each group is aligned to `groupAlign`, calculates the amount of space required to do that
  */
-static uint32_t calcGroupSizeWithPadding(uint32_t size, uint32_t groups, uint32_t elemAlign, uint32_t groupAlign) {
+static uint64_t calcGroupSizeWithPaddingU64(uint64_t size, uint64_t groups, uint64_t elemAlign, uint64_t groupAlign, bool& overflowed) {
+	if (overflowed || elemAlign == 0 || groupAlign == 0) { return size; }
 	groups = std::min(groups, size / elemAlign);	// Each group needs at least one element
-	size += groups * (std::max(elemAlign, groupAlign) - elemAlign);
-	return size & ~(groupAlign - 1);
+	const uint64_t pad = std::max(elemAlign, groupAlign) - elemAlign;
+	if (pad && groups > (std::numeric_limits<uint64_t>::max() - size) / pad) { overflowed = true; return std::numeric_limits<uint64_t>::max(); }
+	return (size + groups * pad) & ~(groupAlign - 1);
 }
 
 MVKDescriptorPool::MVKDescriptorPool(MVKDevice* device): MVKVulkanAPIDeviceObject(device) {}
@@ -2583,103 +4763,256 @@ MVKDescriptorPool* MVKDescriptorPool::Create(MVKDevice* device, const VkDescript
 	const MVKPhysicalDeviceArgumentBufferSizes& sizes = device->getPhysicalDevice()->getArgumentBufferSizes();
 	uint32_t gpuAlign = std::max(std::max<uint32_t>(sizes.texture.align, sizes.sampler.align), std::max<uint32_t>(sizes.pointer.align, 1));
 	uint32_t cpuAlign = alignof(id);
-	uint32_t gpuSize = 0;
-	uint32_t cpuSize = 0;
-	uint32_t numElem = 0;
-	uint32_t numAuxOffset = 0;
-	uint32_t inlineUniformSize = 0;
+	uint64_t gpuSize = 0;
+	uint64_t cpuSize = 0;
+	uint64_t numElem = 0;
+	uint64_t numAuxOffset = 0;
+	uint64_t inlineUniformSize = 0;
+	bool gpuOverflow = false;
+	bool cpuOverflow = false;
+	bool iubOverflow = false;
 	bool usesAuxBuffer = false;
 
 	for (const auto& pool : pools) {
 		if (pool.type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
-			inlineUniformSize += pool.descriptorCount;
+			inlineUniformSize = mvkAddCheckedU64(inlineUniformSize, pool.descriptorCount, iubOverflow);
 			continue;
 		}
 		MVKDescriptorGPULayout gpu = pickGPULayout(pool.type, 1, argBufMode, device);
 		MVKDescriptorCPULayout cpu = pickCPULayout(pool.type, 1, argBufMode, device);
-		numElem += descriptorGPUBindingCount(gpu) * pool.descriptorCount;
-		cpuSize += alignDescriptorOffset(descriptorCPUSize(cpu), cpuAlign) * pool.descriptorCount;
-		gpuSize += alignDescriptorOffset(maxGPUSize(gpu, sizes), gpuAlign) * pool.descriptorCount;
-		numAuxOffset += needsAuxOffset(gpu) ? pool.descriptorCount : 0;
-		usesAuxBuffer |= gpu == MVKDescriptorGPULayout::BufferAuxSize;
+		const uint64_t descCnt = pool.descriptorCount;
+		numElem = mvkAddCheckedU64(numElem, mvkMulCheckedU64(descriptorGPUBindingCount(gpu), descCnt, gpuOverflow), gpuOverflow);
+		cpuSize = mvkAddCheckedU64(cpuSize, mvkMulCheckedU64(alignDescriptorOffset(descriptorCPUSize(cpu), cpuAlign), descCnt, cpuOverflow), cpuOverflow);
+		gpuSize = mvkAddCheckedU64(gpuSize, mvkMulCheckedU64(alignDescriptorOffset(maxGPUSize(gpu, sizes), gpuAlign), descCnt, gpuOverflow), gpuOverflow);
+		// a texel-buffer binding claims an aux offset and an aux-array slot too, so the
+		// pool has to budget for both, or a set allocated from it lands short.
+		if (needsAuxOffset(gpu)) {
+			numAuxOffset = mvkAddCheckedU64(numAuxOffset, descCnt, cpuOverflow);
+		}
+		usesAuxBuffer |= needsAuxBuf(gpu, pool.type);
+	}
+
+	// the loop above `continue`s past INLINE_UNIFORM_BLOCK, but an OutlinedData inline block
+	// claims an aux offset for its data, made that two (plus an aux-buffer record) under
+	// the robustness clamps, and it takes one aux-buffer element index whenever the set has an aux
+	// buffer at all (writeAuxOffsets). A set allocates its own aux offsets only when another binding
+	// makes it variable, so the shortfall hid until then — MEASURED: an inline block beside a
+	// variable storage buffer, with robustBufferAccess on, ran out of pool memory at set 205 of the
+	// 256 the pool was sized for. The inline blocks are counted by maxInlineUniformBlockBindings,
+	// since their pool size is a byte count.
+	auto* iubPoolInfo = (inlineUniformSize || iubOverflow)
+		? mvkFindStructInChain<VkDescriptorPoolInlineUniformBlockCreateInfo>(pCreateInfo, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO)
+		: nullptr;
+	if (iubPoolInfo && !false) {
+		const bool iubMeta = device->usesInlineUniformBlockMeta();
+		const VkDescriptorType iubType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+		MVKDescriptorGPULayout iubGPU = pickGPULayout(iubType, 1, argBufMode, device);
+		const uint64_t iubBindings = iubPoolInfo->maxInlineUniformBlockBindings;
+		numAuxOffset = mvkAddCheckedU64(numAuxOffset, mvkMulCheckedU64(numAuxOffsetsFor(iubGPU, iubType, iubMeta), iubBindings, cpuOverflow), cpuOverflow);
+		usesAuxBuffer |= needsAuxBuf(iubGPU, iubType, iubMeta);
+		if (usesAuxBuffer) { numElem = mvkAddCheckedU64(numElem, iubBindings, gpuOverflow); }
 	}
 
 	if (numAuxOffset) {
 		// Aux offsets are allocated on the CPU buffer
-		cpuSize += calcGroupSizeWithPadding(numAuxOffset * sizeof(uint32_t), pCreateInfo->maxSets, alignof(uint32_t), cpuAlign);
+		const uint64_t auxOffsetBytes = mvkMulCheckedU64(numAuxOffset, sizeof(uint32_t), cpuOverflow);
+		cpuSize = mvkAddCheckedU64(cpuSize, calcGroupSizeWithPaddingU64(auxOffsetBytes, pCreateInfo->maxSets, alignof(uint32_t), cpuAlign, cpuOverflow), cpuOverflow);
 	}
 
 	uint32_t dataAlign = gpuAlign;
-	if (inlineUniformSize) {
+	if (inlineUniformSize || iubOverflow) {
 		auto* info = mvkFindStructInChain<VkDescriptorPoolInlineUniformBlockCreateInfo>(pCreateInfo, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO);
 		if (info) {
-			if (argBufMode == MVKArgumentBufferMode::Off || mayDisableArgumentBuffers(device))
-				cpuSize += calcGroupSizeWithPadding(inlineUniformSize, info->maxInlineUniformBlockBindings, 4, cpuAlign);
+			const uint64_t maxIubBindings = info->maxInlineUniformBlockBindings;
+			if (argBufMode == MVKArgumentBufferMode::Off || mayDisableArgumentBuffers(device)) {
+				if (iubOverflow) { cpuOverflow = true; }
+				cpuSize = mvkAddCheckedU64(cpuSize, calcGroupSizeWithPaddingU64(inlineUniformSize, maxIubBindings, 4, cpuAlign, cpuOverflow), cpuOverflow);
+			}
 			MVKDescriptorGPULayout gpuLayout = pickGPULayout(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 1, argBufMode, device);
 			if (gpuLayout == MVKDescriptorGPULayout::OutlinedData) {
 				// Add space for the pointers
-				gpuSize += alignDescriptorOffset(sizes.pointer.size, gpuAlign) * info->maxInlineUniformBlockBindings;
+				gpuSize = mvkAddCheckedU64(gpuSize, mvkMulCheckedU64(alignDescriptorOffset(sizes.pointer.size, gpuAlign), maxIubBindings, gpuOverflow), gpuOverflow);
 				// Outlined data is 16-byte aligned
 				dataAlign = std::max(dataAlign, 16u);
 			}
-			if (gpuLayout != MVKDescriptorGPULayout::None)
-				gpuSize += calcGroupSizeWithPadding(inlineUniformSize, info->maxInlineUniformBlockBindings, 4, dataAlign);
+			if (gpuLayout != MVKDescriptorGPULayout::None) {
+				if (iubOverflow) { gpuOverflow = true; }
+				gpuSize = mvkAddCheckedU64(gpuSize, calcGroupSizeWithPaddingU64(inlineUniformSize, maxIubBindings, 4, dataAlign, gpuOverflow), gpuOverflow);
+			}
 		}
 	}
 
 	if (usesAuxBuffer) {
 		// One entry is also used at the beginning of each set for the pointer to the aux buffer
-		numElem += pCreateInfo->maxSets;
-		gpuSize += alignDescriptorOffset(maxGPUSize(MVKDescriptorGPULayout::Buffer, sizes), gpuAlign) * pCreateInfo->maxSets;
-		// The aux buffer is sized relative to the number of total elements in a descriptor, rather than the number of bindings with aux buffers
-		uint32_t size = numElem * sizeof(uint32_t);
-		gpuSize += calcGroupSizeWithPadding(size, pCreateInfo->maxSets, alignof(uint32_t), gpuAlign);
+		numElem = mvkAddCheckedU64(numElem, pCreateInfo->maxSets, gpuOverflow);
+		gpuSize = mvkAddCheckedU64(gpuSize, mvkMulCheckedU64(alignDescriptorOffset(maxGPUSize(MVKDescriptorGPULayout::Buffer, sizes), gpuAlign), pCreateInfo->maxSets, gpuOverflow), gpuOverflow);
+		// The aux buffer is sized relative to the number of total elements in a descriptor, rather than the number of bindings with aux buffers.
+		// ⚠ THE ELEMENT IS `MVKDescriptorGPUMeta`, 8 BYTES, and has been since widened it from
+		// a bare `uint32_t`. This site kept the old width, so every pool under-budgeted the aux area
+		// by half — masked until , because only BUFFER bindings claimed a record and the group
+		// padding absorbed the shortfall. With texel buffers claiming one too it ran out, and
+		// vkAllocateDescriptorSets started returning VK_ERROR_OUT_OF_POOL_MEMORY (MEASURED:
+		// dEQP-VK.subgroups.uniform_descriptor_indexing.{uniform,storage}_texel_buffer, 2 of the
+		// 3,381-case texel population). `alignof` follows the element for the same reason: the
+		// shader loads these as `uint2`, which wants 8.
+		//
+		// ⚠ Note'S GATE AWAY, and the reason is the sentence above. Only buffers
+		// claim a record again, so the group padding absorbs a half-width budget once more and the
+		// on this build, not assumed: the regression arm passed with the knob ARMED. A gate
+		// that cannot fail is not a gate, so the knob and its arm went rather than stay green for
+		// nothing. The width below is still the right one; it is simply no longer defended per build,
+		// and a future descriptor class that claims a record must bring the arm back with it.
+		const uint64_t metaBytes = mvkMulCheckedU64(numElem, sizeof(MVKDescriptorGPUMeta), gpuOverflow);
+		gpuSize = mvkAddCheckedU64(gpuSize, calcGroupSizeWithPaddingU64(metaBytes, pCreateInfo->maxSets, alignof(uint64_t), gpuAlign, gpuOverflow), gpuOverflow);
 	}
 
 	bool hostOnly = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT) && argBufMode != MVKArgumentBufferMode::ArgEncoder;
 
 	// Apply Metal constant buffer offset alignment padding for descriptor sets
 	const uint32_t mtlCbufAlign = (uint32_t)device->getPhysicalDevice()->getMetalFeatures()->mtlConstantBufferAlignment;
-	const uint32_t cbufAlign = std::max(dataAlign, hostOnly || argBufMode == MVKArgumentBufferMode::Off ? 1u : mtlCbufAlign);
-	gpuSize = calcGroupSizeWithPadding(gpuSize, pCreateInfo->maxSets, gpuAlign, cbufAlign);
+	const uint32_t layoutAlign = dataAlign;
+	const uint32_t cbufAlign = std::max(mvkDescPoolNoDataAlign() ? gpuAlign : dataAlign,
+										hostOnly || argBufMode == MVKArgumentBufferMode::Off ? 1u : mtlCbufAlign);
+	gpuSize = calcGroupSizeWithPaddingU64(gpuSize, pCreateInfo->maxSets, gpuAlign, cbufAlign, gpuOverflow);
 	gpuAlign = cbufAlign;
+	// DP: the pool's group alignment against the alignment its LAYOUT demanded. poolAlign must
+	// cover layoutAlign; the assert that used to say so is compiled out in Release.
+	mvkDescPoolObsLog("DP pool poolAlign=%u layoutAlign=%u iub=%llu maxSets=%u\n",
+					  cbufAlign, layoutAlign, (unsigned long long)inlineUniformSize, pCreateInfo->maxSets);
+
+	// Pad ourselves to reduce the amount of space wasted in driver padding
+	const uint64_t finalGpuAlign = hostOnly ? gpuAlign : (gpuSize < 16384 ? 256u : 16384u);
+	gpuSize = mvkAlignCheckedU64(gpuSize, finalGpuAlign, gpuOverflow);
+
+	// MVKDescriptorSet offsets/sizes and pool used counters are uint32_t, and Metal
+	// buffers are capped by maxMTLBufferSize. Reject overflow or over-limit pool sizes before
+	// allocating host or device memory rather than wrapping 32-bit counters to a tiny buffer.
+	const uint64_t maxU32 = std::numeric_limits<uint32_t>::max();
+	const uint64_t maxPoolGPUBufSize = std::min<uint64_t>(
+		device->getPhysicalDevice()->getMetalFeatures()->maxMTLBufferSize, maxU32);
+	const uint64_t setArrayBytes = mvkMulCheckedU64(pCreateInfo->maxSets, sizeof(MVKDescriptorSetListItem), cpuOverflow);
+	uint64_t totalHostBytes = mvkAddCheckedU64(setArrayBytes, cpuSize, cpuOverflow);
+	if (hostOnly) {
+		if (gpuOverflow || gpuSize > maxU32) { cpuOverflow = true; }
+		totalHostBytes = mvkAddCheckedU64(totalHostBytes, gpuSize, cpuOverflow);
+	}
+	const bool gpuTooLarge = !hostOnly && (gpuOverflow || gpuSize > maxPoolGPUBufSize);
+	const bool hostTooLarge = cpuOverflow || cpuSize > maxU32 || totalHostBytes > maxU32;
+	if (gpuTooLarge || hostTooLarge) {
+		void* emptyCpu = nullptr;
+		void* emptyGpu = nullptr;
+		MVKDescriptorPool* failedPool = Constructor::Create(
+			std::tuple {
+				Constructor::Uninit(&MVKDescriptorPool::_descriptorSets, 0),
+				Constructor::Allocate(&emptyCpu, 0, cpuAlign),
+				Constructor::Allocate(&emptyGpu, 0, gpuAlign)
+			},
+			device
+		);
+		failedPool->_cpuBuffer.manualConstruct(static_cast<char*>(emptyCpu), 0);
+		failedPool->_cpuBufferAlignment = cpuAlign;
+		failedPool->_gpuBufferAlignment = gpuAlign;
+		failedPool->_freeAllowed = false;
+		if (gpuTooLarge) {
+			failedPool->setConfigurationResult(device->reportError(
+				VK_ERROR_OUT_OF_DEVICE_MEMORY,
+				"vkCreateDescriptorPool: Requested descriptor pool GPU buffer size (%llu bytes%s) exceeds maximum supported pool buffer size (%llu bytes).",
+				(unsigned long long)gpuSize, gpuOverflow ? " (overflow)" : "", (unsigned long long)maxPoolGPUBufSize));
+		} else {
+			failedPool->setConfigurationResult(device->reportError(
+				VK_ERROR_OUT_OF_HOST_MEMORY,
+				"vkCreateDescriptorPool: Requested descriptor pool host allocation (%llu bytes%s) exceeds maximum supported pool size (%llu bytes).",
+				(unsigned long long)totalHostBytes, cpuOverflow ? " (overflow)" : "", (unsigned long long)maxU32));
+		}
+		return failedPool;
+	}
 
 	void* cpuBuffer;
 	void* hostOnlyGPUBuffer;
-	// Pad ourselves to reduce the amount of space wasted in driver padding
-	gpuSize = alignDescriptorOffset(gpuSize, hostOnly ? gpuAlign : gpuSize < 16384 ? 256 : 16384);
+	const size_t cpuSizeSz = static_cast<size_t>(cpuSize);
+	const size_t gpuSizeSz = static_cast<size_t>(gpuSize);
 
 	MVKDescriptorPool* ret = Constructor::Create(
 		std::tuple {
 			Constructor::Uninit(&MVKDescriptorPool::_descriptorSets, pCreateInfo->maxSets),
-			Constructor::Allocate(&cpuBuffer, cpuSize, cpuAlign),
-			Constructor::Allocate(&hostOnlyGPUBuffer, hostOnly ? gpuSize : 0, gpuAlign)
+			Constructor::Allocate(&cpuBuffer, cpuSizeSz, cpuAlign),
+			Constructor::Allocate(&hostOnlyGPUBuffer, hostOnly ? gpuSizeSz : 0, gpuAlign)
 		},
 		device
 	);
 
-	ret->_cpuBuffer.manualConstruct(static_cast<char*>(cpuBuffer), cpuSize);
+	ret->_cpuBuffer.manualConstruct(static_cast<char*>(cpuBuffer), cpuSizeSz);
 	ret->_cpuBufferAlignment = cpuAlign;
 	ret->_gpuBufferAlignment = gpuAlign;
+	ret->_hasInlineUniformBlock = (inlineUniformSize != 0);
 	ret->_freeAllowed = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
 
-	if (gpuSize) {
+	if (gpuSizeSz) {
 		if (hostOnly) {
-			ret->_gpuBuffer = { static_cast<char*>(hostOnlyGPUBuffer), gpuSize };
+			ret->_gpuBuffer = { static_cast<char*>(hostOnlyGPUBuffer), gpuSizeSz };
 		} else @autoreleasepool {
-			ret->_gpuBufferObject = [device->getPhysicalDevice()->getMTLDevice() newBufferWithLength:gpuSize options:MTLResourceStorageModeShared];
-			ret->_gpuBuffer = { static_cast<char*>([ret->_gpuBufferObject contents]), gpuSize };
+			ret->_gpuBufferObject = [device->getPhysicalDevice()->getMTLDevice() newBufferWithLength:gpuSizeSz options:MTLResourceStorageModeShared];
+			if ( !ret->_gpuBufferObject ) {
+				// A {NULL, gpuSize} span would be memcpy'd into by every descriptor write. The pool is
+				// returned with a failed configuration result; vkCreateDescriptorPool destroys it.
+				ret->_gpuBuffer = { nullptr, 0 };
+				ret->setConfigurationResult(device->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateDescriptorPool: Could not allocate a %zu-byte descriptor-set buffer.", gpuSizeSz));
+			} else {
+			ret->_gpuBuffer = { static_cast<char*>([ret->_gpuBufferObject contents]), gpuSizeSz };
 			if (argBufMode == MVKArgumentBufferMode::Metal3)
 				ret->_gpuBufferGPUAddress = ret->_gpuBufferObject.gpuAddress;
 			ret->setMetalObjectLabel(ret->_gpuBufferObject, @"Descriptor set buffer");
+			}
 		}
+	}
+
+	if (device->usesDescriptorSetColdRecords() && argBufMode != MVKArgumentBufferMode::ArgEncoder && ret->_descriptorSets.size() > 0) {
+		ret->_samplerRecordArena = std::make_unique<MVKDescriptorPoolSamplerArena>();
+		const auto* setBegin = ret->_descriptorSets.data();
+		const auto* setEnd = setBegin + ret->_descriptorSets.size();
+		device->registerDescriptorPool(setBegin, setEnd, ret);
 	}
 
 	return ret;
 }
 
 MVKDescriptorPool::~MVKDescriptorPool() {
+	if (_device && _descriptorSets.size() > 0) {
+		if (auto* mfx = _device->getMetalFXManagerIfExists()) {
+			mfx->clearPendingInteropSetsInRange(&_descriptorSets[0].allocated, &_descriptorSets[_descriptorSets.size() - 1].allocated);
+		}
+	}
+	if (_device && _device->hasSparseAliasedDescriptorSets() && _descriptorSets.size() > 0) {
+		_device->clearDescriptorSetsSparseAliasedInRange(&_descriptorSets[0].allocated, &_descriptorSets[_descriptorSets.size() - 1].allocated);
+	}
+	if (_device && _device->usesDescriptorSetColdRecords() && _descriptorSets.size() > 0) {
+		_device->unregisterDescriptorPool(this);
+	}
 	[_gpuBufferObject release];
+	_samplerRecordArena.reset();
+	_gsCPUBufferArena.reset();
+	if (false) {
+		fprintf(stderr, "IOSURFLOCK reader_locks=%llu writer_locks=%llu\n",
+		        (unsigned long long)sIOSurfReaderLocks.exchange(0, std::memory_order_relaxed),
+		        (unsigned long long)sIOSurfWriterLocks.exchange(0, std::memory_order_relaxed));
+	}
+}
+
+MVKDescriptorSetSamplerRecords* MVKDescriptorPool::allocateSamplerRecordsForSet(MVKDescriptorSet* set) {
+	if (!_samplerRecordArena || !set || !set->layout) { return nullptr; }
+	return _samplerRecordArena->getOrAllocateForSet(set, _device);
+}
+
+void MVKDescriptorPool::updateSamplerRecordSlot(MVKDescriptorSetSamplerRecords* sr,
+                                                uint32_t dynOrdinal,
+                                                uint32_t recIdx,
+                                                MVKSamplerRecord newRec,
+                                                bool deviceUsesLodBias,
+                                                bool deviceUsesReduction) {
+	if (!_samplerRecordArena || !sr) { return; }
+	_samplerRecordArena->updateSlot(sr, dynOrdinal, recIdx, newRec,
+	                                deviceUsesLodBias, deviceUsesReduction,
+	                                _device->nextSamplerRecordRevision());
 }
 
 // Find and return an array of variable descriptor counts from the pNext chain of pCreateInfo,
@@ -2724,7 +5057,8 @@ static std::optional<std::pair<uint32_t, uint32_t>> allocate(bool freeAllowed, M
 	if (freeAllowed && freeList.freeSize() >= size)
 		if (auto alloc = freeList.get(size, size))
 			return alloc;
-	if (bumpCur + size <= bumpEnd) {
+	// wrap-free uint32_t bump check (prevents bumpCur + size mod 2^32 OOB wrap on <4 GiB pools).
+	if (size <= bumpEnd && bumpCur <= bumpEnd - size) {
 		auto res = std::pair<uint32_t, uint32_t>(bumpCur, size);
 		bumpCur += size;
 		return res;
@@ -2758,56 +5092,110 @@ bool MVKDescriptorPool::usesGSCPUBufferArena(const MVKDescriptorSetLayout* dsl) 
 }
 
 VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, uint32_t variableDescriptorCount, MVKDescriptorSet* set) {
+	const bool useGSArena = usesGSCPUBufferArena(mvkDSL);
 	assert(mvkDSL->gpuAlignment() <= _gpuBufferAlignment);
-	assert(mvkDSL->cpuAlignment() <= _cpuBufferAlignment);
-	uint32_t auxOffsetSize = 0;
-	uint32_t gpuBase = mvkDSL->gpuAuxBase(variableDescriptorCount);
-	uint32_t cpuSize = mvkDSL->cpuSize(variableDescriptorCount);
-	uint32_t gpuSize = mvkDSL->gpuSize(variableDescriptorCount);
-	uint32_t sizeBufSize = mvkDSL->sizeBufSize(variableDescriptorCount);
+	assert(useGSArena ? (mvkDSL->cpuAlignment() <= 16u) : (mvkDSL->cpuAlignment() <= _cpuBufferAlignment));
+	const uint64_t maxU32 = std::numeric_limits<uint32_t>::max();
+	bool sizeOverflow = false;
+	uint64_t auxOffsetSize64 = 0;
+	uint64_t gpuBase64 = mvkDSL->gpuAuxBaseU64(variableDescriptorCount);
+	uint64_t cpuSize64 = mvkDSL->cpuSizeU64(variableDescriptorCount);
+	uint64_t gpuSize64 = mvkDSL->gpuSizeU64(variableDescriptorCount);
+	uint64_t sizeBufSize64 = mvkDSL->sizeBufSizeU64(variableDescriptorCount);
 	MVKMTLArgumentEncoder* argenc = nullptr;
 	if (mvkDSL->isMainGPUBufferVariable()) {
-		auxOffsetSize = mvkDSL->numAuxOffsets() * sizeof(uint32_t);
+		auxOffsetSize64 = static_cast<uint64_t>(mvkDSL->numAuxOffsets()) * sizeof(uint32_t);
 		if (mvkDSL->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
 			argenc = &mvkDSL->getVariableArgumentEncoder(variableDescriptorCount);
-			gpuBase = static_cast<uint32_t>(argenc->getEncodedLength());
-			gpuSize = gpuBase;
+			gpuBase64 = mvkAlignCheckedU64(argenc->getEncodedLength(), sizeof(uint64_t), sizeOverflow);
+			gpuSize64 = gpuBase64;
 		}
 	} else if (mvkDSL->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
 		argenc = &mvkDSL->getNonVariableArgumentEncoder();
 	}
 
-	memset(set, 0, sizeof(*set));
+	new (set) MVKDescriptorSet();
 	set->layout = mvkDSL;
-	set->argEnc = argenc;
+	if (argenc) {
+		set->argEnc = argenc;
+	} else {
+		new (&set->samplerRecords) std::atomic<MVKDescriptorSetSamplerRecords*>(nullptr);
+	}
 	set->variableDescriptorCount = variableDescriptorCount;
-	uint32_t cpuAllocSize = alignDescriptorOffset(cpuSize + auxOffsetSize, _cpuBufferAlignment);
+
+	// compute CPU/aux/GPU sizes in checked uint64_t so variable counts or alignments
+	// cannot wrap uint32_t to 0 or bypass pool bounds checks.
+	const uint32_t cpuAllocAlign = useGSArena ? 16u : _cpuBufferAlignment;
+	const uint64_t cpuTotal64 = mvkAddCheckedU64(cpuSize64, auxOffsetSize64, sizeOverflow);
+	const uint64_t cpuAllocSize64 = mvkAlignCheckedU64(cpuTotal64, cpuAllocAlign, sizeOverflow);
+	const uint64_t sizeBufBytes64 = mvkMulCheckedU64(sizeBufSize64, sizeof(MVKDescriptorGPUMeta), sizeOverflow);
+	if (sizeOverflow || cpuAllocSize64 > maxU32 || gpuBase64 > maxU32 || gpuSize64 > maxU32 || sizeBufBytes64 > maxU32) {
+		return VK_ERROR_OUT_OF_POOL_MEMORY;
+	}
+	const uint32_t cpuSize = static_cast<uint32_t>(cpuSize64);
+	const uint32_t auxOffsetSize = static_cast<uint32_t>(auxOffsetSize64);
+	const uint32_t cpuAllocSize = static_cast<uint32_t>(cpuAllocSize64);
+	const uint32_t gpuBase = static_cast<uint32_t>(gpuBase64);
 	if (cpuAllocSize) {
-		if (auto cpu = allocate(_freeAllowed, _cpuBufferFreeList, cpuAllocSize, _cpuBufferUsed, _cpuBuffer.size()))
+		if (useGSArena) {
+			if (!_gsCPUBufferArena) {
+				_gsCPUBufferArena = std::make_unique<MVKDescriptorPoolGSCPUArena>();
+			}
+			char* gsCPU = _gsCPUBufferArena->allocate(cpuAllocSize);
+			if (!gsCPU) {
+				return VK_ERROR_OUT_OF_HOST_MEMORY;
+			}
+			set->setCPUBuffer(gsCPU, cpuAllocSize);
+		} else if (auto cpu = allocate(_freeAllowed, _cpuBufferFreeList, cpuAllocSize, _cpuBufferUsed, _cpuBuffer.size())) {
 			set->setCPUBuffer(&_cpuBuffer[cpu->first], cpu->second);
-		else
+		} else {
 			return pickOOMError(_cpuBufferFreeList, _cpuBuffer, _cpuBufferUsed, cpuAllocSize);
+		}
 	}
 
 	if (mvkDSL->numAuxOffsets()) {
 		if (auxOffsetSize) {
 			uint32_t* auxIndices = reinterpret_cast<uint32_t*>(set->cpuBuffer + cpuSize);
 			set->auxIndices = auxIndices;
-			if (mvkDSL->isMainGPUBufferVariable())
-				gpuSize = writeAuxOffsets(auxIndices, mvkDSL->bindings(), gpuBase, sizeBufSize * sizeof(uint32_t));
+			if (mvkDSL->isMainGPUBufferVariable()) {
+				gpuSize64 = writeAuxOffsetsU64(auxIndices, mvkDSL->numAuxOffsets(), mvkDSL->bindings(), gpuBase64, sizeBufBytes64, sizeOverflow);	// the set-side copy has the same length
+			}
 		} else {
 			set->auxIndices = mvkDSL->auxOffsets();
 		}
 	}
-	uint32_t gpuAllocSize = alignDescriptorOffset(gpuSize, _gpuBufferAlignment);
+	const uint64_t gpuAllocSize64 = mvkAlignCheckedU64(gpuSize64, _gpuBufferAlignment, sizeOverflow);
+	if (sizeOverflow || gpuSize64 > maxU32 || gpuAllocSize64 > maxU32) {
+		return VK_ERROR_OUT_OF_POOL_MEMORY;
+	}
+	const uint32_t gpuSize = static_cast<uint32_t>(gpuSize64);
+	const uint32_t gpuAllocSize = static_cast<uint32_t>(gpuAllocSize64);
 	if (gpuAllocSize) {
-		if (auto gpu = allocate(_freeAllowed, _gpuBufferFreeList, gpuAllocSize, _gpuBufferUsed, _gpuBuffer.size()))
+		if (auto gpu = allocate(_freeAllowed, _gpuBufferFreeList, gpuAllocSize, _gpuBufferUsed, _gpuBuffer.size())) {
 			set->setGPUBuffer(_gpuBufferObject, _gpuBuffer.data(), gpu->first, gpu->second);
-		else
+			// DP.s: where this set's payload actually landed. The CONSEQUENCE of the pool
+			// alignment above — a Metal constant buffer bound at a non-16-aligned offset is the
+			// harm, and only the per-set offset can show it.
+			//
+			// ⚠ INLINE-UNIFORM POOLS ONLY, AND THAT GUARD IS A PERFORMANCE FIX, NOT TIDINESS.
+			// This is the per-DESCRIPTOR-SET path — orders of magnitude hotter than every other
+			// obs record here (PT/C/D are per present, R/RP are per view resolve). Measured
+			// 21.79 us per fopen/fprintf/fclose, so an unguarded record costs ~2.2 ms per frame
+			// at only 100 sets/frame, and MVK_PRESENT_OBS_FILE is armed for exactly the perf legs
+			// that would be ruined by it — this project has withdrawn a published claim over a
+			// 1.32 ms delta. The gate that reads these records only ever looks at inline-uniform
+			// pools, so nothing is lost.
+			if (_hasInlineUniformBlock) {
+				mvkDescPoolObsLog("DP.s set off=%u size=%u poolAlign=%u\n",
+								  (unsigned)gpu->first, (unsigned)gpuAllocSize,
+								  (unsigned)_gpuBufferAlignment);
+			}
+		} else {
 			return pickOOMError(_gpuBufferFreeList, _gpuBuffer, _gpuBufferUsed, gpuAllocSize);
+		}
 	}
 
-	if (set->cpuBuffer)
+	if (set->cpuBuffer && cpuSize)
 		memset(set->cpuBuffer, 0, cpuSize);
 	if (set->gpuBuffer)
 		memset(set->gpuBuffer, 0, gpuSize);
@@ -2839,22 +5227,7 @@ VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, ui
 				break;
 			}
 			case MVKArgumentBufferMode::Metal3: {
-				uint64_t buffer = _gpuBufferGPUAddress + baseOffset;
-				char* base = set->gpuBuffer;
-				if (mvkDSL->needsSizeBuf())
-					*reinterpret_cast<uint64_t*>(base) = buffer + gpuBase;
-				for (const auto& binding : mvkDSL->bindings()) {
-					if (binding.gpuLayout == MVKDescriptorGPULayout::OutlinedData)
-						*reinterpret_cast<uint64_t*>(base + binding.gpuOffset) = buffer + indices[binding.auxIndex];
-					if (binding.hasImmutableSamplers()) {
-						// SPIRV-Cross doesn't use constexpr samplers with argument buffers, so we need to bind them.
-						uint32_t count = binding.descriptorCount;
-						MTLResourceID* write = reinterpret_cast<MTLResourceID*>(base + binding.gpuOffset) + descriptorTextureCount(binding.gpuLayout) * count;
-						MVKSampler*const* samp = &mvkDSL->immutableSamplers()[binding.immSamplerIndex];
-						for (uint32_t i = 0; i < count; i++)
-							write[i] = samp[i]->getMTLSamplerState().gpuResourceID;
-					}
-				}
+				writeArgBufMetal3Fixups(mvkDSL, set->gpuBuffer, _gpuBufferGPUAddress + baseOffset, indices, gpuBase);
 				break;
 			}
 			case MVKArgumentBufferMode::Off: {
@@ -2864,18 +5237,94 @@ VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, ui
 		}
 	}
 
+	// Design note: PRE-FILL every acceleration-structure slot
+	// with the device's null range. The memset above left them 0, and since no shader tests
+	// for that: a trace or ray query loads the structure's header through the slot
+	// unconditionally, so an unwritten or partially-bound slot would FAULT where it used to miss.
+	// Behind the layout flag, so a layout with no such binding skips the walk entirely; variable-
+	// count arrays are filled to THIS set's count. Argument buffers off has no GPU slot — there
+	// the bind op substitutes the null range's buffer for a null CPU slot (executeBindOp).
+	if (mvkDSL->hasAccelStructBindings() && set->gpuBuffer) {
+		uint64_t nullAS = mvkNullAccelStructAddress(mvkDSL);
+		if ( !false ) {
+			if (mvkDSL->argBufMode() == MVKArgumentBufferMode::Metal3) {
+				writeArgBufMetal3NullAccelStructs(mvkDSL, set->gpuBuffer, variableDescriptorCount, nullAS, false);
+			} else if (mvkDSL->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+				// ⚠ VERIFIED BY READING ONLY — no machine here runs MTLArgumentEncoder sets (macOS
+				// 13+ never needs them). Same shape as the fix-up block above: the encoder is
+				// shared by every set of the layout, hence its lock.
+				id<MTLArgumentEncoder> enc = argenc->getEncoder();
+				std::lock_guard<std::mutex> guard(argenc->_lock);
+				[enc setArgumentBuffer:_gpuBufferObject offset:set->gpuBufferOffset];
+				for (const auto& binding : mvkDSL->bindings()) {
+					if (binding.gpuLayout != MVKDescriptorGPULayout::AccelStruct || !binding.descriptorCount) { continue; }
+					uint32_t count = binding.isVariable() ? variableDescriptorCount : binding.descriptorCount;
+					for (uint32_t i = 0; i < count; i++)
+						*reinterpret_cast<uint64_t*>([enc constantDataAtIndex:binding.argBufID + i]) = nullAS;
+				}
+			}
+		}
+		if (false && mvkDSL->argBufMode() == MVKArgumentBufferMode::Metal3) {
+			mvkASPrefillObsLog("set", mvkDSL, set->gpuBuffer, variableDescriptorCount, nullAS);
+		}
+	}
+
+	if (mvkDSL->argBufMode() != MVKArgumentBufferMode::ArgEncoder) {
+		const MVKDescriptorSetLayoutSamplerInfo* sInfo = mvkDSL->samplerInfo();
+		if (sInfo && sInfo->hasNonZeroImmutableArray) {
+			const auto bindings = mvkDSL->bindings();
+			for (size_t bIdx = 0, bEnd = bindings.size(); bIdx < bEnd; bIdx++) {
+				uint32_t sbIdx = sInfo->bindingIndexToSamplerInfo[bIdx];
+				if (sbIdx == ~0u) { continue; }
+				const auto& sb = sInfo->bindings[sbIdx];
+				if (!sb.isImmutableArray) { continue; }
+				const MVKDescriptorBinding& b = bindings[bIdx];
+				uint32_t count = b.isVariable() ? variableDescriptorCount : b.descriptorCount;
+				MVKSampler*const* imm = &mvkDSL->immutableSamplers()[b.immSamplerIndex];
+				MVKDescriptorPool* selfPool = this;
+				for (uint32_t elemIdx = 0; elemIdx < count; elemIdx++) {
+					MVKSamplerRecord rec = imm[elemIdx] ? imm[elemIdx]->getSamplerRecord() : MVKSamplerRecord{};
+					if (rec.isNonZero()) {
+						setDynamicSamplerRecordElement(mvkDSL, set, sb, elemIdx, rec, selfPool);
+					}
+				}
+			}
+			if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+				sr->recordRevision.store(_device->nextSamplerRecordRevision(), std::memory_order_release);
+			}
+		}
+	}
+
 	return VK_SUCCESS;
 }
 
 VkResult MVKDescriptorPool::freeDescriptorSets(uint32_t count, const VkDescriptorSet* pDescriptorSets) {
+	if (_device && _device->hasSparseAliasedDescriptorSets()) {
+		_device->clearDescriptorSetsSparseAliased(count, pDescriptorSets);
+	}
+	MVKMetalFXManager* mfx = _device ? _device->getMetalFXManagerIfExists() : nullptr;
 	if (_freeAllowed) {
 		for (uint32_t i = 0; i < count; i++) {
 			if (pDescriptorSets[i] == VK_NULL_HANDLE)
 				continue;
 			MVKDescriptorSetListItem* setItem = reinterpret_cast<MVKDescriptorSetListItem*>(pDescriptorSets[i]);
 			MVKDescriptorSet* set = &setItem->allocated;
-			if (set->cpuBufferSize)
-				_cpuBufferFreeList.add(set->cpuBuffer - _cpuBuffer.data(), set->cpuBufferSize);
+			if (mfx) { mfx->clearPendingInteropSet(set); }
+			if (_samplerRecordArena) {
+				if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.exchange(nullptr, std::memory_order_acq_rel)) {
+					_samplerRecordArena->recycle(sr, _device->nextSamplerRecordRevision());
+				}
+			}
+			if (set->cpuBufferSize) {
+				const uintptr_t p = reinterpret_cast<uintptr_t>(set->cpuBuffer);
+				const uintptr_t b = reinterpret_cast<uintptr_t>(_cpuBuffer.data());
+				const bool fromMainCPUBuf = (_cpuBuffer.size() > 0) && (p >= b) && ((p - b) < _cpuBuffer.size());
+				if (fromMainCPUBuf) {
+					_cpuBufferFreeList.add(set->cpuBuffer - _cpuBuffer.data(), set->cpuBufferSize);
+				} else if (_gsCPUBufferArena) {
+					_gsCPUBufferArena->recycle(set->cpuBuffer, set->cpuBufferSize);
+				}
+			}
 			if (set->gpuBufferSize)
 				_gpuBufferFreeList.add(set->gpuBufferOffset, set->gpuBufferSize);
 			setItem->freed.next = _firstFreeDescriptorSet;
@@ -2887,8 +5336,23 @@ VkResult MVKDescriptorPool::freeDescriptorSets(uint32_t count, const VkDescripto
 		for (uint32_t i = 0; i < count; i++) {
 			MVKDescriptorSet* set = reinterpret_cast<MVKDescriptorSet*>(pDescriptorSets[i]);
 			assert(set == &_descriptorSets[_numAllocatedDescriptorSets - count + i].allocated);
+			if (mfx) { mfx->clearPendingInteropSet(set); }
+			if (_samplerRecordArena) {
+				if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.exchange(nullptr, std::memory_order_acq_rel)) {
+					_samplerRecordArena->recycle(sr, _device->nextSamplerRecordRevision());
+				}
+			}
 			_gpuBufferUsed -= set->gpuBufferSize;
-			_cpuBufferUsed -= set->cpuBufferSize;
+			if (set->cpuBufferSize) {
+				const uintptr_t p = reinterpret_cast<uintptr_t>(set->cpuBuffer);
+				const uintptr_t b = reinterpret_cast<uintptr_t>(_cpuBuffer.data());
+				const bool fromMainCPUBuf = (_cpuBuffer.size() > 0) && (p >= b) && ((p - b) < _cpuBuffer.size());
+				if (fromMainCPUBuf) {
+					_cpuBufferUsed -= set->cpuBufferSize;
+				} else if (_gsCPUBufferArena) {
+					_gsCPUBufferArena->recycle(set->cpuBuffer, set->cpuBufferSize);
+				}
+			}
 		}
 		_numAllocatedDescriptorSets -= count;
 	}
@@ -2896,10 +5360,24 @@ VkResult MVKDescriptorPool::freeDescriptorSets(uint32_t count, const VkDescripto
 }
 
 VkResult MVKDescriptorPool::reset(VkDescriptorPoolResetFlags flags) {
+	if (_device && _descriptorSets.size() > 0) {
+		if (auto* mfx = _device->getMetalFXManagerIfExists()) {
+			mfx->clearPendingInteropSetsInRange(&_descriptorSets[0].allocated, &_descriptorSets[_descriptorSets.size() - 1].allocated);
+		}
+	}
+	if (_device && _device->hasSparseAliasedDescriptorSets() && _descriptorSets.size() > 0) {
+		_device->clearDescriptorSetsSparseAliasedInRange(&_descriptorSets[0].allocated, &_descriptorSets[_descriptorSets.size() - 1].allocated);
+	}
 	if (_freeAllowed) {
 		_firstFreeDescriptorSet = nullptr;
 		_cpuBufferFreeList.reset();
 		_gpuBufferFreeList.reset();
+	}
+	if (_samplerRecordArena) {
+		_samplerRecordArena->reset();
+	}
+	if (_gsCPUBufferArena) {
+		_gsCPUBufferArena->reset();
 	}
 	_cpuBufferUsed = 0;
 	_gpuBufferUsed = 0;

@@ -528,17 +528,72 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	// staging into a temp buffer so the visible functions can reach it like any other set; the
 	// resources it names are resident through the device residency set, which RT already requires.
 	int32_t pushDSIdx = layout->hasPushDescriptor() ? (int32_t)layout->pushDescriptor() : -1;
+	constexpr uint32_t rtBP = MVKCommandEncoder::descriptorBufferBindPointIndex(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+	const auto* dbStateRT = cmdEncoder->getDescriptorBufferStateForBindPointInline(rtBP);
 	bool boundDBIOSurfaceRT = false;
 	for (uint32_t dsIdx = 0; dsIdx < dsCnt; dsIdx++) {
 		MVKDescriptorSet* mvkDS = vkRT._descriptorSets[dsIdx];
-		(void)pushDSIdx;
-		if ( !mvkDS ) { continue; }
+		if ((int32_t)dsIdx == pushDSIdx && (!mvkDS || !mvkDS->gpuBufferObject)) {
+			if (false) { continue; }
+			MVKDescriptorSetLayout* twin = layout->getDescriptorSetLayout(dsIdx)->argBufTwin();
+			if (!mvkDS && (!twin || twin->immutableSamplers().size() == 0)) { continue; }
+			// Staging shorter than the layout (or zero when only immutable samplers exist and no
+			// push occurred) means bindings this dispatch may read were never pushed; hand the
+			// shader a well-formed argument buffer with immutable samplers and null resources
+			// rather than a null set pointer.
+			const MVKMTLBufferAllocation* pdBuf = mvkUploadPushDescriptorArgBuf(
+				cmdEncoder, twin,
+				mvkDS ? vkRT._pushDescArgBufData.data() : nullptr,
+				mvkDS ? vkRT._pushDescArgBufData.size() : 0);
+			if ( !pdBuf ) { continue; }
+			params.descriptorSets[dsIdx] = pdBuf->_mtlBuffer.gpuAddress + pdBuf->_offset;
+			[mtlEncoder useResource: pdBuf->_mtlBuffer usage: MTLResourceUsageRead];
+			checkRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, mvkDS);
+			continue;
+		}
+		if ( !mvkDS ) {
+			if (__builtin_expect(dbStateRT != nullptr && (dbStateRT->setMasks[rtBP] & (1u << dsIdx)) != 0u, 0)) {
+				const auto& entry = dbStateRT->sets[rtBP][dsIdx];
+				if (entry.mtlBuffer) {
+					params.descriptorSets[dsIdx] = entry.mtlBuffer.gpuAddress + entry.offset;
+					[mtlEncoder useResource: entry.mtlBuffer usage: MTLResourceUsageRead];
+					if ((dbStateRT->embeddedSetMasks[rtBP] & (1u << dsIdx)) == 0u) {
+						boundDBIOSurfaceRT = true;
+					}
+				}
+			}
+			continue;
+		}
 		if ( !mvkDS->gpuBufferObject ) { continue; }
 		params.descriptorSets[dsIdx] = mvkDS->gpuBufferObject.gpuAddress + mvkDS->gpuBufferOffset;
 		[mtlEncoder useResource: mvkDS->gpuBufferObject usage: MTLResourceUsageRead];
 		checkRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, mvkDS);
 	}
-	(void)boundDBIOSurfaceRT;
+	if (boundDBIOSurfaceRT && cmdEncoder->getDevice()->hasResidencySet() && !false) [[unlikely]] {
+		MVKDevice* dev = cmdEncoder->getDevice();
+		auto* devState = dev->descriptorBufferState();
+		if (devState && devState->activeIOSurfaceCount.load(std::memory_order_acquire) != 0u) {
+			auto* encDB = cmdEncoder->getMutableDescriptorBufferState();
+			constexpr size_t compStageIdx = static_cast<size_t>(MVKResourceUsageStages::Compute);
+			const uint64_t curGen = devState->ioSurfaceGen.load(std::memory_order_acquire);
+			if (!encDB || encDB->lastDBIOSurfEnc != mtlEncoder || encDB->lastDBIOSurfGen[compStageIdx] != curGen) {
+				MVKSmallVector<MVKDBIOSurfaceSnapshot, 8> snapshot;
+				const uint64_t snapGen = dev->snapshotDescriptorBufferIOSurfaces(snapshot);
+				if (encDB) {
+					if (encDB->lastDBIOSurfEnc != mtlEncoder) {
+						encDB->clearIOSurfaceDedup();
+						encDB->lastDBIOSurfEnc = mtlEncoder;
+					}
+					encDB->lastDBIOSurfGen[compStageIdx] = snapGen;
+				}
+				for (const auto& item : snapshot) {
+					MTLResourceUsage usage = item.writable ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+					[mtlEncoder useResource: item.tex usage: usage];
+					cmdEncoder->transferRetainedIOSurfaceTexture(item.tex);
+				}
+			}
+		}
+	}
 
 	// Push constants travel in a temporary buffer addressed from the params.
 	uint32_t pushConstantsLength = layout->getPushConstantsLength();

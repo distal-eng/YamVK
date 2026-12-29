@@ -489,3 +489,78 @@ protected:
 // Concrete template class implementations.
 typedef MVKCmdWaitEvents<1> MVKCmdWaitEvents1;
 typedef MVKCmdWaitEvents<8> MVKCmdWaitEventsMulti;
+
+
+#pragma mark -
+#pragma mark MVKCmdBindDescriptorBuffers
+
+/** Vulkan command to bind descriptor buffers (VK_EXT_descriptor_buffer). */
+class MVKCmdBindDescriptorBuffers : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						uint32_t bufferCount,
+						const VkDescriptorBufferBindingInfoEXT* pBindingInfos);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdDescriptorBufferUpdate; }
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	MVKSmallVector<VkDescriptorBufferBindingInfoEXT, 4> _bindingInfos;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdSetDescriptorBufferOffsets
+
+/** Vulkan command to set descriptor buffer offsets (VK_EXT_descriptor_buffer). */
+class MVKCmdSetDescriptorBufferOffsets : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						VkPipelineBindPoint pipelineBindPoint,
+						VkPipelineLayout layout,
+						uint32_t firstSet,
+						uint32_t setCount,
+						const uint32_t* pBufferIndices,
+						const VkDeviceSize* pOffsets);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdDescriptorBufferUpdate; }
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	MVKSmallVector<uint32_t, kMVKMaxDescriptorSetCount> _bufferIndices;
+	MVKSmallVector<VkDeviceSize, kMVKMaxDescriptorSetCount> _offsets;
+	VkPipelineBindPoint _pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	uint32_t _firstSet = 0;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdBindDescriptorBufferEmbeddedSamplers
+
+/** Vulkan command to bind embedded immutable samplers (VK_EXT_descriptor_buffer). */
+class MVKCmdBindDescriptorBufferEmbeddedSamplers : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						VkPipelineBindPoint pipelineBindPoint,
+						VkPipelineLayout layout,
+						uint32_t set);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKGSHoistCmdOp getGSHoistCmdOp() const override { return kMVKGSHoistCmdDescriptorBufferUpdate; }
+
+	~MVKCmdBindDescriptorBufferEmbeddedSamplers() override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	MVKEmbeddedSamplerSlice* _slice = nullptr;
+	VkPipelineBindPoint _pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	uint32_t _set = 0;
+};

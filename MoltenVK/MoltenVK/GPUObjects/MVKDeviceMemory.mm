@@ -194,6 +194,9 @@ VkResult MVKDeviceMemory::addBuffer(MVKBuffer* mvkBuff) {
 
 	if (!mvkContains(_buffers, mvkBuff)) { _buffers.push_back(mvkBuff); }
 	_hasBufferBindings.store(true, std::memory_order_release);
+	if (mvkBuff->usesDeviceAddress()) {
+		_hasDeviceAddressBindings.store(true, std::memory_order_release);
+	}
 
 	return VK_SUCCESS;
 }
@@ -953,14 +956,20 @@ MVKDeviceMemory::~MVKDeviceMemory() {
 		@synchronized (getMTLDevice()) { [tex release]; }
 	}
 	if (id<MTLBuffer> buf = _mtlBuffer.exchange(nil, std::memory_order_acq_rel)) {
+		if (hadTrackedAddr) { _device->untrackAddressMapBackingBuffer(buf); }
 		// Only purge DB texel views if this memory
 		// ever backed a BDA buffer or an externally imported/exported Metal buffer (never flush
 		// L1/L2 on transient non-BDA or VMA staging allocations).
+		if (hadTrackedAddr || _hasDeviceAddressBindings.load(std::memory_order_acquire) ||
+		    _importsMetalBuffer || _exportsMetalObject) {
+			_device->purgeDescriptorBufferTexelViews(buf);
+		}
 		_device->getLiveResources().remove(buf);
 		_device->releaseResidencyAllocation(buf);
 	}
 
 	if (id<MTLHeap> heap = _mtlHeap.exchange(nil, std::memory_order_acq_rel)) {
+		if (hadTrackedAddr) { _device->untrackAndPurgeAddressMapBackingHeap(heap); }
 		_device->releaseResidencyAllocation(heap);
 	}
 

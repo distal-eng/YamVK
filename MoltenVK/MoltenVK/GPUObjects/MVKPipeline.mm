@@ -319,11 +319,11 @@ void MVKPipelineLayout::populateShaderConversionConfig(SPIRVToMSLConversionConfi
 	for (uint32_t dslIdx = 0; dslIdx < _descriptorSetLayouts.size(); dslIdx++) {
 		// Ray tracing and overflowing discrete push sets read through `argBufTwin()`; fitting
 		// non-RT push sets and ordinary sets keep the layout as created without creating a twin.
-		(void)forRayTracing; MVKDescriptorSetLayout* layout = _descriptorSetLayouts[dslIdx];
+		MVKDescriptorSetLayout* layout = getEffectiveDescriptorSetLayout(dslIdx, forRayTracing);
 		MVKShaderResourceBinding binding = _resourceIndexOffsets[dslIdx];
 		uint32_t argBufResIdx = 0;
 		bool argbuf = layout->argBufMode() != MVKArgumentBufferMode::Off;
-		const bool isMetal3DB = argbuf && false && layout->argBufMode() == MVKArgumentBufferMode::Metal3;
+		const bool isMetal3DB = argbuf && layout->isDescriptorBuffer() && layout->argBufMode() == MVKArgumentBufferMode::Metal3;
 		if (isMetal3DB) {
 		}
 		if (argbuf) {
@@ -340,6 +340,10 @@ void MVKPipelineLayout::populateShaderConversionConfig(SPIRVToMSLConversionConfi
 			if (isMetal3DB && desc.descriptorCount == 0) { continue; }
 			MVKShaderStageResourceBinding resCount = desc.totalResourceCount();
 			uint32_t dbBaseSlot = 0;
+			if (isMetal3DB) {
+				assert((desc.gpuOffset % 8u) == 0);
+				dbBaseSlot = desc.gpuOffset / 8u;
+			}
 			for (uint32_t i = 0; i < kMVKShaderStageCount; i++) {
 				auto stage = static_cast<MVKShaderStage>(i);
 				if (!mvkIsAnyFlagEnabled(activeStages, mvkVkShaderStageFlagsFromMVKShaderStage(stage))) { continue; }
@@ -390,7 +394,7 @@ static void populateStageSamplerRecordDescriptors(const MVKPipelineLayout* layou
 	const size_t setCount = layout->getDescriptorSetCount();
 
 	for (uint32_t dslIdx = 0; dslIdx < setCount; dslIdx++) {
-		const MVKDescriptorSetLayout* dsl = ((void)forRayTracing, layout->getDescriptorSetLayout(dslIdx));
+		const MVKDescriptorSetLayout* dsl = layout->getEffectiveDescriptorSetLayout(dslIdx, forRayTracing);
 		const auto* dslInfo = dsl ? dsl->samplerInfo() : nullptr;
 		if (!dslInfo) { continue; }
 		uint32_t setDynBase = layoutInfo->setDynamicRecordOffsets[dslIdx];
@@ -471,7 +475,7 @@ void MVKPipelineLayout::populateRTDynamicBufferDescriptors(SPIRVToMSLConversionC
 	VkShaderStageFlags stageFilter = mvkVkStageFlagForRTExecModel(execModel);
 	if (stageFilter == 0) { return; }
 	for (uint32_t dslIdx = 0; dslIdx < _descriptorSetLayouts.size() && dslIdx < kMVKMaxDescriptorSetCount; dslIdx++) {
-		MVKDescriptorSetLayout* layout = _descriptorSetLayouts[dslIdx];
+		MVKDescriptorSetLayout* layout = getEffectiveDescriptorSetLayout(dslIdx, /*forRayTracing=*/true);
 		if (!layout) { continue; }
 		if (layout->argBufMode() == MVKArgumentBufferMode::Off) { continue; }
 		uint32_t rtDynIdx = getRTDynamicOffsetBase(dslIdx);
@@ -606,7 +610,7 @@ static uint64_t mvkStartPipelineLoweringKey(uint8_t pipelineKind,
 		uint32_t setCnt = static_cast<uint32_t>(layout->getDescriptorSetCount());
 		mvkFnvMix64(h, setCnt);
 		for (uint32_t s = 0; s < setCnt && s < kMVKMaxDescriptorSetCount; s++) {
-			const MVKDescriptorSetLayout* dsl = ((void)forRayTracing, layout->getDescriptorSetLayout(s));
+			const MVKDescriptorSetLayout* dsl = layout->getEffectiveDescriptorSetLayout(s, forRayTracing);
 			mvkFnvMix64(h, dsl ? dsl->samplerLayoutHash() : 0ull);
 		}
 	}
@@ -793,7 +797,7 @@ MVKStageSamplerLoweringMasks MVKPipelineLayout::computeStageSamplerLoweringMasks
 	if (!usage.valid) {
 		VkShaderStageFlags stageFlags = mvkVkStageMaskForExecModel(execModel);
 		for (uint32_t set = 0; set < _descriptorSetLayouts.size() && set < kMVKMaxDescriptorSetCount; set++) {
-			const MVKDescriptorSetLayout* dsl = ((void)forRayTracing, _descriptorSetLayouts[set]);
+			const MVKDescriptorSetLayout* dsl = getEffectiveDescriptorSetLayout(set, forRayTracing);
 			const auto* dslInfo = dsl ? dsl->samplerInfo() : nullptr;
 			if (!dslInfo) { continue; }
 			for (const auto& sb : dslInfo->bindings) {
@@ -821,7 +825,7 @@ MVKStageSamplerLoweringMasks MVKPipelineLayout::computeStageSamplerLoweringMasks
 		if (effMask == 0) { continue; }
 		if (coupleBiasAndRed) { effMask = deviceLoweringMask; }
 		if (ub.descriptorSet >= _descriptorSetLayouts.size() || ub.descriptorSet >= kMVKMaxDescriptorSetCount) { continue; }
-		const MVKDescriptorSetLayout* dsl = ((void)forRayTracing, _descriptorSetLayouts[ub.descriptorSet]);
+		const MVKDescriptorSetLayout* dsl = getEffectiveDescriptorSetLayout(ub.descriptorSet, forRayTracing);
 		const auto* dslInfo = dsl ? dsl->samplerInfo() : nullptr;
 		if (!dslInfo) { continue; }
 		uint32_t descIdx = dsl->getBindingIndex(ub.binding);
@@ -939,7 +943,7 @@ void MVKPipelineLayout::populateBindOperations(MVKPipelineBindScript& script,
 		if (set >= _descriptorSetLayouts.size()) { assert(set == kPushConstDescSet); continue; }
 		// Aux buffers are always allocated out of the same buffer as the descriptor set itself, so they'll already be resident
 		if (binding == kBufferSizeBufferBinding || binding == kSamplerRecordsBufferBinding) { continue; }
-		MVKDescriptorSetLayout* layout = _descriptorSetLayouts[set];
+		MVKDescriptorSetLayout* layout = getEffectiveDescriptorSetLayout(set);
 		uint32_t descIdx = layout->getBindingIndex(binding);
 		if (descIdx >= layout->bindings().size()) { assert(!"Binding missing from layout"); continue; }
 		const MVKDescriptorBinding& desc = layout->bindings()[descIdx];
@@ -1095,7 +1099,7 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 		if (layouts[i]->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
 			ret->_layoutFlags |= MVKPipelineLayout::FlagHasArgEncoder;
 		}
-		if (false) {
+		if (layouts[i]->isDescriptorBuffer()) {
 			ret->_layoutFlags |= MVKPipelineLayout::FlagHasDescriptorBuffer;
 		}
 		if (layouts[i]->isEmbeddedImmutableSamplers()) {
@@ -1121,7 +1125,7 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 	bool anySamplerLayout = false;
 	if (device->usesSamplerRecords()) {
 		for (size_t i = 0; i < layouts.size(); i++) {
-			const MVKDescriptorSetLayout* eff = ret->getDescriptorSetLayout(i);
+			const MVKDescriptorSetLayout* eff = ret->getEffectiveDescriptorSetLayout(i);
 			if (eff && eff->hasSamplerRecordBindings()) {
 				anySamplerLayout = true;
 				break;
@@ -1137,7 +1141,7 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 			uint32_t runningDynOffset = 0;
 			for (size_t i = 0; i < layouts.size(); i++) {
 				sInfo->setDynamicRecordOffsets[i] = runningDynOffset;
-				if (const MVKDescriptorSetLayout* eff = ret->getDescriptorSetLayout(i)) {
+				if (const MVKDescriptorSetLayout* eff = ret->getEffectiveDescriptorSetLayout(i)) {
 					if (const auto* dslInfo = eff->samplerInfo()) {
 						runningDynOffset += dslInfo->maxDynamicRecordCount;
 						if (eff->hasNonZeroImmutableSamplerRecord()) {
@@ -3158,7 +3162,7 @@ std::unique_ptr<MVKSamplerRecordSpecCache> MVKSamplerRecordSpecCache::createImpl
 			if (srFC.descriptorSet >= setCount || srFC.descriptorSet >= kMVKMaxDescriptorSetCount) {
 				return nullptr;
 			}
-			const MVKDescriptorSetLayout* dsl = layout->getDescriptorSetLayout(srFC.descriptorSet);
+			const MVKDescriptorSetLayout* dsl = layout->getEffectiveDescriptorSetLayout(srFC.descriptorSet);
 			const MVKDescriptorSetLayoutSamplerInfo* sInfo = dsl ? dsl->samplerInfo() : nullptr;
 			if (!sInfo) { return nullptr; }
 			const MVKDescriptorSetLayoutSamplerBindingInfo* matchedBI = nullptr;
@@ -3245,7 +3249,7 @@ bool MVKSamplerRecordSpecCache::extractKey(const State& st,
 		uint32_t s = static_cast<uint32_t>(__builtin_ctz(m));
 		m &= static_cast<uint8_t>(m - 1u);
 		const MVKDescriptorSet* ds = (s < vkDescSets.size()) ? vkDescSets[s] : nullptr;
-		if (!ds || !ds->layout || false || ds->layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+		if (!ds || !ds->layout || ds->layout->isDescriptorBuffer() || ds->layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
 			return false;
 		}
 		cachedVarCounts[s] = ds->layout->dynamicSamplerRecordCount(ds->variableDescriptorCount);
@@ -5235,7 +5239,7 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 				state->stageMutableLodBiasMask = ctx.stageMutableLodBiasMask;
 				state->stageMutableReductionMask = ctx.stageMutableReductionMask;
 				for (uint32_t s = 0; s < _descriptorSetCount && s < kMVKMaxDescriptorSetCount; s++) {
-					const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(s);
+					const MVKDescriptorSetLayout* dsl = _layout->getEffectiveDescriptorSetLayout(s);
 					state->dslSamplerHashes[s] = dsl ? dsl->samplerLayoutHash() : 0ull;
 				}
 				state->pipelineLoweringKey = pipelineKey;
@@ -7070,7 +7074,7 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 	bool useGSDirectBind = shaderConfig.options.mslOptions.argument_buffers &&
 	                       !false &&
 	                       !mvkIsAnyFlagEnabled(_flags, VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) &&
-	                       true &&
+	                       (!_layout || !_layout->hasDescriptorBuffer()) &&
 	                       ctx.geometryModule && !ctx.geometryModule->hasDirectMSLLibrary();
 	std::shared_ptr<const std::vector<uint32_t>> gsSPVSnap =
 		useGSDirectBind ? ctx.geometryModule->getSPIRVSnapshot() : nullptr;
@@ -8497,7 +8501,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 		shaderConfig.options.mslOptions.atomic64_lock_table_cells_log2 = mvkAtomic64LockCellsLog2();
 		// Measurement mode (MVKDevice.h): drops the emitted lock, keeps every other part of
 		// the lowering AND the whole driver-side lock-table plumbing, so the arms differ by one thing.
-		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = false;
+		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = getDevice()->isAtomic64LockFreeUnsafe();
 	}
 	// Diagnostic A/B (MVK_CONFIG_SAFE_SUBGROUP_REDUCE): lower integer subgroup
 	// add-reduce/exclusive-scan to an explicit fold over the reported active lanes
@@ -9692,7 +9696,7 @@ MVKMTLFunction MVKComputePipeline::compileComputeStageFunction(MVKShaderModule* 
 		shaderConfig.options.mslOptions.atomic64_lock_table_cells_log2 = mvkAtomic64LockCellsLog2();
 		// Measurement mode (MVKDevice.h): drops the emitted lock, keeps every other part of
 		// the lowering AND the whole driver-side lock-table plumbing, so the arms differ by one thing.
-		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = false;
+		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = getDevice()->isAtomic64LockFreeUnsafe();
 	}
 	// Diagnostic A/B (MVK_CONFIG_SAFE_SUBGROUP_REDUCE): lower integer subgroup
 	// add-reduce/exclusive-scan to an explicit fold over the reported active lanes
@@ -9958,7 +9962,7 @@ MVKMTLFunction MVKComputePipeline::getMTLFunction(const VkComputePipelineCreateI
 			state->usedMutableLodBiasMask = usedMutableLodBiasMask;
 			state->usedMutableReductionMask = usedMutableReductionMask;
 			for (uint32_t s = 0; s < _descriptorSetCount && s < kMVKMaxDescriptorSetCount; s++) {
-				const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(s);
+				const MVKDescriptorSetLayout* dsl = _layout->getEffectiveDescriptorSetLayout(s);
 				state->dslSamplerHashes[s] = dsl ? dsl->samplerLayoutHash() : 0ull;
 			}
 			state->pipelineLoweringKey = pipelineKey;
@@ -11681,7 +11685,7 @@ void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConf
 		shaderConfig.options.mslOptions.atomic64_lock_table_cells_log2 = mvkAtomic64LockCellsLog2();
 		// Measurement mode (MVKDevice.h): drops the emitted lock, keeps every other part of
 		// the lowering AND the whole driver-side lock-table plumbing, so the arms differ by one thing.
-		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = false;
+		shaderConfig.options.mslOptions.atomic64_lock_free_unsafe = getDevice()->isAtomic64LockFreeUnsafe();
 	}
 	shaderConfig.options.mslOptions.safe_subgroup_reduce = mvkGetSafeSubgroupReduce();
 	shaderConfig.options.mslOptions.subgroup_op_barrier = mvkGetSubgroupOpBarrier();
@@ -13557,7 +13561,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 				pendingLazyState->usedMutableReductionMask = unionMutableReductionMask;
 				pendingLazyState->warmLodBiasMask = twinBaseBiasMask;
 				for (uint32_t s = 0; s < _descriptorSetCount && s < kMVKMaxDescriptorSetCount; s++) {
-					const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(s);
+					const MVKDescriptorSetLayout* dsl = _layout->getEffectiveDescriptorSetLayout(s, /*forRayTracing=*/true);
 					pendingLazyState->dslSamplerHashes[s] = dsl ? dsl->samplerLayoutHash() : 0ull;
 				}
 				pendingLazyState->pipelineLoweringKey = pipelineKey;
@@ -13976,7 +13980,7 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 			pendingLazyState->usedMutableReductionMask = unionMutableReductionMask;
 			pendingLazyState->warmLodBiasMask = twinBaseBiasMask;
 			for (uint32_t s = 0; s < _descriptorSetCount && s < kMVKMaxDescriptorSetCount; s++) {
-				const MVKDescriptorSetLayout* dsl = _layout->getDescriptorSetLayout(s);
+				const MVKDescriptorSetLayout* dsl = _layout->getEffectiveDescriptorSetLayout(s, /*forRayTracing=*/true);
 				pendingLazyState->dslSamplerHashes[s] = dsl ? dsl->samplerLayoutHash() : 0ull;
 			}
 			pendingLazyState->pipelineLoweringKey = pipelineKey;

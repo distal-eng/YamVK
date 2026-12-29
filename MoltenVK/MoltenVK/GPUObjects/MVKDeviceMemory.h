@@ -274,6 +274,7 @@ protected:
 	bool _isHostMemImported = false;
 	std::atomic<bool> _hasBufferBindings{false};
 	std::atomic<bool> _hasImageBindings{false};
+	std::atomic<bool> _hasDeviceAddressBindings{false};
 	VkExternalMemoryHandleTypeFlags _importMemoryHandleTypes = 0u;
 	VkExternalMemoryHandleTypeFlags _exportMemoryHandleTypes = 0u;
 	const uint64_t _sparseMemoryID = 0;

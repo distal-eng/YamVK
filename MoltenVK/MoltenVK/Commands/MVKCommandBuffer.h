@@ -1052,6 +1052,8 @@ public:
 	 */
 	bool _oomSkipRestOfPass = false;
 	bool _renderPassFailed = false;
+	// CL0 hole [26..27]: bitmask of bind points (0=gfx, 1=cmp, 2=rt) with >= 1 active DB set (+0 B).
+	uint8_t _dbBoundBindPointMask = 0;
 	bool shouldSkipOOMPass() const { return _oomSkipRestOfPass && !false; }
 	bool shouldSkipOOMOrFailedRenderPass() const { return shouldSkipOOMPass() || _renderPassFailed; }
 	void handleFailedMetalRenderPass(MVKCommandUse cmdUse, const char* reason,
@@ -2261,6 +2263,9 @@ protected:
 	void flushPendingQueryHostCopiesSlow();
 	void flushRetainedIOSurfaceTexturesSlow();
 	void flushRetainedMetalFXStateSlow();
+	inline void flushRetainedEmbeddedSlices();
+	void flushRetainedEmbeddedSlicesSlow();
+	void retainEmbeddedSamplerSliceForCB(MVKEmbeddedSamplerSlice* slice);
 	void maybeDeleteDeferredEncodeState();
 	uint32_t planCoalescedDynamicRenderingChain(const MVKCmdBeginRenderingBase* p1,
 												VkRenderingInfo& mergedInfo,
@@ -2364,6 +2369,57 @@ protected:
 	static constexpr uint8_t kMVKSubpassModePendingRODSChain = 1u << 3; // Chained across fused NextSubpass or elided COLOR_OUT->FRAG barrier
 	static constexpr uint8_t kMVKSubpassModeNeedsSync        = 1u << 4; // Dirty on bindPipeline / pass-subpass transition / chain latch
 	uint8_t _subpassModeFlags = 0;		// 1B in remaining padding hole (sizeof == 18024)
+	// Lazily allocated, like _pActivatedQueries above: deferred copies are rare, and this
+	// object is constructed for every command buffer encode, so it is not grown inline.
+public:
+	// Descriptor buffer state (VK_EXT_descriptor_buffer).
+	// Heap-allocated lazily inside DeferredEncodeState so sizeof(MVKCommandEncoder) remains 18008 B (+0 B).
+	struct MVKDescriptorBufferEncoderState {
+		static constexpr uint32_t kMaxBoundBuffers = 32;
+		static constexpr uint32_t kBindPointCount = 3;
+		static constexpr size_t kUsageStageCount = static_cast<size_t>(MVKResourceUsageStages::Count);
+		struct BufferBinding {
+			id<MTLBuffer> mtlBuffer = nil;
+			VkDeviceSize offset = 0;
+		};
+		struct SetEntry {
+			id<MTLBuffer> mtlBuffer = nil;
+			VkDeviceSize offset = 0;
+		};
+		BufferBinding boundBuffers[kMaxBoundBuffers] = {};
+		SetEntry sets[kBindPointCount][kMVKMaxDescriptorSetCount] = {};
+		MVKEmbeddedSamplerSlice* boundEmbeddedSlices[kBindPointCount][kMVKMaxDescriptorSetCount] = {};
+		uint8_t setMasks[kBindPointCount] = {};
+		uint8_t embeddedSetMasks[kBindPointCount] = {};
+		uint32_t boundBufferCount = 0;
+		id<MTLCommandEncoder> lastDBIOSurfEnc = nil;
+		uint64_t lastDBIOSurfGen[kUsageStageCount] = {};
+
+		~MVKDescriptorBufferEncoderState() {
+			releaseBoundEmbeddedSlices();
+		}
+		void releaseBoundEmbeddedSlices() {
+			for (uint32_t bp = 0; bp < kBindPointCount; bp++) {
+				for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+					if (MVKEmbeddedSamplerSlice* slice = boundEmbeddedSlices[bp][s]) {
+						boundEmbeddedSlices[bp][s] = nullptr;
+						slice->release();
+					}
+				}
+			}
+		}
+		void clearIOSurfaceDedup() {
+			lastDBIOSurfEnc = nil;
+			memset(lastDBIOSurfGen, 0, sizeof(lastDBIOSurfGen));
+		}
+		void resetBindings() {
+			releaseBoundEmbeddedSlices();
+			memset(setMasks, 0, sizeof(setMasks));
+			memset(embeddedSetMasks, 0, sizeof(embeddedSetMasks));
+			memset(sets, 0, sizeof(sets));
+			clearIOSurfaceDedup();
+		}
+	};
 
 protected:
 	struct DeferredEncodeState {
@@ -2377,6 +2433,8 @@ protected:
 		MVKSmallVector<MVKHoistedGSDraw, 8>* hoistedGSDraws = nullptr;
 		uint32_t hoistedGSDrawCursor = 0;
 		MVKMetalFXCBRetainedState* retainedMetalFXState = nullptr;
+		MVKDescriptorBufferEncoderState* dbState = nullptr;
+		MVKSmallVector<MVKEmbeddedSamplerSlice*, 4>* retainedEmbeddedSlices = nullptr;
 	};
 	DeferredEncodeState* _pDeferredEncodeState = nullptr;
 	void clearGSIndirectScratchBuffers();
@@ -2483,6 +2541,66 @@ protected:
 	void journalEncoderClose();	// rewrites the closing encoder's update slots after the rotation
 
 public:
+	/** Returns the per-bind-point index [0..2] for descriptor-buffer tracking, or ~0u if unsupported. */
+	static constexpr uint32_t descriptorBufferBindPointIndex(VkPipelineBindPoint bindPoint) {
+		switch (bindPoint) {
+			case VK_PIPELINE_BIND_POINT_GRAPHICS:        return 0u;
+			case VK_PIPELINE_BIND_POINT_COMPUTE:         return 1u;
+			case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: return 2u;
+			default:                                     return ~0u;
+		}
+	}
+
+	/** Returns whether any descriptor-buffer set is bound on any bind point (1 CL0 byte load). */
+	bool hasAnyDescriptorBufferSet() const { return _dbBoundBindPointMask != 0u; }
+
+	/** Returns whether any descriptor buffer or descriptor-buffer set is bound on this encoder (CB-scoped). */
+	bool hasBoundDescriptorBuffers() const {
+		return _dbBoundBindPointMask != 0u ||
+		       (_pDeferredEncodeState && _pDeferredEncodeState->dbState && _pDeferredEncodeState->dbState->boundBufferCount != 0u);
+	}
+
+	/** Returns whether slot `setIdx` on bind point `bp` is currently backed by a descriptor buffer. */
+	bool hasDescriptorBufferSet(uint32_t bp, uint32_t setIdx) const {
+		return bp < MVKDescriptorBufferEncoderState::kBindPointCount &&
+		       setIdx < kMVKMaxDescriptorSetCount &&
+		       (_dbBoundBindPointMask & (1u << bp)) != 0u &&
+		       _pDeferredEncodeState && _pDeferredEncodeState->dbState &&
+		       (_pDeferredEncodeState->dbState->setMasks[bp] & (1u << setIdx)) != 0u;
+	}
+
+	/** Inline fast-path DB state fetch for bind point `bp` (zero noinline calls; null if bp has no DB sets). */
+	const MVKDescriptorBufferEncoderState* getDescriptorBufferStateForBindPointInline(uint32_t bp) const {
+		return ((_dbBoundBindPointMask & (1u << bp)) != 0u && _pDeferredEncodeState) ? _pDeferredEncodeState->dbState : nullptr;
+	}
+
+	/** Returns mutable DB state if allocated (for IOSurface dedup cache updates). */
+	MVKDescriptorBufferEncoderState* getMutableDescriptorBufferState() const {
+		return _pDeferredEncodeState ? _pDeferredEncodeState->dbState : nullptr;
+	}
+
+	/** Executes vkCmdBindDescriptorBuffersEXT on this encoder's descriptor-buffer state. */
+	void bindDescriptorBuffers(uint32_t bufferCount, const VkDescriptorBufferBindingInfoEXT* pBindingInfos);
+
+	/** Executes vkCmdSetDescriptorBufferOffsetsEXT on this encoder's descriptor-buffer state. */
+	void setDescriptorBufferOffsets(VkPipelineBindPoint bindPoint,
+	                                uint32_t firstSet,
+	                                uint32_t setCount,
+	                                const uint32_t* pBufferIndices,
+	                                const VkDeviceSize* pOffsets);
+
+	/** Executes vkCmdBindDescriptorBufferEmbeddedSamplersEXT on this encoder's descriptor-buffer state. */
+	void bindDescriptorBufferEmbeddedSamplers(VkPipelineBindPoint bindPoint,
+	                                          uint32_t set,
+	                                          MVKEmbeddedSamplerSlice* slice);
+
+	/** Clears descriptor-buffer slot tracking for `[firstSet, firstSet + setCount)` on `bindPoint`. */
+	void clearDescriptorBufferSets(VkPipelineBindPoint bindPoint, uint32_t firstSet, uint32_t setCount);
+
+protected:
+	MVKDescriptorBufferEncoderState& ensureDescriptorBufferState();
+
+public:
 	bool hasPendingStageTimestamps() const;
 	void noteClearedDSAspectInPass(bool wroteDepth, bool wroteStencil) {
 		if (wroteDepth)   { _passClearedDSAspectMask |= (1u << 0); }
@@ -2527,10 +2645,16 @@ public:
 	bool canCoalesceASConvertIntoLiveCompute() const;
 	id<MTLComputeCommandEncoder> getCoalescedOrNewASConvertEncoder();
 };
+
+static_assert(sizeof(MVKCommandEncoder::MVKHoistedCountDraw) == 96 &&
+              alignof(MVKCommandEncoder::MVKHoistedCountDraw) == 8,
+              "MVKHoistedCountDraw ABI must stay 96 B / 8 B aligned");
 static_assert(std::is_trivially_destructible_v<MVKCommandEncoder::MVKHoistedCountDraw>,
               "MVKHoistedCountDraw must stay trivially destructible");
 static_assert(std::is_trivially_copyable_v<MVKCommandEncoder::MVKHoistedCountDraw>,
               "MVKHoistedCountDraw must stay trivially copyable");
+static_assert(sizeof(MVKCommandEncoder) == 18008,
+              "MVKCommandEncoder footprint must stay 18008 B (-16 B from 18024 B via per-src pending barriers)");
 
 inline void MVKCommandEncoder::flushPendingQueryHostCopies() {
 	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->queryHostCopies, 0)) {
@@ -2547,6 +2671,12 @@ inline void MVKCommandEncoder::flushRetainedIOSurfaceTextures() {
 inline void MVKCommandEncoder::flushRetainedMetalFXState() {
 	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->retainedMetalFXState, 0)) {
 		flushRetainedMetalFXStateSlow();
+	}
+}
+
+inline void MVKCommandEncoder::flushRetainedEmbeddedSlices() {
+	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->retainedEmbeddedSlices, 0)) {
+		flushRetainedEmbeddedSlicesSlow();
 	}
 }
 

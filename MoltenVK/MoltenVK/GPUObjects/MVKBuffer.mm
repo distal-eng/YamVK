@@ -501,6 +501,12 @@ void MVKBuffer::detachMemory() {
 		// releasing residency/ownership so e.mtlBuffer is 100% live inside MVKAddressMap::_lock
 		// Guard untrack with !mvkBufferTestNoUntrack() for address-map testing,
 		// and gate both on usesDeviceAddress() so transient non-BDA buffer destroys never flush DB L1/L2.
+		if (usesDeviceAddress()) {
+			if (!false) {
+				_device->untrackAddressMapBackingBuffer(buf);
+			}
+			_device->purgeDescriptorBufferTexelViews(buf);
+		}
 		live.remove(buf);
 		_device->releaseResidencyAllocation(buf);
 	}
@@ -580,8 +586,55 @@ bool MVKBuffer::resolveSparseHostPointer(VkDeviceSize offset, void** outPtr, id<
 #pragma mark -
 #pragma mark MVKBufferView
 
+id<MTLTexture> mvkNewTexelBufferMTLTexture(MVKDevice* device,
+                                           MVKPixelFormats* pixFmts,
+                                           id<MTLBuffer> mtlBuf,
+                                           VkDeviceSize mtlBufOffset,
+                                           uint32_t width,
+                                           NSUInteger bytesPerRow,
+                                           MTLPixelFormat mtlFmt,
+                                           bool isStorage,
+                                           bool isPlacementSparse) {
+	if (!device || !pixFmts || !mtlBuf || !mtlFmt || width == 0) { return nil; }
+	MTLTextureUsage usage = MTLTextureUsageShaderRead;
+	if (isStorage && mvkIsAnyFlagEnabled(pixFmts->getCapabilities(mtlFmt), kMVKMTLFmtCapsWrite)) {
+		usage |= MTLTextureUsageShaderWrite;
+		if (device->getPhysicalDevice()->getMetalFeatures()->nativeTextureAtomics &&
+		    (mtlFmt == MTLPixelFormatR32Sint || mtlFmt == MTLPixelFormatR32Uint)) {
+			usage |= MTLTextureUsageShaderAtomic;
+		}
+	}
+	id<MTLTexture> tex = nil;
+	@autoreleasepool {
+		MTLResourceOptions opts = mvkMTLResourceOptionsWithHazardTracking(
+			(mtlBuf.cpuCacheMode << MTLResourceCPUCacheModeShift) | (mtlBuf.storageMode << MTLResourceStorageModeShift),
+			mtlBuf.hazardTrackingMode);
+		MTLTextureDescriptor* mtlTexDesc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: mtlFmt
+		                                                                                          width: width
+		                                                                                resourceOptions: opts
+		                                                                                          usage: usage];
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+		if (isPlacementSparse) {
+			if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+				mtlTexDesc.placementSparsePageSize = MTLSparsePageSize64;
+			}
+		}
+#else
+		(void)isPlacementSparse;
+#endif
+		tex = [mtlBuf newTextureWithDescriptor: mtlTexDesc
+		                                offset: mtlBufOffset
+		                           bytesPerRow: bytesPerRow];
+		if (tex) {
+			device->makeResident(tex);
+			device->getLiveResources().add(tex);
+		}
+	}
+	return tex;
+}
+
 void MVKBufferView::propagateDebugName() {
-	setMetalObjectLabel(_mtlTexture, _debugName);
+	setMetalObjectDebugLabel(_mtlTexture);
 }
 
 #pragma mark Metal
@@ -593,28 +646,28 @@ id<MTLTexture> MVKBufferView::getMTLTexture() {
 		lock_guard<mutex> lock(_lock);
 		if (_mtlTexture) { return _mtlTexture; }
 
-		MTLTextureUsage usage = MTLTextureUsageShaderRead;
-		if ( mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT) ) {
-			usage |= MTLTextureUsageShaderWrite;
-			if (getMetalFeatures().nativeTextureAtomics && (_mtlPixelFormat == MTLPixelFormatR32Sint || _mtlPixelFormat == MTLPixelFormatR32Uint))
-				usage |= MTLTextureUsageShaderAtomic;
-		}
 		id<MTLBuffer> mtlBuff = _buffer->getMTLBuffer();
+		if (!mtlBuff) { return nil; }
 		VkDeviceSize mtlBuffOffset = _buffer->getMTLBufferOffset() + _offset;
-		@autoreleasepool {
-			MTLResourceOptions opts = (mtlBuff.cpuCacheMode << MTLResourceCPUCacheModeShift) | (mtlBuff.storageMode << MTLResourceStorageModeShift);
-			MTLTextureDescriptor* mtlTexDesc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: _mtlPixelFormat
-				                                                                                      width: _textureSize.width
-				                                                                            resourceOptions: opts
-				                                                                                      usage: usage];
-			id<MTLTexture> tex = [mtlBuff newTextureWithDescriptor: mtlTexDesc
-			                                                offset: mtlBuffOffset
-			                                           bytesPerRow: _mtlBytesPerRow];
-			_device->makeResident(tex);
-			_device->getLiveResources().add(tex);
-			_mtlTexture = tex;
-			propagateDebugName();
+		id<MTLTexture> tex = mvkNewTexelBufferMTLTexture(
+			_device,
+			getPixelFormats(),
+			mtlBuff,
+			mtlBuffOffset,
+			_textureSize.width,
+			_mtlBytesPerRow,
+			_mtlPixelFormat,
+			mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT),
+			_buffer->usePlacementSparse());
+		if (tex) {
+			uint64_t resID = tex.gpuResourceID._impl;
+			id<MTLBuffer> texBuf = tex.buffer;
+			uint64_t bufAddr = texBuf ? ([texBuf gpuAddress] + tex.bufferOffset) : 0;
+			_mtlBufferGPUAddress.store(bufAddr, std::memory_order_release);
+			_mtlResourceID.store(resID, std::memory_order_release);
 		}
+		_mtlTexture = tex;
+		propagateDebugName();
 	}
 	return _mtlTexture;
 }

@@ -113,6 +113,19 @@ public:
 
 	/** Returns the descriptor set layout. */
 	MVKDescriptorSetLayout* getDescriptorSetLayout(size_t descSetIndex) const { return _descriptorSetLayouts[descSetIndex]; }
+	/**
+	 * Returns the effective descriptor set layout consumed by shader conversion, bind scripts, and
+	 * sampler-record lowering: substitutes `argBufTwin()` when `forRayTracing` is true or when the
+	 * push descriptor set overflows discrete binding tables (`pushUsesArgumentBuffer()`), without
+	 * touching `argBufTwin()` on fitting non-RT push sets.
+	 */
+	MVKDescriptorSetLayout* getEffectiveDescriptorSetLayout(size_t descSetIndex, bool forRayTracing = false) const {
+		MVKDescriptorSetLayout* dsl = _descriptorSetLayouts[descSetIndex];
+		if (dsl && (forRayTracing || dsl->pushUsesArgumentBuffer())) {
+			if (MVKDescriptorSetLayout* twin = dsl->argBufTwin()) { return twin; }
+		}
+		return dsl;
+	}
 	/** Returns the starting offsets for the given descriptor set. */
 	const MVKShaderResourceBinding& getResourceBindingOffsets(uint32_t descSetIndex) const { return _resourceIndexOffsets[descSetIndex]; }
 	/** Returns the number of resurces for all descriptor sets combined. */
@@ -182,6 +195,8 @@ public:
 	bool pushUsesArgumentBuffer() const { return (_layoutFlags & FlagPushUsesArgumentBuffer) != 0; }
 	/** Returns whether any descriptor set layout in this pipeline layout uses VK_EXT_descriptor_buffer. */
 	bool hasDescriptorBuffer() const { return (_layoutFlags & FlagHasDescriptorBuffer) != 0; }
+	/** Returns whether any descriptor set layout in this pipeline layout uses embedded immutable samplers. */
+	bool hasEmbeddedImmutableSamplers() const { return (_layoutFlags & FlagHasEmbeddedImmutableSamplers) != 0; }
 	/** Returns whether any descriptor set layout in this pipeline layout uses Metal 2 ArgEncoder mode. */
 	bool hasArgEncoder() const { return (_layoutFlags & FlagHasArgEncoder) != 0; }
 	/** Returns whether any descriptor set layout in this pipeline layout tracks sampler emulation records. */
@@ -217,6 +232,7 @@ private:
 	friend class MVKInlineObjectConstructor<MVKPipelineLayout>;
 	MVKPipelineLayout(MVKDevice* device);
 };
+static_assert(sizeof(MVKPipelineLayout) == 192, "MVKPipelineLayout is pinned to 192 bytes (3 x 64B cache lines).");
 
 #pragma mark -
 #pragma mark MVKPipeline

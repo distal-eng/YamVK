@@ -45,7 +45,7 @@ typedef unsigned long MTLArgumentBuffersTier;
  */
 
 
-#define MVK_PRIVATE_API_VERSION					48
+#define MVK_PRIVATE_API_VERSION					49
 
 
 #pragma mark -
@@ -292,6 +292,7 @@ typedef struct {
 	VkBool32 coalesceASConvertCompute;                                         /**< MVK_CONFIG_COALESCE_AS_CONVERT_COMPUTE */
 	VkBool32 forcePositionInvariant;                                           /**< MVK_CONFIG_FORCE_POSITION_INVARIANT */
 	VkBool32 metalFXUpscaleEnabled;                                            /**< MVK_CONFIG_METALFX_UPSCALE_ENABLED */
+	VkBool32 enableDescriptorBuffer;                                           /**< MVK_CONFIG_ENABLE_DESCRIPTOR_BUFFER */
 } MVKConfiguration;
 
 // Legacy support for renamed struct elements.

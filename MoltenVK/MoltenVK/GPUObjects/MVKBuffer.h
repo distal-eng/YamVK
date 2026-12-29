@@ -212,6 +212,26 @@ protected:
     std::mutex _lock;
 };
 
+
+#pragma mark MVKBufferView
+
+/**
+ * Shared 1D texture-buffer factory used by MVKBufferView::getMTLTexture() and
+ * VK_EXT_descriptor_buffer texel-buffer views. Inherits backing
+ * buffer hazardTrackingMode , applies MTLSparsePageSize64 when isPlacementSparse
+ * and registers residency + live-resource tracking on device.
+ * Returns a retained (+1) id<MTLTexture>, or nil on failure.
+ */
+id<MTLTexture> mvkNewTexelBufferMTLTexture(MVKDevice* device,
+                                           MVKPixelFormats* pixFmts,
+                                           id<MTLBuffer> mtlBuf,
+                                           VkDeviceSize mtlBufOffset,
+                                           uint32_t width,
+                                           NSUInteger bytesPerRow,
+                                           MTLPixelFormat mtlFmt,
+                                           bool isStorage,
+                                           bool isPlacementSparse);
+
 /** Represents a Vulkan buffer view. */
 class MVKBufferView : public MVKVulkanAPIDeviceObject {
 

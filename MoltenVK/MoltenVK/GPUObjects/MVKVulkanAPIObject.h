@@ -88,6 +88,7 @@ public:
 protected:
 	virtual void propagateDebugName() = 0;
 
+private:
 	NSString* _debugName = nil;
 };
 

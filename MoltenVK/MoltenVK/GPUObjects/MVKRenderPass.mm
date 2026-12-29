@@ -2022,7 +2022,7 @@ static bool mvkSubpassDependencyNeedsSparseAliasSplit(const MVKSubpassDependency
 	if (isPureExec || isPureRAR) { return false; }
 	const bool aliasTouched = !ctx || ctx->activeCBMayHaveTouchedSparseAlias ||
 							  (conservativePendingWait ? mvkDvc->hasSparseAliasedBDAResources() : mvkDvc->hasActiveSparseAliasedBDABuffers()) ||
-							  false ||
+							  cmdEncoder->hasBoundDescriptorBuffers() ||
 							  cmdEncoder->hasSparseAliasedAttachment(conservativePendingWait);
 	return aliasTouched;
 }

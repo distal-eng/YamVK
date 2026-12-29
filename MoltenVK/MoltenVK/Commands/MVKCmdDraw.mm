@@ -6828,6 +6828,10 @@ void mvkPlanSubpassGSPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* subpassCmd,
 			gsCmd->applyToGSHoistShadow(shadowVk, shadowShared, ibUnknown, pushDescMutated, xfbActive);
 			continue;
 		}
+		if (gsOp == kMVKGSHoistCmdDescriptorBufferUpdate) {
+			dbMutated = true;
+			continue;
+		}
 		const MVKCommandKind k = gsCmd->getKind();
 		if (k == kMVKCommandKindSyncInsidePass ||
 			k == kMVKCommandKindExecuteCommands ||
@@ -6854,7 +6858,8 @@ void mvkPlanSubpassGSPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* subpassCmd,
 		if (pushDescMutated && pipeline->getLayout() && pipeline->getLayout()->hasPushDescriptor()) { continue; }
 		// Descriptor-buffer soundness: if DB bindings/offsets changed mid-subpass,
 		// skip hoisting any DB draw so Feeder VS never reads stale pre-subpass DB bindings.
-		(void)dbMutated;
+		if (dbMutated && (mvkIsAnyFlagEnabled(pipeline->getFlags(), VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) ||
+		                  (pipeline->getLayout() && pipeline->getLayout()->hasDescriptorBuffer()))) { continue; }
 		// Concurrent UPDATE_AFTER_BIND / UPDATE_UNUSED_WHILE_PENDING soundness: if a host thread
 		// can flip sampler-lowering masks between setSubpass() and encode(), skip hoisting so a
 		// draw-time loweringSlot mismatch cannot execute Feeder VS (and its SSBO/atomic stores) twice.

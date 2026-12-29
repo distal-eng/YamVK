@@ -170,3 +170,15 @@ MVKCommandTypePool<MVKCommand>* MVKCmd ##cmdType ::getTypePool(MVKCommandPool* c
 #define MVK_CMD_TYPE_POOL_TAIL(cmdType)  MVK_CMD_TYPE_POOL(cmdType)
 #define MVK_CMD_TYPE_POOL_TAIL_CUSTOM_GET(cmdType)
 #include "MVKCommandTypePools.def"
+
+MVKCommandTypePool<MVKCommand>* MVKCmdBindDescriptorBufferEmbeddedSamplers::getTypePool(MVKCommandPool* cmdPool) {
+	// MVKCommandBuffer::releaseCommands() returns commands to the pool without
+	// invoking ~MVKCommand(). Release & clear _slice here so CB reset/free/prefill never pins slab slices.
+	if (_slice) {
+		_slice->release();
+		_slice = nullptr;
+	}
+	return (MVKCommandTypePool<MVKCommand>*)&cmdPool->_cmdBindDescriptorBufferEmbeddedSamplersPool;
+}
+
+

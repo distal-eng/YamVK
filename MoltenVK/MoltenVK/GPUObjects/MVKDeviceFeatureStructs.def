@@ -30,6 +30,9 @@
 #ifndef MVK_DEVICE_FEATURE_EXTN
 #define MVK_DEVICE_FEATURE_EXTN(structName, enumName, extnSfx, flagCount) MVK_DEVICE_FEATURE(structName, enumName, flagCount)
 #endif
+#ifndef MVK_DEVICE_FEATURE_EXTN_TAIL
+#define MVK_DEVICE_FEATURE_EXTN_TAIL(structName, enumName, extnSfx, flagCount) MVK_DEVICE_FEATURE_EXTN(structName, enumName, extnSfx, flagCount)
+#endif
 
 // INTEL is a common macro defined elsewhere in the system.
 // We need to temporarily undefine it so that it doesn't expand when used in a macro below.
@@ -120,5 +123,7 @@ MVK_DEVICE_FEATURE_EXTN(TransformFeedback,                TRANSFORM_FEEDBACK,   
 MVK_DEVICE_FEATURE_EXTN(ShaderIntegerFunctions2,          SHADER_INTEGER_FUNCTIONS_2,           INTEL, 1)
 
 #pragma pop_macro("INTEL")
+MVK_DEVICE_FEATURE_EXTN_TAIL(DescriptorBuffer,              DESCRIPTOR_BUFFER,                    EXT,   4)
+#undef MVK_DEVICE_FEATURE_EXTN_TAIL
 #undef MVK_DEVICE_FEATURE_EXTN
 #undef MVK_DEVICE_FEATURE

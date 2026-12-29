@@ -136,6 +136,535 @@ struct MVKUseResourceHelper;
 enum class MVKResourceUsageStages : uint8_t;
 class MVKAccelerationStructure;
 
+/** Hash key for active IOSurface-backed textures referenced by descriptor-buffer handles . */
+struct MVKDBIOSurfaceKey {
+	MVKImageView* view = nullptr;
+	uint8_t planeIndex = 0;
+	bool operator==(const MVKDBIOSurfaceKey& o) const { return view == o.view && planeIndex == o.planeIndex; }
+};
+struct MVKDBIOSurfaceKeyHash {
+	size_t operator()(const MVKDBIOSurfaceKey& k) const {
+		return std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(k.view)) ^
+		       (static_cast<size_t>(k.planeIndex) * 0x9e3779b97f4a7c15ull);
+	}
+};
+
+/** Value stored in MVKDescriptorBufferDeviceState:ioSurfaceMap . */
+struct MVKDBIOSurfaceVal {
+	MVKImage* image = nullptr;
+	id<MTLTexture> mtlTexture = nil;
+	uint64_t regSeq = 0;
+	uint8_t isWritable = 0;
+};
+
+/** Retained snapshot item returned outside ioSurfaceLock for per-encoder useResource: emission . */
+struct MVKDBIOSurfaceSnapshot {
+	id<MTLTexture> tex = nil;
+	bool writable = false;
+};
+
+/** Cache key for descriptor-buffer texel-buffer Metal texture overlays. */
+struct MVKDBTexelViewKey {
+	const void* mtlBuffer = nullptr;
+	VkDeviceSize mtlBufOffset = 0;
+	uint32_t width = 0;
+	NSUInteger bytesPerRow = 0;
+	MTLPixelFormat mtlPixelFormat = MTLPixelFormatInvalid;
+	uint8_t isStorage = 0;
+	uint8_t isPlacementSparse = 0;
+
+	bool operator==(const MVKDBTexelViewKey& rhs) const {
+		return mtlBuffer == rhs.mtlBuffer &&
+		       mtlBufOffset == rhs.mtlBufOffset &&
+		       width == rhs.width &&
+		       bytesPerRow == rhs.bytesPerRow &&
+		       mtlPixelFormat == rhs.mtlPixelFormat &&
+		       isStorage == rhs.isStorage &&
+		       isPlacementSparse == rhs.isPlacementSparse;
+	}
+};
+
+struct MVKDBTexelViewKeyHash {
+	size_t operator()(const MVKDBTexelViewKey& k) const {
+		uint64_t h = reinterpret_cast<uintptr_t>(k.mtlBuffer);
+		h ^= (static_cast<uint64_t>(k.mtlBufOffset) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+		h ^= (static_cast<uint64_t>(k.width) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+		h ^= (static_cast<uint64_t>(k.bytesPerRow) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+		h ^= (((static_cast<uint64_t>(k.mtlPixelFormat) << 2) | (static_cast<uint64_t>(k.isStorage) << 1) | k.isPlacementSparse)
+		      + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+		return static_cast<size_t>(h);
+	}
+};
+
+struct MVKDBTexelViewVal {
+	id<MTLTexture> tex = nil;
+	MTLResourceID resID{0};
+};
+
+struct MVKDBTexelAddrKey {
+	uint64_t address = 0;
+	uint64_t range = 0;       // Raw pAddrInfo->range (VK_WHOLE_SIZE supported defensively beyond VUID-VkDescriptorAddressInfoEXT-nullDescriptor-08939)
+	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+	uint8_t  isStorage = 0;   // 0 = UNIFORM_TEXEL_BUFFER, 1 = STORAGE_TEXEL_BUFFER
+
+	bool operator==(const MVKDBTexelAddrKey& rhs) const {
+		return address == rhs.address &&
+		       range == rhs.range &&
+		       vkFormat == rhs.vkFormat &&
+		       isStorage == rhs.isStorage;
+	}
+};
+
+static inline uint64_t mvkDBTexelAddrHash64(const MVKDBTexelAddrKey& k) {
+	uint64_t h = k.address;
+	h ^= k.range * 0x9e3779b97f4a7c15ull;
+	h ^= (static_cast<uint64_t>(k.vkFormat) << 1) | k.isStorage;
+	h ^= h >> 30;
+	h *= 0xbf58476d1ce4e5b9ull;
+	h ^= h >> 27;
+	h *= 0x94d049bb133111ebull;
+	h ^= h >> 31;
+	return h;
+}
+
+struct MVKDBTexelAddrL2Slot {
+	uint64_t epoch = 0;      // Matches texelViewsByAddrEpoch when live; 0 = empty
+	uint64_t address = 0;
+	uint64_t range = 0;
+	uint64_t resID = 0;      // MTLResourceID._impl
+	uint32_t vkFormat = 0;   // static_cast<uint32_t>(VkFormat)
+	uint8_t  isStorage = 0;  // 0 or 1
+	uint8_t  _pad[3] = {};
+};
+static_assert(sizeof(MVKDBTexelAddrL2Slot) == 40, "Compact 40B flat L2 slot");
+
+/** Refcounted device-slab slice holding embedded immutable sampler descriptors. */
+struct MVKEmbeddedSamplerSlice {
+	std::atomic<uint32_t> refCount{1};
+	std::shared_ptr<std::atomic<MVKDevice*>> liveDevice;
+	id<MTLDevice> mtlDevice = nil;	// retained for post-teardown device-serialized sampler release
+	id<MTLBuffer> slabBuffer = nil;
+	uint32_t slabIndex = 0;
+	uint32_t offset = 0;
+	uint32_t size = 0;
+	MVKSmallVector<id<MTLSamplerState>, 4> samplers;
+
+	void retain() {
+		refCount.fetch_add(1u, std::memory_order_relaxed);
+	}
+	void release();
+	void releaseDetachedAfterDeviceTeardown();
+};
+
+struct MVKEmbeddedSamplerFreeRange {
+	uint32_t offset = 0;
+	uint32_t size = 0;
+};
+
+struct MVKEmbeddedSamplerSlab {
+	id<MTLBuffer> buffer = nil;
+	char* contents = nullptr;
+	uint32_t capacity = 0;
+	uint32_t bumpCursor = 0;
+	uint32_t liveBytes = 0;
+	std::vector<MVKEmbeddedSamplerFreeRange> freeRanges;
+};
+
+/** Cold device-level state allocated only when VkPhysicalDeviceDescriptorBufferFeaturesEXT::descriptorBuffer is enabled. */
+struct MVKDescriptorBufferDeviceState {
+	friend class MVKDevice;
+
+	explicit MVKDescriptorBufferDeviceState(bool trackIdle, bool noTexelFastPath = false)
+		: stateId(nextDescBufStateId()),
+		  trackIdleCounters(trackIdle),
+		  disableTexelFastPath(noTexelFastPath),
+		  texelBackingGen(nextTexelBackingGen()) {}
+
+	static uint64_t nextDescBufStateId() {
+		static std::atomic<uint64_t> sDescBufStateIdPool{1};
+		return sDescBufStateIdPool.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	static uint64_t nextTexelBackingGen() {
+		static std::atomic<uint64_t> sTexelBackingGenPool{1};
+		return sTexelBackingGenPool.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	// Read-mostly flags & lock-free fast-path atomics packed on CL0.
+	const uint64_t stateId;
+	const bool trackIdleCounters = false;
+	const bool disableTexelFastPath = false;
+	std::atomic<bool> warnedLodBiasIncompatible{false};
+	std::atomic<uint32_t> activeIOSurfaceCount{0};
+	std::atomic<uint64_t> ioSurfaceGen{1};
+	std::atomic<uint64_t> ioSurfaceRegSeq{0};
+	std::atomic<uint32_t> activeTexelViewCount{0};
+	std::atomic<uint64_t> texelBackingGen{1};
+	std::atomic<uint32_t> texelViewsHighWater{0};
+
+	// Gated DBIDLE / DBTEXEL counters isolated on a dedicated 128-byte cache line.
+	alignas(128) std::atomic<uint64_t> boundBuffers{0};
+	std::atomic<uint64_t> setOffsets{0};
+	std::atomic<uint64_t> descriptorWrites{0};
+
+private:
+	// Leaf mutex & hash-indexed IOSurface maps isolated on a dedicated 128-byte cache line.
+	alignas(128) std::mutex ioSurfaceLock;
+	std::unordered_map<MVKDBIOSurfaceKey, MVKDBIOSurfaceVal, MVKDBIOSurfaceKeyHash> ioSurfaceMap MVK_GUARDED_BY(ioSurfaceLock);
+	std::unordered_map<MVKImage*, MVKSmallVector<MVKDBIOSurfaceKey, 2>> ioSurfaceByImage MVK_GUARDED_BY(ioSurfaceLock);
+
+	// Leaf shared/exclusive mutex & texel-view overlay cache isolated on a dedicated 128-byte cache line.
+	// No LRU eviction on canonical texelViews: descriptor-buffer GPU resource IDs may live indefinitely in app memory until
+	// the backing buffer or device memory is destroyed or detached.
+	static constexpr size_t   kInitialTexelAddrL2Slots = 1024u;     // 40 KiB on first L2 insert
+	static constexpr size_t   kMaxTexelAddrL2Slots = 262144u;       // 10 MiB max (50% load @ 131,072 entries)
+	static constexpr size_t   kMaxTexelAddrCacheEntries = 131072u;  // Covers > 65,536 bindless views with 2x headroom
+	static constexpr uint32_t kTexelAddrL2ProbeWindow = 8u;         // 8 x 40B = 320B bounded linear probe
+
+	alignas(128) mutable MVKSharedMutex texelViewLock;
+	std::unordered_map<MVKDBTexelViewKey, MVKDBTexelViewVal, MVKDBTexelViewKeyHash> texelViews MVK_GUARDED_BY(texelViewLock);
+	std::unordered_map<const void*, MVKSmallVector<MVKDBTexelViewKey, 2>> texelViewsByBuffer MVK_GUARDED_BY(texelViewLock);
+	uint64_t texelViewsByAddrGen MVK_GUARDED_BY(texelViewLock) = 0;    // MVKAddressMap::_generation represented by live slots (0 = invalidated)
+	uint64_t texelViewsByAddrEpoch MVK_GUARDED_BY(texelViewLock) = 0;  // Strictly monotonic L2 table epoch (blocks resurrection under NO_UNTRACK=1)
+	size_t   texelViewsByAddrCount MVK_GUARDED_BY(texelViewLock) = 0;  // Live slot count in current epoch
+	std::vector<MVKDBTexelAddrL2Slot> texelViewsByAddrSlots MVK_GUARDED_BY(texelViewLock);
+
+	void bumpTexelBackingGenLocked() MVK_REQUIRES(texelViewLock) {
+		texelBackingGen.store(nextTexelBackingGen(), std::memory_order_release);
+	}
+
+	MTLResourceID lookupTexelViewByAddrLocked(const MVKDBTexelAddrKey& key,
+	                                          uint64_t curAddrMapGen,
+	                                          uint64_t& outBackingGen) const MVK_REQUIRES_SHARED(texelViewLock) {
+		if (curAddrMapGen == 0 || texelViewsByAddrGen != curAddrMapGen || texelViewsByAddrSlots.empty()) {
+			return MTLResourceID{0};
+		}
+		const size_t mask = texelViewsByAddrSlots.size() - 1u;
+		const size_t base = static_cast<size_t>(mvkDBTexelAddrHash64(key)) & mask;
+		const uint64_t ep = texelViewsByAddrEpoch;
+		const uint32_t fmtU32 = static_cast<uint32_t>(key.vkFormat);
+		for (uint32_t i = 0; i < kTexelAddrL2ProbeWindow; ++i) {
+			const MVKDBTexelAddrL2Slot& s = texelViewsByAddrSlots[(base + i) & mask];
+			if (s.epoch == ep &&
+			    s.address == key.address &&
+			    s.range == key.range &&
+			    s.vkFormat == fmtU32 &&
+			    s.isStorage == key.isStorage) {
+				outBackingGen = texelBackingGen.load(std::memory_order_relaxed);
+				return MTLResourceID{ s.resID };
+			}
+		}
+		return MTLResourceID{0};
+	}
+
+	bool shouldPromoteTexelViewByAddrLocked(const MVKDBTexelAddrKey& key,
+	                                        uint64_t snapAddrMapGen) const MVK_REQUIRES_SHARED(texelViewLock) {
+		if (snapAddrMapGen == 0 || snapAddrMapGen < texelViewsByAddrGen) { return false; }
+		if (snapAddrMapGen > texelViewsByAddrGen || texelViewsByAddrSlots.empty()) { return true; }
+		if (texelViewsByAddrCount >= kMaxTexelAddrCacheEntries) { return false; }
+		const size_t mask = texelViewsByAddrSlots.size() - 1u;
+		const size_t base = static_cast<size_t>(mvkDBTexelAddrHash64(key)) & mask;
+		const uint64_t ep = texelViewsByAddrEpoch;
+		const uint32_t fmtU32 = static_cast<uint32_t>(key.vkFormat);
+		for (uint32_t i = 0; i < kTexelAddrL2ProbeWindow; ++i) {
+			const MVKDBTexelAddrL2Slot& s = texelViewsByAddrSlots[(base + i) & mask];
+			if (s.epoch == ep &&
+			    s.address == key.address &&
+			    s.range == key.range &&
+			    s.vkFormat == fmtU32 &&
+			    s.isStorage == key.isStorage) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void growTexelViewByAddrLocked(MVKSmallVector<std::vector<MVKDBTexelAddrL2Slot>, 2>& outOldSlots) MVK_REQUIRES(texelViewLock) {
+		const size_t curCap = texelViewsByAddrSlots.size();
+		const size_t newCap = (curCap == 0u)
+			? kInitialTexelAddrL2Slots
+			: std::min<size_t>(curCap * 4u, kMaxTexelAddrL2Slots);
+		if (newCap <= curCap) { return; }
+		std::vector<MVKDBTexelAddrL2Slot> next(newCap);
+		const size_t newMask = newCap - 1u;
+		const uint64_t ep = texelViewsByAddrEpoch;
+		size_t newCount = 0u;
+		for (const MVKDBTexelAddrL2Slot& oldSlot : texelViewsByAddrSlots) {
+			if (oldSlot.epoch != ep) { continue; }
+			const MVKDBTexelAddrKey sk{
+				oldSlot.address,
+				oldSlot.range,
+				static_cast<VkFormat>(oldSlot.vkFormat),
+				oldSlot.isStorage
+			};
+			const uint64_t h = mvkDBTexelAddrHash64(sk);
+			const size_t base = static_cast<size_t>(h) & newMask;
+			bool placed = false;
+			for (uint32_t i = 0; i < kTexelAddrL2ProbeWindow; ++i) {
+				MVKDBTexelAddrL2Slot& dst = next[(base + i) & newMask];
+				if (dst.epoch != ep) {
+					dst = oldSlot;
+					++newCount;
+					placed = true;
+					break;
+				}
+			}
+			if (!placed) {
+				next[(base + static_cast<size_t>((h >> 32) & 7u)) & newMask] = oldSlot;
+			}
+		}
+		if (!texelViewsByAddrSlots.empty()) {
+			outOldSlots.push_back(std::move(texelViewsByAddrSlots));
+		}
+		texelViewsByAddrSlots = std::move(next);
+		texelViewsByAddrCount = newCount;
+	}
+
+	void insertTexelViewByAddrLocked(const MVKDBTexelAddrKey& key,
+	                                 MTLResourceID resID,
+	                                 uint64_t snapAddrMapGen,
+	                                 MVKSmallVector<std::vector<MVKDBTexelAddrL2Slot>, 2>& outOldSlots) MVK_REQUIRES(texelViewLock) {
+		if (snapAddrMapGen == 0 || resID._impl == 0 || snapAddrMapGen < texelViewsByAddrGen) { return; }
+		if (snapAddrMapGen > texelViewsByAddrGen) {
+			texelViewsByAddrGen = snapAddrMapGen;
+			++texelViewsByAddrEpoch;
+			texelViewsByAddrCount = 0;
+		}
+		if (texelViewsByAddrSlots.empty() ||
+		    (texelViewsByAddrCount * 2u >= texelViewsByAddrSlots.size() && texelViewsByAddrSlots.size() < kMaxTexelAddrL2Slots)) {
+			growTexelViewByAddrLocked(outOldSlots);
+		}
+		const uint64_t h = mvkDBTexelAddrHash64(key);
+		const uint64_t ep = texelViewsByAddrEpoch;
+		const uint32_t fmtU32 = static_cast<uint32_t>(key.vkFormat);
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			const size_t mask = texelViewsByAddrSlots.size() - 1u;
+			const size_t base = static_cast<size_t>(h) & mask;
+			size_t emptyIdx = SIZE_MAX;
+			for (uint32_t i = 0; i < kTexelAddrL2ProbeWindow; ++i) {
+				const size_t idx = (base + i) & mask;
+				MVKDBTexelAddrL2Slot& s = texelViewsByAddrSlots[idx];
+				if (s.epoch == ep) {
+					if (s.address == key.address &&
+					    s.range == key.range &&
+					    s.vkFormat == fmtU32 &&
+					    s.isStorage == key.isStorage) {
+						s.resID = resID._impl;
+						return;
+					}
+				} else if (emptyIdx == SIZE_MAX) {
+					emptyIdx = idx;
+				}
+			}
+			if (emptyIdx != SIZE_MAX) {
+				MVKDBTexelAddrL2Slot& s = texelViewsByAddrSlots[emptyIdx];
+				s.epoch = ep;
+				s.address = key.address;
+				s.range = key.range;
+				s.resID = resID._impl;
+				s.vkFormat = fmtU32;
+				s.isStorage = key.isStorage;
+				++texelViewsByAddrCount;
+				return;
+			}
+			if (attempt == 0 && texelViewsByAddrSlots.size() < kMaxTexelAddrL2Slots) {
+				growTexelViewByAddrLocked(outOldSlots);
+				continue;
+			}
+			const size_t victimIdx = (base + static_cast<size_t>((h >> 32) & 7u)) & mask;
+			MVKDBTexelAddrL2Slot& s = texelViewsByAddrSlots[victimIdx];
+			s.epoch = ep;
+			s.address = key.address;
+			s.range = key.range;
+			s.resID = resID._impl;
+			s.vkFormat = fmtU32;
+			s.isStorage = key.isStorage;
+			return;
+		}
+	}
+
+	void invalidateTexelViewsByAddrLocked() MVK_REQUIRES(texelViewLock) {
+		texelViewsByAddrGen = 0;
+		++texelViewsByAddrEpoch;
+		texelViewsByAddrCount = 0;
+	}
+
+	void releaseTexelViewsByAddrLocked(std::vector<MVKDBTexelAddrL2Slot>& outDeadSlots) MVK_REQUIRES(texelViewLock) {
+		invalidateTexelViewsByAddrLocked();
+		outDeadSlots.swap(texelViewsByAddrSlots);
+	}
+
+	MTLResourceID lookupTexelViewLocked(const MVKDBTexelViewKey& key) const MVK_REQUIRES_SHARED(texelViewLock) {
+		auto it = texelViews.find(key);
+		return (it != texelViews.end()) ? it->second.resID : MTLResourceID{0};
+	}
+
+	MTLResourceID insertTexelViewLocked(const MVKDBTexelViewKey& key,
+	                                    id<MTLTexture> tex,
+	                                    MTLResourceID resID,
+	                                    id<MTLTexture>& outDuplicateTex) MVK_REQUIRES(texelViewLock) {
+		auto [it, inserted] = texelViews.emplace(key, MVKDBTexelViewVal{ tex, resID });
+		if (!inserted) {
+			outDuplicateTex = tex;
+			return it->second.resID;
+		}
+		texelViewsByBuffer[key.mtlBuffer].push_back(key);
+		const uint32_t cur = static_cast<uint32_t>(texelViews.size());
+		activeTexelViewCount.store(cur, std::memory_order_release);
+		uint32_t hw = texelViewsHighWater.load(std::memory_order_relaxed);
+		while (cur > hw && !texelViewsHighWater.compare_exchange_weak(hw, cur, std::memory_order_relaxed)) {}
+		outDuplicateTex = nil;
+		return resID;
+	}
+
+	void stealTexelViewsForBufferLocked(const void* mtlBufPtr, MVKSmallVector<id<MTLTexture>, 4>& outRemoved) MVK_REQUIRES(texelViewLock) {
+		auto byIt = texelViewsByBuffer.find(mtlBufPtr);
+		if (byIt == texelViewsByBuffer.end()) { return; }
+		for (const MVKDBTexelViewKey& key : byIt->second) {
+			auto it = texelViews.find(key);
+			if (it != texelViews.end()) {
+				if (it->second.tex) { outRemoved.push_back(it->second.tex); }
+				texelViews.erase(it);
+			}
+		}
+		texelViewsByBuffer.erase(byIt);
+		activeTexelViewCount.store(static_cast<uint32_t>(texelViews.size()), std::memory_order_release);
+	}
+
+	void stealAllTexelViewsLocked(MVKSmallVector<id<MTLTexture>, 8>& outRemoved) MVK_REQUIRES(texelViewLock) {
+		outRemoved.reserve(texelViews.size());
+		for (const auto& kv : texelViews) {
+			if (kv.second.tex) { outRemoved.push_back(kv.second.tex); }
+		}
+		texelViews.clear();
+		texelViewsByBuffer.clear();
+		activeTexelViewCount.store(0, std::memory_order_release);
+	}
+
+	// Leaf mutex & embedded immutable sampler slab pool isolated on a dedicated 128-byte cache line.
+	alignas(128) std::mutex embeddedSamplerLock;
+	std::vector<MVKEmbeddedSamplerSlab> embeddedSlabs MVK_GUARDED_BY(embeddedSamplerLock);
+	std::vector<MVKEmbeddedSamplerSlice*> embeddedEntries MVK_GUARDED_BY(embeddedSamplerLock);
+	std::vector<uint32_t> embeddedFreeIndices MVK_GUARDED_BY(embeddedSamplerLock);
+
+	bool tryAllocEmbeddedSlabLocked(uint32_t alignedSize,
+	                                uint32_t alignBytes,
+	                                uint32_t& outSlabIdx,
+	                                uint32_t& outOffset,
+	                                id<MTLBuffer>& outBuf,
+	                                char*& outContents) MVK_REQUIRES(embeddedSamplerLock) {
+		for (size_t sIdx = 0; sIdx < embeddedSlabs.size(); sIdx++) {
+			MVKEmbeddedSamplerSlab& slab = embeddedSlabs[sIdx];
+			for (size_t rIdx = 0; rIdx < slab.freeRanges.size(); rIdx++) {
+				MVKEmbeddedSamplerFreeRange& r = slab.freeRanges[rIdx];
+				const uint64_t aOff64 = mvkAlignByteCount(static_cast<uint64_t>(r.offset), static_cast<uint64_t>(alignBytes));
+				const uint64_t rEnd64 = static_cast<uint64_t>(r.offset) + static_cast<uint64_t>(r.size);
+				if (aOff64 < static_cast<uint64_t>(r.offset) || aOff64 > rEnd64 || alignedSize > (rEnd64 - aOff64)) {
+					continue;
+				}
+				const uint32_t aOff = static_cast<uint32_t>(aOff64);
+				const uint32_t prefixBytes = aOff - r.offset;
+				const uint32_t suffixOff = aOff + alignedSize;
+				const uint32_t suffixBytes = static_cast<uint32_t>(rEnd64) - suffixOff;
+				if (prefixBytes == 0 && suffixBytes == 0) {
+					slab.freeRanges.erase(slab.freeRanges.begin() + static_cast<ptrdiff_t>(rIdx));
+				} else if (prefixBytes == 0) {
+					r.offset = suffixOff;
+					r.size = suffixBytes;
+				} else if (suffixBytes == 0) {
+					r.size = prefixBytes;
+				} else {
+					r.size = prefixBytes;
+					slab.freeRanges.insert(slab.freeRanges.begin() + static_cast<ptrdiff_t>(rIdx + 1),
+					                       MVKEmbeddedSamplerFreeRange{ suffixOff, suffixBytes });
+				}
+				slab.liveBytes += alignedSize;
+				outSlabIdx = static_cast<uint32_t>(sIdx);
+				outOffset = aOff;
+				outBuf = slab.buffer;
+				outContents = slab.contents;
+				return true;
+			}
+			const uint64_t aOff64 = mvkAlignByteCount(static_cast<uint64_t>(slab.bumpCursor), static_cast<uint64_t>(alignBytes));
+			if (aOff64 <= static_cast<uint64_t>(slab.capacity) &&
+			    alignedSize <= (static_cast<uint64_t>(slab.capacity) - aOff64)) {
+				const uint32_t aOff = static_cast<uint32_t>(aOff64);
+				if (aOff > slab.bumpCursor) {
+					insertFreeRangeCoalescedLocked(slab, slab.bumpCursor, aOff - slab.bumpCursor);
+				}
+				slab.bumpCursor = aOff + alignedSize;
+				slab.liveBytes += alignedSize;
+				outSlabIdx = static_cast<uint32_t>(sIdx);
+				outOffset = aOff;
+				outBuf = slab.buffer;
+				outContents = slab.contents;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void insertFreeRangeCoalescedLocked(MVKEmbeddedSamplerSlab& slab, uint32_t offset, uint32_t size) MVK_REQUIRES(embeddedSamplerLock) {
+		if (size == 0) { return; }
+		auto it = std::lower_bound(slab.freeRanges.begin(), slab.freeRanges.end(), offset,
+		                           [](const MVKEmbeddedSamplerFreeRange& r, uint32_t off) { return r.offset < off; });
+		it = slab.freeRanges.insert(it, MVKEmbeddedSamplerFreeRange{ offset, size });
+		if (it != slab.freeRanges.begin()) {
+			auto prev = it - 1;
+			if (static_cast<uint64_t>(prev->offset) + prev->size == it->offset) {
+				prev->size += it->size;
+				it = slab.freeRanges.erase(it) - 1;
+			}
+		}
+		auto next = it + 1;
+		if (next != slab.freeRanges.end() && static_cast<uint64_t>(it->offset) + it->size == next->offset) {
+			it->size += next->size;
+			slab.freeRanges.erase(next);
+		}
+		while (!slab.freeRanges.empty() &&
+		       static_cast<uint64_t>(slab.freeRanges.back().offset) + slab.freeRanges.back().size == slab.bumpCursor) {
+			slab.bumpCursor = slab.freeRanges.back().offset;
+			slab.freeRanges.pop_back();
+		}
+	}
+
+	void freeEmbeddedSlabRangeLocked(uint32_t slabIdx, uint32_t offset, uint32_t size) MVK_REQUIRES(embeddedSamplerLock) {
+		if (slabIdx >= embeddedSlabs.size() || size == 0) { return; }
+		MVKEmbeddedSamplerSlab& slab = embeddedSlabs[slabIdx];
+		assert(slab.liveBytes >= size);
+		slab.liveBytes = (slab.liveBytes >= size) ? (slab.liveBytes - size) : 0u;
+		if (slab.liveBytes == 0u) {
+			slab.freeRanges.clear();
+			slab.bumpCursor = 0u;
+			return;
+		}
+		insertFreeRangeCoalescedLocked(slab, offset, size);
+	}
+
+	// Lock-free per-MTLPixelFormat alignment cache isolated at struct tail.
+	// 0 = uncached; UINT32_MAX = driver returned 0; 1..(UINT32_MAX - 1) = exact alignment in bytes.
+	static constexpr size_t kTexelAlignCacheSize = 600u;
+	alignas(128) std::array<std::atomic<uint32_t>, kTexelAlignCacheSize> texelFmtAlignCache{};
+
+	NSUInteger getCachedTexelBufferAlignment(id<MTLDevice> mtlDev, MTLPixelFormat mtlFmt) {
+		const size_t idx = static_cast<size_t>(mtlFmt);
+		if (__builtin_expect(idx < kTexelAlignCacheSize, 1)) {
+			const uint32_t cached = texelFmtAlignCache[idx].load(std::memory_order_relaxed);
+			if (__builtin_expect(cached != 0u, 1)) {
+				return (cached == UINT32_MAX) ? 0u : static_cast<NSUInteger>(cached);
+			}
+			const NSUInteger align = [mtlDev minimumTextureBufferAlignmentForPixelFormat: mtlFmt];
+			if (align == 0u) {
+				texelFmtAlignCache[idx].store(UINT32_MAX, std::memory_order_relaxed);
+			} else if (align < static_cast<NSUInteger>(UINT32_MAX)) {
+				texelFmtAlignCache[idx].store(static_cast<uint32_t>(align), std::memory_order_relaxed);
+			}
+			return align;
+		}
+		return [mtlDev minimumTextureBufferAlignmentForPixelFormat: mtlFmt];
+	}
+};
+
 
 /** The buffer index to use for vertex content. */
 static constexpr uint32_t kMVKVertexContentBufferIndex = 0;
@@ -576,6 +1105,9 @@ public:
 	/** Returns whether VK_{KHR,NV}_fragment_shader_barycentric (including PerVertexKHR via Metal 4 vertex_value<T>) is supported. */
 	bool supportsFragmentShaderBarycentric() const { return _metalFeatures.shaderBarycentricCoordinates && _gpuCapabilities.supportsVertexValue && (_metalFeatures.mslVersion >= 40000); }
 
+	/** Returns whether VK_EXT_descriptor_buffer is advertised by this physical device. */
+	bool supportsDescriptorBuffer() const { return _supportedExtensions.vk_EXT_descriptor_buffer.enabled; }
+
 	/** Returns whether this device supports Apple Silicon TBDR framebuffer-fetch subpasses (MSL >= 2.3). */
 	bool supportsFramebufferFetchSubpasses() const { return _metalFeatures.tileBasedDeferredRendering && (_metalFeatures.mslVersion >= 20300); }
 
@@ -602,6 +1134,9 @@ public:
 
 	/** Returns info on the sizes of argument buffers. */
 	const MVKPhysicalDeviceArgumentBufferSizes& getArgumentBufferSizes() const { return _argumentBufferSizes; }
+
+	/** Returns the per-stage and per-set descriptor capacity families of this device. */
+	MVKDescriptorCapacity getDescriptorCapacity() const;
 
 
 #pragma mark Construction
@@ -646,7 +1181,6 @@ protected:
 	void setMemoryType(uint32_t typeIndex, uint32_t heapIndex, VkMemoryPropertyFlags propertyFlags);
 	uint64_t getVRAMSize();
 	uint32_t getMaxSamplerCount() const;
-	uint32_t getMaxPerSetDescriptorCount();
 	void initExternalMemoryProperties();
 	void initExtensions();
 	void initCounterSets();
@@ -1202,6 +1736,10 @@ public:
 	void destroyDescriptorSetLayout(MVKDescriptorSetLayout* mvkDSL,
 									const VkAllocationCallbacks* pAllocator);
 
+	void getDescriptor(const VkDescriptorGetInfoEXT* pDescriptorInfo,
+					   size_t dataSize,
+					   void* pDescriptor);
+
 	MVKDescriptorPool* createDescriptorPool(const VkDescriptorPoolCreateInfo* pCreateInfo,
 	                                           const VkAllocationCallbacks* pAllocator);
 	void destroyDescriptorPool(MVKDescriptorPool* mvkDP,
@@ -1343,6 +1881,16 @@ public:
 
 	/** Tracks or untracks a buffer address in the registry to be visible to getBufferAtAddress. */
 	void trackBufferAddress(MVKBuffer* mvkBuff, bool track);
+
+	/** Removes all address-map entries backed by `mtlBuff`. */
+	void untrackAddressMapBackingBuffer(id<MTLBuffer> mtlBuff);
+
+	/** Removes all address-map entries backed by `mtlHeap` and purges any fallback texel views. */
+	void untrackAndPurgeAddressMapBackingHeap(id<MTLHeap> mtlHeap)
+		MVK_EXCLUDES(_descriptorBufferState->texelViewLock);
+
+	/** Returns the maximum remaining byte count across all tracked buffers covering `address` (for VK_WHOLE_SIZE). */
+	uint64_t resolveDescriptorBufferRemainingSize(uint64_t address) const;
 
 	/** Returns the buffer containing the provided device address, or nullptr if there is none. */
 	MVKBuffer* getBufferAtAddress(uint64_t address);
@@ -2207,6 +2755,75 @@ public:
 	bool hasSparseAliasedDescriptorSets() const {
 		return _sparseAliasedDescriptorSetCount.load(std::memory_order_acquire) > 0u;
 	}
+	bool hasEnabledDescriptorBuffers() const { return _enabledDescriptorBufferFeatures.descriptorBuffer; }
+	/** Alias for hasEnabledDescriptorBuffers(). */
+	bool isDescriptorBufferEnabled() const { return _enabledDescriptorBufferFeatures.descriptorBuffer; }
+	/** Returns the cold descriptor-buffer device state block (nullptr when descriptorBuffer is not enabled). */
+	MVKDescriptorBufferDeviceState* descriptorBufferState() const { return _descriptorBufferState; }
+
+	/** Lock-free check whether any IOSurface textures are actively tracked for descriptor-buffer residency . */
+	bool hasActiveDescriptorBufferIOSurfaces() const {
+		return _descriptorBufferState &&
+		       _descriptorBufferState->activeIOSurfaceCount.load(std::memory_order_acquire) != 0u;
+	}
+
+	/** Lock-free monotonic registration sequence for ABA-safe async swapchain IOSurface purges. */
+	uint64_t getDescriptorBufferIOSurfaceRegSeq() const {
+		return _descriptorBufferState
+		       ? _descriptorBufferState->ioSurfaceRegSeq.load(std::memory_order_acquire)
+		       : 0u;
+	}
+
+	/** Registers or updates a live IOSurface-backed texture referenced by a descriptor-buffer handle . */
+	void registerDescriptorBufferIOSurface(MVKImageView* view, uint8_t planeIndex, id<MTLTexture> tex, bool isWritable)
+		MVK_EXCLUDES(_descriptorBufferState->ioSurfaceLock);
+
+	/** Removes all active descriptor-buffer IOSurface entries associated with `view`. */
+	void purgeDescriptorBufferIOSurfaceView(MVKImageView* view)
+		MVK_EXCLUDES(_descriptorBufferState->ioSurfaceLock);
+
+	/** Removes all active descriptor-buffer IOSurface entries associated with `image`. */
+	void purgeDescriptorBufferIOSurfaceImage(MVKImage* image)
+		MVK_EXCLUDES(_descriptorBufferState->ioSurfaceLock);
+
+	/** Removes active descriptor-buffer IOSurface entries matching `(image, targetTex)` registered at or before `maxRegSeq` . */
+	void purgeDescriptorBufferIOSurfaceTexture(MVKImage* image, const void* targetTex, uint64_t maxRegSeq = UINT64_MAX)
+		MVK_EXCLUDES(_descriptorBufferState->ioSurfaceLock);
+
+	/** Retains a snapshot of active descriptor-buffer IOSurface textures outside ioSurfaceLock; returns ioSurfaceGen. */
+	__attribute__((noinline)) uint64_t snapshotDescriptorBufferIOSurfaces(MVKSmallVector<MVKDBIOSurfaceSnapshot, 8>& outSnapshot)
+		MVK_EXCLUDES(_descriptorBufferState->ioSurfaceLock);
+
+	/** Looks up or creates a cached Metal texture buffer view for a descriptor-buffer texel buffer. */
+	MTLResourceID getOrCreateDescriptorBufferTexelView(const VkDescriptorAddressInfoEXT* pAddrInfo, bool isStorage)
+		MVK_EXCLUDES(_descriptorBufferState->texelViewLock);
+
+	/** Purges all cached descriptor-buffer texel-buffer texture overlays backed by `mtlBuf`. */
+	void purgeDescriptorBufferTexelViews(id<MTLBuffer> mtlBuf)
+		MVK_EXCLUDES(_descriptorBufferState->texelViewLock);
+
+	/** Allocates and populates a device-slab slice for an embedded immutable sampler layout. */
+	bool allocateEmbeddedSamplerSlice(const MVKDescriptorSetLayout* layout,
+	                                  uint32_t sliceBytes,
+	                                  uint32_t alignBytes,
+	                                  uint32_t& outEntryIndex)
+		MVK_EXCLUDES(_descriptorBufferState->embeddedSamplerLock);
+
+	/** Retains and returns the embedded immutable sampler slice at `entryIndex`, or nullptr if detached/invalid. */
+	MVKEmbeddedSamplerSlice* retainEmbeddedSamplerSlice(uint32_t entryIndex)
+		MVK_EXCLUDES(_descriptorBufferState->embeddedSamplerLock);
+
+	/** Detaches the layout's ownership of `entryIndex` and drops the table's reference outside lock. */
+	void detachEmbeddedSamplerSlice(uint32_t entryIndex)
+		MVK_EXCLUDES(_descriptorBufferState->embeddedSamplerLock);
+
+	/** Reclaims a slice whose refCount reached 0: releases retained MTLSamplerStates unlocked, coalesces slab range, deletes slice. */
+	void reclaimEmbeddedSamplerSlice(MVKEmbeddedSamplerSlice* slice)
+		MVK_EXCLUDES(_descriptorBufferState->embeddedSamplerLock);
+
+	/** Releases descriptor-buffer tracked resources prior to queue/residency teardown in ~MVKDevice(). */
+	void tearDownDescriptorBufferResources()
+		MVK_EXCLUDES(_descriptorBufferState->ioSurfaceLock, _descriptorBufferState->texelViewLock, _descriptorBufferState->embeddedSamplerLock);
 	std::mutex& getSparseAliasLock() const MVK_RETURN_CAPABILITY(_sparseAliasLock) { return _sparseAliasLock; }
 
 	void updateSparseBufferAliasMappings(MVKBuffer* mvkBuff, uint64_t firstTile, uint64_t tileCount,
@@ -2290,6 +2907,7 @@ protected:
 	VkPhysicalDevice##structName##Features _enabled##structName##Features;
 #define MVK_DEVICE_FEATURE_EXTN(structName, enumName, extnSfx, flagCount) \
 	VkPhysicalDevice##structName##Features##extnSfx _enabled##structName##Features;
+#define MVK_DEVICE_FEATURE_EXTN_TAIL(structName, enumName, extnSfx, flagCount)
 #include "MVKDeviceFeatureStructs.def"
 
 	// MoltenVK : the robustness predicates, derived from the ENABLED features in the
@@ -2489,8 +3107,29 @@ protected:
 
 public:
 	bool supportsApple7() const { return _supportsApple7; }
+
+protected:
+	MVKDescriptorBufferDeviceState* _descriptorBufferState = nullptr;
+#define MVK_DEVICE_FEATURE(structName, enumName, flagCount)
+#define MVK_DEVICE_FEATURE_EXTN(structName, enumName, extnSfx, flagCount)
+#define MVK_DEVICE_FEATURE_EXTN_TAIL(structName, enumName, extnSfx, flagCount) \
+	VkPhysicalDevice##structName##Features##extnSfx _enabled##structName##Features;
+#include "MVKDeviceFeatureStructs.def"
+
 };
 using MVKSparsePhysTileKey = MVKDevice::MVKSparsePhysTileKey;
+static_assert(sizeof(MVKConfiguration) == 344, "MVKConfiguration ABI size");
+static_assert(offsetof(MVKConfiguration, emulateSamplerLodBias) == 296, "MVKConfiguration emulateSamplerLodBias offset");
+static_assert(offsetof(MVKConfiguration, forceCompactIFB) == 300, "MVKConfiguration forceCompactIFB offset");
+static_assert(offsetof(MVKConfiguration, untrackedVulkanResources) == 304, "MVKConfiguration untrackedVulkanResources offset");
+static_assert(offsetof(MVKConfiguration, enableRobustBufferAccess) == 308, "MVKConfiguration enableRobustBufferAccess offset");
+static_assert(offsetof(MVKConfiguration, coalesceIndirectPrepCompute) == 312, "MVKConfiguration coalesceIndirectPrepCompute offset");
+static_assert(offsetof(MVKConfiguration, inlineComputeQueryReset) == 316, "MVKConfiguration inlineComputeQueryReset offset");
+static_assert(offsetof(MVKConfiguration, inlineComputeCopyBuffer) == 320, "MVKConfiguration inlineComputeCopyBuffer offset");
+static_assert(offsetof(MVKConfiguration, coalesceASConvertCompute) == 324, "MVKConfiguration coalesceASConvertCompute offset");
+static_assert(offsetof(MVKConfiguration, forcePositionInvariant) == 328, "MVKConfiguration forcePositionInvariant offset");
+static_assert(offsetof(MVKConfiguration, metalFXUpscaleEnabled) == 332, "MVKConfiguration metalFXUpscaleEnabled offset");
+static_assert(offsetof(MVKConfiguration, enableDescriptorBuffer) == 336, "MVKConfiguration enableDescriptorBuffer offset");
 
 /**
  * MoltenVK: log2 of the emulated-atomic64 lock table's cell count — the SINGLE source of
