@@ -680,6 +680,7 @@ namespace mvk {
 		bool reachesCallable = false;
 		bool readsWorldSpaceBuiltins = false;
 		uint32_t traceRayCallCount = 0;
+		uint32_t callableCallCount = 0;
 	};
 
 	/**

@@ -1625,6 +1625,7 @@ public:
 		mvk::MVKRTStageReachability reach;
 		std::unordered_set<uint32_t> worldSpaceVarIDs;
 		std::unordered_map<uint32_t, uint32_t> fnTraceCounts;
+		std::unordered_map<uint32_t, uint32_t> fnCallableCounts;
 		std::vector<uint32_t> fnStack;
 		std::unordered_set<uint32_t> activeStackFns;
 		static uint32_t satAddU32(uint32_t a, uint32_t b) {
@@ -1635,11 +1636,15 @@ public:
 			auto it = fnTraceCounts.find(func.self);
 			if (it != fnTraceCounts.end()) {
 				uint32_t addTrace = it->second;
+				auto cit = fnCallableCounts.find(func.self);
+				uint32_t addCall = (cit != fnCallableCounts.end()) ? cit->second : 0u;
 				if (!fnStack.empty()) {
 					uint32_t callerID = fnStack.back();
 					fnTraceCounts[callerID] = satAddU32(fnTraceCounts[callerID], addTrace);
+					fnCallableCounts[callerID] = satAddU32(fnCallableCounts[callerID], addCall);
 				}
 				reach.traceRayCallCount = satAddU32(reach.traceRayCallCount, addTrace);
+				reach.callableCallCount = satAddU32(reach.callableCallCount, addCall);
 				return false;
 			}
 			return true;
@@ -1649,16 +1654,19 @@ public:
 			fnStack.push_back(calleeID);
 			activeStackFns.insert(calleeID);
 			fnTraceCounts[calleeID] = 0;
+			fnCallableCounts[calleeID] = 0;
 			return true;
 		}
 		bool end_function_scope(const uint32_t*, uint32_t) override {
 			uint32_t calleeID = fnStack.back();
 			uint32_t subTrace = fnTraceCounts[calleeID];
+			uint32_t subCall = fnCallableCounts[calleeID];
 			fnStack.pop_back();
 			activeStackFns.erase(calleeID);
 			if (!fnStack.empty()) {
 				uint32_t callerID = fnStack.back();
 				fnTraceCounts[callerID] = satAddU32(fnTraceCounts[callerID], subTrace);
+				fnCallableCounts[callerID] = satAddU32(fnCallableCounts[callerID], subCall);
 			}
 			return true;
 		}
@@ -1672,7 +1680,14 @@ public:
 					fnTraceCounts[callerID] = satAddU32(fnTraceCounts[callerID], 1u);
 				}
 			}
-			else if (opcode == spv::OpExecuteCallableKHR) { reach.reachesCallable = true; }
+			else if (opcode == spv::OpExecuteCallableKHR) {
+				reach.reachesCallable = true;
+				reach.callableCallCount = satAddU32(reach.callableCallCount, 1u);
+				if (!fnStack.empty()) {
+					uint32_t callerID = fnStack.back();
+					fnCallableCounts[callerID] = satAddU32(fnCallableCounts[callerID], 1u);
+				}
+			}
 			if (!reach.readsWorldSpaceBuiltins && !worldSpaceVarIDs.empty() && args) {
 				for (uint32_t i = 0; i < length; i++) {
 					if (worldSpaceVarIDs.count(args[i])) {
@@ -1702,6 +1717,7 @@ public:
 		handler.fnStack.push_back(ep.self);
 		handler.activeStackFns.insert(ep.self);
 		handler.fnTraceCounts[ep.self] = 0;
+		handler.fnCallableCounts[ep.self] = 0;
 		traverse_all_reachable_opcodes(get<SPIRV_CROSS_NAMESPACE::SPIRFunction>(ep.self), handler);
 		return handler.reach;
 	}
@@ -1717,7 +1733,7 @@ MVK_PUBLIC_SYMBOL MVKRTStageReachability getRayTracingStageReachability(const st
 		// Unparseable, or no such entry point. Return conservatively true on every dimension
 		// so software-traversal gating refuses unsafe IFB ray-query stages and maxCallStackDepth
 		// falls back to the full API budget.
-		return {true, true, true, true, UINT32_MAX};
+		return {true, true, true, true, UINT32_MAX, UINT32_MAX};
 	}
 }
 

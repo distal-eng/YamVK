@@ -11327,7 +11327,7 @@ MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
 				if (k.mod == ss.module && k.stage == ss.stage && strcmp(k.name, epName) == 0) {
 					stageTraceCalls[stageIdx] = k.reach.traceRayCallCount;
 					stageNonSkipChitTraceCalls[stageIdx] = k.nonSkipChitTraceCalls;
-					stageCallableCalls[stageIdx] = (k.reach.reachesCallable ? 1u : 0u);
+					stageCallableCalls[stageIdx] = k.reach.callableCallCount;
 					alreadyScanned = true;
 					break;
 				}
@@ -11341,7 +11341,7 @@ MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
 		if (ss.module != VK_NULL_HANDLE) {
 			const auto& spv = spvHolder.get();
 			if (spv.empty()) {
-				reach = { true, true, true, true, UINT32_MAX };
+				reach = { true, true, true, true, UINT32_MAX, UINT32_MAX };
 				nonSkipChitCalls = UINT32_MAX;
 			} else {
 				reach = mvk::getRayTracingStageReachability(spv, epName, execModel);
@@ -11362,7 +11362,7 @@ MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
 				}
 			}
 			if ( !pCode || codeSize < sizeof(uint32_t) ) {
-				reach = { true, true, true, true, UINT32_MAX };
+				reach = { true, true, true, true, UINT32_MAX, UINT32_MAX };
 				nonSkipChitCalls = UINT32_MAX;
 			} else {
 				std::vector<uint32_t> code(pCode, pCode + codeSize / sizeof(uint32_t));
@@ -11375,7 +11375,7 @@ MVKRayTracingPipeline::MVKRayTracingPipeline(MVKDevice* device,
 
 		stageTraceCalls[stageIdx] = reach.traceRayCallCount;
 		stageNonSkipChitTraceCalls[stageIdx] = nonSkipChitCalls;
-		stageCallableCalls[stageIdx] = (reach.reachesCallable ? 1u : 0u);
+		stageCallableCalls[stageIdx] = reach.callableCallCount;
 		if (reach.readsWorldSpaceBuiltins) { anyNeedsWorldSpaceData = true; }
 
 		if ((ss.stage == VK_SHADER_STAGE_ANY_HIT_BIT_KHR ||
