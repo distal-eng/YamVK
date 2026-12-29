@@ -595,6 +595,12 @@ void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
 	}
 }
 
+static inline VkAttachmentStoreOp mvkMergeCoalescedStoreOp(VkAttachmentStoreOp prevStoreOp, VkAttachmentStoreOp nextStoreOp) {
+	if (nextStoreOp == VK_ATTACHMENT_STORE_OP_STORE) { return VK_ATTACHMENT_STORE_OP_STORE; }
+	if (nextStoreOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) { return VK_ATTACHMENT_STORE_OP_DONT_CARE; }
+	return (prevStoreOp == VK_ATTACHMENT_STORE_OP_STORE) ? VK_ATTACHMENT_STORE_OP_STORE : prevStoreOp;
+}
+
 void MVKCommandEncoder::beginRendering(MVKCommand* rendCmd, const VkRenderingInfo* pRenderingInfo) {
 
 	VkSubpassContents contents = (mvkIsAnyFlagEnabled(pRenderingInfo->flags, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)

@@ -451,6 +451,9 @@ public:
 	/** Returns whether VK_EXT_sampler_filter_minmax / samplerFilterMinmax is advertised. */
 	bool advertisesSamplerReduction() const { return _gpuCapabilities.supportsSamplerReduction || _emulatesSamplerReduction; }
 
+	/** MoltenVK : returns the detected Apple Silicon GPU core count (0 for non-Apple GPUs). */
+	uint32_t getGPUCoreCount() const { return _gpuCoreCount; }
+
 	/** Returns whether Metal mesh/object shaders (VK_EXT_mesh_shader & GS->Mesh) are supported on this physical device. */
 	bool supportsMeshShaders() const { return _supportsMeshShaders; }
 
@@ -503,6 +506,7 @@ protected:
 	void initProperties();
 	void initLimits();
 	void initGPUInfoProperties();
+	void initAppleGPUCoreCount();
 	bool isAMDRDNAGPU();
 	void initMemoryProperties();
 	void initVkSemaphoreStyle();
@@ -558,6 +562,7 @@ protected:
 	bool _hasUnifiedMemory = true;
 	bool _isUsingMetalArgumentBuffers = true;
 	bool _supportsMeshShaders = false;
+	uint32_t _gpuCoreCount = 0;
 };
 
 
@@ -1635,6 +1640,7 @@ public:
 	void registerObjectMeshPipeline() { _objectMeshPipelineCount.fetch_add(1u, std::memory_order_release); }
 	void unregisterObjectMeshPipeline() { _objectMeshPipelineCount.fetch_sub(1u, std::memory_order_release); }
 	bool hasObjectMeshPipelines() const { return _objectMeshPipelineCount.load(std::memory_order_acquire) > 0u; }
+	uint32_t getMaxCoalescedLowBWVertices() const { return _maxCoalescedLowBWVertices; }
 	bool exchangeWarnedLargeTBDRRenderPass() { return _warnedLargeTBDRRenderPass.exchange(true, std::memory_order_relaxed); }
 
 protected:
@@ -1799,6 +1805,8 @@ protected:
 
 	// Active Object/Mesh/GS pipeline refcount & test knobs.
 	std::atomic<uint32_t> _objectMeshPipelineCount{0};
+	// SoC-scaled low-BW coalescing vertex budget.
+	uint32_t _maxCoalescedLowBWVertices = 8192u;
 	// Cached MTLGPUFamilyApple7 capability (uses trailing alignment padding before std::string; +0 B ABI).
 	bool _supportsApple7 = false;
 	std::atomic<uint32_t> _confirmedMetalFXSentinels{0};

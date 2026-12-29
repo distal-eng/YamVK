@@ -390,6 +390,7 @@ VkResult MVKCmdDrawIndexed::setContent(MVKCommandBuffer* cmdBuff,
         return cmdBuff->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdDrawIndexed(): The current device does not support drawing with a non-zero base vertex.");
     }
 
+	if (auto* dynRP = cmdBuff->getActiveDynamicRenderingCmd()) { dynRP->noteDrawVertices(indexCount, instanceCount); }
 	return VK_SUCCESS;
 }
 

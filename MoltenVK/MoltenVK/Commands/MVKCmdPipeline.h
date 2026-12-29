@@ -29,6 +29,7 @@ class MVKPipeline;
 class MVKPipelineLayout;
 class MVKDescriptorSet;
 class MVKDescriptorUpdateTemplate;
+class MVKCmdBeginRenderingBase;
 
 
 #pragma mark -
@@ -72,6 +73,7 @@ public:
 	virtual MVKArrayRef<const MVKPipelineBarrier> getBarriers() const = 0;
 	VkDependencyFlags getDependencyFlags() const { return _dependencyFlags; }
 	bool hasBarrierLayoutChange(size_t idx) const { return barrierHasLayoutChange(idx); }
+	bool hasOnlyZeroSourceBarriers() const;
 
 	MVKCommandKind getKind() const override { return kMVKCommandKindSyncInsidePass; }
 	bool isPipelineBarrier() const override { return true; }

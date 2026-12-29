@@ -41,6 +41,8 @@
 
 #import "CAMetalLayer+MoltenVK.h"
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <algorithm>
 #include <cmath>
 
 using namespace std;
@@ -2561,6 +2563,7 @@ void MVKPhysicalDevice::initProperties() {
 	_properties.driverVersion = MVK_VERSION;
 
 	initGPUInfoProperties();
+	initAppleGPUCoreCount();
 	initPipelineCacheUUID();
 }
 
@@ -3471,6 +3474,53 @@ bool MVKPhysicalDevice::isAMDRDNAGPU() {
 }
 
 #endif	//MVK_MACOS
+
+// query exact Apple Silicon GPU core count (IOKit on macOS, P-core tier
+// fallback on sandboxed iOS/visionOS) to scale the TBDR low-BW coalescing vertex budget
+// proportionally to SoC TA throughput without platform-specific #if MVK_IOS heuristics.
+void MVKPhysicalDevice::initAppleGPUCoreCount() {
+	_gpuCoreCount = 0u;
+	if (!_gpuCapabilities.isAppleGPU) { return; }
+
+#if MVK_MACOS
+	uint64_t regID = _mtlDevice.registryID;
+	if (regID) {
+		io_registry_entry_t entry = IOServiceGetMatchingService(MACH_PORT_NULL, IORegistryEntryIDMatching(regID));
+		if (entry) {
+			CFTypeRef cfProp = IORegistryEntrySearchCFProperty(entry,
+															   kIOServicePlane,
+															   CFSTR("gpu-core-count"),
+															   kCFAllocatorDefault,
+															   kIORegistryIterateRecursively |
+															   kIORegistryIterateParents);
+			if (cfProp) {
+				int32_t val = 0;
+				if (CFGetTypeID(cfProp) == CFNumberGetTypeID()) {
+					CFNumberGetValue((CFNumberRef)cfProp, kCFNumberSInt32Type, &val);
+				} else if (CFGetTypeID(cfProp) == CFDataGetTypeID() &&
+						   CFDataGetLength((CFDataRef)cfProp) >= (CFIndex)sizeof(val)) {
+					memcpy(&val, CFDataGetBytePtr((CFDataRef)cfProp), sizeof(val));
+				}
+				if (val > 0 && val <= 256) { _gpuCoreCount = (uint32_t)val; }
+				CFRelease(cfProp);
+			}
+			IOObjectRelease(entry);
+		}
+	}
+#endif	// MVK_MACOS
+
+	if (_gpuCoreCount == 0u) {
+		int32_t pCores = 0;
+		size_t sz = sizeof(pCores);
+		if (sysctlbyname("hw.perflevel0.physicalcpu", &pCores, &sz, nullptr, 0) != 0 || pCores < 0) {
+			pCores = 0;
+		}
+		if (pCores == 0 || pCores <= 2) { _gpuCoreCount = 6u; }
+		else if (pCores <= 4)           { _gpuCoreCount = 8u; }
+		else if (pCores <= 10)          { _gpuCoreCount = 16u; }
+		else                            { _gpuCoreCount = 32u; }
+	}
+}
 
 // Since this is a uint8_t array, use Big-Endian byte ordering,
 // so a hex dump of the array is human readable in its parts.
@@ -5558,6 +5608,13 @@ void MVKDevice::initPhysicalDevice(MVKPhysicalDevice* physicalDevice, const VkDe
 		_physicalDevice = MVKPhysicalDevice::getMVKPhysicalDevice(pGroupCreateInfo->pPhysicalDevices[0]);
 	else
 		_physicalDevice = physicalDevice;
+
+	static constexpr uint32_t kMVKCoalesceLowBWVertsPerGPUCore = 1280u; // 5 * 256
+	static constexpr uint32_t kMVKCoalesceLowBWVertsMin        = 8192u;
+	static constexpr uint32_t kMVKCoalesceLowBWVertsMax        = 65536u;
+	_maxCoalescedLowBWVertices = (uint32_t)std::clamp<uint64_t>(
+		(uint64_t)_physicalDevice->getGPUCoreCount() * kMVKCoalesceLowBWVertsPerGPUCore,
+		kMVKCoalesceLowBWVertsMin, kMVKCoalesceLowBWVertsMax);
 
 	switch (_physicalDevice->_vkSemaphoreStyle) {
 		case MVKSemaphoreStyleUseMTLEvent:

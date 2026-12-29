@@ -55,6 +55,23 @@ template class MVKCmdExecuteCommands<1>;
 template class MVKCmdExecuteCommands<16>;
 
 
+bool MVKCmdPipelineBarrierBase::hasOnlyZeroSourceBarriers() const {
+	MVKArrayRef<const MVKPipelineBarrier> bars = getBarriers();
+	for (size_t i = 0; i < bars.size(); ++i) {
+		const MVKPipelineBarrier& b = bars[i];
+		const bool isRawZeroSrc =
+			(b.srcStageMask == VK_PIPELINE_STAGE_2_NONE ||
+			 b.srcStageMask == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) &&
+			(b.srcAccessMask == 0u);
+		if (!isRawZeroSrc) { return false; }
+		if (mvkIsAnyFlagEnabled(b.dstStageMask, VK_PIPELINE_STAGE_2_HOST_BIT) ||
+			mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 #pragma mark -
 #pragma mark MVKCmdPipelineBarrier
 

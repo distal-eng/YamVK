@@ -172,6 +172,7 @@ public:
 	void addPassRecordFlags(uint8_t flags) { _passRecordFlags |= flags; }
 	uint32_t getPassCommandCount() const { return _passCommandCount; }
 	void setPassCommandCount(uint32_t cnt) { _passCommandCount = cnt; }
+	uint32_t getPassVertexEstimate() const { return _passVertexEstimate; }
 	inline void noteDrawVertices(uint32_t vertexCount, uint32_t instanceCount) {
 		if (__builtin_expect(vertexCount == 0u || instanceCount == 0u, 0)) { return; }
 		_passRecordFlags |= kMVKDynamicPassRecHasDraw;

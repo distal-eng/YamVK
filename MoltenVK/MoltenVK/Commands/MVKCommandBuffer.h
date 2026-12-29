@@ -727,6 +727,13 @@ public:
 	/** Insert a new execution barrier */
 	void setBarrier(uint64_t sourceStageMask, uint64_t destStageMask);
 	static constexpr uint8_t kMVKPendingBarrierDstMask = static_cast<uint8_t>((1u << kMVKBarrierStageCount) - 1u);
+
+	uint8_t pendingBarrierDstByte(int s) const {
+		return static_cast<uint8_t>((_pendingBarrierDstBySrcPacked >> (s * 8)) & 0xFFu);
+	}
+	bool hasPendingBarriers() const {
+		return _pendingBarrierDstBySrcPacked != 0ull;
+	}
 	bool flushPendingBarriers() {
 		uint64_t packed = _pendingBarrierDstBySrcPacked;
 		if (__builtin_expect(packed == 0ull, 1)) { return false; }
@@ -1006,9 +1013,13 @@ protected:
 	bool _hasDeferredUntrackedDSResolve = false;
 	bool _remainingSecondaryCBsMayHaveObjectMesh = false;	// packed in 6B alignment padding before _pDeferredEncodeState
 	uint8_t _passClearedDSAspectMask = 0;		// Proposal A: bit0=depth cleared, bit1=stencil cleared via vkCmdClearAttachments
+	uint8_t _coalescedPassRemaining = 0;		// Proposal B: remaining coalesced P_2..P_N (<= 8)
+	bool _inCoalescedRenderGap = false;			// Proposal B: true strictly in P_k.End -> P_{k+1}.Begin gap
+	bool _coalescedChainAbortedNeedsStore = false;	// Proposal B: sticky until endRenderpass() -> forces storeOverride=true
 	static constexpr uint8_t kMVKSubpassModeUnfused          = 1u << 0;
 	static constexpr uint8_t kMVKSubpassModeElidedRODS       = 1u << 2; // Part 2 elided an RO-D/S LATE_FT barrier in current Metal encoder
 	static constexpr uint8_t kMVKSubpassModePendingRODSChain = 1u << 3; // Chained across fused NextSubpass or elided COLOR_OUT->FRAG barrier
+	static constexpr uint8_t kMVKSubpassModeNeedsSync        = 1u << 4; // Dirty on bindPipeline / pass-subpass transition / chain latch
 	uint8_t _subpassModeFlags = 0;		// 1B in remaining padding hole (sizeof == 18024)
 
 protected:
@@ -1084,8 +1095,11 @@ public:
 	bool didClearDSAspectInPass(bool isStencil) const {
 		return (_passClearedDSAspectMask & (isStencil ? (1u << 1) : (1u << 0))) != 0u;
 	}
+	bool isInCoalescedRenderGap() const { return _inCoalescedRenderGap; }
 	bool isInUnfusedSubpassEncoder() const { return (_subpassModeFlags & kMVKSubpassModeUnfused) != 0u; }
 	void clearRODSPassState() { _subpassModeFlags &= uint8_t(~(kMVKSubpassModeElidedRODS | kMVKSubpassModePendingRODSChain)); }
+	void markSubpassModeNeedsSync() { _subpassModeFlags |= kMVKSubpassModeNeedsSync; }
+	const MVKCommandEncodingContext* getEncodingContext() const { return _pEncodingContext; }
 };
 
 

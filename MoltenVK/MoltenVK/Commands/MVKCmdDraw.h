@@ -222,3 +222,21 @@ protected:
 	uint32_t _directCmdFirstInstance;
 	bool _hasSparseAliasedBuffer = false;
 };
+
+class MVKCmdBeginRenderingBase;
+
+/** Returns whether indirect-count draw prep hoisting is enabled (not disabled by env or arg-obs). */
+bool mvkIsIndirectCountHoistAvailable();
+
+/**
+ * Pure Pass-1 feasibility & hoisted-ICB-budget dry-run over a candidate coalesced dynamic
+ * rendering chain passes[0..passCount-1] BEFORE mergedInfo / MVKRenderPass construction.
+ * Allocates zero GPU/ICB/temp resources and has zero getSubpass() dependency.
+ * Returns the trimmed pass count in [1, passCount]: if pass passes[m] (m in [1, passCount-1])
+ * has an unhoistable indirect-count/ICB draw or exceeds maxHoistedDraws, truncates to passes[0..m-1]
+ * (returning m); if passes[0] itself cannot hoist or exceeds budget, returns 1.
+ */
+uint32_t mvkTrimCoalescedChainForIndirectCountPrep(MVKCommandEncoder* cmdEncoder,
+												   const MVKCmdBeginRenderingBase* const* passes,
+												   uint32_t passCount,
+												   uint32_t maxHoistedDraws);
