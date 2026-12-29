@@ -2832,7 +2832,20 @@ void MVKGraphicsPipeline::addPrevStageOutputToShaderConversionConfig(SPIRVToMSLC
 		sisv.component = so.component;
         sisv.builtin = so.builtin;
         sisv.vecsize = so.vecWidth;
-		sisv.rate = so.perPatch ? MSL_SHADER_VARIABLE_RATE_PER_PATCH : MSL_SHADER_VARIABLE_RATE_PER_VERTEX;
+		sisv.rate = so.perPatch ? MSL_SHADER_VARIABLE_RATE_PER_PATCH
+			: (so.perPrimitive ? MSL_SHADER_VARIABLE_RATE_PER_PRIMITIVE : MSL_SHADER_VARIABLE_RATE_PER_VERTEX);
+		// 64-bit integer fragment-input harmonization: previous stage's scalar base type at this
+		// location (0 = other, 1 = f32, 2 = i32, 3 = u32, 4 = i64_slot, 5 = u64_slot).
+		if (so.isSplit64BitInt) {
+			si.prevStageBaseType = so.isSigned64BitInt ? 4 : 5;
+		} else {
+			switch (so.baseType) {
+				case SPIRV_CROSS_NAMESPACE::SPIRType::Float: si.prevStageBaseType = 1; break;
+				case SPIRV_CROSS_NAMESPACE::SPIRType::Int:   si.prevStageBaseType = 2; break;
+				case SPIRV_CROSS_NAMESPACE::SPIRType::UInt:  si.prevStageBaseType = 3; break;
+				default:                                     si.prevStageBaseType = 0; break;
+			}
+		}
 
         switch (getPixelFormats()->getFormatType(mvkFormatFromOutput(so) ) ) {
             case kMVKFormatColorUInt8:
@@ -3670,6 +3683,7 @@ namespace mvk {
 	void serialize(Archive & archive, MSLShaderInterfaceVariable& si) {
 		archive(si.shaderVar,
 				si.binding,
+				si.prevStageBaseType,
 				si.outIsUsedByShader);
 	}
 
@@ -3713,6 +3727,8 @@ namespace mvk {
 				cfg.resourceBindings,
 				cfg.discreteDescriptorSets,
 				cfg.dynamicBufferDescriptors,
+				cfg.prevStageOutputsComplete,
+				cfg.fixedSpecConstants,
 				cfg.fbFetchSlotMap);
 	}
 
@@ -3886,12 +3902,12 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(29);		// sizeof 208, archive 179, pad 29 (contains strings)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 32, archive 29, pad 3
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 36, archive 33, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(116);		// sizeof 360, archive 244, pad 116 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(139);		// sizeof 392, archive 253, pad 139 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(39);		// sizeof 104, archive 65, pad 39 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();

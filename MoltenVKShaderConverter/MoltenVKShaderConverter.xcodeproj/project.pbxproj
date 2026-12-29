@@ -62,6 +62,14 @@
 		DCFD7F7F2A45BDA0007BBBF7 /* SPIRVSupport.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A9546B232672A3B8004BA3E6 /* SPIRVSupport.cpp */; };
 		DCFD7F812A45BDA0007BBBF7 /* SPIRVTools.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A983870224EEE94800199A05 /* SPIRVTools.xcframework */; };
 		DCFD7F822A45BDA0007BBBF7 /* SPIRVCross.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A98386F824EEE91A00199A05 /* SPIRVCross.xcframework */; };
+		C25A00020000000000000001 /* SPIRVTransformIR.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000002 /* SPIRVTransformIR.cpp */; };
+		C25A00030000000000000001 /* SPIRVTransformIR.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000002 /* SPIRVTransformIR.cpp */; };
+		C25A00040000000000000001 /* SPIRVTransformIR.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000002 /* SPIRVTransformIR.cpp */; };
+		C25A00050000000000000001 /* SPIRVTransformIR.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000002 /* SPIRVTransformIR.cpp */; };
+		C25A00020000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */; };
+		C25A00030000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */; };
+		C25A00040000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */; };
+		C25A00050000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -102,6 +110,10 @@
 		A9B51BDB225E98BB00AC74D2 /* MVKOSExtensions.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKOSExtensions.mm; sourceTree = "<group>"; };
 		A9B51BDC225E98BB00AC74D2 /* MVKOSExtensions.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKOSExtensions.h; sourceTree = "<group>"; };
 		A9F042AA1FB4D060009FCCB8 /* MVKCommonEnvironment.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKCommonEnvironment.h; sourceTree = "<group>"; };
+		C25A00010000000000000001 /* SPIRVTransformIR.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = SPIRVTransformIR.h; sourceTree = "<group>"; };
+		C25A00010000000000000002 /* SPIRVTransformIR.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = SPIRVTransformIR.cpp; sourceTree = "<group>"; };
+		C25A00010000000000000007 /* FragmentInterfaceHarmonizeTransform.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = FragmentInterfaceHarmonizeTransform.h; sourceTree = "<group>"; };
+		C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = FragmentInterfaceHarmonizeTransform.cpp; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -165,6 +177,10 @@
 				A9546B242672A3B8004BA3E6 /* SPIRVSupport.h */,
 				A9093F5A1C58013E0094110D /* SPIRVToMSLConverter.cpp */,
 				A9093F5B1C58013E0094110D /* SPIRVToMSLConverter.h */,
+				C25A00010000000000000001 /* SPIRVTransformIR.h */,
+				C25A00010000000000000002 /* SPIRVTransformIR.cpp */,
+				C25A00010000000000000007 /* FragmentInterfaceHarmonizeTransform.h */,
+				C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */,
 			);
 			path = MoltenVKShaderConverter;
 			sourceTree = "<group>";
@@ -510,6 +526,8 @@
 				2FEA0D092490381A00EEF3AD /* SPIRVToMSLConverter.cpp in Sources */,
 				2FEA0D0B2490381A00EEF3AD /* SPIRVConversion.mm in Sources */,
 				A9546B272672A3B8004BA3E6 /* SPIRVSupport.cpp in Sources */,
+				C25A00020000000000000001 /* SPIRVTransformIR.cpp in Sources */,
+				C25A00020000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -533,6 +551,8 @@
 				A909408A1C58013E0094110D /* SPIRVToMSLConverter.cpp in Sources */,
 				A928C91B1D0488DC00071B88 /* SPIRVConversion.mm in Sources */,
 				A9546B262672A3B8004BA3E6 /* SPIRVSupport.cpp in Sources */,
+				C25A00030000000000000001 /* SPIRVTransformIR.cpp in Sources */,
+				C25A00030000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -544,6 +564,8 @@
 				A909408B1C58013E0094110D /* SPIRVToMSLConverter.cpp in Sources */,
 				A928C91C1D0488DC00071B88 /* SPIRVConversion.mm in Sources */,
 				A9546B282672A3B8004BA3E6 /* SPIRVSupport.cpp in Sources */,
+				C25A00040000000000000001 /* SPIRVTransformIR.cpp in Sources */,
+				C25A00040000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -555,6 +577,8 @@
 				DCFD7F7D2A45BDA0007BBBF7 /* SPIRVToMSLConverter.cpp in Sources */,
 				DCFD7F7E2A45BDA0007BBBF7 /* SPIRVConversion.mm in Sources */,
 				DCFD7F7F2A45BDA0007BBBF7 /* SPIRVSupport.cpp in Sources */,
+				C25A00050000000000000001 /* SPIRVTransformIR.cpp in Sources */,
+				C25A00050000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

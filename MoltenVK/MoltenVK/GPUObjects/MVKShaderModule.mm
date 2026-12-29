@@ -444,6 +444,37 @@ MVKShaderLibraryCache::~MVKShaderLibraryCache() {
 	for (auto& slPair : _shaderLibraries) { slPair.second->destroy(); }
 }
 
+
+#pragma mark -
+#pragma mark MVKShaderModule
+
+// Returns (computing lazily per entry point) the SpecIds of spec constants that structurally
+// reshape generated MSL at conversion time (IO-interface arrays or ExecutionModeLocalSizeId
+// OpSpecConstantOp dimensions). Direct-MSL modules have no SPIR-V and return empty.
+std::vector<uint32_t> MVKShaderModule::getIOArraySizeSpecIDs(SPIRVToMSLConversionConfiguration* pShaderConfig) {
+	lock_guard<mutex> lock(_accessLock);
+	const spv::ExecutionModel execModel = pShaderConfig->options.entryPointStage;
+	const std::string& entryName = pShaderConfig->options.entryPointName;
+	for (const auto& entry : _ioArraySizeSpecIDsCache) {
+		if (entry.execModel == execModel && entry.entryPointName == entryName) {
+			return entry.specIDs;
+		}
+	}
+
+	std::vector<uint32_t> specIDs;
+	if (!_directMSLLibrary) {
+		const auto& spvVec = _spvConverter.getSPIRV();
+		if ( !spvVec.empty() ) {
+			std::string errorLog;
+			if ( !mvk::getIOArraySizeSpecConstantIDs(spvVec, execModel, entryName, specIDs, errorLog) ) {
+				specIDs.clear();   // scan failure keeps today's behavior (no bake)
+			}
+		}
+	}
+	_ioArraySizeSpecIDsCache.push_back({ execModel, entryName, specIDs });
+	return specIDs;
+}
+
 std::vector<MVKSPIRVSpecConstantDesc> MVKShaderModule::getSPIRVSpecConstantDescs() {
 	lock_guard<mutex> lock(_accessLock);
 	if (_spirvSpecConstantsCached) {
@@ -581,6 +612,71 @@ std::vector<MVKSPIRVSpecConstantDesc> MVKShaderModule::getSPIRVSpecConstantDescs
 	_spirvSpecConstants = std::move(descs);
 	_spirvSpecConstantsCached = true;
 	return _spirvSpecConstants;
+}
+
+void MVKShaderModule::populateCanonicalFixedSpecConstants(const VkSpecializationInfo* pSpecializationInfo,
+														  bool allDeclaredSpecConstants,
+														  SPIRVToMSLConversionConfiguration* pShaderConfig) {
+	if (!pShaderConfig) { return; }
+	pShaderConfig->fixedSpecConstants.clear();
+	if (!pSpecializationInfo || pSpecializationInfo->mapEntryCount == 0 ||
+		!pSpecializationInfo->pMapEntries || !pSpecializationInfo->pData) {
+		return;
+	}
+
+	const uint8_t* rawBytes = static_cast<const uint8_t*>(pSpecializationInfo->pData);
+	const size_t dataSize = pSpecializationInfo->dataSize;
+	auto extractValue = [&](uint32_t targetSpecID, const MVKSPIRVSpecConstantDesc& desc, uint32_t& outVal) -> bool {
+		for (uint32_t mi = 0; mi < pSpecializationInfo->mapEntryCount; mi++) {
+			const VkSpecializationMapEntry& me = pSpecializationInfo->pMapEntries[mi];
+			if (me.constantID != targetSpecID) { continue; }
+			if (me.size == 0 || me.offset > dataSize || me.size > (dataSize - me.offset)) {
+				return false;
+			}
+			uint32_t val = 0u;
+			if (desc.isBool) {
+				uint32_t rawBool = 0u;
+				memcpy(&rawBool, rawBytes + me.offset, std::min<size_t>(me.size, sizeof(uint32_t)));
+				val = (rawBool != 0u) ? 1u : 0u;
+			} else {
+				const size_t copyLen = std::min<size_t>(me.size, desc.byteSize);
+				memcpy(&val, rawBytes + me.offset, copyLen);
+			}
+			outVal = val;
+			return true;
+		}
+		return false;
+	};
+
+	if (allDeclaredSpecConstants) {
+		const std::vector<MVKSPIRVSpecConstantDesc> descs = getSPIRVSpecConstantDescs();
+		for (const auto& desc : descs) {
+			uint32_t val = 0u;
+			if (extractValue(desc.specID, desc, val)) {
+				if (!(desc.hasUniformDefault && val == desc.defaultU32)) {
+					pShaderConfig->fixedSpecConstants.emplace_back(desc.specID, val);
+				}
+			}
+		}
+		return;
+	}
+
+	const std::vector<uint32_t> ioIDs = getIOArraySizeSpecIDs(pShaderConfig);
+	if (ioIDs.empty()) { return; }
+	const std::vector<MVKSPIRVSpecConstantDesc> descs = getSPIRVSpecConstantDescs();
+	for (uint32_t specID : ioIDs) {
+		MVKSPIRVSpecConstantDesc desc = { specID, 0u, 4, false, false };
+		auto it = std::lower_bound(descs.begin(), descs.end(), specID, [](const MVKSPIRVSpecConstantDesc& a, uint32_t id) {
+			return a.specID < id;
+		});
+		if (it != descs.end() && it->specID == specID) {
+			desc = *it;
+		}
+		uint32_t val = 0u;
+		if (extractValue(specID, desc, val)) {
+			pShaderConfig->fixedSpecConstants.emplace_back(specID, val);
+		}
+	}
 }
 
 static bool mvkWriteDumpFileAtomic(const char* finalPath,

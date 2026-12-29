@@ -18,10 +18,12 @@
 
 // Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "SPIRVToMSLConverter.h"
+#include "SPIRVReflection.h"
 #include "MVKCommonEnvironment.h"
 #include "MVKStrings.h"
 #include "FileSupport.h"
 #include "SPIRVSupport.h"
+#include "FragmentInterfaceHarmonizeTransform.h"
 #include <fstream>
 
 using namespace mvk;
@@ -103,6 +105,7 @@ MVK_PUBLIC_SYMBOL SPIRVToMSLConversionOptions::SPIRVToMSLConversionOptions() {
 MVK_PUBLIC_SYMBOL bool mvk::MSLShaderInterfaceVariable::matches(const mvk::MSLShaderInterfaceVariable& other) const {
 	if (memcmp(&shaderVar, &other.shaderVar, sizeof(shaderVar)) != 0) { return false; }
 	if (binding != other.binding) { return false; }
+	if (prevStageBaseType != other.prevStageBaseType) { return false; }
 	return true;
 }
 
@@ -223,6 +226,11 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
 
     if ( !options.matches(other.options) ) { return false; }
 
+	if (prevStageOutputsComplete != other.prevStageOutputsComplete) { return false; }
+	// Baked spec-constant values change the emitted interface structs (member counts), so they
+	// are part of conversion identity. MVKShaderModule builds the list sorted by constant ID,
+	// so plain equality suffices.
+	if (fixedSpecConstants != other.fixedSpecConstants) { return false; }
 	if ( !fbFetchSlotMap.matches(other.fbFetchSlotMap) ) { return false; }
 
 	const ExecutionModel srStage = mvkEffectiveResourceStage(options.entryPointStage);
@@ -367,6 +375,40 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 #ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
 	try {
 #endif
+
+		// Fragment-input harmonization: Metal fails the whole
+		// PSO when a fragment [[user(locnN)]] input's type mismatches the vertex output or its
+		// location is never written — both legal in D3D-translated Vulkan (typeless DXBC
+		// registers; d3d9 unbound varyings). Rewrite the fragment module against the previous
+		// stage's reflected outputs (bitcast retype / Private zero-fill). Runs IN ADDITION to the
+		// cull-distance branch above; a matched interface returns Unchanged without a parse.
+		// A pre-pass Error deliberately proceeds with the original module — the Metal compile
+		// then fails exactly as it does today, as a pipeline error rather than a converter one.
+		if (shaderConfig.options.entryPointStage == ExecutionModelFragment && !shaderConfig.shaderInputs.empty()) {
+			std::vector<mvk::FragInputPrevOutput> prevOuts;
+			prevOuts.reserve(shaderConfig.shaderInputs.size());
+			for (const auto& si : shaderConfig.shaderInputs) {
+				if (si.shaderVar.builtin != spv::BuiltInMax) { continue; }
+				mvk::FragInputPrevOutput po;
+				po.location = si.shaderVar.location;
+				po.component = si.shaderVar.component;
+				po.baseType = si.prevStageBaseType;
+				po.vecWidth = si.shaderVar.vecsize;
+				po.perPrimitive = (si.shaderVar.rate == SPIRV_CROSS_NAMESPACE::MSL_SHADER_VARIABLE_RATE_PER_PRIMITIVE);
+				prevOuts.push_back(po);
+			}
+			std::string fhErr;
+			if (mvk::harmonizeFragmentInputInterface(activeSpirv(), mutableSpirv, prevOuts,
+													 shaderConfig.prevStageOutputsComplete,
+													 fhErr, &shaderConfig.fixedSpecConstants) == mvk::HarmonizeFragInResult::Error) {
+				conversionResult.resultLog += "\nFragment-input harmonization skipped: " + fhErr + "\n";
+			}
+		}
+
+		// Report the post-pre-pass module for the shader-dump path (the dump must show what
+		// SPIRV-Cross actually consumed; the member `_spirv` deliberately stays pristine).
+		if (!mutableSpirv.empty() && mutableSpirv != origSpirv) { conversionResult.transformedSPIRV = mutableSpirv; }
+
 		pMSLCompiler = new CompilerMSL(activeSpirv());
 
 		if (shaderConfig.options.hasEntryPoint()) {
@@ -375,6 +417,23 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 
 
 
+		// Resolve IO-layout-affecting specialization constants to literals (see the field's doc in
+		// SPIRVToMSLConverter.h). Must run BEFORE compile() — the stage-in/out flattening reads
+		// array sizes via to_array_size_literal, which evaluates the constant's CURRENT value.
+		// Dropping SpecId turns the constant into a plain literal everywhere (no macro fallback,
+		// no function constant), keeping the struct text and every use consistent.
+		for (auto& fsc : shaderConfig.fixedSpecConstants) {
+			for (auto& sc : pMSLCompiler->get_specialization_constants()) {
+				if (sc.constant_id != fsc.first) { continue; }
+				const auto* pConstCheck = mvkMaybeGetSPV<SPIRConstant>(*pMSLCompiler, sc.id);
+				if (!pConstCheck) { continue; }
+				auto& c = pMSLCompiler->get_constant(sc.id);
+				if (c.m.c[0].vecsize == 1) {   // scalar spec constants only (array sizes always are)
+					c.m.c[0].r[0].u32 = fsc.second;
+					pMSLCompiler->unset_decoration(sc.id, spv::DecorationSpecId);
+				}
+			}
+		}
 		// Set up tessellation parameters if needed.
 		if (shaderConfig.options.entryPointStage == ExecutionModelTessellationControl ||
 			shaderConfig.options.entryPointStage == ExecutionModelTessellationEvaluation) {
@@ -695,13 +754,9 @@ void SPIRVToMSLConverter::populateEntryPoint(CompilerMSL* pMSLCompiler,
 		entryPoint.mtlFunctionName = spvEP.name;
 		entryPoint.fpFastMathFlags = pMSLCompiler->get_fp_fast_math_flags(true);
 
-		auto& wgSz = spvEP.workgroup_size;
-		uint32_t x = wgSz.x, y = wgSz.y, z = wgSz.z;
-		if (spvEP.flags.get(ExecutionModeLocalSizeId) && !wgSz.constant) {
-			x = wgSz.id_x ? pMSLCompiler->get_constant(wgSz.id_x).scalar() : 0;
-			y = wgSz.id_y ? pMSLCompiler->get_constant(wgSz.id_y).scalar() : 0;
-			z = wgSz.id_z ? pMSLCompiler->get_constant(wgSz.id_z).scalar() : 0;
-		}
+		uint32_t wgDims[3] = { 0, 0, 0 };
+		mvkEvaluateEntryPointWorkgroupSize(*pMSLCompiler, spvEP, wgDims);
+		uint32_t x = wgDims[0], y = wgDims[1], z = wgDims[2];
 
 		SpecializationConstant widthSC, heightSC, depthSC;
 		pMSLCompiler->get_work_group_size_specialization_constants(widthSC, heightSC, depthSC);
@@ -741,7 +796,9 @@ void SPIRVToMSLConverter::populateSpecializationMacros(CompilerMSL* pMSLCompiler
 		for (auto& c: spec_consts) {
 			uint32_t id = c.constant_id;
 			if (pMSLCompiler->specialization_constant_is_macro(id)) {
-				const SPIRConstant& constant = pMSLCompiler->get_constant(c.id);
+				const SPIRConstant* pConstant = mvkMaybeGetSPV<SPIRConstant>(*pMSLCompiler, c.id);
+				if (!pConstant) { continue; }
+				const SPIRConstant& constant = *pConstant;
 				const SPIRType& type = pMSLCompiler->get_type(constant.constant_type);
 				MSLSpecializationMacroInfo info;
 

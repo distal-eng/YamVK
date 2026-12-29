@@ -79,6 +79,9 @@ namespace mvk {
 	typedef struct MSLShaderInterfaceVariable {
 		SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable shaderVar;
 		uint32_t binding = 0;
+		/** Fragment-input harmonization: the previous stage's scalar base type at this location
+		 (FragInputPrevOutput encoding — 0 unknown, 1 f32, 2 i32, 3 u32). Part of conversion identity. */
+		uint32_t prevStageBaseType = 0;
 		bool outIsUsedByShader = false;
 
 		/**
@@ -191,6 +194,18 @@ namespace mvk {
 		std::vector<uint32_t> discreteDescriptorSets;
 		std::vector<DescriptorBinding> dynamicBufferDescriptors;
 
+		/** shaderInputs (the previous stage's outputs) is a COMPLETE description of that
+		 stage's user-location interface. Gates the fragment harmonization pre-pass's zero-fill
+		 of inputs at locations the previous stage never writes. Part of conversion identity. */
+		bool prevStageOutputsComplete = false;
+		/** Specialization constants to resolve to literals BEFORE MSL generation, as sorted
+		 (constantID, value) pairs. Needed when a spec constant sizes an INPUT/OUTPUT interface
+		 array: the flattened stage-in/out struct's member COUNT bakes into the MSL text, so the
+		 macro/function-constant specialization mechanisms (which reuse one MSL text for all
+		 values) cannot represent it — the conversion itself must see the final value. Populated
+		 by MVKShaderModule only for modules that HAVE such arrays; empty otherwise, leaving
+		 conversion identity (and cache keys) untouched. Part of conversion identity. */
+		std::vector<std::pair<uint32_t, uint32_t>> fixedSpecConstants;
 		MSLFramebufferFetchSlotMap fbFetchSlotMap;
 
 
@@ -313,6 +328,13 @@ namespace mvk {
 		SPIRVToMSLConversionResultInfo resultInfo = {};
 		std::string msl;
 		std::string resultLog;
+		/** The per-conversion module the driver pre-passes produced (GS->mesh / cull->clip /
+		 RT inlining / fragment harmonization), when any of them rewrote it; empty otherwise.
+		 The pre-passes work on a per-call COPY of the module (conversions with different
+		 configurations rewrite differently, and concurrent conversions must not race), so the
+		 post-transform module — what SPIRV-Cross actually consumed — is reported here for the
+		 shader-dump path. Per-call state only: NOT part of the pipeline-cache serialization. */
+		std::vector<uint32_t> transformedSPIRV;
 	} SPIRVToMSLConversionResult;
 
 

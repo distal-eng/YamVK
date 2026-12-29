@@ -378,6 +378,17 @@ public:
 	 */
 	bool hasSubpassInput() const { return _hasSubpassInput; }
 
+	/**
+	 * Populates pShaderConfig->fixedSpecConstants with canonicalized first-wins scalar
+	 * specialization constant values validated against pSpecializationInfo and this module's
+	 * SPIR-V declarations. When allDeclaredSpecConstants is true (monolithic/hybrid RT), all
+	 * declared 1/2/4-byte scalar SpecIds whose canonical value differs from an unambiguous
+	 * SPIR-V default are emitted; otherwise only IO/workgroup-layout SpecIds are emitted.
+	 */
+	void populateCanonicalFixedSpecConstants(const VkSpecializationInfo* pSpecializationInfo,
+											 bool allDeclaredSpecConstants,
+											 mvk::SPIRVToMSLConversionConfiguration* pShaderConfig) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
     /** Sets the number of threads in a single compute kernel workgroup, per dimension. */
     void setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z);
     
@@ -394,6 +405,7 @@ protected:
 	void propagateDebugName() override {}
 	std::shared_ptr<const std::vector<uint32_t>> getSPIRVSnapshotLocked() MVK_REQUIRES(_accessLock) MVK_EXCLUDES(_compressedSPIRVLock);
 	void trimUncompressedSPIRV() MVK_EXCLUDES(_accessLock);
+	std::vector<uint32_t> getIOArraySizeSpecIDs(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 	std::vector<MVKSPIRVSpecConstantDesc> getSPIRVSpecConstantDescs() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 	MVKShaderLibraryCache _shaderLibraryCache;
 	mvk::SPIRVToMSLConverter _spvConverter;
