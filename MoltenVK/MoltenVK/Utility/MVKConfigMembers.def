@@ -101,6 +101,7 @@ MVK_CONFIG_MEMBER(coalesceIndirectPrepCompute,            VkBool32,             
 MVK_CONFIG_MEMBER(inlineComputeQueryReset,                VkBool32,                                 INLINE_COMPUTE_QUERY_RESET)
 MVK_CONFIG_MEMBER(inlineComputeCopyBuffer,                VkBool32,                                 INLINE_COMPUTE_COPY_BUFFER)
 MVK_CONFIG_MEMBER(coalesceASConvertCompute,               VkBool32,                                 COALESCE_AS_CONVERT_COMPUTE)
+MVK_CONFIG_MEMBER(forcePositionInvariant,                 VkBool32,                                 FORCE_POSITION_INVARIANT)
 
 #undef MVK_CONFIG_MEMBER
 #undef MVK_CONFIG_MEMBER_STRING
@@ -116,5 +117,5 @@ MVK_CONFIG_MEMBER(coalesceASConvertCompute,               VkBool32,             
  * Once  MVKConfiguration and the list above are in agreement, it may be necessary to modify
  * this value if the internal padding has changed as a result of new MVKConfiguration members.
  */
-#define kMVKConfigurationInternalPaddingByteCount  4	/* sizeof(MVKConfiguration) == 240 - .def sum 236 = 4. */
+#define kMVKConfigurationInternalPaddingByteCount  8	/* sizeof(MVKConfiguration) == 248 - .def sum 240 = 8. */
 

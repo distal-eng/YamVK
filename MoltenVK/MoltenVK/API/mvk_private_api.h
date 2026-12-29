@@ -262,6 +262,7 @@ typedef struct {
 	VkBool32 inlineComputeQueryReset;                                          /**< MVK_CONFIG_INLINE_COMPUTE_QUERY_RESET */
 	VkBool32 inlineComputeCopyBuffer;                                          /**< MVK_CONFIG_INLINE_COMPUTE_COPY_BUFFER */
 	VkBool32 coalesceASConvertCompute;                                         /**< MVK_CONFIG_COALESCE_AS_CONVERT_COMPUTE */
+	VkBool32 forcePositionInvariant;                                           /**< MVK_CONFIG_FORCE_POSITION_INVARIANT */
 } MVKConfiguration;
 
 // Legacy support for renamed struct elements.

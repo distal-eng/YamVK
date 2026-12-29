@@ -3598,8 +3598,17 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	// might affect the contents of the pipeline cache (mostly MSL content).
 	uint32_t mtlFeatures = 0;
 	mtlFeatures |= (_isUsingMetalArgumentBuffers ? 1u : 0u) << 0;
+	mtlFeatures |= (getMVKConfig().forcePositionInvariant ? 1u : 0u) << 5;
+	mtlFeatures |= ((_gpuCapabilities.isAppleGPU) ? 1u : 0u) << 7;
+	mtlFeatures |= 1u << 8;
+	mtlFeatures |= 1u << 9;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(mtlFeatures);
 	uuidComponentOffset += sizeof(mtlFeatures);
+
+	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 20;
+	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
+	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
 
 // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and

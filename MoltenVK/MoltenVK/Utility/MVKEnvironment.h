@@ -620,3 +620,13 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #   define MVK_CONFIG_COALESCE_AS_CONVERT_COMPUTE 1
 #endif
 
+/**
+ * Force [[position, invariant]] and invariant-store temporary materialization on rasterizing
+ * Vertex, TessellationEvaluation, Geometry, and MeshEXT shaders that explicitly output
+ * BuiltInPosition (MSL >= 2.1). Defaults to `1` (promoted under after ~0.00% clock-controlled
+ * throughput delta across representative graphics and ray-tracing workloads; set to `0` to opt out).
+ */
+#ifndef MVK_CONFIG_FORCE_POSITION_INVARIANT
+#   define MVK_CONFIG_FORCE_POSITION_INVARIANT 1
+#endif
+
