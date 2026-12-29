@@ -5232,6 +5232,58 @@ void MVKCommandEncoder::flushTempAllocObservations() {
 	}
 }
 
+
+MVKCommandEncoder::MVKRTScratchSlice MVKCommandEncoder::acquireRTCompactIFBBuffer(NSUInteger minBytes,
+																					id<MTLComputeCommandEncoder> mtlEncoder) {
+	static constexpr uint16_t kMVKRTCompactIFBRingSlots = 32;
+	NSUInteger slotAlign = std::max<NSUInteger>(getMetalFeatures().mtlBufferAlignment, 64);
+	NSUInteger minSlotBytes = mvkAlignByteCount(std::max<NSUInteger>(minBytes, slotAlign), slotAlign);
+	if (_rtCompactIFBBuf && _rtCompactIFBRingCap > 0) {
+		NSUInteger rawSlotBytes = _rtCompactIFBBuf->_length / _rtCompactIFBRingCap;
+		NSUInteger cachedSlotBytes = (rawSlotBytes / slotAlign) * slotAlign;
+		if (cachedSlotBytes >= minSlotBytes) {
+			uint16_t slotIdx = (mtlEncoder && _rtCompactIFBLastEncoder == mtlEncoder) ? _rtCompactIFBRingCursor : 0;
+			bool needBarrier = (slotIdx == 0) && mtlEncoder && (_rtCompactIFBLastEncoder == mtlEncoder) && needsInternalComputeBarrier();
+			_rtCompactIFBRingCursor = static_cast<uint16_t>((static_cast<uint32_t>(slotIdx) + 1u) % _rtCompactIFBRingCap);
+			_rtCompactIFBLastEncoder = mtlEncoder;
+			return { _rtCompactIFBBuf, _rtCompactIFBBuf->_offset + (static_cast<NSUInteger>(slotIdx) * cachedSlotBytes), needBarrier };
+		}
+	}
+	static constexpr NSUInteger kMVKRTCompactIFBMaxRingBytes = 16ull * 1024ull * 1024ull;
+	uint16_t ringCap = kMVKRTCompactIFBRingSlots;
+	NSUInteger maxBufLen = std::min<NSUInteger>(getMetalFeatures().maxMTLBufferSize, kMVKRTCompactIFBMaxRingBytes);
+	if (minSlotBytes > (maxBufLen / ringCap)) {
+		ringCap = static_cast<uint16_t>(std::max<NSUInteger>(1u, maxBufLen / minSlotBytes));
+	}
+	NSUInteger totalRingBytes = minSlotBytes * ringCap;
+	const MVKMTLBufferAllocation* alloc = getTempMTLBuffer(totalRingBytes, true);
+	if ( !alloc ) { return {}; }
+	if ( !alloc->isEmergency() ) {
+		_rtCompactIFBBuf = alloc;
+		_rtCompactIFBRingCap = ringCap;
+		_rtCompactIFBRingCursor = (ringCap > 1) ? 1 : 0;
+		_rtCompactIFBLastEncoder = mtlEncoder;
+	}
+	return { alloc, alloc->_offset, false };
+}
+
+const MVKMTLBufferAllocation* MVKCommandEncoder::acquireRTShadowHitSBTInd2Buffer(NSUInteger minBytes,
+																				  id<MTLComputeCommandEncoder> mtlEncoder) {
+	if (_rtShadowHitSBTInd2Buf && _rtShadowHitSBTInd2Buf->_length >= minBytes) {
+		if (mtlEncoder && _rtShadowHitSBTInd2LastEncoder == mtlEncoder && needsInternalComputeBarrier()) {
+			[mtlEncoder memoryBarrierWithScope: MTLBarrierScopeBuffers];
+		}
+		_rtShadowHitSBTInd2LastEncoder = mtlEncoder;
+		return _rtShadowHitSBTInd2Buf;
+	}
+	const MVKMTLBufferAllocation* alloc = getTempMTLBuffer(minBytes, true);
+	if (alloc && !alloc->isEmergency()) {
+		_rtShadowHitSBTInd2Buf = alloc;
+		_rtShadowHitSBTInd2LastEncoder = mtlEncoder;
+	}
+	return alloc;
+}
+
 const MVKMTLBufferAllocation* MVKCommandEncoder::acquireGSIndirectScratchBuffer(
 	uint32_t slot, NSUInteger minBytes, NSUInteger fallbackBytes, id<MTLComputeCommandEncoder> mtlEncoder) {
 	if (!_mtlCmdBuffer || slot >= kMVKGSIndirectScratchSlotCount) { return nullptr; }

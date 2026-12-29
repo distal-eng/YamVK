@@ -41,9 +41,14 @@
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 
 #import "CAMetalLayer+MoltenVK.h"
+
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <fcntl.h>
@@ -83,6 +88,7 @@ static const uint32_t kMaxTimeDomains = 2;
 #define returnGPUValIf(gpuType, gpuIdx)  if (supports ##gpuType ##gpuIdx) { return gpuIdx; }
 
 uint8_t MVKMTLDeviceCapabilities::getHighestAppleGPU() const {
+	returnGPUValIf(Apple, 11);
 	returnGPUValIf(Apple, 10);
 	returnGPUValIf(Apple, 9);
 	returnGPUValIf(Apple, 8);
@@ -3749,7 +3755,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 28;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 29;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
@@ -4156,6 +4162,7 @@ void MVKPhysicalDevice::logGPUInfo() {
 	if (supportsMTLGPUFamily(Metal4)) { logMsg += "\n\t\tGPU Family Metal 4"; } else
 	if (supportsMTLGPUFamily(Metal3)) { logMsg += "\n\t\tGPU Family Metal 3"; }
 
+	if (supportsMTLGPUFamily(Apple11)) { logMsg += "\n\t\tGPU Family Apple 11"; } else
 	if (supportsMTLGPUFamily(Apple10)) { logMsg += "\n\t\tGPU Family Apple 10"; } else
 	if (supportsMTLGPUFamily(Apple9)) { logMsg += "\n\t\tGPU Family Apple 9"; } else
 	if (supportsMTLGPUFamily(Apple8)) { logMsg += "\n\t\tGPU Family Apple 8"; } else
@@ -6165,13 +6172,26 @@ NSString* mvkBarrierStageName(MVKBarrierStage stage) {
 	}
 }
 
+
 MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo* pCreateInfo) : _enabledExtensions(this) {
+
+	_liveDeviceToken = std::make_shared<std::atomic<MVKDevice*>>(this);
 
 	// If the physical device is lost, bail.
 	// Must have initialized everything accessed in destructor to null.
 	if (physicalDevice->getConfigurationResult() != VK_SUCCESS) {
 		setConfigurationResult(physicalDevice->getConfigurationResult());
 		return;
+	}
+
+	_disableIndirectCountICB = mvkTestKnobOn(getenv("MVK_DISABLE_INDIRECT_COUNT_ICB"));
+	_supportsApple7 = physicalDevice->getMTLDeviceCapabilities().supportsApple7;
+	const char* gpuObsPath = getenv("MVK_PRESENT_OBS_FILE");
+	if (gpuObsPath && *gpuObsPath) {
+		_gpuIntervalObsArmed = true;
+	}
+	if (_gpuIntervalObsArmed) {
+		_gpuIntervalRecorder = std::make_shared<MVKGPUIntervalRecorder>(gpuObsPath);
 	}
 
 	initPhysicalDevice(physicalDevice, pCreateInfo);
@@ -6187,16 +6207,75 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 		reportWarning(VK_ERROR_FEATURE_NOT_PRESENT, "Non-Apple GPUs do not fully support robustness.");
 	}
 
-	// Initialize fences for execution barriers
-	@autoreleasepool {
-		for (int stage = 0; stage < kMVKBarrierStageCount; ++stage) {
-			for (int index = 0; index < kMVKBarrierFenceCount; ++index) {
-				auto &fence = _barrierFences[stage][index];
-				fence = [_physicalDevice->getMTLDevice() newFence];
-				[fence setLabel:[NSString stringWithFormat:@"%@ Fence %d", mvkBarrierStageName((MVKBarrierStage)stage), index]];
-			}
+	// Fences for execution barriers are now owned and lazily created per (MVKQueue, MVKBarrierStage).
+	// Retain only the diagnostic encoder-serialization fence device-wide when armed.
+
+	// Resolve MTLHazardTrackingModeUntracked before creating _commandResourceFactory so
+	// internal scratch/transfer pools and subsequent user DEVICE_LOCAL allocations agree.
+	_useUntrackedMetalResources = computeShouldUseUntrackedMetalResources();
+	mvkLogOccupancyObs("untracked armed=%d cfg=%d fences=%d single_queue=%d\n",
+	                   _useUntrackedMetalResources ? 1 : 0,
+	                   getMVKConfig().untrackedVulkanResources ? 1 : 0,
+	                   barriersUseFences() ? 1 : 0,
+	                   usesSingleQueueSemaphores() ? 1 : 0);
+	if (_useUntrackedMetalResources) {
+		MVKLogInfo("Untracked Vulkan resources armed on GPU %s "
+		           "(MTLHazardTrackingModeUntracked for internal DEVICE_LOCAL resources; "
+		           "MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES=0 restores Tracked).", getName());
+	}
+
+	// the emergency temp-buffer regions, one per allocator role, for the
+	// device's whole life. They used to be allocated three-per-VkCommandPool in
+	// MVKMTLBufferAllocator's constructor, so an app with N pools paid N x 192 KiB of permanently
+	// allocated, permanently non-volatile device memory whether or not those pools ever encoded
+	// Creating them here also moves the allocation earlier and safer: the load-bearing
+	// property is that the region is obtained while memory is still available, not under the
+	// pressure that is refusing pool buffers, and vkCreateDevice is strictly earlier than
+	// vkCreateCommandPool.
+	// ⚠ Failure is not fatal and there is no early return: each entry is independently nil-able,
+	// MVKMTLBufferAllocator nil-tests what it borrows, and a nil region restores the
+	mvkCreateDeviceEmergencyRegions(this, _emergencyMTLBuffers, &_emergencyRegionLength);
+
+	// 64-bit-atomics emulation lock table.
+	// 2^mvkAtomic64LockCellsLog2() x atomic_uint cells, zero = unlocked. Shared storage (unified
+	// memory; the Phase-0 testbed measured 535 M emulated ops/s on shared) avoids a blit at this
+	// early init point; resident for the device's lifetime so shaders reach it by raw GPU address.
+	// (MVK_XCODE_16-gated with the residency set: the table is reached by raw GPU
+	// address, which is only lifetime-safe through device-set residency.)
+
+	// Design note: the NULL ACCELERATION-STRUCTURE RANGE.
+	// A null acceleration-structure descriptor holds THIS buffer's address, never 0, because no
+	// shader handles null any more: the five-line null arm in front of a hardware trace is what
+	// made the ray-tracing pipeline path ~1.75x slower.
+	// Laid out as the range of a version-2 structure with no instances — resource ID 0 (Metal's
+	// null structure, so the one unconditional header load every trace makes yields a miss),
+	// instance count 0, the header version, then zero table words (kMVKNullASRangeLength).
+	// ⚠ EAGER, so the descriptor-write path takes no lock and tests nothing; built into a LOCAL,
+	// zeroed and made resident BEFORE it is published, address LAST (the nilguards `publish`
+	// rule — and here no other thread can exist yet: vkCreateDevice has not returned a handle).
+	// After initQueues, which is what creates the residency set this relies on.
+	// ⚠ A REFUSAL FAILS vkCreateDevice. The alternative is a device whose null descriptors hold
+	// address 0, which the shaders now load through — a GPU fault where Vulkan promises a miss.
+	if (_enabledExtensions.vk_KHR_acceleration_structure.enabled) {
+		id<MTLBuffer> nullRange = [_physicalDevice->getMTLDevice() newBufferWithLength: kMVKNullASRangeLength
+		                                                                        options: MTLResourceStorageModeShared];	// retained
+		if ( !nullRange ) {
+			setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateDevice(): could not allocate the %llu-byte null acceleration-structure range; a device with VK_KHR_acceleration_structure enabled cannot represent a null acceleration-structure descriptor without it.", (unsigned long long)kMVKNullASRangeLength));
+		} else {
+			uint8_t* words = (uint8_t*)nullRange.contents;
+			memset(words, 0, kMVKNullASRangeLength);
+			const uint32_t version = kMVKASHeaderVersion;
+			memcpy(words + kMVKASHeaderVersionOffset, &version, sizeof(version));
+			setMetalObjectLabel(nullRange, @"Null acceleration structure range");
+			makeResident(nullRange);
+			_nullASRangeMTLBuffer = nullRange;
+			_nullASRangeAddress = nullRange.gpuAddress;
 		}
 	}
+
+	// device-resident 128B zero buffer for branchless device SSBO
+	// robustBufferAccess loads <= 128B. Graceful nil fallback leaves _robustZeroMTLBuffer = nil
+	// so pipelines fall back to bounded branch guards if allocation fails.
 
 #if MVK_MACOS
 	// After enableExtensions
@@ -6217,31 +6296,76 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 
 	_commandResourceFactory = new MVKCommandResourceFactory(this);
 
+    _gpuBufferAddressMap = new MVKAddressMap();
+
+	// resolve the auto-GPU-capture scope + output path ONCE, before ANY of the four
+	// sites that gate on them can run — this one, both startAutoGPUCapture() comparisons and
+	// stopAutoGPUCapture(). Fixing only the pipe block below would create the pipe and leave the
+	// trigger inert. (The early-bail paths above never reach a capture site: every one of them is
+	// also guarded by _isCurrentlyAutoGPUCapturing, which is false until a capture actually starts.)
+	{
+		const MVKAutoGPUCaptureEnvOverride& capEnv = mvkAutoGPUCaptureEnvOverride();
+		_effectiveAutoGPUCaptureScope = capEnv.hasScope ? capEnv.scope : getMVKConfig().autoGPUCaptureScope;
+		const char* cfgOutput = getMVKConfig().autoGPUCaptureOutputFilepath;
+		_effectiveCaptureOutputPath = capEnv.hasOutput ? capEnv.outputPath
+													  : (cfgOutput ? std::string(cfgOutput) : std::string());
+	}
+
 	startAutoGPUCapture(MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_DEVICE, _physicalDevice->_mtlDevice);
 
-	if (getMVKConfig().autoGPUCaptureScope == MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_ON_DEMAND) {
-		for (int tries = 0; tries < 3; ++tries) {
-			char pipeName[] = "/tmp/MoltenVKCapturePipe-XXXXXXXXXX";
+	// the ON_DEMAND capture pipe, at a DETERMINISTIC path.
+	//
+	// This was mktemp() + mkfifo() in a 3-try loop, which made the name unguessable: the trigger
+	// script had to spray every /tmp/MoltenVKCapturePipe-* it could see and could not tell the
+	// game's pipe from a decoy left by a dead device — profiling found three stale pipes, all owned
+	// by steamwebhelper, none by the game. A pid names the owner, so `lsof` and the trigger can
+	// both answer "does the game hold one?" directly. A file already at this exact path belongs
+	// to a dead process of the same pid by definition, so unlinking it first is safe (and is what
+	// makes a decoy impossible rather than merely unlikely).
+	//
+	// The success/failure lines below are the point of the change as much as the pipe is: their
+	// absence is what left two capture attempts undiagnosable, and MoltenVK has no os_log sink.
+	if (_effectiveAutoGPUCaptureScope == MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_ON_DEMAND) {
+		const MVKAutoGPUCaptureEnvOverride& capEnv = mvkAutoGPUCaptureEnvOverride();
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-			mktemp(pipeName);
-#pragma clang diagnostic pop
+		// A process may create more than one ON_DEMAND device (a multi-device process may stand up multiple VkDevices
+		// and 3 pipes across its processes; per-process multiplicity is possible, not measured).
+		// Suffix the later ones and log every name, so the trigger has the whole set to choose from.
+		static std::atomic<uint32_t> _onDemandDeviceOrdinal{0};
+		uint32_t ordinal = _onDemandDeviceOrdinal.fetch_add(1);
+		std::string pipeName = "/tmp/MoltenVKCapturePipe-" + std::to_string(getpid());
+		if (ordinal) { pipeName += "-" + std::to_string(ordinal); }
 
-			if (mkfifo(pipeName, 0600) < 0) {
-				if (errno == EEXIST) continue; // Name collision, retry.
-				reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Could not create named pipe for signaling GPU capture: %s\n", strerror(errno));
+		unlink(pipeName.c_str());
+		if (mkfifo(pipeName.c_str(), 0600) < 0) {
+			reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Could not create named pipe for signaling GPU capture at path %s: %s\n", pipeName.c_str(), strerror(errno));
+		} else {
+			_capturePipeFileName = pipeName;
+			_capturePipeFileDesc = open(pipeName.c_str(), O_RDONLY | O_NONBLOCK);
+			if (_capturePipeFileDesc < 0) {
+				reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Could not open named pipe for signaling GPU capture at path %s: %s\n", pipeName.c_str(), strerror(errno));
 			} else {
-				_capturePipeFileName = std::string(pipeName);
-				_capturePipeFileDesc = open(pipeName, O_RDONLY | O_NONBLOCK);
-				if (_capturePipeFileDesc < 0) {
-					reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Could not open named pipe for signaling GPU capture at path %s: %s\n", pipeName, strerror(errno));
-				}
+				MVKLogInfo("ON_DEMAND GPU capture armed: pipe=%s output=%s (scope from %s, output from %s). One byte written to the pipe captures one frame.",
+						   pipeName.c_str(),
+						   _effectiveCaptureOutputPath.empty() ? "(Xcode)" : _effectiveCaptureOutputPath.c_str(),
+						   capEnv.hasScope ? "env" : "config",
+						   capEnv.hasOutput ? "env" : "config");
 			}
-
-			break;
 		}
+	} else {
+		MVKLogInfo("Auto GPU capture scope resolved to %d from %s; no capture pipe created (ON_DEMAND is %d).",
+				   _effectiveAutoGPUCaptureScope,
+				   mvkAutoGPUCaptureEnvOverride().hasScope ? "MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE (env)" : "MVKConfiguration",
+				   MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_ON_DEMAND);
 	}
+
+	// MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH, cached for the device's lifetime. The Apple test
+	// reads the METAL device (MTLGPUFamilyApple1 support), never the reported Vulkan identity, which an environment may
+	// spoof — and deliberately not MVK_APPLE_SILICON_ONLY, which is a build declaration: a build that declares it
+	// and is then loaded against an AMD or Intel GPU must still never get concurrent compute.
+	_isAppleGPU = _physicalDevice->_gpuCapabilities.isAppleGPU;
+	_concurrentAppComputeArmed = getMVKConfig().concurrentComputeDispatch && _isAppleGPU;
+	initPersistentRaygenTelemetry();
 
 	MVKLogInfo("Created VkDevice to run on GPU %s with the following %d Vulkan extensions enabled:%s",
 			   getName(), _enabledExtensions.getEnabledCount(), _enabledExtensions.enabledNamesString("\n\t", true).c_str());
@@ -6650,6 +6774,7 @@ MVKDevice::~MVKDevice() {
 	for (auto& queues : _queuesByQueueFamilyIndex) {
 		mvkDestroyContainerContents(queues);
 	}
+	drainPersistentRaygenTelemetryQueue();
 
 	flushGPUQueueIntervals(true);
 	if (const char* obsPath = getenv("MVK_PRESENT_OBS_FILE")) {
@@ -6834,6 +6959,48 @@ uint64_t mvkGetLocationID(id<MTLDevice> mtlDevice) {
 #endif
 
 	return hash;
+}
+
+namespace {
+enum : uint32_t {
+	kMVKEmuLogSamplerReduction    = 1u << 0,
+	kMVKEmuLogSamplerLodBias      = 1u << 1,
+	kMVKEmuLogSamplerLodBiasDrop  = 1u << 2,
+	kMVKEmuLogSparseBinding       = 1u << 3,
+	kMVKEmuLogForcedDepthBounds   = 1u << 4,
+	kMVKEmuLogRTPipelineCompute   = 1u << 5,
+	kMVKEmuLogRTPipelineDualPass  = 1u << 6,
+	kMVKEmuLogRTSWRayQuery        = 1u << 7,
+	kMVKEmuLogRTSWForcedKnob           = 1u << 8,
+	kMVKEmuLogUntrackedBufferHeapFallback = 1u << 9,
+};
+}
+
+void MVKDevice::warnSamplerReductionEmulationUse(uint32_t mode) {
+	if ((_emulationLogMask.fetch_or(kMVKEmuLogSamplerReduction, std::memory_order_relaxed) & kMVKEmuLogSamplerReduction) == 0u) {
+		reportWarning(VK_SUCCESS,
+					  "VK_EXT_sampler_filter_minmax: VkSampler created with shader-emulated %s reduction; "
+					  "pipelines sampling this descriptor compile and dispatch a multi-tap gather twin. Reported once per device.",
+					  (mode == 1u) ? "MIN" : "MAX");
+	}
+}
+
+void MVKDevice::warnSamplerLodBiasDropped(float bias) {
+	if ((_emulationLogMask.fetch_or(kMVKEmuLogSamplerLodBiasDrop, std::memory_order_relaxed) & kMVKEmuLogSamplerLodBiasDrop) == 0u) {
+		reportWarning(VK_SUCCESS,
+					  "VkSampler created with non-zero mipLodBias (%.3f), which Metal ignores below MTLGPUFamilyApple10 "
+					  "unless shader sampler-record emulation is active for that sampler. Reported once per device.",
+					  bias);
+	}
+}
+
+void MVKDevice::warnSparseBindingEmulationUse() {
+	if ((_emulationLogMask.fetch_or(kMVKEmuLogSparseBinding, std::memory_order_relaxed) & kMVKEmuLogSparseBinding) == 0u) {
+		reportWarning(VK_SUCCESS,
+					  "MVK_CONFIG_EMULATE_SPARSE_BINDING=1: allocating full resident backing upfront for sparse VkBuffer; "
+					  "vkQueueBindSparse() is a synchronization-only no-op and host vkMapMemory() writes to separate "
+					  "VkDeviceMemory allocations will not alias this buffer. Reported once per device.");
+	}
 }
 
 MTLSharedEventListener* MVKDevice::getSparseSharedEventListener() {
@@ -7060,6 +7227,90 @@ bool MVKDevice::drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
 	return true;
 }
 #endif
+
+void MVKDevice::consumeSparseSyncForSubmission(MVKQueue* queue, MVKQueueCommandBufferSubmission* sub) {
+	if (!queue || !sub || !hasAnySparseBind() || getConfigurationResult() != VK_SUCCESS) { return; }
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	id<MTLCommandBuffer> waitCB = nil;
+	for (auto& queues : _queuesByQueueFamilyIndex) {
+		for (MVKQueue* srcQ : queues) {
+			if (!srcQ) { continue; }
+			uint64_t pendingSeq = srcQ->getPendingSparseSeq();
+			uint32_t srcSlot = srcQ->getSparseQueueSlot();
+			if (pendingSeq == 0 || srcSlot >= MVKQueue::kMaxSparseQueues ||
+				pendingSeq <= queue->getConsumedSparseSeq(srcSlot)) {
+				continue;
+			}
+			id<MTLSharedEvent> syncEvent = srcQ->getSparseSyncEvent();
+			bool tlBlocked = srcQ->isSparseTimelineBlocked(pendingSeq);
+			// While srcQ's bindSparse is still waiting behind an unsatisfied timeline semaphore on GPU,
+			// never inject implicit syncEvent barriers onto unrelated/signaler-queue submissions,
+			// but still wait on any earlier wait-free sparse bind on srcQ if not yet consumed.
+			if (tlBlocked && (!syncEvent || syncEvent.signaledValue < pendingSeq)) {
+				uint64_t unblockedSeq = srcQ->getLastNonTimelineBlockedSparseSeq();
+				if (unblockedSeq > queue->getConsumedSparseSeq(srcSlot)) {
+					pendingSeq = unblockedSeq;
+					tlBlocked = false;
+				} else {
+					continue;
+				}
+			}
+			if (!tlBlocked) {
+				if (!waitForQueueSparseSeqOnHost(srcQ, pendingSeq)) {
+					sub->setConfigurationResult(getConfigurationResult());
+					return;
+				}
+			}
+			if (!waitCB) {
+				waitCB = sub->getActiveMTLCommandBuffer();
+				if (!waitCB) {
+					sub->setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+															"vkQueueSubmit(): Failed to allocate Metal command buffer for sparse sync wait."));
+					return;
+				}
+			}
+			if (syncEvent) {
+				[waitCB encodeWaitForEvent: syncEvent value: pendingSeq];
+			}
+			queue->advanceConsumedSparseSeq(srcSlot, pendingSeq);
+		}
+	}
+#endif
+}
+
+void MVKDevice::warnForcedDepthBoundsSkipped(float minBound, float maxBound) {
+	if ((_emulationLogMask.fetch_or(kMVKEmuLogForcedDepthBounds, std::memory_order_relaxed) & kMVKEmuLogForcedDepthBounds) == 0u) {
+		reportWarning(VK_SUCCESS,
+					  "MVK_CONFIG_FORCE_DEPTH_BOUNDS=1: skipping active narrowing depth-bounds test [%.3f, %.3f] "
+					  "because hardware depth bounds testing requires MTLGPUFamilyApple10+. Reported once per device.",
+					  minBound, maxBound);
+	}
+}
+
+void MVKDevice::noteRayTracingPipelineCreated(MVKRTSWTraversalReason swReason, bool dualPassHW) {
+	if ((_emulationLogMask.fetch_or(kMVKEmuLogRTPipelineCompute, std::memory_order_relaxed) & kMVKEmuLogRTPipelineCompute) == 0u) {
+		MVKLogInfo("VK_KHR_ray_tracing_pipeline lowered to Metal compute scheduler + MTLVisibleFunctionTable. Reported once per device.");
+	}
+	if (dualPassHW &&
+		(_emulationLogMask.fetch_or(kMVKEmuLogRTPipelineDualPass, std::memory_order_relaxed) & kMVKEmuLogRTPipelineDualPass) == 0u) {
+		MVKLogInfo("VK_KHR_ray_tracing_pipeline procedural intersection stages using dual-pass native hardware IFB traversal "
+				   "(zero-copy plain-triangle + SBT+0 when no any-hit; planar 64B-aligned compact banks on Apple10+ or SBT+8/SBT+0 on < Apple10). Reported once per device.");
+	}
+	switch (swReason) {
+		case MVKRTSWTraversalReason::None:
+			break;
+		case MVKRTSWTraversalReason::RayQueryInTraversalStage:
+			if ((_emulationLogMask.fetch_or(kMVKEmuLogRTSWRayQuery, std::memory_order_relaxed) & kMVKEmuLogRTSWRayQuery) == 0u) {
+				reportWarning(VK_SUCCESS,
+							  "VK_KHR_ray_tracing_pipeline stage reaches OpRayQuery* inside an any-hit or intersection shader, "
+							  "which Metal intersection functions forbid; lowering ray traversal to intersection_query + "
+							  "MTLVisibleFunctionTable candidate loop. Reported once per device.");
+			}
+			break;
+		case MVKRTSWTraversalReason::ForcedByTestKnob:
+			break;
+	}
+}
 
 id<MTLIndirectCommandBuffer> MVKDevice::acquirePooledDrawICB(bool isMesh, uint32_t bucket, bool& outContended) {
 	if (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) == 0) {
@@ -7591,5 +7842,394 @@ void MVKDevice::clearDescriptorSetsSparseAliasedInRange(const void* firstSet, co
 	}
 	if (removed > 0u) {
 		_sparseAliasedDescriptorSetCount.fetch_sub(removed, std::memory_order_acq_rel);
+	}
+}
+
+#pragma mark -
+#pragma mark Persistent RT RayGen Telemetry
+
+static constexpr uint32_t kMVKRTPersistentTelemetryMagic = 0x544B564Du;	// "MVKT"
+static constexpr uint32_t kMVKRTPersistentTelemetryVersion = 1u;
+static constexpr size_t kMVKMaxPersistentRTTelemetryEntries = 4096u;
+static constexpr size_t kMVKRTPersistentTelemetryHeaderBytes = 32u;
+static constexpr size_t kMVKRTPersistentTelemetryRecordBytes = 16u;
+
+static std::atomic<bool> sRTPersistentTelemetryQueueUsed{false};
+
+static dispatch_queue_t mvkGetRTPersistentTelemetryQueue() {
+	static dispatch_queue_t q = dispatch_queue_create("com.moltenvk.rt-telemetry-persist", DISPATCH_QUEUE_SERIAL);
+	sRTPersistentTelemetryQueueUsed.store(true, std::memory_order_release);
+	return q;
+}
+
+void MVKDevice::drainPersistentRaygenTelemetryQueue() {
+	if (!sRTPersistentTelemetryQueueUsed.load(std::memory_order_acquire)) { return; }
+	dispatch_sync(mvkGetRTPersistentTelemetryQueue(), ^{});
+}
+
+#if MVK_MACOS
+static std::string mvkSanitizeTelemetryPathComponent(const char* raw, const char* fallback) {
+	std::string out;
+	if (raw && *raw) {
+		for (const char* p = raw; *p && out.size() < 64u; ++p) {
+			unsigned char c = static_cast<unsigned char>(*p);
+			bool isAsciiAlnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+			if (isAsciiAlnum || c == '.' || c == '_' || c == '-') {
+				out.push_back(static_cast<char>(c));
+			} else {
+				out.push_back('_');
+			}
+		}
+	}
+	if (out.empty() || out == "." || out == ".." || out.find("..") != std::string::npos) {
+		return fallback;
+	}
+	return out;
+}
+#endif
+
+static std::string mvkResolveRTPersistentTelemetryPath(bool& outDisabled) {
+	outDisabled = false;
+	const char* envPath = getenv("MVK_RT_TELEMETRY_CACHE_FILE");
+	if (envPath != nullptr) {
+		if (*envPath == '\0' || strcmp(envPath, "0") == 0) {
+			outDisabled = true;
+			return {};
+		}
+		return std::string(envPath);
+	}
+	std::string result;
+	@autoreleasepool {
+#if MVK_MACOS
+		char darwinCache[PATH_MAX] = {};
+		size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCache, sizeof(darwinCache));
+		if (n > 1 && n <= sizeof(darwinCache)) {
+			std::string baseDir(darwinCache);
+			while (!baseDir.empty() && baseDir.back() == '/') { baseDir.pop_back(); }
+			if (!baseDir.empty()) {
+				NSString* bundleID = [[NSBundle mainBundle] bundleIdentifier];
+				if (bundleID && bundleID.length > 0) {
+					std::string bid = mvkSanitizeTelemetryPathComponent(bundleID.UTF8String, "app");
+					result = baseDir + "/" + bid + "/com.apple.metal/mvk_rt_raygen_telemetry_v1.bin";
+				} else {
+					std::string prog = mvkSanitizeTelemetryPathComponent(getprogname(), "cli");
+					result = baseDir + "/com.apple.metal/mvk_rt_raygen_telemetry_" + prog + "_v1.bin";
+				}
+			}
+		}
+#else
+		NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+		const char* rawBase = (dirs && dirs.count > 0) ? dirs.firstObject.UTF8String : nullptr;
+		if (rawBase && *rawBase) {
+			std::string baseDir(rawBase);
+			while (!baseDir.empty() && baseDir.back() == '/') { baseDir.pop_back(); }
+			if (!baseDir.empty()) {
+				result = baseDir + "/com.apple.metal/mvk_rt_raygen_telemetry_v1.bin";
+			}
+		}
+#endif
+	}
+	if (result.empty()) {
+		outDisabled = true;
+	}
+	return result;
+}
+
+void MVKDevice::initPersistentRaygenTelemetry() {
+	_rtPersistentTelemetryPath = mvkResolveRTPersistentTelemetryPath(_rtPersistentTelemetryDisabled);
+	if (_rtPersistentTelemetryPath.empty()) {
+		_rtPersistentTelemetryDisabled = true;
+	} else {
+		_rtPersistentTelemetryFlushState = std::make_shared<MVKRTPersistentTelemetryFlushState>();
+	}
+}
+
+static bool mvkEnsureTelemetryParentDirs(const std::string& filePath) {
+	size_t slash = filePath.find_last_of('/');
+	if (slash == std::string::npos || slash == 0) { return true; }
+	std::string dir = filePath.substr(0, slash);
+	struct stat st = {};
+	if (stat(dir.c_str(), &st) == 0) { return S_ISDIR(st.st_mode); }
+	@autoreleasepool {
+		NSString* nsDir = [NSString stringWithUTF8String: dir.c_str()];
+		if (nsDir && nsDir.length > 0) {
+			[[NSFileManager defaultManager] createDirectoryAtPath: nsDir
+									  withIntermediateDirectories: YES
+													   attributes: nil
+															error: nil];
+		}
+	}
+	return (stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static bool mvkReadRTPersistentTelemetryFile(const std::string& path,
+                                             const uint8_t expectedUUID[VK_UUID_SIZE],
+                                             std::vector<std::pair<uint64_t, uint64_t>>& outEntries) {
+	outEntries.clear();
+	if (path.empty()) { return false; }
+	int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) { return false; }
+	struct stat st = {};
+	const size_t maxBytes = kMVKRTPersistentTelemetryHeaderBytes +
+		kMVKMaxPersistentRTTelemetryEntries * kMVKRTPersistentTelemetryRecordBytes;
+	if (fstat(fd, &st) != 0 ||
+		!S_ISREG(st.st_mode) ||
+		st.st_size < static_cast<off_t>(kMVKRTPersistentTelemetryHeaderBytes) ||
+		static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(maxBytes)) {
+		close(fd);
+		return false;
+	}
+	const size_t fileBytes = static_cast<size_t>(st.st_size);
+	if (((fileBytes - kMVKRTPersistentTelemetryHeaderBytes) % kMVKRTPersistentTelemetryRecordBytes) != 0) {
+		close(fd);
+		return false;
+	}
+	std::vector<uint8_t> buf(fileBytes);
+	size_t totalRead = 0;
+	while (totalRead < fileBytes) {
+		ssize_t n = read(fd, buf.data() + totalRead, fileBytes - totalRead);
+		if (n < 0) {
+			if (errno == EINTR) { continue; }
+			close(fd);
+			return false;
+		}
+		if (n == 0) {
+			close(fd);
+			return false;
+		}
+		totalRead += static_cast<size_t>(n);
+	}
+	close(fd);
+
+	uint32_t magic = 0, version = 0, entryCount = 0, reserved = 0;
+	memcpy(&magic, buf.data() + 0, 4);
+	memcpy(&version, buf.data() + 4, 4);
+	memcpy(&entryCount, buf.data() + 24, 4);
+	memcpy(&reserved, buf.data() + 28, 4);
+	if (magic != kMVKRTPersistentTelemetryMagic ||
+		version != kMVKRTPersistentTelemetryVersion ||
+		reserved != 0u ||
+		memcmp(buf.data() + 8, expectedUUID, VK_UUID_SIZE) != 0) {
+		return false;
+	}
+	const size_t expectedEntries = (fileBytes - kMVKRTPersistentTelemetryHeaderBytes) / kMVKRTPersistentTelemetryRecordBytes;
+	if (entryCount != expectedEntries || entryCount > kMVKMaxPersistentRTTelemetryEntries) {
+		return false;
+	}
+	outEntries.reserve(entryCount);
+	for (uint32_t i = 0; i < entryCount; ++i) {
+		const size_t ofs = kMVKRTPersistentTelemetryHeaderBytes + static_cast<size_t>(i) * kMVKRTPersistentTelemetryRecordBytes;
+		uint64_t k = 0, m = 0;
+		memcpy(&k, buf.data() + ofs, 8);
+		memcpy(&m, buf.data() + ofs + 8, 8);
+		if (k != 0 && m != 0) {
+			outEntries.emplace_back(k, m);
+		}
+	}
+	return true;
+}
+
+struct MVKTelemetryFlockGuard {
+	int fd = -1;
+	explicit MVKTelemetryFlockGuard(int f) : fd(f) {}
+	~MVKTelemetryFlockGuard() {
+		if (fd >= 0) {
+			(void)flock(fd, LOCK_UN);
+			close(fd);
+		}
+	}
+};
+
+static bool mvkWriteRTPersistentTelemetryFile(const std::string& path,
+                                              const std::array<uint8_t, VK_UUID_SIZE>& devUUID,
+                                              const std::vector<std::pair<uint64_t, uint64_t>>& snapshot) {
+	if (path.empty() || snapshot.empty()) { return false; }
+	if (!mvkEnsureTelemetryParentDirs(path)) { return false; }
+
+	std::string lockPath = path + ".lock";
+	int lockFd = open(lockPath.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+	if (lockFd < 0) { return false; }
+	MVKTelemetryFlockGuard flockGuard(lockFd);
+	struct stat lockSt{};
+	if (fstat(lockFd, &lockSt) != 0 || !S_ISREG(lockSt.st_mode)) { return false; }
+	while (flock(lockFd, LOCK_EX) != 0) {
+		if (errno != EINTR) { return false; }
+	}
+
+	std::unordered_map<uint64_t, uint64_t> merged;
+	merged.reserve(snapshot.size() + 16u);
+	std::vector<std::pair<uint64_t, uint64_t>> onDisk;
+	if (mvkReadRTPersistentTelemetryFile(path, devUUID.data(), onDisk)) {
+		for (const auto& kv : onDisk) {
+			if (kv.first != 0 && kv.second != 0 &&
+				(merged.size() < kMVKMaxPersistentRTTelemetryEntries || merged.find(kv.first) != merged.end())) {
+				merged[kv.first] |= kv.second;
+			}
+		}
+	}
+	for (const auto& kv : snapshot) {
+		if (kv.first != 0 && kv.second != 0 &&
+			(merged.size() < kMVKMaxPersistentRTTelemetryEntries || merged.find(kv.first) != merged.end())) {
+			merged[kv.first] |= kv.second;
+		}
+	}
+	if (merged.empty()) { return false; }
+
+	std::vector<std::pair<uint64_t, uint64_t>> sorted(merged.begin(), merged.end());
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const std::pair<uint64_t, uint64_t>& a, const std::pair<uint64_t, uint64_t>& b) {
+		          return a.first < b.first;
+	          });
+
+	const uint32_t entryCount = static_cast<uint32_t>(sorted.size());
+	const size_t totalBytes = kMVKRTPersistentTelemetryHeaderBytes +
+		static_cast<size_t>(entryCount) * kMVKRTPersistentTelemetryRecordBytes;
+	std::vector<uint8_t> out(totalBytes, 0u);
+	const uint32_t magic = kMVKRTPersistentTelemetryMagic;
+	const uint32_t version = kMVKRTPersistentTelemetryVersion;
+	const uint32_t reserved = 0u;
+	memcpy(out.data() + 0, &magic, 4);
+	memcpy(out.data() + 4, &version, 4);
+	memcpy(out.data() + 8, devUUID.data(), VK_UUID_SIZE);
+	memcpy(out.data() + 24, &entryCount, 4);
+	memcpy(out.data() + 28, &reserved, 4);
+	for (uint32_t i = 0; i < entryCount; ++i) {
+		const size_t ofs = kMVKRTPersistentTelemetryHeaderBytes + static_cast<size_t>(i) * kMVKRTPersistentTelemetryRecordBytes;
+		memcpy(out.data() + ofs, &sorted[i].first, 8);
+		memcpy(out.data() + ofs + 8, &sorted[i].second, 8);
+	}
+
+	static std::atomic<uint64_t> tmpSeq{1};
+	const uint64_t seq = tmpSeq.fetch_add(1u, std::memory_order_relaxed);
+	char suffix[64];
+	snprintf(suffix, sizeof(suffix), ".tmp.%d.%llu", static_cast<int>(getpid()), static_cast<unsigned long long>(seq));
+	std::string tmpPath = path + suffix;
+	int tmpFd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (tmpFd < 0) { return false; }
+
+	bool ok = true;
+	size_t totalWritten = 0;
+	while (totalWritten < totalBytes) {
+		ssize_t n = write(tmpFd, out.data() + totalWritten, totalBytes - totalWritten);
+		if (n < 0) {
+			if (errno == EINTR) { continue; }
+			ok = false;
+			break;
+		}
+		if (n == 0) {
+			ok = false;
+			break;
+		}
+		totalWritten += static_cast<size_t>(n);
+	}
+	if (ok && fsync(tmpFd) != 0) { ok = false; }
+	if (close(tmpFd) != 0) { ok = false; }
+	if (!ok || rename(tmpPath.c_str(), path.c_str()) != 0) {
+		unlink(tmpPath.c_str());
+		return false;
+	}
+	return true;
+}
+
+bool MVKDevice::getPersistentActive2DRaygenMask(uint64_t pipelineKey, uint64_t& outMask) {
+	outMask = 0;
+	if (_rtPersistentTelemetryDisabled || pipelineKey == 0) { return false; }
+	bool needLoad = false;
+	{
+		std::lock_guard<std::mutex> lock(_rtPersistentTelemetryLock);
+		if (_rtPersistentTelemetryLoaded) {
+			auto it = _rtPersistentActive2DRaygenMasks.find(pipelineKey);
+			if (it != _rtPersistentActive2DRaygenMasks.end() && it->second != 0) {
+				outMask = it->second;
+				return true;
+			}
+			return false;
+		}
+		needLoad = true;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> loaded;
+	if (needLoad) {
+		mvkReadRTPersistentTelemetryFile(_rtPersistentTelemetryPath, _physicalDevice->_properties.pipelineCacheUUID, loaded);
+	}
+	std::lock_guard<std::mutex> lock(_rtPersistentTelemetryLock);
+	if (!_rtPersistentTelemetryLoaded) {
+		for (const auto& kv : loaded) {
+			if (kv.first != 0 && kv.second != 0 &&
+				(_rtPersistentActive2DRaygenMasks.size() < kMVKMaxPersistentRTTelemetryEntries ||
+				 _rtPersistentActive2DRaygenMasks.find(kv.first) != _rtPersistentActive2DRaygenMasks.end())) {
+				_rtPersistentActive2DRaygenMasks[kv.first] |= kv.second;
+			}
+		}
+		_rtPersistentTelemetryLoaded = true;
+	}
+	auto it = _rtPersistentActive2DRaygenMasks.find(pipelineKey);
+	if (it != _rtPersistentActive2DRaygenMasks.end() && it->second != 0) {
+		outMask = it->second;
+		return true;
+	}
+	return false;
+}
+
+void MVKDevice::recordPersistentActive2DRaygenMask(uint64_t pipelineKey, uint64_t mask, bool waitForDisk) {
+	if (_rtPersistentTelemetryDisabled || !_rtPersistentTelemetryFlushState) { return; }
+	if (pipelineKey == 0 || mask == 0) {
+		if (waitForDisk) { drainPersistentRaygenTelemetryQueue(); }
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> snapshot;
+	uint64_t myGen = 0;
+	bool needWrite = false;
+	std::shared_ptr<MVKRTPersistentTelemetryFlushState> flushState = _rtPersistentTelemetryFlushState;
+	{
+		std::lock_guard<std::mutex> lock(_rtPersistentTelemetryLock);
+		bool changed = false;
+		auto it = _rtPersistentActive2DRaygenMasks.find(pipelineKey);
+		if (it != _rtPersistentActive2DRaygenMasks.end()) {
+			if ((it->second & mask) != mask) {
+				it->second |= mask;
+				changed = true;
+			}
+		} else if (_rtPersistentActive2DRaygenMasks.size() < kMVKMaxPersistentRTTelemetryEntries) {
+			_rtPersistentActive2DRaygenMasks.emplace(pipelineKey, mask);
+			changed = true;
+		}
+		if (changed) {
+			myGen = ++_rtPersistentTelemetryDirtyGen;
+		} else {
+			myGen = _rtPersistentTelemetryDirtyGen;
+		}
+		if (changed || (waitForDisk && myGen > flushState->flushedGen.load(std::memory_order_acquire))) {
+			needWrite = true;
+			snapshot.reserve(_rtPersistentActive2DRaygenMasks.size());
+			for (const auto& kv : _rtPersistentActive2DRaygenMasks) {
+				if (kv.first != 0 && kv.second != 0) {
+					snapshot.emplace_back(kv.first, kv.second);
+				}
+			}
+		}
+	}
+	if (needWrite && !snapshot.empty()) {
+		std::string finalPath = _rtPersistentTelemetryPath;
+		std::array<uint8_t, VK_UUID_SIZE> devUUID = {};
+		memcpy(devUUID.data(), _physicalDevice->_properties.pipelineCacheUUID, VK_UUID_SIZE);
+		if (waitForDisk) {
+			dispatch_sync(mvkGetRTPersistentTelemetryQueue(), ^{
+				if (flushState->flushedGen.load(std::memory_order_acquire) >= myGen) { return; }
+				if (mvkWriteRTPersistentTelemetryFile(finalPath, devUUID, snapshot)) {
+					flushState->flushedGen.store(myGen, std::memory_order_release);
+				}
+			});
+		} else {
+			dispatch_async(mvkGetRTPersistentTelemetryQueue(), ^{
+				if (flushState->flushedGen.load(std::memory_order_acquire) >= myGen) { return; }
+				if (mvkWriteRTPersistentTelemetryFile(finalPath, devUUID, snapshot)) {
+					flushState->flushedGen.store(myGen, std::memory_order_release);
+				}
+			});
+		}
+		return;
+	}
+	if (waitForDisk) {
+		drainPersistentRaygenTelemetryQueue();
 	}
 }

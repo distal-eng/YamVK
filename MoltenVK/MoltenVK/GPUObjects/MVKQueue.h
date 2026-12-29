@@ -503,6 +503,8 @@ public:
 protected:
 	friend MVKCommandBuffer;
 	friend MVKCommandEncoder;
+
+	friend class MVKDevice;
 	id<MTLCommandBuffer> getActiveMTLCommandBuffer();
 	void setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled = false);
 	void clearActiveCBIsPrefilled() { _activeCBIsPrefilled = false; }

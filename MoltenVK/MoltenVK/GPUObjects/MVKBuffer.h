@@ -191,6 +191,7 @@ protected:
 	bool needsHostReadSync(MVKPipelineBarrier& barrier);
     bool overlaps(VkDeviceSize offset, VkDeviceSize size, VkDeviceSize &overlapOffset, VkDeviceSize &overlapSize);
 	void initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes);
+	void initSparseBackingMemory();
 	void detachMemory();
 
 	VkBufferUsageFlags2 _usage;

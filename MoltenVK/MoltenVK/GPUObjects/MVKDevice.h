@@ -33,6 +33,8 @@
 #include <string>
 #include <mutex>
 #include <thread>
+#include <condition_variable>
+#include <memory>
 #include <unordered_set>
 #include <vector>
 #include <os/lock.h>
@@ -79,6 +81,7 @@ class MVKFramebuffer;
 class MVKRenderPass;
 class MVKCommandPool;
 class MVKCommandEncoder;
+class MVKQueueCommandBufferSubmission;
 class MVKCommandResourceFactory;
 class MVKPrivateDataSlot;
 class MVKVulkanAPIDeviceObject;
@@ -1437,6 +1440,13 @@ public:
 	/** MoltenVK : max(kMVKEmergencyRegionLength, mtlBufferAlignment), or 0 if none was created. */
 	NSUInteger getEmergencyRegionLength() { return _emergencyRegionLength; }
 
+	/** Once-per-device developer logs for active software emulations, fallbacks, and dropped states. */
+	void warnSamplerReductionEmulationUse(uint32_t mode);
+	void warnSamplerLodBiasDropped(float bias);
+	void warnSparseBindingEmulationUse();
+	void warnForcedDepthBoundsSkipped(float minBound, float maxBound);
+	void noteRayTracingPipelineCreated(MVKRTSWTraversalReason swReason, bool dualPassHW);
+
 
 	/**
 	 * Forces flushResidencySet() to commit on EVERY command-buffer retrieval, ignoring the dirty
@@ -1801,6 +1811,7 @@ public:
 			_hasAnySparseBind.store(true, std::memory_order_release);
 		}
 	}
+	bool hasAnySparseBind() const { return _hasAnySparseBind.load(std::memory_order_acquire); }
 	void notifySparseFinishWaiters() MVK_EXCLUDES(_sparseFinishMutex);
 	bool waitForQueueSparseSeqOnHost(MVKQueue* queue, uint64_t targetSeq) MVK_EXCLUDES(_sparseFinishMutex);
 	bool waitForQueueSparseHostFinish(MVKQueue* queue) MVK_EXCLUDES(_sparseFinishMutex);
@@ -1903,6 +1914,9 @@ public:
 	void flushGPUQueueIntervals(bool blocking = false) {
 		if (_gpuIntervalRecorder) { _gpuIntervalRecorder->flush(blocking); }
 	}
+	/** MoltenVK : persistent Darwin-cache active 2D RayGen telemetry fallback (alongside VkPipelineCache entry type 6). */
+	bool getPersistentActive2DRaygenMask(uint64_t pipelineKey, uint64_t& outMask) MVK_EXCLUDES(_rtPersistentTelemetryLock);
+	void recordPersistentActive2DRaygenMask(uint64_t pipelineKey, uint64_t mask, bool waitForDisk = false) MVK_EXCLUDES(_rtPersistentTelemetryLock);
 #if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
 	typedef void (*MVKSparsePreFlushFn)(void* ctx, id<MTLCommandBuffer> preFlushCB);
 	bool drainDeviceMTL3WorkBeforeSparseBind(MVKQueue* sparseQueue,
@@ -1914,6 +1928,7 @@ public:
 											 bool& outAnyPreCBTimelineWait,
 											 VkResult& outErr) API_AVAILABLE(macos(26.4), ios(26.4), tvos(26.4), visionos(26.4)) MVK_EXCLUDES(_sparseSubmitMutex);
 #endif
+	void consumeSparseSyncForSubmission(MVKQueue* queue, MVKQueueCommandBufferSubmission* sub);
 
 	/** MoltenVK : exact 64 KiB physical sparse-alias tracker types & queries. */
 	struct MVKSparsePhysTileKey {
@@ -2208,6 +2223,20 @@ protected:
 	uint32_t _maxCoalescedLowBWVertices = 8192u;
 	// Cached MTLGPUFamilyApple7 capability (uses trailing alignment padding before std::string; +0 B ABI).
 	bool _supportsApple7 = false;
+
+	// MoltenVK : persistent Darwin-cache active 2D RayGen telemetry store.
+	struct MVKRTPersistentTelemetryFlushState {
+		std::atomic<uint64_t> flushedGen{0};
+	};
+	void initPersistentRaygenTelemetry();
+	static void drainPersistentRaygenTelemetryQueue();
+	std::string _rtPersistentTelemetryPath;
+	bool _rtPersistentTelemetryDisabled = true;
+	std::shared_ptr<MVKRTPersistentTelemetryFlushState> _rtPersistentTelemetryFlushState;
+	std::mutex _rtPersistentTelemetryLock;
+	bool _rtPersistentTelemetryLoaded MVK_GUARDED_BY(_rtPersistentTelemetryLock) = false;
+	uint64_t _rtPersistentTelemetryDirtyGen MVK_GUARDED_BY(_rtPersistentTelemetryLock) = 0;
+	std::unordered_map<uint64_t, uint64_t> _rtPersistentActive2DRaygenMasks MVK_GUARDED_BY(_rtPersistentTelemetryLock);
 	std::atomic<uint32_t> _confirmedMetalFXSentinels{0};
 };
 using MVKSparsePhysTileKey = MVKDevice::MVKSparsePhysTileKey;

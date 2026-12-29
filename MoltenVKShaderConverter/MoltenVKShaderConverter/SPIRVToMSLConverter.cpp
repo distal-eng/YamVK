@@ -66,6 +66,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionOptions::matches(const SPIRVToMSLConv
 	if (entryPointName != other.entryPointName) { return false; }
 	if (mslEntryPointNameOverride != other.mslEntryPointNameOverride) { return false; }
 	if (rtEmbeddedAnyHitName != other.rtEmbeddedAnyHitName) { return false; }
+	if (rtSoftwareTraversal != other.rtSoftwareTraversal) { return false; }
 	if (tessPatchKind != other.tessPatchKind) { return false; }
 	if (numTessControlPoints != other.numTessControlPoints) { return false; }
 	if (shouldFlipVertexY != other.shouldFlipVertexY) { return false; }
@@ -830,6 +831,9 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			pMSLCompiler->set_rt_embedded_any_hit_name(shaderConfig.options.rtEmbeddedAnyHitName);
 		}
 
+		// software traversal. Set unconditionally (not only when true) so
+		// a recycled compiler object can never carry a stale mode into the next conversion.
+		pMSLCompiler->set_rt_software_traversal(shaderConfig.options.rtSoftwareTraversal);
 
 		// Resolve IO-layout-affecting specialization constants to literals (see the field's doc in
 		// SPIRVToMSLConverter.h). Must run BEFORE compile() — the stage-in/out flattening reads
@@ -846,6 +850,11 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 					c.m.c[0].r[0].u32 = fsc.second;
 					pMSLCompiler->unset_decoration(sc.id, spv::DecorationSpecId);
 				}
+			}
+		}
+		if (shaderConfig.options.mslOptions.rt_monolithic_stage) {
+			for (auto& sc : pMSLCompiler->get_specialization_constants()) {
+				pMSLCompiler->unset_decoration(sc.id, spv::DecorationSpecId);
 			}
 		}
 		// Unified LocalSizeId folding: when all three LocalSizeId operands have zero
@@ -1519,6 +1528,131 @@ uint32_t getRayTracingHitAttributeByteSize(const std::vector<uint32_t>& spirv,
 		// an exception here must never be read as "this pipeline needs no attribute bytes".
 		return 0;
 	}
+}
+
+// does this entry point REACH an OpRayQueryInitializeKHR?
+//
+// ⚠ REACHABILITY, NOT "does the module mention one". The two differ for a module carrying an
+// uncalled helper that runs a query — a shared GLSL header of ray-query utilities included by
+// an any-hit shader that never calls them is enough, and glslang keeps such functions. That
+// module converts and runs on the traversal hardware today, so answering "contains" for it
+// would move a WORKING pipeline onto the software path, which is exactly the regression
+// is required not to cause.
+//
+// It walks with SPIRV-Cross's own traverse_all_reachable_opcodes over the entry point's
+// function, which is the same machinery the converter's refusal is built on
+// (uses_ray_query_init, set by the opcode preprocessor). Deriving the answer from the same
+// traversal rather than re-implementing one is deliberate: if the two could disagree, a
+// pipeline could be selected for the hardware path and then refused by the converter.
+class MVKRTStageReachScanner : public SPIRV_CROSS_NAMESPACE::Compiler {
+public:
+	using SPIRV_CROSS_NAMESPACE::Compiler::Compiler;
+
+	struct Handler : SPIRV_CROSS_NAMESPACE::Compiler::OpcodeHandler {
+		explicit Handler(SPIRV_CROSS_NAMESPACE::Compiler& c) : OpcodeHandler(c) {}
+		mvk::MVKRTStageReachability reach;
+		std::unordered_set<uint32_t> worldSpaceVarIDs;
+		std::unordered_map<uint32_t, uint32_t> fnTraceCounts;
+		std::vector<uint32_t> fnStack;
+		std::unordered_set<uint32_t> activeStackFns;
+		static uint32_t satAddU32(uint32_t a, uint32_t b) {
+			return (a > UINT32_MAX - b) ? UINT32_MAX : (a + b);
+		}
+		bool follow_function_call(const SPIRV_CROSS_NAMESPACE::SPIRFunction& func) override {
+			if (activeStackFns.count(func.self)) { return false; }
+			auto it = fnTraceCounts.find(func.self);
+			if (it != fnTraceCounts.end()) {
+				uint32_t addTrace = it->second;
+				if (!fnStack.empty()) {
+					uint32_t callerID = fnStack.back();
+					fnTraceCounts[callerID] = satAddU32(fnTraceCounts[callerID], addTrace);
+				}
+				reach.traceRayCallCount = satAddU32(reach.traceRayCallCount, addTrace);
+				return false;
+			}
+			return true;
+		}
+		bool begin_function_scope(const uint32_t* args, uint32_t) override {
+			uint32_t calleeID = args[2];
+			fnStack.push_back(calleeID);
+			activeStackFns.insert(calleeID);
+			fnTraceCounts[calleeID] = 0;
+			return true;
+		}
+		bool end_function_scope(const uint32_t*, uint32_t) override {
+			uint32_t calleeID = fnStack.back();
+			uint32_t subTrace = fnTraceCounts[calleeID];
+			fnStack.pop_back();
+			activeStackFns.erase(calleeID);
+			if (!fnStack.empty()) {
+				uint32_t callerID = fnStack.back();
+				fnTraceCounts[callerID] = satAddU32(fnTraceCounts[callerID], subTrace);
+			}
+			return true;
+		}
+		bool handle(spv::Op opcode, const uint32_t* args, uint32_t length) override {
+			if (opcode == spv::OpRayQueryInitializeKHR) { reach.reachesRayQuery = true; }
+			else if (opcode == spv::OpTraceRayKHR) {
+				reach.reachesTraceRay = true;
+				reach.traceRayCallCount = satAddU32(reach.traceRayCallCount, 1u);
+				if (!fnStack.empty()) {
+					uint32_t callerID = fnStack.back();
+					fnTraceCounts[callerID] = satAddU32(fnTraceCounts[callerID], 1u);
+				}
+			}
+			else if (opcode == spv::OpExecuteCallableKHR) { reach.reachesCallable = true; }
+			if (!reach.readsWorldSpaceBuiltins && !worldSpaceVarIDs.empty() && args) {
+				for (uint32_t i = 0; i < length; i++) {
+					if (worldSpaceVarIDs.count(args[i])) {
+						reach.readsWorldSpaceBuiltins = true;
+						break;
+					}
+				}
+			}
+			return true;
+		}
+	};
+
+	mvk::MVKRTStageReachability scan(const std::string& entryName, spv::ExecutionModel model) {
+		auto& ep = get_entry_point(entryName, model);
+		Handler handler(*this);
+		ir.for_each_typed_id<SPIRV_CROSS_NAMESPACE::SPIRVariable>([&](uint32_t id, const SPIRV_CROSS_NAMESPACE::SPIRVariable& var) {
+			if (var.storage != spv::StorageClassInput) { return; }
+			if (!has_decoration(id, spv::DecorationBuiltIn)) { return; }
+			auto bi = static_cast<spv::BuiltIn>(get_decoration(id, spv::DecorationBuiltIn));
+			if (bi == spv::BuiltInObjectToWorldKHR ||
+				bi == spv::BuiltInWorldToObjectKHR ||
+				bi == spv::BuiltInObjectRayOriginKHR ||
+				bi == spv::BuiltInObjectRayDirectionKHR) {
+				handler.worldSpaceVarIDs.insert(id);
+			}
+		});
+		handler.fnStack.push_back(ep.self);
+		handler.activeStackFns.insert(ep.self);
+		handler.fnTraceCounts[ep.self] = 0;
+		traverse_all_reachable_opcodes(get<SPIRV_CROSS_NAMESPACE::SPIRFunction>(ep.self), handler);
+		return handler.reach;
+	}
+};
+
+MVK_PUBLIC_SYMBOL MVKRTStageReachability getRayTracingStageReachability(const std::vector<uint32_t>& spirv,
+																	  const std::string& entryName,
+																	  spv::ExecutionModel model) {
+	try {
+		MVKRTStageReachScanner scanner(spirv);
+		return scanner.scan(entryName, model);
+	} catch (...) {
+		// Unparseable, or no such entry point. Return conservatively true on every dimension
+		// so software-traversal gating refuses unsafe IFB ray-query stages and maxCallStackDepth
+		// falls back to the full API budget.
+		return {true, true, true, true, UINT32_MAX};
+	}
+}
+
+MVK_PUBLIC_SYMBOL bool rayTracingStageReachesRayQuery(const std::vector<uint32_t>& spirv,
+													  const std::string& entryName,
+													  spv::ExecutionModel model) {
+	return getRayTracingStageReachability(spirv, entryName, model).reachesRayQuery;
 }
 
 }

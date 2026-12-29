@@ -63,6 +63,24 @@ namespace mvk {
 		 */
 		std::string rtEmbeddedAnyHitName;
 
+		/**
+		 * SOFTWARE TRAVERSAL.
+		 * Set on EVERY stage conversion of a ray-tracing pipeline whose any-hit or
+		 * intersection stage reaches a ray query. Metal forbids ray traversal inside an
+		 * intersection function , so those stages are emitted as ordinary [[visible]]
+		 * dispatch-context stage functions instead, and OpTraceRayKHR walks an
+		 * intersection_query loop that calls them per candidate.
+		 *
+		 * ⚠ Must be identical across all stage conversions of one pipeline — it changes the
+		 * entry-point signature of two stage kinds and which function table their handles
+		 * index. It lives here rather than in mslOptions so it participates in matches() and
+		 * in the pipeline-cache archive without growing the byte-compared Options struct.
+		 *
+		 * ⚠ FALSE for any pipeline Metal can traverse in hardware, which is every pipeline
+		 * that works today: this path exists only for ones that cannot be created at all.
+		 */
+		bool rtSoftwareTraversal = false;
+
 		spv::ExecutionModel entryPointStage = spv::ExecutionModelMax;
 		spv::ExecutionMode tessPatchKind = spv::ExecutionModeMax;
 		uint32_t numTessControlPoints = 0;
@@ -576,6 +594,43 @@ namespace mvk {
 	 */
 	uint32_t getRayTracingHitAttributeByteSize(const std::vector<uint32_t>& spirv,
 	                                           const std::map<uint32_t, uint64_t>& specConstValues);
+
+	/**
+	 * static SPIR-V call-graph reachability summary for one ray-tracing stage
+	 * entry point across all functions statically reachable from it.
+	 */
+	struct MVKRTStageReachability {
+		bool reachesRayQuery = false;
+		bool reachesTraceRay = false;
+		bool reachesCallable = false;
+		bool readsWorldSpaceBuiltins = false;
+		uint32_t traceRayCallCount = 0;
+	};
+
+	/**
+	 * Ray tracing: returns static SPIR-V reachability of OpRayQueryInitializeKHR,
+	 * OpTraceRayKHR, and OpExecuteCallableKHR from the named entry point in a single IR walk.
+	 * On parse or entry-point lookup failure returns all true conservatively.
+	 */
+	MVKRTStageReachability getRayTracingStageReachability(const std::vector<uint32_t>& spirv,
+	                                                      const std::string& entryName,
+	                                                      spv::ExecutionModel model);
+
+	/**
+	 * returns whether the named entry point of this module REACHES an
+	 * OpRayQueryInitializeKHR. Asked of a pipeline's any-hit and intersection stages: a
+	 * yes on either means Metal cannot run that stage as an intersection function ,
+	 * so the whole pipeline switches to software traversal.
+	 *
+	 * ⚠ Reachability, not "the module mentions one" — a module with an uncalled ray-query
+	 * helper works on the traversal hardware today and must keep doing so.
+	 *
+	 * Returns true (the safe answer) if the module cannot be parsed or has no such entry
+	 * point; such a module fails conversion regardless.
+	 */
+	bool rayTracingStageReachesRayQuery(const std::vector<uint32_t>& spirv,
+	                                    const std::string& entryName,
+	                                    spv::ExecutionModel model);
 
 }
 #endif

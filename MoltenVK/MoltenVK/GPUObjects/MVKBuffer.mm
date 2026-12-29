@@ -275,6 +275,10 @@ uint64_t MVKBuffer::getMTLBufferGPUAddress() {
 MVKBuffer::MVKBuffer(MVKDevice* device, const VkBufferCreateInfo* pCreateInfo) : MVKResource(device), _usage(pCreateInfo->usage) {
     _byteAlignment = getMetalFeatures().mtlBufferAlignment;
     _byteCount = pCreateInfo->size;
+	_isSparse = mvkIsAnyFlagEnabled(pCreateInfo->flags, (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+														 VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+														 VK_BUFFER_CREATE_SPARSE_ALIASED_BIT));
+	_isSparseAliased = _isSparse && mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_BUFFER_CREATE_SPARSE_ALIASED_BIT);
 
 	for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
 		switch (next->sType) {
@@ -285,6 +289,9 @@ MVKBuffer::MVKBuffer(MVKDevice* device, const VkBufferCreateInfo* pCreateInfo) :
 				break;
 		}
 	}
+	if (mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR)) {
+		_device->recordSBTBufferSize(pCreateInfo->size);
+	}
 
 	for (const auto* next = (const VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
 		switch (next->sType) {
@@ -293,10 +300,90 @@ MVKBuffer::MVKBuffer(MVKDevice* device, const VkBufferCreateInfo* pCreateInfo) :
 				initExternalMemory(pExtMemInfo->handleTypes);
 				break;
 			}
+			case VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT:
+				_exportsMetalObject = true;
+				break;
 			default:
 				break;
 		}
 	}
+
+	// Last, after the usage-flags2 merge above: the backing needs the full usage set
+	// (the device-address allocation flag keys off it).
+	if (mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR)) {
+		_byteAlignment = std::max<VkDeviceSize>(_byteAlignment, 64);
+	}
+	if (getConfigurationResult() == VK_SUCCESS && usePlacementSparse()) {
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+		if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+			VkDeviceSize alignedLen = mvkAlignByteCount(std::max<VkDeviceSize>(_byteCount, 1), kMVKSparseBufferBlockSize);
+			const bool useUntracked = _device && _device->shouldUseUntrackedMetalResources() && !requiresTrackedMetalResource();
+			MTLResourceOptions opts = MTLResourceStorageModePrivate |
+				(useUntracked ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeTracked);
+			id<MTLBuffer> vbuf = [getMTLDevice() newBufferWithLength: alignedLen
+															 options: opts
+											 placementSparsePageSize: MTLSparsePageSize64];
+			if (!vbuf) {
+				setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateBuffer(): Could not allocate %llu-byte Metal 4 placement-sparse virtual buffer.", (unsigned long long)alignedLen));
+			} else {
+				_mtlBuffer = vbuf;
+				_device->makeResident(_mtlBuffer);
+				_device->getLiveResources().add(_mtlBuffer);
+				propagateDebugName();
+				_device->markHasSparseResource();
+				if (_isSparseAliased && getConfigurationResult() == VK_SUCCESS) {
+					_device->registerSparseAliasedResource();
+					if (usesDeviceAddress()) {
+						_device->registerSparseAliasedBDAResource();
+					}
+					_registeredSparseAliased = true;
+				}
+				_gpuAddress.store([_mtlBuffer gpuAddress], std::memory_order_release);
+				if (usesDeviceAddress()) {
+					_device->trackBufferAddress(this, true);
+					_isAddressTracked.store(true, std::memory_order_release);
+				}
+			}
+		}
+#endif
+	} else if (getConfigurationResult() == VK_SUCCESS && _isSparse && getMVKConfig().emulateSparseBinding) { initSparseBackingMemory(); }
+}
+
+// Under MVK_CONFIG_EMULATE_SPARSE_BINDING, a sparse buffer is fully resident from creation:
+// allocate the whole (block-rounded) backing now and bind it through the normal path, which
+// also caches the GPU address — engines read vkGetBufferDeviceAddress() before binding
+// anything, and an unbacked buffer hands them 0. vkQueueBindSparse() then has nothing left
+// to do but signal. The memory is host-visible (free on unified memory) to keep a future
+// map-redirect fallback possible, and this object owns it.
+void MVKBuffer::initSparseBackingMemory() {
+	VkMemoryAllocateFlagsInfo flagsInfo = {};
+	flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+	flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+	uint32_t memTypes = (getPhysicalDevice()->getAllMemoryTypes() &
+						 getPhysicalDevice()->getHostVisibleMemoryTypes() &
+						 ~getPhysicalDevice()->getLazilyAllocatedMemoryTypes());
+	if ( !memTypes ) { memTypes = getPhysicalDevice()->getAllMemoryTypes(); }
+
+	VkMemoryAllocateInfo allocInfo = {};
+	allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocInfo.pNext = usesDeviceAddress() ? &flagsInfo : nullptr;
+	allocInfo.allocationSize = mvkAlignByteCount(_byteCount, kMVKSparseBufferBlockSize);
+	allocInfo.memoryTypeIndex = __builtin_ctz(memTypes);
+
+	MVKDeviceMemory* mvkMem = getDevice()->allocateMemory(&allocInfo, nullptr);
+	VkResult rslt = mvkMem->getConfigurationResult();
+	if (rslt == VK_SUCCESS) { rslt = bindDeviceMemory(mvkMem, 0); }
+	if (rslt != VK_SUCCESS) {
+		// bindDeviceMemory() may have already pointed _deviceMemory at this memory;
+		// detach before destroying it, or the buffer's own teardown reads freed memory.
+		if (_deviceMemory == mvkMem) { MVKDeviceMemory::removeBuffer(&_deviceMemory, this); }
+		mvkMem->destroy();
+		setConfigurationResult(reportError(rslt, "vkCreateBuffer(): Could not allocate the %llu-byte resident backing for a sparse buffer (MVK_CONFIG_EMULATE_SPARSE_BINDING).", allocInfo.allocationSize));
+		return;
+	}
+	_ownedBackingMemory = mvkMem;
+	getDevice()->warnSparseBindingEmulationUse();
 }
 
 void MVKBuffer::initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes) {

@@ -984,9 +984,57 @@ MVKQueueSubmission::~MVKQueueSubmission() {
 VkResult MVKQueueCommandBufferSubmission::execute() {
 
 	_queue->_submissionCaptureScope->beginScope();
+	_activeCBIsPrefilled = false;
+	if (false) {
+	} else {
+		_encodingContext.fenceSlots = _queue->getBarrierFenceSlots();
+	}
+
+	const bool hasUnreadyWait = hasAnyUnsatisfiedWait();
+	const bool subTimelineBlocked = hasUnreadyWait || (_queue && _queue->hasPendingTimelineWait());
+	_hasUnreadyWait = hasUnreadyWait;
+	_encodingContext.submissionHasPendingWait = subTimelineBlocked;
+	if (subTimelineBlocked && !_timelineHeldUnreadySignals) {
+		for (auto& ss : _signalSemaphores) { ss.retainUnreadyBinarySignal(); }
+		_timelineHeldUnreadySignals = true;
+	}
+	std::shared_ptr<std::atomic<uint64_t>> tlWaitCounter = nullptr;
+	if (hasUnreadyWait && _queue) {
+		tlWaitCounter = _queue->getPendingTimelineWaitCounter();
+		if (tlWaitCounter) {
+			tlWaitCounter->fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
+
+	if (_device) {
+		_device->consumeSparseSyncForSubmission(_queue, this);
+	}
+	if (_queue) {
+		_queue->noteMTL3WorkSubmitted();
+	}
 
 	// If using encoded semaphore waiting, do so now.
-	for (auto& ws : _waitSemaphores) { ws.encodeWait(getActiveMTLCommandBuffer()); }
+	// Long-CB attribution: these are the waits that sit at the HEAD of the submission's first
+	// MTLCommandBuffer — the position where long command-buffer stalls occur. Journal each before
+	// encoding it, into the journal the first commit will hand to the X-record handler.
+	for (auto& ws : _waitSemaphores) {
+		ws.journalWait(_encodingContext.journal(), 0);
+		ws.encodeWait(getActiveMTLCommandBuffer());
+	}
+
+	// Transfer tlWaitCounter decrement to _activeMTLCommandBuffer completion BEFORE submitCommandBuffers()
+	// (because prefilled CB handoff may commit _activeMTLCommandBuffer mid-submission); if no CB was
+	// created (e.g. OOM), release the count immediately so it never leaks.
+	if (tlWaitCounter) {
+		id<MTLCommandBuffer> tlWaitCB = _activeMTLCommandBuffer;
+		if (tlWaitCB) {
+			[tlWaitCB addCompletedHandler: ^(id<MTLCommandBuffer>) {
+				tlWaitCounter->fetch_sub(1, std::memory_order_acq_rel);
+			}];
+		} else {
+			tlWaitCounter->fetch_sub(1, std::memory_order_acq_rel);
+		}
+	}
 
 	// Wait time from an async vkQueueSubmit() call to starting submit and encoding of the command buffers
 	addPerformanceInterval(_queue->getPerformanceStats().queue.waitSubmitCommandBuffers, _creationTime);
@@ -996,6 +1044,10 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
 
 	// If using encoded semaphore signaling, do so now.
 	for (auto& ss : _signalSemaphores) { ss.encodeSignal(getActiveMTLCommandBuffer()); }
+
+	if (_queue) {
+		_queue->noteMTL3WorkSubmitted();
+	}
 
 	// Commit the last MTLCommandBuffer.
 	// Nothing after this because callback might destroy this instance before this function ends.

@@ -1605,6 +1605,22 @@ public:
 	static constexpr uint64_t kMVKLargeBlitDeferFlushThresholdBytes = 2ull * 1024ull * 1024ull;
 	void flushBlitEncoderIfPendingBarriersAndLarge(uint64_t transferBytes);
 
+	/**
+	 * MoltenVK : Scratch slice inside an encoder-cached temp MTLBuffer ring.
+	 * `offset` includes `alloc->_offset` for binding / GPU-address calculation;
+	 * `needsBarrier` is true when wrapping onto slot 0 inside the same concurrent
+	 * compute encoder so all prior ring readers drain before overwriting slot 0.
+	 */
+	struct MVKRTScratchSlice {
+		const MVKMTLBufferAllocation* alloc = nullptr;
+		NSUInteger offset = 0;
+		bool needsBarrier = false;
+	};
+
+	/** Acquire/reuse encoder-cached RT scratch buffers (32-slot compact IFB ring or Indirect2 shadow SBT). */
+	MVKRTScratchSlice acquireRTCompactIFBBuffer(NSUInteger minBytes, id<MTLComputeCommandEncoder> mtlEncoder);
+	const MVKMTLBufferAllocation* acquireRTShadowHitSBTInd2Buffer(NSUInteger minBytes, id<MTLComputeCommandEncoder> mtlEncoder);
+
 	/** Encoder-cached reusable scratch slots for indirect and multi-TG scan GS draws (with optional OOM step-down). */
 	enum MVKGSIndirectScratchSlot : uint32_t {
 		kMVKGSIndirectScratchVtxOut    = 0,

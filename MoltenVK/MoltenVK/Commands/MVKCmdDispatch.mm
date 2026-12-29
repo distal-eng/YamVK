@@ -166,6 +166,39 @@ static bool mvkRTLaunchObs() {
  */
 static constexpr NSUInteger kMVKRTLaunchTgRows = 4;
 
+/**
+ *  parse "<digits>x<digits>" and NOTHING else — each side one or more ASCII digits,
+ * exactly one lowercase `x`, the end of the string, both sides non-zero, and neither wider than
+ * five digits. The characters are validated BEFORE anything is converted, because every numeric
+ * scanner in libc is more permissive than that: MEASURED on the T1 parser (`sscanf "%ux%u%c"`),
+ * ' 32x 4' and '+32x4' were ACCEPTED as 32x4, '-32x4' became w=4294967264 and was refused as
+ * "larger than the PSO can run" rather than as malformed, and '32x-1' became h=4294967295. Five
+ * digits bound each side far above any threadgroup (the product is then held to the PSO's cap at
+ * the use site) and keep the product inside NSUInteger. Returns false for anything else.
+ */
+
+/**
+ * pipeline trace with a W x H x 1 threadgroup instead of the default below. A MEASUREMENT arm for
+ * field A/B legs, default off. The title's launch ran 32x32 under the pre-T3 default
+ *the only other shape flown before T2, 16x1 through
+ * TG_CAP_BELOW_SIMD, read -12 % natively and +15 % in the title, so only the title can judge a
+ *
+ * A VALUE knob, not a flag (knob registry invariant): "<W>x<H>" and nothing else
+ * (mvkParseWxH). A malformed value, or a shape above the scheduler PSO's
+ * maxTotalThreadsPerThreadgroup, is REFUSED with one warning and the launch keeps its default
+ * shape — never clamped, so a leg cannot fly a shape it did not ask for. The shape actually
+ * launched is the X.r record's `tg=` either way (MVKQueue.mm), and that is a leg's delivery proof:
+ * stderr does not survive external loaders.
+ *
+ * Parsed once and silently: the warning is emitted at the use site, outside this static's
+ * initialisation guard, because reportMessage reaches app callbacks that may record a trace.
+ */
+struct MVKRTTgShapeKnob { MTLSize shape; bool malformed; char raw[32]; };
+static const MVKRTTgShapeKnob& mvkRTPipeTestTgShape() {
+	static const MVKRTTgShapeKnob kOff = { MTLSizeMake(0, 0, 0), false, {} };
+	return kOff;
+}
+
 
 
 static void mvkNoteRTLaunch(uint32_t w, uint32_t h, uint32_t d, bool isIndirect) {

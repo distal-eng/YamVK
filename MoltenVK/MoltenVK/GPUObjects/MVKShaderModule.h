@@ -205,6 +205,7 @@ protected:
 	friend MVKShaderCacheIterator;
 	friend MVKShaderLibraryCache;
 	friend MVKShaderModule;
+	friend MVKPipelineCache;
 	friend class MVKGraphicsPipeline;
 	friend MVKRayTracingPipeline;
 

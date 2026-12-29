@@ -34,6 +34,7 @@
 #include <unordered_set>
 #include <ostream>
 #include <mutex>
+#include <functional>
 
 #import <Metal/Metal.h>
 
@@ -1405,6 +1406,12 @@ public:
 	/** Returns the live thread-safe handle to this cache (null if created EXTERNALLY_SYNCHRONIZED). */
 	std::shared_ptr<MVKLivePipelineCacheHandle> getLiveHandle() const { return _liveHandle; }
 
+	/** Returns the warm observed heavy-RayGen stage-table bitmask for `pipelineKey` if recorded. */
+	bool getPipelineActive2DRaygenMask(uint64_t pipelineKey, uint64_t& outMask);
+
+	/** Registers a live RT pipeline's GPU telemetry slot for harvesting on serialization/merge/lookup. */
+	void registerRTRaygenTelemetrySlot(const std::shared_ptr<MVKRTRaygenTelemetrySlot>& slot);
+
 	/** Acquires the pipeline cache lock and clears cached serialization size. */
 	void markDirtySynchronized() MVK_EXCLUDES(_shaderCacheLock);
 
@@ -1426,7 +1433,8 @@ protected:
 										   VkPipelineCreationFeedback* pShaderFeedback,
 										   uint64_t startTime);
 	void ensureDataSizeImpl();		// the ONE place a counting pass happens; see writeDataImpl()
-	VkResult writeDataImpl(size_t* pDataSize, void* pData);
+	VkResult writeDataImpl(size_t* pDataSize, void* pData,
+	                       MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4>& retiredSlots);
 	VkResult mergePipelineCachesImpl(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
 	id<MTLBinaryArchive> getMTLBinaryArchive(std::string& outWarning);
 	id<MTLBinaryArchive> getMTLBinaryArchiveRT(std::string& outWarning);
@@ -1439,11 +1447,13 @@ protected:
 	void recordAsyncArchiveWarning(std::string&& warning) MVK_EXCLUDES(_archiveWarningLock);
 	std::string takeAsyncArchiveWarning() MVK_EXCLUDES(_archiveWarningLock);
 	void markDirty();
+	void harvestRTRaygenTelemetryImpl(MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4>& outRetiredSlots);
 
 	std::unordered_map<MVKShaderModuleKey, MVKShaderLibraryCache*> _shaderCache;
 	std::unordered_map<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>> _pipelineSamplerLodBiasMasks;
 	std::unordered_map<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>> _pipelineSamplerReductionMasks;
 	std::unordered_map<uint64_t, uint64_t> _pipelineActive2DRaygenMasks;
+	std::vector<std::shared_ptr<MVKRTRaygenTelemetrySlot>> _rtRaygenTelemetrySlots;
 	std::shared_ptr<MVKLivePipelineCacheHandle> _liveHandle;
 	size_t _dataSize = 0;
 	std::mutex _shaderCacheLock;

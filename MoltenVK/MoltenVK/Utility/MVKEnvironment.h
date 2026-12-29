@@ -627,6 +627,11 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #   define MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES 1
 #endif
 
+/** Force ray-tracing hit-SBT planar 8B-stride compact IFB table even when native IFB strides would be legal. Disabled by default. */
+#ifndef MVK_CONFIG_FORCE_COMPACT_IFB
+#   define MVK_CONFIG_FORCE_COMPACT_IFB 0
+#endif
+
 /**
  * Coalesce hoisted IndirectCountPrep dispatches into a live app compute encoder when legal,
  * inserting a buffer-scope memory barrier on concurrent compute encoders. Enabled by default (`1`).
