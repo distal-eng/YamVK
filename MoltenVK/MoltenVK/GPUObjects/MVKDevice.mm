@@ -79,6 +79,21 @@ static const uint32_t kNVVendorId = 0x10de;
 
 static const uint32_t kMaxTimeDomains = 2;
 
+/**
+ * There is deliberately no advertisement constant for `robustBufferAccess2` or
+ * `nullDescriptor` any more.  Both read a plain `false` at the one report site, exactly as upstream
+ * MoltenVK writes them, because neither feature is implemented here any longer.
+ *
+ * The pair used to be one constant each, so the bit an app saw and the machinery the driver laid
+ * out could not drift.  That discipline is still worth having if either is ever re-implemented —
+ * but re-implementing them needs a reader, and common translation layers (vkd3d-proton,
+ * which requires both at device creation) never reached the requirement: it fails one stage
+ * earlier, at instance creation, on an entry point placed permanently out of scope.
+ *
+ * ⚠ `robustBufferAccess` — the Vulkan 1.0 feature — is a DIFFERENT bit and is still honoured here.
+ * Its implementation is the bounds clamps (`MVKDevice:robustBufferAccessByDefault`).
+ */
+
 
 #pragma mark -
 #pragma mark MVKMTLDeviceCapabilities
@@ -3746,6 +3761,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uint32_t mtlFeatures = 0;
 	mtlFeatures |= (_isUsingMetalArgumentBuffers ? 1u : 0u) << 0;
 	mtlFeatures |= (supportsFragmentShaderBarycentric() ? 1u : 0u) << 3;
+	mtlFeatures |= (getMVKConfig().enableRobustBufferAccess ? 1u : 0u) << 4;
 	mtlFeatures |= (getMVKConfig().forcePositionInvariant ? 1u : 0u) << 5;
 	mtlFeatures |= ((supportsFramebufferFetchSubpasses()) ? 1u : 0u) << 6;
 	mtlFeatures |= ((_gpuCapabilities.isAppleGPU) ? 1u : 0u) << 7;
@@ -3755,7 +3771,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 31;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 32;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
@@ -4343,6 +4359,10 @@ bool mvkAtomic64LockFreeUnsafe() {
 		return s && s[0] == '1' && s[1] == '\0';
 	}();
 	return lockFree;
+}
+
+bool mvkRobustBufferAccessForced() {
+	return false;
 }
 
 
@@ -5751,6 +5771,48 @@ id<MTLBuffer> MVKDevice::getDummyBlitMTLBuffer() {
 	return _dummyBlitMTLBuffer;
 }
 
+// one top-level structure's Metal resource ID over the null range's zero, so every "null"
+// acceleration-structure descriptor on this device traces THAT structure and the null-descriptor
+// gates read a hit where the contract says miss. The exchange makes the first caller win, so the
+// structure aliased is the first one a probe builds; the range's zero table words then give the
+// hit instance-SBT offset 0. A plain host store into Shared memory that no command buffer is
+// reading yet — the probes build their structures before they trace.
+
+// the zero vertex buffer a null vertex-buffer binding is bound to.
+// Storage mode SHARED and an explicit memset, not Private: Metal does not promise a new buffer's
+// contents, and "reads return zero" is the whole point of this allocation.  256 bytes is plenty —
+// per tests arm V a fetch past the end reads zero too, so the length only
+// has to be legal, not large.  Reported the same way the dummy blit buffer is, and for the same
+// reason: the failure is a Metal validation error at draw time, not a crash here —
+// the report happens after the unlock).
+id<MTLBuffer> MVKDevice::getNullVertexMTLBuffer() {
+	if ( !_nullVertexMTLBuffer ) {
+		bool refused = false;
+		{
+			lock_guard<mutex> lock(_rezLock);
+			if ( !_nullVertexMTLBuffer ) {
+				@autoreleasepool {
+					// ⚠ BUILD INTO A LOCAL AND PUBLISH LAST (end-of-session review R1). The outer
+					// test above runs WITHOUT _rezLock, so the instant this member is non-nil a
+					// second thread can return it from that test and bind it to a draw. Assigning
+					// the member BEFORE the memset published a buffer whose contents were not yet
+					// zero — the one property this allocation exists to have. Metal does not
+					// promise a new buffer's contents, so nothing else makes them zero.
+					// The nil-guard gate's `publish` arm asserts the shape: no `.contents` write
+					// may go through the member itself. Keep the memset on the local.
+					id<MTLBuffer> nullVtxBuf = [_physicalDevice->_mtlDevice newBufferWithLength: 256
+																						options: MTLResourceStorageModeShared];
+					if (nullVtxBuf) { memset(nullVtxBuf.contents, 0, 256); }
+					_nullVertexMTLBuffer = nullVtxBuf;
+				}
+				refused = !_nullVertexMTLBuffer;
+			}
+		}
+		if (refused) { reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the 256-byte zero vertex buffer."); }
+	}
+	return _nullVertexMTLBuffer;
+}
+
 id<MTLComputePipelineState> MVKDevice::getCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	os_unfair_lock_lock(&_convertPSOLock);
 	if ( !_traceRaysConvertMTLComputePipelineState ) {
@@ -6230,6 +6292,7 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	initPerformanceTracking();
 	enableExtensions(pCreateInfo);
 	enableFeatures(pCreateInfo);
+	initRobustnessMachinery();
 	initQueues(pCreateInfo);
 	reservePrivateData(pCreateInfo);
 	initConfiguration();
@@ -6345,6 +6408,18 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	// device-resident 128B zero buffer for branchless device SSBO
 	// robustBufferAccess loads <= 128B. Graceful nil fallback leaves _robustZeroMTLBuffer = nil
 	// so pipelines fall back to bounded branch guards if allocation fails.
+	{
+		id<MTLBuffer> zeroBuf = [_physicalDevice->getMTLDevice() newBufferWithLength: 128
+		                                                                      options: MTLResourceStorageModeShared];	// retained
+		if ( !zeroBuf ) {
+			reportWarning(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateDevice(): could not allocate 128-byte robust zero buffer; device SSBO robust loads will use branch guards.");
+		} else {
+			memset(zeroBuf.contents, 0, 128);
+			setMetalObjectLabel(zeroBuf, @"Robust zero buffer");
+			makeResident(zeroBuf);
+			_robustZeroMTLBuffer = zeroBuf;
+		}
+	}
 
 #if MVK_MACOS
 	// After enableExtensions
@@ -6517,6 +6592,44 @@ void MVKDevice::initPhysicalDevice(MVKPhysicalDevice* physicalDevice, const VkDe
 		case MVKSemaphoreStyleSingleQueue:
 			MVKLogInfo("Vulkan semaphores using Metal implicit guarantees within a single queue.");
 			break;
+	}
+}
+
+// derive the robustness machinery predicates from what this VkDevice
+// ENABLED.  Called from the constructor immediately after enableFeatures() and before initQueues(),
+// so it is settled before anything can create a descriptor set layout, a descriptor pool or a
+// pipeline — the three things that have to agree about it.
+//
+// ⚠ ENABLED, not advertised.  `robustBufferAccess` is a Vulkan FEATURE: a device that did not ask
+// for it is not owed its behaviour, and arming the clamps for it would change the MSL of every
+// shader it compiles to implement a contract it never entered.
+//
+// this used to derive a second predicate, `_useNullDescriptor`, from `VK_KHR_robustness2`.
+// Both robustness2 buffer-side bits are gone — advertised `false` and implemented nowhere — so the
+// only question left here is whether the v1 clamps are on.
+void MVKDevice::initRobustnessMachinery() {
+	// `robustBufferAccess` (the Vulkan 1.0 feature) is advertised true, but only arms
+	// buffer and vertex-input clamps by default when MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS=1
+	// (permanent default-off opt-in, `enableRobustBufferAccess`), or under the test force knob.
+	// Note `_useInlineUniformBlockMeta` is ALSO enabled whenever both `inlineUniformBlock` and
+	// `pipelineRobustness` are enabled so per-pipeline VkPipelineRobustnessCreateInfo overrides
+	// work on inline uniform blocks even when global opt-in is off.
+	const bool enableRBA = (bool)getMVKConfig().enableRobustBufferAccess;
+	_robustBufferAccessByDefault = (_enabledFeatures.robustBufferAccess && enableRBA) ||
+	                               mvkRobustBufferAccessForced();
+	_useInlineUniformBlockMeta = _robustBufferAccessByDefault ||
+	                             (_enabledInlineUniformBlockFeatures.inlineUniformBlock &&
+	                              _enabledPipelineRobustnessFeatures.pipelineRobustness);
+
+	// One record per VkDevice on the observation channel the perf legs already arm
+	// (MVK_PRESENT_OBS_FILE; append, like every record there).  It is what lets a real-title leg say
+	// which device it measured WITHOUT trusting the process environment: the opt-in, the bit the app
+	// ENABLED, and the two predicates above.
+	static const char* const obsPath = getenv("MVK_PRESENT_OBS_FILE");
+	if (obsPath && *obsPath) {
+		mvkAppendPresentObsFmt(obsPath, "RB enable_rba=%d rba=%d use_iub_meta=%d robust_default=%d\n",
+		                       (int)enableRBA, (int)_enabledFeatures.robustBufferAccess,
+		                       (int)_useInlineUniformBlockMeta, (int)_robustBufferAccessByDefault);
 	}
 }
 
@@ -6876,6 +6989,10 @@ MVKDevice::~MVKDevice() {
 		[_atomic64LockTableBuffer release];
 	}
 
+	if (_robustZeroMTLBuffer) {
+		removeResidency(_robustZeroMTLBuffer);
+		[_robustZeroMTLBuffer release];
+	}
 
 	// the null acceleration-structure range. Every descriptor set that holds
 	// its address is a child object and is gone by now (VUID-vkDestroyDevice-device-05137).
@@ -7073,6 +7190,14 @@ void MVKDevice::warnSparseBindingEmulationUse() {
 					  "MVK_CONFIG_EMULATE_SPARSE_BINDING=1: allocating full resident backing upfront for sparse VkBuffer; "
 					  "vkQueueBindSparse() is a synchronization-only no-op and host vkMapMemory() writes to separate "
 					  "VkDeviceMemory allocations will not alias this buffer. Reported once per device.");
+	}
+}
+
+void MVKDevice::warnUntrackedBufferHeapFallback() {
+	if ((_emulationLogMask.fetch_or(kMVKEmuLogUntrackedBufferHeapFallback, std::memory_order_relaxed) & kMVKEmuLogUntrackedBufferHeapFallback) == 0u) {
+		reportWarning(VK_SUCCESS,
+					  "VkBuffer bound to an Untracked MTLHeap is falling back to Tracked MTLStorageMode/MTLHazardTrackingModeTracked "
+					  "due to external/host/dedicated-buffer hazard guards. Reported once per device.");
 	}
 }
 

@@ -438,6 +438,7 @@ namespace mvk {
 		bool needsAtomic64LockTable = false;
 		bool usesEmulatedInt64Atomics = false;
 		bool emulatedInt64AtomicsMinMaxOnly = false;
+		bool needsRobustZeroBuffer = false;
 		bool emitsMeshSlabDispatch = false;
 		bool needsMeshSlabSpecConstant = false;
 		bool hasDemotedFramebufferFetchInput = false;

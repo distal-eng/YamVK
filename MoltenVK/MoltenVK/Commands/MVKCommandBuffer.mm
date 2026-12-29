@@ -1700,25 +1700,150 @@ void MVKCommandEncoder::beginNextSubpass(MVKCommand* subpassCmd, VkSubpassConten
 	}
 }
 
-// Sets the current render subpass to the subpass with the specified index.
-// End current Metal renderpass before updating subpass index.
+// Sets the current render subpass to the subpass with the specified index. Closes EVERY open encoder before the
+// subpass-dependency barriers: setBarrier() runs only after every encoder whose stage it names has closed, because
+// the updateFence and the fence-slot rotation are encoded at close (upstream 8a1c2d71 dropped this order).
+void MVKCommandEncoder::encodeFusedNextSubpass(MVKCommand* subpassCmd,
+											   VkSubpassContents subpassContents,
+											   uint32_t subpassIndex) {
+	if (shouldSkipOOMOrFailedRenderPass()) {
+		_lastMultiviewPassCmd = subpassCmd;
+		_subpassContents = subpassContents;
+		_renderSubpassIndex = subpassIndex;
+		_multiviewPassIndex = 0;
+		return;
+	}
+	MVKRenderPass* renderPass = _pEncodingContext->getRenderPass();
+	MVKRenderSubpass* prevSubpass = getSubpass();
+	MVKRenderSubpass* nextSubpass = renderPass->getSubpass(subpassIndex);
+	const bool dsChanged = (prevSubpass->isDepthAttachmentUsed() != nextSubpass->isDepthAttachmentUsed()) ||
+						   (prevSubpass->isStencilAttachmentUsed() != nextSubpass->isStencilAttachmentUsed());
+	const bool needsSparseAliasSplit = renderPass->needsSparseAliasSplitForSubpass(this, subpassIndex);
+	if (needsSparseAliasSplit) {
+		if (_mtlRenderEncoder) { encodeStoreActions(true); }
+		endCurrentMetalEncoding();
+		setInUnfusedSubpassEncoder(false);
+		markSubpassModeNeedsSync();
+		renderPass->encodeSubpassDependencyBarriers(this, subpassIndex);
+		_lastMultiviewPassCmd = subpassCmd;
+		_subpassContents = subpassContents;
+		_renderSubpassIndex = subpassIndex;
+		_multiviewPassIndex = 0;
+		_renderPassFailed = false;
+		if (dsChanged) { getMtlGraphics().dirtyDepthStencilRenderState(); }
+		beginMetalRenderPass(kMVKCommandUseRestartSubpass, false);
+		return;
+	}
+	if (isInUnfusedSubpassEncoder()) {
+		// Close prevSubpass unfused encoder with prevSubpass store actions BEFORE flipping mode & subpass.
+		if (_mtlRenderEncoder) { encodeStoreActions(true); }
+		setInUnfusedSubpassEncoder(false);
+		markSubpassModeNeedsSync();
+		_lastMultiviewPassCmd = subpassCmd;
+		_subpassContents = subpassContents;
+		_renderSubpassIndex = subpassIndex;
+		_multiviewPassIndex = 0;
+		if (dsChanged) { getMtlGraphics().dirtyDepthStencilRenderState(); }
+		if (_mtlRenderEncoder) {
+			restartInternalMetalRenderPass();
+		}
+		return;
+	}
+	_lastMultiviewPassCmd = subpassCmd;
+	_subpassContents = subpassContents;
+	_renderSubpassIndex = subpassIndex;
+	_multiviewPassIndex = 0;
+	if (hasElidedRODSBarrierInPass()) {
+		latchPendingRODSChainGuard();
+	} else {
+		markSubpassModeNeedsSync();
+	}
+	if (dsChanged) {
+		getMtlGraphics().dirtyDepthStencilRenderState();
+	}
+	if (_mtlRenderEncoder && getMVKConfig().debugMode) {
+		[_mtlRenderEncoder insertDebugSignpost: @"vkCmdNextSubpass (fused)"];
+	}
+}
+
 void MVKCommandEncoder::setSubpass(MVKCommand* subpassCmd,
 								   VkSubpassContents subpassContents,
 								   uint32_t subpassIndex,
 								   MVKCommandUse cmdUse) {
-	encodeStoreActions();
-	endMetalRenderEncoding();
-
 	MVKRenderPass* renderPass = _pEncodingContext->getRenderPass();
+
+	// Phase 1: Fused framebuffer-fetch subpass transition — keep MTLRenderCommandEncoder open!
+	if (cmdUse == kMVKCommandUseNextSubpass &&
+		renderPass &&
+		renderPass->isSubpassInSameFusedGroup(_renderSubpassIndex, subpassIndex)) {
+		encodeFusedNextSubpass(subpassCmd, subpassContents, subpassIndex);
+		return;
+	}
+
+	encodeStoreActions();
+	setInUnfusedSubpassEncoder(false);
+	markSubpassModeNeedsSync();
+	if (false) {
+		endMetalRenderEncoding(true);
+	} else {
+		endMetalRenderEncoding(true);
+		// METAL-CR2-M2: when coalescing P1 (no hoist) -> P2 (has hoist) after a live open compute
+		// encoder C0 that has NO pending Vertex dependency, close C0 first so P2's indirect-count prep
+		// does not fuse into C0 and serialize P1 behind the entire unrelated C0 compute workload.
+		const bool coalesceIndirectPrep = (subpassIndex == 0 &&
+										   _multiviewPassIndex == 0 &&
+										   canCoalesceIndirectPrepIntoLiveCompute() &&
+										   (!renderPass || !renderPass->hasSubpassDependenciesFor(subpassIndex)) &&
+										   (!hasCoalescedHoistCandidate() ||
+											(subpassCmd && subpassCmd->hasHoistCandidate()) ||
+											hasPendingBarrierDstStage(kMVKBarrierStageVertex)));
+		if ( !coalesceIndirectPrep ) {
+			endCurrentMetalEncoding();
+		}
+	}
+	_hasDeferredSubpassResolve = false;
+	_hasDeferredUntrackedDSResolve = false;
+	clearBoundRenderPassAttachmentMasks();
+	clearDeferredInPassBarrierPairs();
+	if (shouldSkipOOMPass()) {
+		_lastMultiviewPassCmd = subpassCmd;
+		_subpassContents = subpassContents;
+		_renderSubpassIndex = subpassIndex;
+		_multiviewPassIndex = 0;
+		return;
+	}
+
 	if (renderPass) { renderPass->encodeSubpassDependencyBarriers(this, subpassIndex); }
 
 	_lastMultiviewPassCmd = subpassCmd;
 	_subpassContents = subpassContents;
 	_renderSubpassIndex = subpassIndex;
 	_multiviewPassIndex = 0;
+	_renderPassFailed = false;
 
 	auto& mtlFeats = getMetalFeatures();
 	_canUseLayeredRendering = mtlFeats.layeredRendering && (mtlFeats.multisampleLayeredRendering || getSubpass()->getSampleCount() == VK_SAMPLE_COUNT_1_BIT);
+
+	// Indirect-count draw prep hoist (profiling earlier lever #1): look ahead over this
+	// subpass's recorded commands and encode every vkCmdDraw*IndirectCount's clamp / ICB-build
+	// dispatch HERE — one compute encoder (the ICB builds reset their pooled slots in-kernel),
+	// before the Metal render pass opens — so those draws execute in-pass with no store/restart. Must run after the subpass
+	// dependency barriers above (its fence waits are the per-draw path's) and before
+	// beginMetalRenderPass (which closes the prep encoders and opens the render encoder).
+	MVKPrePassComputeSession prePass;
+	mvkPlanIndirectCountPrep(this, subpassCmd, subpassContents, prePass);
+	mvkPlanSubpassGSPrep(this, subpassCmd, subpassContents, prePass);
+	if (prePass.enc) {
+		getMtlCompute()._exists.descriptorSetData.reset();
+		endCurrentMetalEncoding();
+		if (getDevice()->barriersUseFences()) {
+			setBarrier((1ull << kMVKBarrierStageVertex),
+					   (1ull << kMVKBarrierStageVertex) |
+					   (1ull << kMVKBarrierStageObjectMesh) |
+					   (prePass.hasHoistedGS ? (1ull << kMVKBarrierStageFragment) : 0ull));
+		}
+	}
+	planSubpassMemorylessMaterialization(subpassCmd, subpassContents);
 
 	beginMetalRenderPass(cmdUse);
 }

@@ -956,6 +956,7 @@ static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLC
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::ViewRange,     results.needsViewRangeBuffer);
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::DrawId,        results.needsDrawId);
 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::Atomic64LockTable,  results.needsAtomic64LockTable);
+	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::RobustZero,        results.needsRobustZeroBuffer);
 
 	typedef SPIRV_CROSS_NAMESPACE::SPIRType SPIRType;
 	bool isArgBuf[kMVKMaxDescriptorSetCount] = {};
@@ -4473,6 +4474,12 @@ bool MVKGraphicsPipeline::addAppMeshShaderToPipeline(MTLMeshRenderPipelineDescri
 	// Mark ONLY the device-immutable RobustZero buffer slot immutable (all descriptor sets,
 	// discrete UBOs/SSBOs, and set*Bytes implicit slots remain MTLMutabilityDefault due to pooled
 	// MTLDescriptorPool sub-allocation and dynamic bytes uploads).
+	if (ctx.stageResources[meshSlot].implicitBuffers.needed.has(MVKImplicitBuffer::RobustZero)) {
+		uint32_t rzIdx = implicit[MVKImplicitBuffer::RobustZero];
+		if (rzIdx != kMVKImplicitBufferIndexInvalid && rzIdx < getMetalFeatures().maxPerStageBufferCount) {
+			plDesc.meshBuffers[rzIdx].mutability = MTLMutabilityImmutable;
+		}
+	}
 	return true;
 }
 
@@ -4577,6 +4584,12 @@ bool MVKGraphicsPipeline::addTaskShaderToPipeline(MTLMeshRenderPipelineDescripto
 	_layout->populateBindOperations(ctx.stageResources[kMVKShaderStageVertex].bindScript, shaderConfig, spv::ExecutionModelVertex);
 	if ( !verifyImplicitBuffers(kMVKShaderStageVertex, ctx) ) { return false; }
 	// Mark ONLY the device-immutable RobustZero buffer slot immutable.
+	if (ctx.stageResources[kMVKShaderStageVertex].implicitBuffers.needed.has(MVKImplicitBuffer::RobustZero)) {
+		uint32_t rzIdx = implicit[MVKImplicitBuffer::RobustZero];
+		if (rzIdx != kMVKImplicitBufferIndexInvalid && rzIdx < getMetalFeatures().maxPerStageBufferCount) {
+			plDesc.objectBuffers[rzIdx].mutability = MTLMutabilityImmutable;
+		}
+	}
 	return true;
 }
 
@@ -5300,6 +5313,7 @@ void MVKGraphicsPipeline::addFragmentOutputToPipeline(T* plDesc,
 // the one offset no vertex-stage implicit buffer uses (see the assignments below), and is taken
 // only when 14 has no room (collectVertexRobustnessAttrs).
 static constexpr uint32_t kMVKVertexRobustnessImplicitOffset = 14;
+static constexpr uint32_t kMVKVertexRobustnessFallbackOffset = 6;
 
 // Initializes the shader conversion config used to prepare the MSL library used by this pipeline.
 void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -5371,6 +5385,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	// (the CTS families that would adjudicate it skip on every
 	// portability-subset implementation), so in a shipping run this is off and costs nothing;
 	// `getEnabledRobustness2Features().robustBufferAccess2` is what turns it on.
+	shaderConfig.options.mslOptions.robust_buffer_access = ctx.robustBufferAccess;	//
 
 	VkShaderStageFlags activeStages = 0;
 	if (pCreateInfo->pStages) {
@@ -5641,6 +5656,156 @@ void MVKGraphicsPipeline::addVertexInputToShaderConversionConfig(SPIRVToMSLConve
         shaderConfig.shaderInputs.push_back(si);
     }
 
+	collectVertexRobustnessAttrs(shaderConfig, pCreateInfo, ctx);
+}
+
+// how many components a Metal vertex format supplies. Vulkan expands an
+// attribute whose format has fewer than four with (0, 0, 0, 1), and that expansion is what Metal's
+// own out-of-bounds vertex fetch delivers (tests test) — so this is
+// exactly the bit the shader-side guard needs to reproduce it.  The list is the full set
+// MVKPixelFormats maps to (`grep -o 'addMTLVertexFormatDesc( *[A-Za-z0-9_]*' MVKPixelFormats.mm`).
+static uint32_t mvkMTLVertexFormatComponentCount(MTLVertexFormat mtlFmt) {
+	switch (mtlFmt) {
+		case MTLVertexFormatChar:                  case MTLVertexFormatCharNormalized:
+		case MTLVertexFormatUChar:                 case MTLVertexFormatUCharNormalized:
+		case MTLVertexFormatShort:                 case MTLVertexFormatShortNormalized:
+		case MTLVertexFormatUShort:                case MTLVertexFormatUShortNormalized:
+		case MTLVertexFormatHalf:                  case MTLVertexFormatFloat:
+		case MTLVertexFormatInt:                   case MTLVertexFormatUInt:
+			return 1;
+		case MTLVertexFormatChar2:                 case MTLVertexFormatChar2Normalized:
+		case MTLVertexFormatUChar2:                case MTLVertexFormatUChar2Normalized:
+		case MTLVertexFormatShort2:                case MTLVertexFormatShort2Normalized:
+		case MTLVertexFormatUShort2:               case MTLVertexFormatUShort2Normalized:
+		case MTLVertexFormatHalf2:                 case MTLVertexFormatFloat2:
+		case MTLVertexFormatInt2:                  case MTLVertexFormatUInt2:
+			return 2;
+		case MTLVertexFormatChar3:                 case MTLVertexFormatChar3Normalized:
+		case MTLVertexFormatUChar3:                case MTLVertexFormatUChar3Normalized:
+		case MTLVertexFormatShort3:                case MTLVertexFormatShort3Normalized:
+		case MTLVertexFormatUShort3:               case MTLVertexFormatUShort3Normalized:
+		case MTLVertexFormatHalf3:                 case MTLVertexFormatFloat3:
+		case MTLVertexFormatInt3:                  case MTLVertexFormatUInt3:
+		case MTLVertexFormatFloatRG11B10:          case MTLVertexFormatFloatRGB9E5:
+			return 3;
+		case MTLVertexFormatChar4:                 case MTLVertexFormatChar4Normalized:
+		case MTLVertexFormatUChar4:                case MTLVertexFormatUChar4Normalized:
+		case MTLVertexFormatUChar4Normalized_BGRA:
+		case MTLVertexFormatShort4:                case MTLVertexFormatShort4Normalized:
+		case MTLVertexFormatUShort4:               case MTLVertexFormatUShort4Normalized:
+		case MTLVertexFormatHalf4:                 case MTLVertexFormatFloat4:
+		case MTLVertexFormatInt4:                  case MTLVertexFormatUInt4:
+		case MTLVertexFormatInt1010102Normalized:  case MTLVertexFormatUInt1010102Normalized:
+			return 4;
+		default:
+			// An unmapped or substituted format. 4 means "no expansion", which leaves the
+			// out-of-range value at an all-zero vector — the same answer Metal gives for a
+			// four-component format, and the one that cannot invent a 1 that was never there.
+			return 4;
+	}
+}
+
+// capture, per attribute, the VULKAN quantities robustBufferAccess2's
+// vertex bound is defined in terms of.  Deliberately taken from `pVertexInputState` rather than
+// from the MTLVertexDescriptor addVertexInputToPipeline() builds: that descriptor carries
+// TRANSLATED offsets and bindings (an attribute whose offset exceeds its stride is re-based onto a
+// synthetic binding) and a format that may have been vector-truncated to fit the stride, none of
+// which is what `VUID-vkCmdDraw-None-02721` bounds.
+void MVKGraphicsPipeline::collectVertexRobustnessAttrs(SPIRVToMSLConversionConfiguration& shaderConfig,
+                                                       const VkGraphicsPipelineCreateInfo* pCreateInfo,
+                                                       MVKGraphicsCompileContext& ctx) {
+	shaderConfig.options.mslOptions.vertex_input_robustness = false;
+	shaderConfig.options.mslOptions.vertex_bounds_buffer_index = 0;
+	shaderConfig.options.mslOptions.vertex_bounds_count = 0;
+
+	uint32_t maxLocs = getDeviceProperties().limits.maxVertexInputAttributes;
+	if (!ctx.isTwinCompile) {
+		_vertexRobustnessAttrs.clear();
+
+		if ( isMeshShaderPipeline() || !mvkPipelineNeedsVertexInputRobustness(this, pCreateInfo) ) { return; }	// the vertexInputs member
+
+		const VkPipelineVertexInputStateCreateInfo* pVI = isMeshShaderPipeline() ? nullptr : pCreateInfo->pVertexInputState;
+		if ( !pVI ) { return; }
+
+		const VkPipelineVertexInputDivisorStateCreateInfo* pDivisors = nullptr;
+		for (const auto* next = (VkBaseInStructure*)pVI->pNext; next; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO) {
+				pDivisors = (const VkPipelineVertexInputDivisorStateCreateInfo*)next;
+				break;
+			}
+		}
+
+		for (uint32_t vaIdx = 0; vaIdx < pVI->vertexAttributeDescriptionCount; vaIdx++) {
+			const VkVertexInputAttributeDescription* pVKVA = &pVI->pVertexAttributeDescriptions[vaIdx];
+			// ⚠ NOT filtered by `isShaderInputLocationUsed`. That predicate reads `outIsUsedByShader`,
+			// which conversion WRITES — it is false for every input at this point, because this runs
+			// before the shader is converted, and filtering on it collected nothing at all (measured:
+			// the dumped MSL carried the robustBufferAccess2 clamps and no vertex guard). A location
+			// the shader never reads costs one unused table slot and nothing else: the converter emits
+			// a guard only for stage-in members that exist.
+			// The converter refuses a location the table does not cover rather than reading past it;
+			// mirror that here so the refusal cannot depend on which side noticed first.
+			if (pVKVA->location >= maxLocs) { continue; }
+
+			MVKVertexRobustnessAttr attr = {};
+			attr.location = pVKVA->location;
+			attr.binding = pVKVA->binding;
+			attr.attrOffset = pVKVA->offset;
+			attr.attrSize = getPixelFormats()->getBytesPerBlock(pVKVA->format);
+			attr.divisor = 1;
+			attr.staticStride = 0;
+			attr.perInstance = false;
+			attr.formatHasFourComponents =
+				mvkMTLVertexFormatComponentCount(getPixelFormats()->getMTLVertexFormat(pVKVA->format)) >= 4;
+
+			for (uint32_t vbIdx = 0; vbIdx < pVI->vertexBindingDescriptionCount; vbIdx++) {
+				const VkVertexInputBindingDescription* pVKVB = &pVI->pVertexBindingDescriptions[vbIdx];
+				if (pVKVB->binding != pVKVA->binding) { continue; }
+				attr.staticStride = pVKVB->stride;
+				attr.perInstance = (pVKVB->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE);
+				break;
+			}
+			if (attr.perInstance && pDivisors) {
+				for (uint32_t i = 0; i < pDivisors->vertexBindingDivisorCount; i++) {
+					const auto& d = pDivisors->pVertexBindingDivisors[i];
+					if (d.binding == pVKVA->binding) { attr.divisor = d.divisor; break; }
+				}
+			}
+			_vertexRobustnessAttrs.push_back(attr);
+		}
+	}
+
+	if (_vertexRobustnessAttrs.empty()) { return; }
+
+	auto& vtxImplicit = ctx.stageResources[kMVKShaderStageVertex].implicitBuffers;
+	vtxImplicit.needed.add(MVKImplicitBuffer::VertexRobustness);
+
+	// implicit buffers sit at FIXED offsets above the reserved vertex bindings, and the guard's
+	// is the highest (14), so it is the first to run out of room.  The CTS case
+	// pipeline.monolithic.pipeline_cache.robustness.vertex_input: one stride-4 binding whose 16 RGBA32
+	// attributes sit at offsets 4*i needs 15 translated bindings, so 16 are reserved, offset 14 is
+	// vertex binding 30 = Metal buffer 0, inside the vertex stage's descriptor buffers (it reads a
+	// storage buffer), and verifyImplicitBuffers() refused the pipeline ("no free slot") although most
+	// of the implicit range was empty.  Whether the guard is needed is known HERE, before conversion, so it can move:
+	// when — and only when — offset 14 does not fit, take offset 6, which no vertex-stage implicit
+	// buffer uses (0-5, 7, 8, 9-12, 13 and 14 are the others; initShaderConversionConfig), and only if
+	// THAT fits; otherwise leave it for verifyImplicitBuffers() to refuse exactly as before.
+	// "Fits" is verifyImplicitBuffers()' own test, so every pipeline that created before this keeps
+	// offset 14 and byte-identical MSL; only a pipeline that used to be refused sees the new slot.
+	// Everything downstream reads ids[VertexRobustness]: the MSL option below (part of the shader
+	// cache key, MVKPipeline.mm's cereal list) and bindVertexInputBounds() / bindMetalResources().
+	// the refusal.
+	static constexpr bool noRelocate = false;
+	const uint32_t descBufCnt = _descriptorBufferCounts.stages[kMVKShaderStageVertex];
+	auto fits = [descBufCnt](uint32_t idx) { return idx != kMVKImplicitBufferIndexInvalid && idx >= descBufCnt; };
+	if ( !noRelocate && !fits(vtxImplicit.ids[MVKImplicitBuffer::VertexRobustness]) ) {
+		uint32_t alt = getImplicitBufferIndex(kMVKShaderStageVertex, kMVKVertexRobustnessFallbackOffset);
+		if (fits(alt)) { vtxImplicit.ids[MVKImplicitBuffer::VertexRobustness] = (uint8_t)alt; }
+	}
+
+	shaderConfig.options.mslOptions.vertex_input_robustness = true;
+	shaderConfig.options.mslOptions.vertex_bounds_buffer_index = vtxImplicit.ids[MVKImplicitBuffer::VertexRobustness];
+	shaderConfig.options.mslOptions.vertex_bounds_count = maxLocs;
 }
 
 // Initializes the shader outputs in a shader conversion config from the next stage input.
@@ -5805,8 +5970,16 @@ uint8_t MVKGraphicsPipeline::populateStageSamplerAndRobustConfig(SPIRVToMSLConve
 																 MVKShaderStage slotStage,
 																 const MVKGraphicsCompileContext& ctx,
 																 uint32_t descBufferCount) {
-	(void)shaderConfig; (void)slotStage; (void)ctx; (void)descBufferCount;
-	return 0;
+	uint8_t activeStageMask = 0;
+	uint32_t rzIdx = ctx.stageResources[slotStage].implicitBuffers.ids[MVKImplicitBuffer::RobustZero];
+	bool useDevRobustZero = shaderConfig.options.mslOptions.robust_buffer_access &&
+							!false &&
+							getDevice()->getRobustZeroMTLBuffer() != nil &&
+							rzIdx != kMVKImplicitBufferIndexInvalid &&
+							rzIdx >= descBufferCount;
+	shaderConfig.options.mslOptions.enable_device_robust_zero = useDevRobustZero;
+	shaderConfig.options.mslOptions.robust_zero_buffer_index = useDevRobustZero ? rzIdx : 0;
+	return activeStageMask;
 }
 
 MVKMTLFunction MVKGraphicsPipeline::getMTLFunction(SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -7247,7 +7420,10 @@ void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConf
 	configureAppleSiliconMSLOptions(shaderConfig.options.mslOptions, /*isRayTracing=*/true);
 	// Layout-free scalar fp64 demotion (see the graphics-side note).
 	shaderConfig.options.mslOptions.demote_fp64_to_fp32 = true;
-	(void)robustBufferAccess;
+	shaderConfig.options.mslOptions.robust_buffer_access = robustBufferAccess;
+	bool useDevRobustZero = robustBufferAccess && !false && getDevice()->getRobustZeroMTLBuffer() != nil;
+	shaderConfig.options.mslOptions.enable_device_robust_zero = useDevRobustZero;
+	shaderConfig.options.mslOptions.robust_zero_buffer_index = 0;
 	shaderConfig.options.mslOptions.rt_intersection_function_buffer = hasIntersectionFnStage;
 	// a ZEROED SBT record is a null shader and must dispatch nothing. Always on in a
 	// shipping run; this knob is strictly for fault-injection testing.
@@ -7604,7 +7780,8 @@ static bool mvkBuildMonolithicRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc,
 		outResult.resultInfo.needsDynamicOffsetBuffer |= rinfo.needsDynamicOffsetBuffer;
 		outResult.resultInfo.usesPhysicalStorageBufferAddressesCapability |= rinfo.usesPhysicalStorageBufferAddressesCapability;
 		outResult.resultInfo.needsAtomic64LockTable |= rinfo.needsAtomic64LockTable;
-			anyFastMathPragmas |= (monoJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
+			outResult.resultInfo.needsRobustZeroBuffer |= rinfo.needsRobustZeroBuffer;
+		anyFastMathPragmas |= (monoJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
 		                       monoJobs[j].config.options.mslOptions.supports_msl_version(3, 2));
 		if (rinfo.usesEmulatedInt64Atomics) {
 			anyAtomic64 = true;
@@ -7919,7 +8096,8 @@ static bool mvkBuildHybridRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>&
 		outResult.resultInfo.needsDynamicOffsetBuffer |= rinfo.needsDynamicOffsetBuffer;
 		outResult.resultInfo.usesPhysicalStorageBufferAddressesCapability |= rinfo.usesPhysicalStorageBufferAddressesCapability;
 		outResult.resultInfo.needsAtomic64LockTable |= rinfo.needsAtomic64LockTable;
-			anyFastMathPragmas |= (hybridJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
+			outResult.resultInfo.needsRobustZeroBuffer |= rinfo.needsRobustZeroBuffer;
+		anyFastMathPragmas |= (hybridJobs[j].config.options.mslOptions.use_fast_math_pragmas &&
 		                       hybridJobs[j].config.options.mslOptions.supports_msl_version(3, 2));
 		if (rinfo.usesEmulatedInt64Atomics) {
 			anyAtomic64 = true;
@@ -10581,9 +10759,13 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.memory_model_fences,
 				opt.replace_recursive_inputs,
 				opt.agx_manual_cube_grad_fixup,
+				opt.robust_buffer_access,
 				// keyed — the same vertex module converts with and without
 				// the vertex-input guard, and the guard's buffer index and table size are baked
 				// into the MSL, so all three belong in the cache key.
+				opt.vertex_input_robustness,
+				opt.vertex_bounds_buffer_index,
+				opt.vertex_bounds_count,
 				opt.supports_device_atomic64_min_max,
 				opt.emulate_device_atomic64,
 				opt.safe_subgroup_reduce,
@@ -10633,6 +10815,8 @@ namespace SPIRV_CROSS_NAMESPACE {
 				// machinery in a mesh-only pipeline and without it under a task stage.
 				opt.mesh_slab_dispatch,
 				opt.enable_per_vertex_inputs,
+				opt.enable_device_robust_zero,
+				opt.robust_zero_buffer_index,
 				opt.subgroup_ballot_32bit,
 				opt.rt_plain_triangle_pass,
 				opt.rt_test_apple10_ifb_mask64,
@@ -10837,6 +11021,7 @@ namespace mvk {
 				scr.needsAtomic64LockTable,
 				scr.usesEmulatedInt64Atomics,
 				scr.emulatedInt64AtomicsMinMaxOnly,
+				scr.needsRobustZeroBuffer,
 				scr.emitsMeshSlabDispatch,
 				scr.needsMeshSlabSpecConstant,
 				scr.hasDemotedFramebufferFetchInput,
@@ -11399,13 +11584,13 @@ static int64_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 // is the overwhelmingly likely shape, since nearly every new option is a bool.
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(12);		// sizeof 220, archive 208, pad 12
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(13);		// sizeof 236, archive 223, pad 13
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(72);		// sizeof 344, archive 272, pad 72 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(73);		// sizeof 360, archive 287, pad 73 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
@@ -11413,8 +11598,8 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(216);		// sizeof 584, archive 368, pad 216 (contains collections)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(62);		// sizeof 232, archive 170, pad 62 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(217);		// sizeof 600, archive 383, pad 217 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(61);		// sizeof 232, archive 171, pad 61 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection

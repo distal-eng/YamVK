@@ -672,6 +672,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 	// backend saturates them at end of main so the hardware slot gets cull, not clip, semantics.
 	uint32_t cullSatFirst = 0xFFFFFFFFu, cullSatEnd = 0;
 	shaderConfig.outFallbackUsedBindings.clear();
+	conversionResult.resultInfo.needsRobustZeroBuffer = false;
 	conversionResult.resultInfo.emitsMeshSlabDispatch = false;
 	conversionResult.resultInfo.needsMeshSlabSpecConstant = false;
 	conversionResult.resultInfo.meshSlabSpecConstantID = 0;
@@ -1039,6 +1040,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			// (without it, geometry culling fails on both drawn
 			// triangles while its CULLED expectation still "passed", which is why that arm alone
 			// could never have caught this).
+			pMSLCompiler->add_robust_buffer_access_exempt_descriptor_set(gsSyntheticDescriptorSet);
 			// The synthetic set is not a Vulkan descriptor set: MoltenVK binds both buffers
 			// directly (setMeshBuffer/setMeshBytes at the reserved indices), so it must bypass
 			// Metal argument buffers — otherwise the argument-buffer padding pass rejects the
@@ -1087,6 +1089,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 		}
 
 		conversionResult.msl = pMSLCompiler->compile();
+		conversionResult.resultInfo.needsRobustZeroBuffer = pMSLCompiler->needs_robust_zero_buffer();
 		conversionResult.resultInfo.emitsMeshSlabDispatch = pMSLCompiler->emits_mesh_slab_dispatch();
 		conversionResult.resultInfo.needsMeshSlabSpecConstant = pMSLCompiler->needs_mesh_slab_spec_constant();
 		conversionResult.resultInfo.hasDemotedFramebufferFetchInput = pMSLCompiler->has_demoted_msl_framebuffer_fetch_subpass_input();

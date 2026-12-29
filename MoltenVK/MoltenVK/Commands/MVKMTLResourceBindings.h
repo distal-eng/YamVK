@@ -33,7 +33,7 @@ class MVKImage;
 typedef struct MVKVertexMTLBufferBinding {
 	union { id<MTLBuffer> mtlBuffer = nil; id<MTLBuffer> mtlResource; }; // aliases
 	VkDeviceSize offset = 0;
-	uint32_t size = 0;
+	VkDeviceSize size = 0;  // the VULKAN RANGE of this binding, 64-bit: never narrow it (review R10)
 	uint32_t stride = 0;
 } MVKVertexMTLBufferBinding;
 

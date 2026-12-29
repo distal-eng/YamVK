@@ -343,8 +343,6 @@ struct MVKVertexBoundsKey {
 	}
 };
 
-#pragma mark - MVKMetalRenderCommandEncoderState
-
 struct MVKStageResourceBindings {
 	id<MTLTexture> textures[kMVKMaxTextureCount];
 	struct Buffer {
@@ -416,6 +414,24 @@ struct MVKMetalGraphicsCommandEncoderStateQuickReset {
 
 	/** Flags that mark whether a render state matches the current Vulkan render state. */
 	MVKRenderStateFlags _stateReady;
+	/** Invalidates depth/stencil, depth-bias, and depth-bounds readiness across fused subpass transitions. */
+	void dirtyDepthStencilRenderState() {
+		_stateReady.removeAll({
+			MVKRenderStateFlag::DepthCompareOp,
+			MVKRenderStateFlag::DepthTestEnable,
+			MVKRenderStateFlag::DepthWriteEnable,
+			MVKRenderStateFlag::StencilCompareMask,
+			MVKRenderStateFlag::StencilOp,
+			MVKRenderStateFlag::StencilTestEnable,
+			MVKRenderStateFlag::StencilWriteMask,
+			MVKRenderStateFlag::DepthBias,
+			MVKRenderStateFlag::DepthBiasEnable,
+#if MVK_XCODE_26
+			MVKRenderStateFlag::DepthBounds,
+			MVKRenderStateFlag::DepthBoundsTestEnable,
+#endif
+		});
+	}
 	/** Other single-bit flags. */
 	MVKMetalRenderEncoderStateFlags _flags;
 
@@ -428,6 +444,12 @@ struct MVKMetalGraphicsCommandEncoderStateQuickReset {
 	uint8_t _frontFace;
 	MVKPolygonMode _polygonMode;
 	uint8_t _provokingVertexMode;
+
+	/** see MVKVertexBoundsKey. Zeroed with the rest of this struct per Metal encoder. */
+	MVKVertexBoundsKey _vertexBoundsKey;
+
+	/** : whether the last bound GS->Mesh draw used the lazy argbuf fallback PSO/resources. */
+	bool _lastGSArgBufFallback;
 
 	// Memset 0 to here to clear.
 	// DO NOT memset sizeof(*this), or you'll clear padding, which is used by subclasses.
@@ -512,6 +534,9 @@ struct MVKMetalComputeCommandEncoderState {
 	id<MTLComputePipelineState> _pipeline;
 
 	MVKPipeline* _vkPipeline;
+
+	/** see MVKVertexBoundsKey — the vertex-as-compute path's copy. Zeroed per Metal encoder. */
+	MVKVertexBoundsKey _vertexBoundsKey;
 
 	// Everything above here can be reset by a memset from the beginning of the struct to offsetof(struct, MEMSET_RESET_LINE)
 	struct {} MEMSET_RESET_LINE;

@@ -207,14 +207,53 @@ VkResult MVKCmdBindVertexBuffers<N>::setContent(MVKCommandBuffer* cmdBuff,
 												const VkDeviceSize* pSizes,
 												const VkDeviceSize* pStrides) {
 	_firstBinding = firstBinding;
+	_sparseAliasedMask = 0;
 	_bindings.clear();	// Clear for reuse
     _bindings.reserve(bindingCount);
     MVKVertexMTLBufferBinding b;
     for (uint32_t bindIdx = 0; bindIdx < bindingCount; bindIdx++) {
         MVKBuffer* mvkBuffer = (MVKBuffer*)pBuffers[bindIdx];
+		if ( !mvkBuffer ) {
+			// a NULL vertex-buffer binding, which `nullDescriptor` permits
+			// (VUID-vkCmdBindVertexBuffers2-pBuffers-04111 forbids it only when the feature is off).
+			// Vulkan requires every value fetched through it to be zero
+			// (chapters/fxvertex.adoc:811), and no emitted MSL can reach the fetch — Metal's
+			// MTLVertexDescriptor performs it before the shader runs.  Binding the device's zero
+			// buffer is exact anyway, for a MEASURED reason: an index whose fetch lands inside it
+			// reads zeros, and an index whose fetch lands PAST it reads zero too, because an Apple
+			// GPU bounds-checks vertex fetch (tests arm V, both slices).
+			// ⚠ Before this, `pBuffers[i] == VK_NULL_HANDLE` dereferenced null right here.
+			b.mtlBuffer = cmdBuff->getDevice()->getNullVertexMTLBuffer();
+			b.offset = 0;
+			b.size = 0;
+			b.stride = pStrides ? (uint32_t)pStrides[bindIdx] : 0;
+			_bindings.push_back(b);
+			continue;
+		}
         b.mtlBuffer = mvkBuffer->getMTLBuffer();
         b.offset = mvkBuffer->getMTLBufferOffset() + pOffsets[bindIdx];
-		b.size = pSizes ? uint32_t(pSizes[bindIdx] == VK_WHOLE_SIZE ? mvkBuffer->getByteCount() - pOffsets[bindIdx] : pSizes[bindIdx]) : 0;
+        if (bindIdx < 32u && mvkBuffer->isSparseAliased()) { _sparseAliasedMask |= (1u << bindIdx); }
+		// `size` is the binding's VULKAN RANGE measured from the bound
+		// offset, and it is now filled on EVERY path, not only when the app passed `pSizes`.
+		// robustBufferAccess2's vertex bound is stated against that range
+		// (`VUID-vkCmdDraw-None-02721`), and Metal's own fixed-function bound is the MTLBuffer's
+		// length, which is a DIFFERENT and weaker number whenever the VkBuffer is a sub-range of
+		// its MTLBuffer (tests test). Nothing read this field before
+		// this item, so widening when it is written changes no other behaviour.
+		VkDeviceSize vtxRemaining = mvkBuffer->getByteCount() > pOffsets[bindIdx]
+		                            ? mvkBuffer->getByteCount() - pOffsets[bindIdx] : 0;
+		VkDeviceSize vtxRange = (pSizes && pSizes[bindIdx] != VK_WHOLE_SIZE) ? pSizes[bindIdx] : vtxRemaining;
+		// ⚠ NO NARROWING CAST HERE, AND THE FIELD IS 64-BIT ON PURPOSE (end-of-session review
+		// R10). This used to be `uint32_t(std::min(...))`. A VkBuffer bound as a vertex buffer
+		// may be tens of GiB — `maxBufferLength` can exceed 4 GiB on Apple Silicon and nothing clamps
+		// a vertex binding to 4 GiB — so the cast WRAPPED: a 5 GiB range stored 1 GiB, and an
+		// exact 4 GiB range stored ZERO. Since this field IS the bound
+		// `bindVertexInputBounds` enforces, so a wrapped value silently REPLACES every attribute
+		// past the wrapped limit with the format-expanded zero — at 4 GiB exactly, even vertex 0
+		// — with no error anywhere. The two readers already compute in uint64 and already
+		// saturate the LIMIT they publish at ~0u, so a 64-bit field needs nothing else to be
+		// exact.
+		b.size = std::min(vtxRange, vtxRemaining);
 		b.stride = pStrides ? (uint32_t)pStrides[bindIdx] : 0;
         _bindings.push_back(b);
     }

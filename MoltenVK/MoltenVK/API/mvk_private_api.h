@@ -263,6 +263,7 @@ typedef struct {
 	VkBool32 concurrentComputeDispatch;                                        /**< MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH */
 	VkBool32 forceCompactIFB;                                                  /**< MVK_CONFIG_FORCE_COMPACT_IFB */
 	VkBool32 untrackedVulkanResources;                                         /**< MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES */
+	VkBool32 enableRobustBufferAccess;                                         /**< MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS */
 	VkBool32 coalesceIndirectPrepCompute;                                      /**< MVK_CONFIG_COALESCE_INDIRECT_PREP_COMPUTE */
 	VkBool32 inlineComputeQueryReset;                                          /**< MVK_CONFIG_INLINE_COMPUTE_QUERY_RESET */
 	VkBool32 inlineComputeCopyBuffer;                                          /**< MVK_CONFIG_INLINE_COMPUTE_COPY_BUFFER */

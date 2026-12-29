@@ -947,6 +947,27 @@ public:
 	const MVKPhysicalDevice* getPhysicalDevice() const { return _physicalDevice; }
 
 	/**
+	 * MoltenVK (re-scoped to the LOGICAL device by ): does an INLINE UNIFORM
+	 * BLOCK descriptor get a `spvDescMeta` record carrying its byte size?
+	 *
+	 * MoltenVK gives an inline uniform block the `OutlinedData` GPU layout — a POINTER in the
+	 * argument buffer to bytes held elsewhere in the set's allocation — and registers it with the
+	 * converter as an ordinary buffer resource (`addResourceBindingToShaderConfig`,
+	 * MVKPipeline.mm), never as SPIRV-Cross's inlined `inline_uniform_blocks`.  So the emitter
+	 * bounds an access to it exactly like a uniform buffer's, out of the metadata record at the
+	 * binding's argument-buffer resource index — a slot `writeAuxOffsets` has always RESERVED for
+	 * it and nothing ever wrote.  With the clamps on, that read a range nobody published.
+	 *
+	 * ⚠ ONE predicate, for the reason the clamps have one: the aux-array sizing, the writer and the
+	 * compiled clamps must agree.  It follows whether the clamps can be on at all on THIS logical
+	 * device — the enabled `robustBufferAccess` (the Vulkan 1.0 feature has these clamps and no other
+	 * implementation) or the robustness force diagnostic knob — so a device that runs no clamps lays its
+	 * descriptor sets out byte-identically to before this item. removed the third and fourth
+	 * sources, the ENABLED `robustBufferAccess2` and `nullDescriptor`.
+	 */
+	bool usesInlineUniformBlockMeta() const { return _useInlineUniformBlockMeta; }
+
+	/**
 	 * MoltenVK : the DEVICE's default for the converter's buffer clamps and the vertex
 	 * guard — what a pipeline gets when no VkPipelineRobustnessCreateInfo says otherwise:
 	 * `robustBufferAccess` gated on MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS (permanent default-off
@@ -1356,6 +1377,26 @@ public:
 	id<MTLBuffer> getDummyBlitMTLBuffer();
 
 	/**
+	 * MoltenVK : a zero-filled MTLBuffer to stand in for a NULL vertex-buffer binding.
+	 *
+	 * Vulkan: "If a vertex input attribute is bound to a vertex input binding that is
+	 * VK_NULL_HANDLE, the values taken from memory are considered to be zero"
+	 * (chapters/fxvertex.adoc:811).  Nothing in the emitted MSL can reach that fetch — Metal's
+	 * MTLVertexDescriptor performs it before the shader runs — so the only mechanism available is
+	 * what is BOUND, and it is exact here for a MEASURED reason:
+	 *
+	 *   * an index whose fetch lands inside this buffer reads its zeros, and
+	 *   * an index whose fetch lands past it reads ZERO as well — tests,
+	 *     arm V: a vertex fetch past the end of a heap-placed vertex buffer with a LIVE neighbour
+	 *     returned 0x00000000 in all four components for every past-the-end vertex, on both the
+	 *     arm64 and the x86_64 slice.  An Apple GPU bounds-checks vertex fetch.
+	 *
+	 * So every index reads zero regardless of stride, offset or draw size, and the buffer's own
+	 * length is not load-bearing.  It is small on purpose.
+	 */
+	id<MTLBuffer> getNullVertexMTLBuffer();
+
+	/**
 	 * Returns whether MTLCommandBuffers can be prefilled.
 	 *
 	 * This depends both on whether the app config has requested prefilling, and whether doing so will
@@ -1471,6 +1512,7 @@ public:
 	void warnSamplerReductionEmulationUse(uint32_t mode);
 	void warnSamplerLodBiasDropped(float bias);
 	void warnSparseBindingEmulationUse();
+	void warnUntrackedBufferHeapFallback();
 	void warnForcedDepthBoundsSkipped(float minBound, float maxBound);
 	void noteRayTracingPipelineCreated(MVKRTSWTraversalReason swReason, bool dualPassHW);
 
@@ -2051,6 +2093,7 @@ protected:
 	void initConfiguration();
 	void reservePrivateData(const VkDeviceCreateInfo* pCreateInfo);
 	void enableFeatures(const VkDeviceCreateInfo* pCreateInfo);
+	void initRobustnessMachinery();	// MoltenVK ; must run after enableFeatures
 	template<typename S> void enableFeatures(S* pEnabled, const S* pRequested, const S* pAvailable, uint32_t count);
 	template<typename S> void enableFeatures(S* pRequested, VkBool32* pEnabledBools, const VkBool32* pRequestedBools, const VkBool32* pAvailableBools, uint32_t count);
 	void enableExtensions(const VkDeviceCreateInfo* pCreateInfo);
@@ -2089,7 +2132,11 @@ protected:
 	VkPhysicalDevice##structName##Features##extnSfx _enabled##structName##Features;
 #include "MVKDeviceFeatureStructs.def"
 
-	id<MTLFence> _barrierFences[kMVKBarrierStageCount][kMVKBarrierFenceCount];
+	// MoltenVK : the robustness predicates, derived from the ENABLED features in the
+	// constructor, immediately after enableFeatures() and before anything that can lay out a
+	// descriptor set or compile a shader.  See usesInlineUniformBlockMeta() above for why they are
+	// here and not on the physical device. (removed a third, `_useNullDescriptor`.)
+	bool _useInlineUniformBlockMeta = false;
 	bool _robustBufferAccessByDefault = false;	// see robustBufferAccessByDefault
 
 	id<MTLFence> _encoderSerialFence = nil;
@@ -2187,6 +2234,9 @@ protected:
 	std::atomic<uint8_t> _createdSamplerLoweringMask{0};
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
+	mutable std::mutex _observedSamplerMasksLock;
+	std::unordered_map<uint64_t, uint64_t> _observedLodBiasMasks MVK_GUARDED_BY(_observedSamplerMasksLock);
+	std::unordered_map<uint64_t, uint64_t> _observedReductionMasks MVK_GUARDED_BY(_observedSamplerMasksLock);
 	std::atomic<uint32_t> _sparseAliasedResourceCount{0};
 	std::atomic<bool> _hasAnySparseResource{false};
 	std::atomic<uint64_t> _sparseResourceStateEpoch{0};
@@ -2316,7 +2366,114 @@ uint32_t mvkAtomic64LockCellsLog2();
  */
 bool mvkAtomic64LockFreeUnsafe();
 
+/**
+ * MoltenVK : force the converter's robustBufferAccess2 clamps ON even though the
+ * `robustBufferAccess2` FEATURE is still advertised false (the Phase-2 CTS families cannot
+ * adjudicate it on a portability-subset implementation). The
+ * robust-buffer-access tests verify these clamps, so the toggle
+ * needs a way to reach them.
+ *
+ * ⚠ getenv, NOT getMVKConfig: the driver's instrument convention.
+ * ⚠ It is serialized into the pipeline-cache key, so a cache written with the clamps cannot
+ *   rehydrate into a run without them.
+ */
+bool mvkRobustBufferAccessForced();
 
+/**
+ * Diagnostic fault-injection knob — drop the clamps even when they were
+ * asked for.  A build with this armed must FAIL the gate's contract arms, because on this
+ * hardware an unclamped out-of-bounds read returns the neighbouring memory and an unclamped
+ * out-of-bounds write lands (measured, 24 of 24 probes, `tests`).
+ * That is what proves the gate has fault-injection check on this build rather than on some earlier one.
+ */
+/**
+ * MoltenVK : the pipeline-robustness arms' fault-injection knob — ignore every
+ * VkPipelineRobustnessCreateInfo, pipeline-level and stage-level, and decide the buffer clamps and
+ * the vertex guard from the device's enabled features alone, exactly as every build before
+ * did. A build with this armed must FAIL regression / regression (a
+ * pipeline that asked for ROBUST_BUFFER_ACCESS_2 on a device that enabled nothing reads unbounded
+ * again) and must make regression / regression read bounded again
+ * (a DISABLED request on a robustBufferAccess device is ignored).
+ */
+/**
+ * MoltenVK : the descriptor-set layout's aux-index bound, fault-injection knob — plant an aux
+ * index one past the layout's aux array on the first binding that owns a slot.  The layout pass
+ * must REFUSE the layout (VK_ERROR_INITIALIZATION_FAILED) and writeAuxOffsets() must not store
+ * through the planted index; regression auxoverflow` requires the refusal.
+ */
+/**
+ * MoltenVK: fault-injection knob — write a partially-updated buffer
+ * binding's metadata record at element 0 instead of at `dstArrayElement + i`, which is what the
+ * argument-buffer writer did before . A build with this armed must FAIL the arrayelem arm:
+ * a `vkUpdateDescriptorSets` that starts past element 0 then publishes its range as some other
+ * element's, so the shader bounds the wrong descriptor.
+ */
+/**
+ * Diagnostic toggle: publishes `0xFFFFFFFF` as every descriptor's
+ * `sizeBytes`, so every clamp predicate the converter emitted evaluates TRUE at run time while the
+ * emitted MSL stays byte-identical to the clamped build — same ternaries, same forced temporaries,
+ * same scheduling.
+ *
+ * Background: in ray-tracing benchmarks the clamped path ran 3.5-4.0% faster than
+ * the unclamped one, interleaved so it was neither ordering nor thermal drift.  A pure-overhead
+ * change cannot be faster, so exactly one of two things was true and the measurement could not tell
+ * them apart: either the guarded loads stopped being forwarded and became explicit temporaries,
+ * changing scheduling (benign), or a clamp was FIRING on an access that is actually in range, which
+ * zeroes real data — a correctness defect that looks identical from outside and, in a path tracer,
+ * makes rays miss and the frame cheaper.  With this armed the code shape is held fixed and only the
+ * firing is removed: a leg that returns to the unclamped rate indicts a clamp, a leg that stays fast
+ * indicts codegen.
+ *
+ * ⚠ It also makes `OpArrayLength` report a nonsense length, so it is a MEASUREMENT mode and never a
+ *   correctness one; diagnostic verification refuses to run with it armed.
+ */
+/**
+ * MoltenVK: fault-injection knob — restore the
+ * predicate for "this binding carries a `spvDescMeta` record" and REFUSE the descriptor set layout
+ * wherever it disagrees with `needsImageMeta()`, instead of acting on it.
+ *
+ * WHAT IT PINS. and tested `binding.auxIndex != ~0u`. `auxIndex` was a UNION member
+ * with `immSamplerIndex` and the layout pass wrote `~0u` only for bindings WITHOUT immutable
+ * samplers, so the test was TRUE for every immutable-sampler image binding whatever the device
+ * advertised, and the write paths then indexed an aux array that does not exist.  MEASURED on the
+ *  dylib `febca49e`: 8,556 of the 12,780
+ * `dEQP-VK.binding_model.shader_access.*combined_image_sampler_immutable*` cases died with SIGSEGV.
+ * With this armed the gate proves, per build, that the two predicates still disagree on exactly
+ * that shape — i.e. that `MVK_DESCRIPTOR_BINDING_HAS_IMAGE_META_BIT` and the un-unioned fields are
+ * both still doing the work.  If someone re-unions them or reverts the flag the disagreement
+ * vanishes, the refusal stops happening and the `fail_gate` arm goes red.
+ *
+ * ⚠ IT REFUSES RATHER THAN REPRODUCING.  Acting on the old predicate is a wild store into an array
+ * that may have zero elements, which is heap corruption, and plan rule 9 forbids arming that in the
+ * net after the earlier hard hang. The refusal is on the layout-creation path, so the probe
+ * sees a `VkResult` and prints the needle itself.
+ *
+ * ⚠ getenv, NOT getMVKConfig: the driver's instrument convention.
+ */
+/**
+ * Forces `supportsPlacementSparse = false` at capability init so native placement-sparse features,
+ * properties, queue bits, and paths stay off on hardware that supports them.
+ */
+/**
+ * Skips the fresh `MTL4CommandBuffer` `MTLStageResourceState -> MTLStageAll` barrier after sparse updates,
+ * reproducing OS 27.2.1 PTE retention where GPU reads/writes to an unmapped tile hit prior backing memory.
+ */
+/**
+ * Refuses `vkQueueBindSparse` when native placement sparse would rely on the cross-queue
+ * `MTLCommandQueue <-> MTL4CommandQueue` `_sparseSyncEvent` bridge.
+ */
+/**
+ * Disables the `MTLSharedEvent`-chained command-buffer split and `allowGPUOptimizedContents = NO`
+ * override for `SPARSE_ALIASED_BIT` resources, reproducing the Apple Silicon virtual-address cache
+ * aliasing hazard inside a single `VkCommandBuffer`.
+ */
+/**
+ * Disables coalescing of consecutive semaphore-free `VkBindSparseInfo` batches and batched
+ * `updateBufferMappings:/updateTextureMappings:` dispatch in `MVKQueue::bindSparse()`.
+ */
+/**
+ * pre-fix `!_waitSemaphores.empty()` wait-blocked classification on semaphore-waiting submissions.
+ */
 #pragma mark -
 #pragma mark MVKDeviceTrackingMixin
 

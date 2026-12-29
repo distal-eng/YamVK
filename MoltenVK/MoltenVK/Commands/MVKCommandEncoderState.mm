@@ -997,6 +997,120 @@ static void bindVertexBuffersTemplate(id<MTLCommandEncoder> encoder,
 	}
 }
 
+
+/**
+ * fill and bind the VERTEX-INPUT BOUNDS table, robustBufferAccess2's vertex
+ * half (see shader-binding layout).
+ *
+ * One `uint4` per attribute LOCATION, read by the converter's stage-in guard:
+ *
+ *     .x  exclusive ELEMENT bound   .y  0 = per-vertex, d = instance divisor, ~0u = zero divisor
+ *     .z  flags, bit 0 = the out-of-range value's fourth component is one    .w  reserved, 0
+ *
+ * The element bound comes from the VULKAN quantities, because that is what the spec bounds
+ * (`VUID-vkCmdDraw-None-02721`, "any attribute data fetched must be entirely contained within the
+ * corresponding vertex buffer binding"):
+ *
+ *     attrOffset + elem*stride + attrSize <= bindingRange
+ *  => elem < (bindingRange - attrOffset - attrSize) / stride + 1,   and none at all when the
+ *     binding is shorter than one attribute.
+ *
+ * Locations the pipeline does not describe are left at `~0u`, i.e. never out of range, so a shader
+ * input with no attribute description behaves exactly as it does today.
+ *
+ * ⚠ `.y` carries the EFFECTIVE METAL step rate, which is the Vulkan divisor times the Metal pass's
+ * view count — adjustVertexInputForMultiview() multiplies the layout's step rate the same way, and
+ * the guard has to bound the element the hardware actually fetched.
+ *
+ *  — THE TABLE IS CACHED PER METAL ENCODER STATE, and re-built only when an input moved. It is
+ * a pure function of (pipeline, view count, the vertex bindings' sizes and strides), which is
+ * `cached`'s key; and it is still IN the slot only while the slot's own record says so, which is
+ * the ImplicitBuffer(VertexRobustness) marker this function leaves behind. Both are required:
+ *
+ *     pipeline bind / vkCmdBindVertexBuffers(2) / a dynamic stride / the view count   -> the key
+ *     a new Metal encoder (its `exists` bits are clear), or ANY other bind at this Metal index —
+ *     another pipeline's vertex buffer, a helper draw's bytes, a poked offset          -> the marker
+ *
+ * ⚠ The second line is the one a key alone gets wrong: A's table slot is the Metal index of vertex binding
+ * `A's reserved count + 14` (+ 6 if 14 has no room,  -- read from `ib.ids`, never recomputed), which a
+ * pipeline with more bindings binds a VERTEX BUFFER to, and A -> B -> A can keep A's key (`vtxrobust cache-slotreuse`).
+ *
+ * MEASURED before it was designed (internal architectureaddendum E): of the ~100 ns a
+ * guarded draw costs over an unguarded one, building this table is ~11 ns and uploading it ~13 ns
+ * of CPU. That is all this cache recovers; the rest is what the vertex function pays for reading
+ * one more buffer slot at all, however it is bound (backlog ).
+ */
+static void bindVertexInputBounds(id<MTLCommandEncoder> encoder,
+                                  const MVKVulkanGraphicsCommandEncoderState& vkState,
+                                  MVKGraphicsPipeline* pipeline, uint32_t viewCount, MVKSamplerLoweringSlot slot,
+                                  MVKStageResourceBits& exists, MVKStageResourceBindings& bindings,
+                                  MVKVertexBoundsKey& cached,
+                                  const MVKResourceBinder& binder) {
+	if ( !pipeline->needsVertexInputBounds() ) { return; }
+
+	const MVKImplicitBufferBindings& ib = ((void)slot, pipeline->getImplicitBuffers(kMVKShaderStageVertex));
+	if ( !ib.needed.has(MVKImplicitBuffer::VertexRobustness) ) { return; }
+	uint32_t idx = ib.ids[MVKImplicitBuffer::VertexRobustness];
+	if (idx >= kMVKMaxBufferCount) { return; }
+
+	const MVKVertexBoundsKey key = { pipeline, viewCount, vkState._vertexBuffersGeneration };
+	const MVKStageResourceBindings::Buffer marker = MVKStageResourceBindings::ImplicitBuffer(MVKImplicitBuffer::VertexRobustness);
+	static constexpr bool noCache = false;
+	if ( !noCache && exists.buffers.get(idx) && bindings.buffers[idx] == marker && cached == key) { return; }
+
+	static constexpr bool staleTable = false;
+	if (staleTable && cached.pipeline) { return; }
+
+	// The table covers the DEVICE limit, not this pipeline's highest location, so the converter's
+	// `vertex_bounds_count` is a device constant and the emitted MSL does not vary with it.
+	constexpr uint32_t kLocs = kMVKMaxVertexInputAttributes;
+	struct Entry { uint32_t limit, divisor, flags, reserved; };
+	Entry table[kLocs];
+	for (uint32_t i = 0; i < kLocs; i++) { table[i] = { ~0u, 0u, 0u, 0u }; }
+
+	static constexpr bool noGuard = false;
+	if (noGuard) {
+		bindBytes(encoder, table, sizeof(table), idx, exists, bindings, binder);
+		return;
+	}
+
+	bool dynStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+	for (const auto& attr : pipeline->getVertexRobustnessAttrs()) {
+		if (attr.location >= kLocs) { continue; }
+		const auto& buffer = vkState._vertexBuffers[attr.binding];
+		uint32_t stride = dynStride ? buffer.stride : attr.staticStride;
+		uint64_t attrEnd = (uint64_t)attr.attrOffset + attr.attrSize;
+
+		uint32_t limit;
+		if (buffer.size < attrEnd) {
+			limit = 0;                          // not even element 0 fits: every fetch is out of range
+		} else if (stride == 0) {
+			limit = ~0u;                        // every element is the same bytes, and they fit
+		} else {
+			uint64_t n = (uint64_t)(buffer.size - attrEnd) / stride + 1;
+			limit = n > UINT32_MAX ? ~0u : (uint32_t)n;
+		}
+
+		uint32_t divisor = 0;                   // per-vertex
+		if (attr.perInstance) {
+			if (attr.divisor == 0) {
+				divisor = ~0u;                  // the guard collapses to gl_BaseInstance
+			} else {
+				uint64_t d = (uint64_t)attr.divisor * (viewCount ? viewCount : 1);
+				divisor = d >= UINT32_MAX ? UINT32_MAX - 1 : (uint32_t)d;
+			}
+		}
+
+		table[attr.location] = { limit, divisor, attr.formatHasFourComponents ? 0u : 1u, 0u };
+	}
+
+	bindBytes(encoder, table, sizeof(table), idx, exists, bindings, binder);
+	// bindBytes records the slot as unknowable bytes; say what they are, and from what.
+	bindings.buffers[idx] = marker;
+	cached = key;
+
+}
+
 static void bindVertexBuffers(id<MTLCommandEncoder> encoder,
                               const MVKVulkanGraphicsCommandEncoderState& vkState,
                               MVKStageResourceBits& exists,

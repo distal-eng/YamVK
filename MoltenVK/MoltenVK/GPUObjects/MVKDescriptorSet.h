@@ -149,7 +149,15 @@ struct MVKDescriptorMetaImage {
 };
 static_assert(sizeof(MVKDescriptorMetaImage) == sizeof(uint64_t));
 
-/** Descriptor metadata for texel buffers. */
+/**
+ * Descriptor metadata for texel buffers.
+ *
+ * ⚠ : the second word is PADDING again. made it the view's residual texel offset -- how
+ * many texels the Metal texture started before the Vulkan view, because Metal truncates a
+ * buffer-backed texture's offset down to `minimumLinearTextureAlignmentForPixelFormat:` -- and this
+ * struct carried it on the host side before `bindImplicitBufferData` published it.  Single-texel
+ * alignment is neither advertised nor implemented now, so nothing computes or reads it.
+ */
 struct MVKDescriptorMetaTexelBuffer {
 	uint32_t size;
 	uint32_t pad;
@@ -260,6 +268,8 @@ struct MVKDescriptorGPUMeta {
 	uint32_t sizeBytes;           /**< The descriptor's bound range in BYTES; 0 for a null descriptor. */
 	uint32_t texelOffsetAndFlags; /**< RESERVED, always zero since . See the note below. */
 };
+static_assert(sizeof(MVKDescriptorGPUMeta) == 8, "spvDescMeta is a frozen 8-byte record");
+static_assert(alignof(MVKDescriptorGPUMeta) == 4, "spvDescMeta is a pair of uint32s");
 
 /*
  * Note: `texelOffsetAndFlags` is unused and kept deliberately to preserve record layout.
@@ -460,8 +470,23 @@ public:
 	const uint32_t* auxOffsets() const { return _auxOffsets; }
 	/** Returns the number of aux offsets.  Note that for variable descriptor sets, `auxOffsets` will be null even though this is nonzero. */
 	uint32_t numAuxOffsets() const { return _numAuxOffsets; }
-	/** Returns the number of uint32s needed in the buffer size aux buffer. */
-	uint32_t sizeBufSize(uint32_t numVariable) const { return _sizeBufSize + (_flags.has(Flag::IsSizeBufVariable) ? numVariable : 0); }
+	/**
+	 * Returns the number of `MVKDescriptorGPUMeta` records needed in the metadata aux buffer.
+	 *
+	 * ⚠ : the variable binding's elements are multiplied by its GPU BINDING COUNT, not
+	 * counted one apiece.  `writeAuxOffsets` advances `sizeBufIdx` by
+	 * `descriptorGPUBindingCount(layout) * descriptorCount` for every binding, so an SoA binding
+	 * (a combined image sampler, a texel buffer with an atomic twin) owns more than one record per
+	 * DESCRIPTOR — and the layout pass measures the fixed part that way too
+	 * (`bindingCount += descriptorGPUBindingCount(gpu) * count`, the corresponding implementation). Adding
+	 * only `numVariable` reserved a SHORT tail, so the last elements' records would land past the
+	 * end of the region `initDescriptorSet` zeroes and sizes. found the arithmetic and
+	 * recorded it as unreachable today (`needsAuxBuf` is false for every layout whose binding count
+	 * is above one on this hardware); it is fixed here rather than left as a trap for the layout
+	 * that makes it reachable.  `_sizeBufVariableStride` is 0 when the set has no variable binding
+	 * or that binding needs no records, which is what `Flag::IsSizeBufVariable` also says.
+	 */
+	uint32_t sizeBufSize(uint32_t numVariable) const { return _sizeBufSize + _sizeBufVariableStride * numVariable; }
 	/** Returns whether a size buffer is needed. */
 	bool needsSizeBuf() const { return _sizeBufSize || _flags.has(Flag::IsSizeBufVariable); }
 
@@ -594,6 +619,8 @@ public:
 	uint32_t _numLinearBindings = 0;
 	/** The maximum index of a buffer that needs a buffer size entry. */
 	uint32_t _sizeBufSize = 0;
+	/** : `MVKDescriptorGPUMeta` records per variable descriptor; 0 when there are none. */
+	uint32_t _sizeBufVariableStride = 0;
 	/** The required size of cpu buffer minus any variable descriptors. */
 	uint32_t _cpuSize = 0;
 	/** If using variable descriptors, the size of each variable element in the cpu buffer. */

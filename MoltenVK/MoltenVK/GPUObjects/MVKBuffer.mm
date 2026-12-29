@@ -236,23 +236,45 @@ bool MVKBuffer::requiresTrackedMetalResource() const {
 	return false;
 }
 
-
-#pragma mark Metal
-
 id<MTLBuffer> MVKBuffer::getMTLBuffer() {
 	if (_mtlBuffer) { return _mtlBuffer; }
 	if (_deviceMemory) {
 		if (_deviceMemory->getMTLHeap()) {
-            lock_guard<mutex> lock(_lock);
-            if (_mtlBuffer) { return _mtlBuffer; }
-			id<MTLBuffer> buf = [_deviceMemory->getMTLHeap() newBufferWithLength: getByteCount()
-			                                                             options: _deviceMemory->getMTLResourceOptions()
-			                                                              offset: _deviceMemoryOffset];	// retained
-			_device->makeResident(buf);
-			_device->getLiveResources().add(buf);
-			_mtlBuffer = buf;
-			propagateDebugName();
-			return _mtlBuffer;
+			bool refused = false;
+			bool warnFallback = false;
+			id<MTLBuffer> retBuf = nil;
+			{
+				lock_guard<mutex> lock(_lock);
+				if (_mtlBuffer) { return _mtlBuffer; }
+				const bool forceTrackedBuf = requiresTrackedMetalResource() &&
+				                             (_deviceMemory->getMTLHazardTrackingMode() == MTLHazardTrackingModeUntracked);
+				id<MTLBuffer> buf = nil;
+				if (forceTrackedBuf) {
+					buf = [getMTLDevice() newBufferWithLength: getByteCount()
+					                                  options: mvkMTLResourceOptionsWithHazardTracking(_deviceMemory->getMTLResourceOptions(), MTLHazardTrackingModeTracked)];
+				} else {
+					buf = [_deviceMemory->getMTLHeap() newBufferWithLength: getByteCount()
+					                                               options: _deviceMemory->getMTLResourceOptions()
+					                                                offset: _deviceMemoryOffset];	// retained
+				}
+				if (buf) {
+					_device->makeResident(buf);
+					_device->getLiveResources().add(buf);
+					_gpuAddress.store([buf gpuAddress] + getMTLBufferOffset(), std::memory_order_release);
+					_mtlBuffer = buf;
+					propagateDebugName();
+					retBuf = _mtlBuffer;
+					warnFallback = forceTrackedBuf;
+				} else {
+					refused = true;
+				}
+			}
+			// Reported after the unlock: reportError/reportWarning can invoke application debug
+			// callbacks, which must not run while holding _lock.
+			if (warnFallback) { _device->warnUntrackedBufferHeapFallback(); }
+			if (retBuf) { return retBuf; }
+			if (refused) { reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate a %llu-byte MTLBuffer from the device-memory heap.", (unsigned long long)getByteCount()); }
+			return nil;
 		} else {
 			return _deviceMemory->getMTLBuffer();
 		}

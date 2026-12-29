@@ -153,9 +153,6 @@ public:
 	/** Returns true when this buffer must retain MTLHazardTrackingModeTracked. */
 	bool requiresTrackedMetalResource() const;
 
-
-#pragma mark Metal
-
 	/** Returns the Metal buffer underlying this memory allocation. */
     id<MTLBuffer> getMTLBuffer();
 

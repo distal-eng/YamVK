@@ -650,6 +650,15 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * Controls whether an enabled VkPhysicalDeviceFeatures::robustBufferAccess arms MoltenVK's
+ * buffer and vertex-input robustness clamps by default. Disabled by default (`0`, permanent
+ * opt-in) for performance; per-pipeline VkPipelineRobustnessCreateInfo overrides are always honored.
+ */
+#ifndef MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS
+#   define MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS 0
+#endif
+
+/**
  * Coalesce hoisted IndirectCountPrep dispatches into a live app compute encoder when legal,
  * inserting a buffer-scope memory barrier on concurrent compute encoders. Enabled by default (`1`).
  */

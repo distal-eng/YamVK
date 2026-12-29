@@ -308,6 +308,33 @@ struct MVKZeroDivisorVertexBinding {
 	uint32_t maxAttrEnd = 0;        // Max (vaOffset + attrSize) on `binding` (for vertexAttributeAccessBeyondStride)
 };
 
+/**
+ * everything the VERTEX-INPUT robustness bound needs about one attribute,
+ * captured from the VULKAN vertex-input state rather than from the Metal descriptor it becomes.
+ *
+ * The bound Vulkan requires is `attrOffset + elem*stride + attrSize <= bindingRange`
+ * (`VUID-vkCmdDraw-None-02721`), all four quantities Vulkan's own, so the attribute-offset
+ * translation MoltenVK performs for an offset that exceeds the stride (getTranslatedVertexBinding)
+ * is deliberately NOT folded in: the translated binding addresses the same bytes, and the bound
+ * stated in the original binding's terms is the one the spec defines.
+ *
+ * `divisor` is the Vulkan divisor (1 for a per-vertex attribute, which is distinguished by
+ * `perInstance`); the encoder multiplies it by the Metal pass's view count, mirroring
+ * adjustVertexInputForMultiview.  `formatHasFourComponents` decides the fourth component of the
+ * out-of-range value: Vulkan expands a format with fewer components with (0,0,0,1), and that is
+ * what Metal's own out-of-bounds fetch delivers (tests test).
+ */
+struct MVKVertexRobustnessAttr {
+	uint32_t location;
+	uint32_t binding;                 // the VULKAN binding, not the Metal buffer index
+	uint32_t attrOffset;              // VkVertexInputAttributeDescription::offset, untranslated
+	uint32_t attrSize;                // bytes the format occupies
+	uint32_t divisor;                 // 1 for per-vertex; the VK_EXT_vertex_attribute_divisor value otherwise
+	uint32_t staticStride;            // pVertexBindingDescriptions' stride; ignored under dynamic stride
+	bool perInstance;
+	bool formatHasFourComponents;
+};
+
 typedef MVKSmallVector<MVKGraphicsStage, 4> MVKPiplineStages;
 
 
@@ -704,6 +731,12 @@ public:
 	/** Returns the collection of instance-rate vertex bindings whose divisor is zero, along with their strides. */
 	MVKArrayRef<MVKZeroDivisorVertexBinding> getZeroDivisorVertexBindings() { return _zeroDivisorVertexBindings.contents(); }
 
+	/** the vertex attributes whose fetches robustBufferAccess2 must bound. Empty unless the pipeline was built with the option on. */
+	MVKArrayRef<MVKVertexRobustnessAttr> getVertexRobustnessAttrs() { return _vertexRobustnessAttrs.contents(); }
+
+	/** true when this pipeline's vertex stage reads the vertex-input bounds table. */
+	bool needsVertexInputBounds() const { return !_vertexRobustnessAttrs.empty(); }
+
 	/** Check if rasterization is disabled. */
 	bool isRasterizationDisabled() const { return !_isRasterizing; }
 
@@ -793,6 +826,9 @@ protected:
     bool isDepthClipNegativeOneToOne(const VkGraphicsPipelineCreateInfo* pCreateInfo);
 	bool verifyImplicitBuffers(MVKShaderStage stage, MVKGraphicsCompileContext& ctx);
 	uint32_t getTranslatedVertexBinding(uint32_t binding, uint32_t translationOffset, uint32_t maxBinding, MVKSmallVector<MVKTranslatedVertexBinding>& translatedBindings);
+	void collectVertexRobustnessAttrs(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
+	                                  const VkGraphicsPipelineCreateInfo* pCreateInfo,
+	                                  MVKGraphicsCompileContext& ctx);
 	uint32_t getImplicitBufferIndex(MVKShaderStage stage, uint32_t bufferIndexOffset);
 	uint8_t populateStageSamplerAndRobustConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
 												MVKShaderStage slotStage,
@@ -819,6 +855,7 @@ protected:
 	MTLSamplePosition _sampleLocations[kMVKMaxSampleCount];
 	MVKSmallVector<MVKTranslatedVertexBinding> _translatedVertexBindings;
 	MVKSmallVector<MVKZeroDivisorVertexBinding> _zeroDivisorVertexBindings;
+	MVKSmallVector<MVKVertexRobustnessAttr> _vertexRobustnessAttrs;
 	MVKSmallVector<MVKShaderStage> _stagesUsingPhysicalStorageBufferAddressesCapability;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _colorAttachmentLocations;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _colorAttachmentInputIndices;

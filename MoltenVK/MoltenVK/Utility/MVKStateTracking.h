@@ -187,6 +187,8 @@ enum class MVKNonVolatileImplicitBuffer : uint32_t {
 	RobustZero,
 	Count
 };
+static_assert(static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::Count) == 8,
+			  "MVKNonVolatileImplicitBuffer::Count is pinned to 8.");
 
 enum class MVKImplicitBuffer : uint32_t {
 	PushConstant   = static_cast<uint32_t>(MVKNonVolatileImplicitBuffer::PushConstant),
@@ -224,6 +226,8 @@ enum class MVKImplicitBuffer : uint32_t {
 	XfbParams,
 	Count,
 };
+static_assert(static_cast<uint32_t>(MVKImplicitBuffer::Count) == 21,
+			  "MVKImplicitBuffer::Count is pinned to 21.");
 
 /** Transform feedback: the implicit buffer entry carrying the Metal index of xfb capture buffer b. */
 static constexpr MVKImplicitBuffer getXfbCaptureImplicitBuffer(uint32_t xfbBuffer) {

@@ -177,6 +177,48 @@ static bool needsAuxBuf(MVKDescriptorGPULayout layout) {
 	return layout == MVKDescriptorGPULayout::BufferAuxSize;
 }
 
+/**
+ * The image-class descriptor types that COULD carry a `spvDescMeta` record.
+ *
+ * ⚠ NOTHING CLAIMS ONE ANY MORE . Two features gave image-class bindings a record — the
+ * single-texel residual and `nullDescriptor`'s bit 31  — and both are gone, so a
+ * record is carried only by the BUFFER classes and by an inline uniform block, for the clamps.
+ *
+ * reconstructs the pre-fix predicate to prove it was a bad proxy, so it must keep describing the
+ * same set of types that predicate described.  Input attachments are excluded: they are Metal
+ * framebuffer fetch (`DimSubpassData`), never a descriptor slot with a record.
+ */
+
+/**
+ * an INLINE UNIFORM BLOCK needs a `spvDescMeta` record carrying its byte
+ * size, because the converter bounds an access to it exactly like a uniform buffer's — MoltenVK
+ * registers it with the converter as an ordinary buffer resource (`addResourceBindingToShaderConfig`)
+ * and never as SPIRV-Cross's INLINED `inline_uniform_blocks`, so the emitter reads the record at the
+ * binding's argument-buffer resource index.  `writeAuxOffsets` has always advanced `sizeBufIdx` past
+ * that index and nothing ever wrote it, so with the clamps on the shader bounded the block against
+ * a word nobody published.
+ *
+ * ⚠ This binding therefore needs TWO aux offsets, and it is the only layout that does: `OutlinedData`
+ * already spends `auxIndex` on the offset of the block's DATA.  The record's offset is at
+ * `auxIndex + 1`.  `iubMeta` is the device's `usesInlineUniformBlockMeta()`, so a device that runs no
+ * clamps lays sets out byte-identically to before this item.
+ */
+static bool needsIUBMeta(MVKDescriptorGPULayout layout, VkDescriptorType type, bool iubMeta) {
+	return iubMeta && type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
+	       layout == MVKDescriptorGPULayout::OutlinedData;
+}
+
+static bool needsAuxBuf(MVKDescriptorGPULayout layout, VkDescriptorType type, bool iubMeta = false) {
+	return needsAuxBuf(layout) || needsIUBMeta(layout, type, iubMeta);
+}
+
+/** : how many aux-offset slots a binding claims — 2 only for an inline uniform block with a record. */
+static uint32_t numAuxOffsetsFor(MVKDescriptorGPULayout layout, VkDescriptorType type, bool iubMeta) {
+	if (!needsAuxOffset(layout))
+		return 0;
+	return needsIUBMeta(layout, type, iubMeta) ? 2 : 1;
+}
+
 /** Selects an argument buffer mode for the given device.  Descriptor sets on the device may use this mode or Off, but not any others. */
 static MVKArgumentBufferMode pickArgumentBufferMode(MVKDevice* dev) {
 	if (dev->getPhysicalDevice()->isUsingMetalArgumentBuffers()) {

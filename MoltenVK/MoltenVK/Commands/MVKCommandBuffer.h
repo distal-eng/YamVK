@@ -2125,6 +2125,7 @@ protected:
 												bool& outAnyHoistCandidate,
 												bool& outDisableEndTimestampLookAhead);
 	void setSubpass(MVKCommand* passCmd, VkSubpassContents subpassContents, uint32_t subpassIndex, MVKCommandUse cmdUse);
+	void encodeFusedNextSubpass(MVKCommand* subpassCmd, VkSubpassContents subpassContents, uint32_t subpassIndex);
 	void syncSubpassEncoderModeFast();
 	void syncSubpassEncoderModeForBoundPipelineSlow(MVKGraphicsPipeline* gp);
 	void clearRenderArea(MVKCommandUse cmdUse);
