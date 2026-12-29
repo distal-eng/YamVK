@@ -16,18 +16,49 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKVulkanAPIObject.h"
+#include <mutex>
 
 using namespace std;
+
+// 64-way cache-line-striped lock protecting MVKVulkanAPIObject::_debugName without
+// increasing instance size (MVKPipelineLayout is static_assert-pinned to 192 bytes).
+// Callers never hold a stripe lock across [oldName release], propagateDebugName(), or
+// other.copyDebugName(), so hash collisions between two objects cannot deadlock.
+static mutex& getDebugNameStripeLock(const MVKVulkanAPIObject* obj) {
+	static mutex sLocks[64];
+	return sLocks[(reinterpret_cast<uintptr_t>(obj) >> 6) & 63];
+}
 
 
 #pragma mark -
 #pragma mark MVKVulkanAPIObject
 
+NSString* MVKVulkanAPIObject::getDebugName() {
+	return [copyDebugName() autorelease];
+}
+
+NSString* MVKVulkanAPIObject::copyDebugName() const {
+	lock_guard<mutex> lock(getDebugNameStripeLock(this));
+	return [_debugName retain];
+}
+
+bool MVKVulkanAPIObject::hasDebugName() const {
+	lock_guard<mutex> lock(getDebugNameStripeLock(this));
+	return _debugName.length > 0;
+}
+
 VkResult MVKVulkanAPIObject::setDebugName(const char* pObjectName) {
 	if (pObjectName) {
-		[_debugName release];
-		_debugName = [[NSString alloc] initWithUTF8String: pObjectName];	// retained
+		NSString* newName = [[NSString alloc] initWithUTF8String: pObjectName];	// retained
+		NSString* oldName = nil;
+		{
+			lock_guard<mutex> lock(getDebugNameStripeLock(this));
+			oldName = _debugName;
+			_debugName = newName;
+		}
+		[oldName release];
 		propagateDebugName();
 	}
 	return VK_SUCCESS;
@@ -46,6 +77,14 @@ void MVKVulkanAPIObject::setMetalObjectLabel(id mtlObj, NSString* label) {
 	}
 }
 #pragma clang diagnostic pop
+
+void MVKVulkanAPIObject::setMetalObjectDebugLabel(id mtlObj) {
+	NSString* label = copyDebugName();
+	if (label) {
+		setMetalObjectLabel(mtlObj, label);
+		[label release];
+	}
+}
 
 MVKVulkanAPIObject* MVKVulkanAPIObject::getMVKVulkanAPIObject(VkDebugReportObjectTypeEXT objType, uint64_t object) {
 	void* pVkObj = (void*)object;
@@ -82,14 +121,19 @@ MVKVulkanAPIObject* MVKVulkanAPIObject::getMVKVulkanAPIObject(VkObjectType objTy
 }
 
 MVKVulkanAPIObject::MVKVulkanAPIObject(const MVKVulkanAPIObject& other) {
-	_debugName = [other._debugName retain];
+	_debugName = other.copyDebugName();
 }
 
 MVKVulkanAPIObject& MVKVulkanAPIObject::operator=(const MVKVulkanAPIObject& other) {
-	if (_debugName != other._debugName) {
-		[_debugName release];
-		_debugName = [other._debugName retain];
+	if (this == &other) { return *this; }
+	NSString* newName = other.copyDebugName();
+	NSString* oldName = nil;
+	{
+		lock_guard<mutex> lock(getDebugNameStripeLock(this));
+		oldName = _debugName;
+		_debugName = newName;
 	}
+	[oldName release];
 	return *this;
 }
 

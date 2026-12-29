@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #ifndef __SPIRVToMSLConverter_h_
 #define __SPIRVToMSLConverter_h_ 1
 
@@ -24,6 +25,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
 
 
 namespace mvk {
@@ -40,6 +42,7 @@ namespace mvk {
 	typedef struct SPIRVToMSLConversionOptions {
 		SPIRV_CROSS_NAMESPACE::CompilerMSL::Options mslOptions;
 		std::string entryPointName;
+
 		spv::ExecutionModel entryPointStage = spv::ExecutionModelMax;
 		spv::ExecutionMode tessPatchKind = spv::ExecutionModeMax;
 		uint32_t numTessControlPoints = 0;
@@ -154,6 +157,8 @@ namespace mvk {
 		std::vector<uint32_t> discreteDescriptorSets;
 		std::vector<DescriptorBinding> dynamicBufferDescriptors;
 
+
+
 		/** Returns whether the pipeline stage being converted supports vertex attributes. */
 		bool stageSupportsVertexAttributes() const;
 
@@ -262,6 +267,7 @@ namespace mvk {
 		bool needsViewRangeBuffer = false;
 		bool needsDrawId = false;
 		bool usesPhysicalStorageBufferAddressesCapability = false;
+
 		std::map<uint32_t, MSLSpecializationMacroInfo> specializationMacros;
 
 	} SPIRVToMSLConversionResultInfo;
@@ -283,7 +289,9 @@ namespace mvk {
 	public:
 
 		/** Sets the SPIRV code. */
-		void setSPIRV(const std::vector<uint32_t>& spirv) { _spirv = spirv; }
+		void setSPIRV(const std::vector<uint32_t>& spirv) {
+			_spirv = spirv.empty() ? nullptr : std::make_shared<const std::vector<uint32_t>>(spirv);
+		}
 
 		/**
 		 * Sets the SPIRV code from the specified array of values.
@@ -291,11 +299,17 @@ namespace mvk {
 		 */
 		void setSPIRV(const uint32_t* spirvCode, size_t length);
 
+		/** Shares an immutable SPIR-V snapshot without copying. */
+		void setSPIRV(std::shared_ptr<const std::vector<uint32_t>> spirv) { _spirv = std::move(spirv); }
+
 		/** Returns a reference to the SPIRV code, set by one of the setSPIRV() functions. */
-		const std::vector<uint32_t>& getSPIRV() { return _spirv; }
+		const std::vector<uint32_t>& getSPIRV() const {
+			static const std::vector<uint32_t> kEmpty;
+			return _spirv ? *_spirv : kEmpty;
+		}
 
 		/** Returns whether the SPIR-V code has been set. */
-		bool hasSPIRV() { return !_spirv.empty(); }
+		bool hasSPIRV() const { return _spirv && !_spirv->empty(); }
 
 		/**
 		 * Converts SPIR-V code, set using setSPIRV() to MSL code.
@@ -322,7 +336,7 @@ namespace mvk {
 		bool usesPhysicalStorageBufferAddressesCapability(SPIRV_CROSS_NAMESPACE::Compiler* pCompiler);
 		void populateSpecializationMacros(SPIRV_CROSS_NAMESPACE::CompilerMSL* pMSLCompiler, std::map<uint32_t, MSLSpecializationMacroInfo>& specializationMacros);
 
-		std::vector<uint32_t> _spirv;
+		std::shared_ptr<const std::vector<uint32_t>> _spirv;
 	};
 
 }

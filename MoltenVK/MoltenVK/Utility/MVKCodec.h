@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKEnvironment.h"
@@ -27,6 +28,8 @@
 
 #pragma mark -
 #pragma mark General data compressor
+
+static constexpr size_t kMVKMaxCachedMSLBytes = 64ull * 1024ull * 1024ull;
 
 /**
  * Holds compressed data, along with information allowing it to be decompressed again.
@@ -71,11 +74,23 @@ public:
 	}
 
 	/** Decompress the retained compressed content into the data container. */
-	void decompress(C& uncompressed) {
+	bool decompress(C& uncompressed, size_t maxUncompressedBytes = kMVKMaxCachedMSLBytes) {
+		if (_uncompressedSize > maxUncompressedBytes) {
+			uncompressed.clear();
+			return false;
+		}
 		uncompressed.resize(_uncompressedSize);
-		mvkDecompress(_compressed.data(), _compressed.size(),
-					  (uint8_t*)uncompressed.data(), uncompressed.size(),
-					  _algorithm);
+		if (_uncompressedSize == 0) {
+			return true;
+		}
+		size_t decompSize = mvkDecompress(_compressed.data(), _compressed.size(),
+										  (uint8_t*)uncompressed.data(), uncompressed.size(),
+										  _algorithm);
+		if (decompSize != _uncompressedSize) {
+			uncompressed.clear();
+			return false;
+		}
+		return true;
 	}
 
 	std::vector<uint8_t> _compressed;

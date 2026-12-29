@@ -1105,12 +1105,79 @@ VkResult mvkWaitSemaphores(MVKDevice* device,
 // This approach is used to limit the lengthy time (30+ seconds!) consumed by Metal when it's internal compiler fails.
 // The thread dispatch is needed because even the sync portion of the async Metal compilation methods can take well
 // over a second to return when a compiler failure occurs!
-void MVKMetalCompiler::compile(unique_lock<mutex>& lock, dispatch_block_t block) {
+// ⚠ THE Y RECORD IS FORMATTED HERE AND WRITTEN BY THE CALLER . `lock` arrives already held
+// and `_blocker.wait_for()` RE-ACQUIRES it on return, so every statement below runs under
+// _completionLock — which MVKMetalCompiler::compileComplete()/markDestroyed() take from the
+// Metal compile-completion thread. An fopen()/fprintf()/fclose() here parks that thread on a
+// file. mvkEmitMetalCompileObs() does the write, from outside the caller's lock scope.
+// Returns a standalone serial dispatch queue from a fixed immortal ring for initiating async Metal
+// compilation calls. Standalone DISPATCH_QUEUE_SERIAL queues target libdispatch's overcommit root
+// queue, preventing 50 ms xnu WQ_STALLED_WINDOW_USECS workqueue starvation when dispatch_apply()
+// occupies all ncpu non-overcommit QOS_CLASS_USER_INITIATED threads inside _blocker.wait_for(),
+// while 16 independent lanes prevent head-of-line blocking under metalCompileTimeout.
+static dispatch_queue_t getMVKCompileInitQueue() {
+	static constexpr uint32_t kQueueCount = 16;
+	struct Pool {
+		dispatch_queue_t queues[kQueueCount];
+		Pool() {
+			qos_class_t qos = MVK_APPLE_SILICON_ONLY ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT;
+			dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0);
+			for (uint32_t i = 0; i < kQueueCount; i++) {
+				queues[i] = dispatch_queue_create("com.moltenvk.compile-init", attr);
+			}
+		}
+	};
+	static Pool sPool;
+	static std::atomic<uint32_t> sNext{0};
+	return sPool.queues[sNext.fetch_add(1, std::memory_order_relaxed) % kQueueCount];
+}
+
+static void mvkFormatMetalCompileObs(std::string& obsOut,
+									 const std::string& compilerType,
+									 uint64_t compObsStartNs,
+									 bool hadError) {
+	const char* compObsPath = mvkJournalObsPath();
+	if (!compObsPath) { return; }
+	uint64_t endNs = mvkGetRuntimeNanoseconds();
+	double durMs = (double)(endNs - compObsStartNs) / 1.0e6;
+	static std::atomic<uint64_t> compObsCount{0};
+	uint64_t n = ++compObsCount;
+	if (durMs >= mvkCompileObsThresholdMs()) {
+		// tid: whether the compile blocked the thread that drives the frame is the whole
+		// question — a compile on the app's render thread IS the hitch, one on a loader
+		// thread is not. Join it against the P records' thread in the reader.
+		uint64_t tid = 0;
+		pthread_threadid_np(nullptr, &tid);
+		// The obs format is whitespace-separated key=value, and _compilerType has spaces
+		// ("Shader library"), which would split into an unparseable bare token.
+		std::string obsType = compilerType;
+		for (char& c : obsType) { if (c == ' ') { c = '_'; } }
+		char line[256];
+		int nc = snprintf(line, sizeof(line), "Y t=%llu ms=%.2f type=%s tid=%llu n=%llu err=%d\n",
+						  (unsigned long long)(compObsStartNs / 1000000ull), durMs,
+						  obsType.c_str(), (unsigned long long)tid,
+						  (unsigned long long)n, hadError ? 1 : 0);
+		// Reserve the newline; see the width-probe emitter in MVKPipeline.mm.
+		if (nc > 0) { obsOut.append(line, (size_t)std::min(nc, (int)sizeof(line) - 1));
+		              if (obsOut.empty() || obsOut[obsOut.size() - 1] != '\n') { obsOut += '\n'; } }
+	}
+}
+
+void MVKMetalCompiler::compile(unique_lock<mutex>& lock, std::string& obsOut, dispatch_block_t block, MVKDeferredCompileDiagnostics* pDeferredDiag) {
 	MVKAssert( _startTime == 0, "%s compile occurred already in this instance. Instances of %s should only be used for a single compile activity.", _compilerType.c_str(), getClassName().c_str());
 
 	_startTime = getPerformanceTimestamp();
 
-	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ @autoreleasepool { block(); } });
+	// Y record: Metal pipeline/library compilation, timed where it actually costs — the WALL time
+	// this call blocks its caller. It cannot be measured from outside the process: a probe
+	// measured ~71 ms per newComputePipelineState with only ~0.6 ms
+	// of CPU billed to the caller and NO change in MTLCompilerService's CPU at all, so a ps-based
+	// poller reports silence whether or not compilation happened. Same clock as the P and X
+	// records (mvkGetRuntimeNanoseconds), so a compile can be joined to the frame it stalled.
+	const char* compObsPath = mvkJournalObsPath();
+	uint64_t compObsStartNs = compObsPath ? mvkGetRuntimeNanoseconds() : 0;
+
+	dispatch_async(getMVKCompileInitQueue(), ^{ @autoreleasepool { block(); } });
 
 	// Limit timeout to avoid overflow since wait_for() uses wait_until()
 	chrono::nanoseconds nanoTimeout(min(getMVKConfig().metalCompileTimeout, kMVKUndefinedLargeUInt64));
@@ -1123,9 +1190,103 @@ void MVKMetalCompiler::compile(unique_lock<mutex>& lock, dispatch_block_t block)
 		}
 	}
 
-	if (_compileError) { handleError(); }
+	if (_compileError) {
+		if (pDeferredDiag) {
+			deferError(*pDeferredDiag);
+		} else {
+			handleError();
+		}
+	}
 
 	addPerformanceInterval(*_pPerformanceTracker, _startTime);
+	mvkFormatMetalCompileObs(obsOut, _compilerType, compObsStartNs, _compileError != nil);
+}
+
+void MVKMetalCompiler::awaitCompile(unique_lock<mutex>& lock, std::string& obsOut, MVKDeferredCompileDiagnostics& deferredDiag) {
+	chrono::nanoseconds nanoTimeout(min(getMVKConfig().metalCompileTimeout, kMVKUndefinedLargeUInt64));
+	_blocker.wait_for(lock, nanoTimeout, [this]{ return _isCompileDone; });
+
+	if ( !_isCompileDone ) {
+		@autoreleasepool {
+			NSString* errDesc = [NSString stringWithFormat: @"Timeout after %.3f milliseconds. Likely internal Metal compiler error", (double)nanoTimeout.count() / 1e6];
+			_compileError = [[NSError alloc] initWithDomain: @(kMVKMoltenVKDriverLayerName) code: 1 userInfo: @{NSLocalizedDescriptionKey : errDesc}];	// retained
+		}
+	}
+
+	if (_compileError) {
+		deferError(deferredDiag);
+	}
+
+	addPerformanceInterval(*_pPerformanceTracker, _startTime);
+	mvkFormatMetalCompileObs(obsOut, _compilerType, _compObsStartNs, _compileError != nil);
+}
+
+MVKDeferredCompileDiagnostics::~MVKDeferredCompileDiagnostics() {
+	clearEntries();
+}
+
+void MVKDeferredCompileDiagnostics::clearEntries() {
+	for (auto& e : entries) {
+		if (e.owner) {
+			e.owner->release();
+			e.owner = nullptr;
+		}
+	}
+	entries.clear();
+}
+
+void MVKDeferredCompileDiagnostics::recordDiagnostic(MVKVulkanAPIDeviceObject* owner, bool isWarningOnly, std::string message) {
+	if (owner) { owner->retain(); }
+	entries.push_back({owner, isWarningOnly, isWarningOnly ? MVK_CONFIG_LOG_LEVEL_INFO : MVK_CONFIG_LOG_LEVEL_ERROR, std::move(message)});
+}
+
+void MVKDeferredCompileDiagnostics::recordWarning(MVKVulkanAPIDeviceObject* owner, std::string message) {
+	if (owner) { owner->retain(); }
+	entries.push_back({owner, true, MVK_CONFIG_LOG_LEVEL_WARNING, std::move(message)});
+}
+
+void MVKDeferredCompileDiagnostics::appendFrom(MVKDeferredCompileDiagnostics& other) {
+	for (auto& e : other.entries) {
+		entries.push_back(std::move(e));
+	}
+	other.entries.clear();
+	for (auto& obs : other.compileObs) {
+		compileObs.push_back(std::move(obs));
+	}
+	other.compileObs.clear();
+	for (auto& fo : other.fileObs) {
+		fileObs.push_back(std::move(fo));
+	}
+	other.fileObs.clear();
+}
+
+void MVKDeferredCompileDiagnostics::emit() {
+	for (auto& e : entries) {
+		if (!e.message.empty()) {
+			if (e.logLevel == MVK_CONFIG_LOG_LEVEL_WARNING) {
+				MVKBaseObject::reportWarning(e.owner, VK_SUCCESS, "%s", e.message.c_str());
+			} else if (e.isWarningOnly) {
+				MVKBaseObject::reportMessage(e.owner, MVK_CONFIG_LOG_LEVEL_INFO, "%s", e.message.c_str());
+			} else {
+				MVKBaseObject::reportError(e.owner, VK_ERROR_INITIALIZATION_FAILED, "%s", e.message.c_str());
+			}
+		}
+		if (e.owner) {
+			e.owner->release();
+			e.owner = nullptr;
+		}
+	}
+	entries.clear();
+	for (const auto& obs : compileObs) {
+		mvkEmitMetalCompileObs(obs);
+	}
+	compileObs.clear();
+	for (const auto& fo : fileObs) {
+		if (fo.first && !fo.second.empty()) {
+			mvkAppendPresentObsBytes(fo.first, fo.second.data(), fo.second.size());
+		}
+	}
+	fileObs.clear();
 }
 
 // The other half of the split above: the actual write, which must not happen under any lock.
@@ -1143,8 +1304,20 @@ void MVKMetalCompiler::handleError() {
 											   _compileError.localizedDescription.UTF8String));
 }
 
+void MVKMetalCompiler::deferError(MVKDeferredCompileDiagnostics& diag) {
+	_owner->setConfigurationResult(VK_ERROR_INITIALIZATION_FAILED);
+	@autoreleasepool {
+		NSString* desc = _compileError.localizedDescription;
+		NSString* formatted = [NSString stringWithFormat: @"%s compile failed (Error code %li):\n%s.",
+							   _compilerType.c_str(), (long)_compileError.code,
+							   desc ? desc.UTF8String : "(null)"];
+		diag.recordDiagnostic(_owner, false, formatted ? formatted.UTF8String : "");
+	}
+}
+
 // Returns whether the compilation came in late, after the compiler was destroyed.
 bool MVKMetalCompiler::endCompile(NSError* compileError) {
+	[_compileError release];
 	_compileError = [compileError retain];		// retained
 	_isCompileDone = true;
 	_blocker.notify_all();
@@ -1168,6 +1341,7 @@ bool MVKMetalCompiler::markDestroyed() {
 
 MVKMetalCompiler::~MVKMetalCompiler() {
 	[_compileError release];
+	[_mtlDevice release];
 }
 
 #pragma mark -

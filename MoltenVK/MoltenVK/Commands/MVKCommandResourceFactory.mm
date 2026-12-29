@@ -109,9 +109,11 @@ id<MTLSamplerState> MVKCommandResourceFactory::newCmdBlitImageMTLSamplerState(MT
     sDesc.minFilter = mtlFilter;
     sDesc.magFilter = mtlFilter;
 
-	id<MTLSamplerState> ss = [getMTLDevice() newSamplerStateWithDescriptor: sDesc];
-
-	[sDesc release];															// temp release
+	id<MTLSamplerState> ss = nil;
+	@synchronized (getMTLDevice()) {
+		ss = [getMTLDevice() newSamplerStateWithDescriptor: sDesc];
+		[sDesc release];															// temp release
+	}
 
 	return ss;
 }
@@ -814,16 +816,16 @@ id<MTLFunction> MVKCommandResourceFactory::newEmbeddedFunctionNamed(const char* 
 	return _mtlLibraryIsEmbedded ? newFunctionNamed(funcName) : nil;
 }
 
-
-#pragma mark Support methods
-
 // Returns the retained MTLFunction with the name.
 // The caller is responsible for releasing the returned function object.
 id<MTLFunction> MVKCommandResourceFactory::newFunctionNamed(const char* funcName) {
 	uint64_t startTime = getPerformanceTimestamp();
 	NSString* nsFuncName = [[NSString alloc] initWithUTF8String: funcName];		// temp retained
-	id<MTLFunction> mtlFunc = [_mtlLibrary newFunctionWithName: nsFuncName];	// retained
-	[nsFuncName release];														// temp release
+	id<MTLFunction> mtlFunc = nil;
+	@synchronized (getMTLDevice()) {
+		mtlFunc = [_mtlLibrary newFunctionWithName: nsFuncName];	// retained
+		[nsFuncName release];														// temp release
+	}
 	addPerformanceInterval(getPerformanceStats().shaderCompilation.functionRetrieval, startTime);
 	return mtlFunc;
 }
@@ -833,10 +835,15 @@ id<MTLFunction> MVKCommandResourceFactory::newMTLFunction(NSString* mslSrcCode, 
 		id<MTLFunction> mtlFunc = nil;
 		NSError* err = nil;
 
+		MTLCompileOptions* opts = getDevice()->getMTLCompileOptions();
+		auto mtlDev = getMTLDevice();
 		uint64_t startTime = getPerformanceTimestamp();
-		id<MTLLibrary> mtlLib = [getMTLDevice() newLibraryWithSource: mslSrcCode
-															 options: getDevice()->getMTLCompileOptions()
-															   error: &err];	// temp retain
+		id<MTLLibrary> mtlLib = nil;
+		@synchronized (mtlDev) {
+			mtlLib = [mtlDev newLibraryWithSource: mslSrcCode
+										  options: opts
+											error: &err];	// temp retain
+		}
 		addPerformanceInterval(getPerformanceStats().shaderCompilation.mslCompile, startTime);
 
 		if (err) {
@@ -845,11 +852,15 @@ id<MTLFunction> MVKCommandResourceFactory::newMTLFunction(NSString* mslSrcCode, 
 						(long)err.code, mslSrcCode.UTF8String, err.localizedDescription.UTF8String);
 		} else {
 			startTime = getPerformanceTimestamp();
-			mtlFunc = [mtlLib newFunctionWithName: funcName];
+			@synchronized (mtlDev) {
+				mtlFunc = [mtlLib newFunctionWithName: funcName];
+			}
 			addPerformanceInterval(getPerformanceStats().shaderCompilation.functionRetrieval, startTime);
 		}
 
-		[mtlLib release];														// temp release
+		if (mtlLib) {
+			releaseMetalObjects(mtlLib);
+		}
 
 		return mtlFunc;
 	}

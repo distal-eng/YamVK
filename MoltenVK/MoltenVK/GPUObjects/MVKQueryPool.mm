@@ -376,7 +376,7 @@ bool MVKQueryPool::deferCopyResultsIfUnavailable(uint32_t firstQuery,
 #pragma mark -
 #pragma mark MVKOcclusionQueryPool
 
-void MVKOcclusionQueryPool::propagateDebugName() { setMetalObjectLabel(_visibilityResultMTLBuffer, _debugName); }
+void MVKOcclusionQueryPool::propagateDebugName() { setMetalObjectDebugLabel(_visibilityResultMTLBuffer); }
 
 void MVKOcclusionQueryPool::beginQuery(uint32_t query, VkQueryControlFlags flags, MVKCommandEncoder* cmdEncoder) {
     MVKQueryPool::beginQuery(query, flags, cmdEncoder);

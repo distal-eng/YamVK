@@ -1729,25 +1729,25 @@ class DescriptorSetUpdateLockTracker {
 	MVKMTLArgumentEncoder* dstEnc = nullptr;
 	MVKMTLArgumentEncoder* srcEnc = nullptr;
 
-	static void unlock(MVKMTLArgumentEncoder** stored) {
+	static void unlock(MVKMTLArgumentEncoder** stored) MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (*stored)
 			(*stored)->_lock.unlock();
 	}
 
-	static void unlockAndNull(MVKMTLArgumentEncoder** stored) {
+	static void unlockAndNull(MVKMTLArgumentEncoder** stored) MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (auto* enc = *stored) {
 			*stored = nullptr;
 			enc->_lock.unlock();
 		}
 	}
 
-	static void unlockAndReplace(MVKMTLArgumentEncoder** stored, MVKMTLArgumentEncoder* enc) {
+	static void unlockAndReplace(MVKMTLArgumentEncoder** stored, MVKMTLArgumentEncoder* enc) MVK_NO_THREAD_SAFETY_ANALYSIS {
 		unlock(stored);
 		*stored = enc;
 		enc->_lock.lock();
 	}
 
-	static bool tryLock(MVKMTLArgumentEncoder** stored, MVKMTLArgumentEncoder* enc) {
+	static bool tryLock(MVKMTLArgumentEncoder** stored, MVKMTLArgumentEncoder* enc) MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (enc->_lock.try_lock()) {
 			unlock(stored);
 			*stored = enc;
@@ -1766,7 +1766,7 @@ public:
 	}
 
 	/** Lock the dst encoder */
-	void lockDst(MVKMTLArgumentEncoder* enc) {
+	void lockDst(MVKMTLArgumentEncoder* enc) MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (dstEnc == enc)
 			return;
 		if (srcEnc && tryLock(&dstEnc, enc))
@@ -1776,7 +1776,7 @@ public:
 	}
 
 	/** Lock the src and dst encoder */
-	void lockSrcDst(MVKMTLArgumentEncoder* src, MVKMTLArgumentEncoder* dst) {
+	void lockSrcDst(MVKMTLArgumentEncoder* src, MVKMTLArgumentEncoder* dst) MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (srcEnc == src && dstEnc == dst)
 			return; // Both encoders are already locked.
 
@@ -1815,7 +1815,7 @@ public:
 		}
 	}
 
-	~DescriptorSetUpdateLockTracker() {
+	~DescriptorSetUpdateLockTracker() MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (dstEnc) {
 			dstEnc->_lock.unlock();
 			if (srcEnc)
@@ -1891,13 +1891,13 @@ void mvkUpdateDescriptorSets(uint32_t numWrites, const VkWriteDescriptorSet* pDe
 class DescriptorSetWriteLockTracker {
 	std::mutex* mtx = nullptr;
 public:
-	void lockDst(MVKMTLArgumentEncoder* enc) {
+	void lockDst(MVKMTLArgumentEncoder* enc) MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (mtx)
 			mtx->unlock();
 		mtx = &enc->_lock;
 		mtx->lock();
 	}
-	~DescriptorSetWriteLockTracker() {
+	~DescriptorSetWriteLockTracker() MVK_NO_THREAD_SAFETY_ANALYSIS {
 		if (mtx)
 			mtx->unlock();
 	}

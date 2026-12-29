@@ -5008,19 +5008,50 @@ void MVKDevice::applyMemoryBarrier(MVKPipelineBarrier& barrier,
 }
 
 void MVKDevice::updateActivityPerformance(MVKPerformanceTracker& activity, double currentValue) {
-	lock_guard<mutex> lock(_perfLock);
+	bool shouldLogImmediate = false;
+	MVKActivityPerformanceValueType valType = MVKActivityPerformanceValueTypeDuration;
+	const char* desc = nullptr;
+	MVKPerformanceTracker activitySnap = {};
+	{
+		lock_guard<mutex> lock(_perfLock);
 
-	activity.previous = activity.latest;
-	activity.latest = currentValue;
-	activity.minimum = ((activity.minimum == 0.0)
-								? currentValue :
-								min(currentValue, activity.minimum));
-	activity.maximum = max(currentValue, activity.maximum);
-	double total = (activity.average * activity.count++) + currentValue;
-	activity.average = total / activity.count;
+		activity.previous = activity.latest;
+		activity.latest = currentValue;
+		activity.minimum = ((activity.minimum == 0.0)
+									? currentValue :
+									min(currentValue, activity.minimum));
+		activity.maximum = max(currentValue, activity.maximum);
+		double total = (activity.average * activity.count++) + currentValue;
+		activity.average = total / activity.count;
 
-	if (_isPerformanceTracking && getMVKConfig().activityPerformanceLoggingStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_IMMEDIATE) {
-		logActivityInline(activity, _performanceStats);
+		shouldLogImmediate = _isPerformanceTracking &&
+							 (getMVKConfig().activityPerformanceLoggingStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_IMMEDIATE);
+		if (shouldLogImmediate) {
+			valType = getActivityPerformanceValueType(activity, _performanceStats);
+			desc = getActivityPerformanceDescription(activity, _performanceStats);
+			activitySnap = activity;
+		}
+	}
+	if (shouldLogImmediate) {
+		if (valType == MVKActivityPerformanceValueTypeByteCount) {
+			MVKLogInfo("%s avg: %5llu MB, latest: %5llu MB, prev: %5llu MB, min: %5llu MB, max: %5llu MB, count: %d",
+					   desc,
+					   uint64_t(activitySnap.average) / KIBI,
+					   uint64_t(activitySnap.latest) / KIBI,
+					   uint64_t(activitySnap.previous) / KIBI,
+					   uint64_t(activitySnap.minimum) / KIBI,
+					   uint64_t(activitySnap.maximum) / KIBI,
+					   activitySnap.count);
+		} else {
+			MVKLogInfo("%s performance avg: %.3f ms, latest: %.3f ms, prev: %.3f ms, min: %.3f ms, max: %.3f ms, count: %d",
+					   desc,
+					   activitySnap.average,
+					   activitySnap.latest,
+					   activitySnap.previous,
+					   activitySnap.minimum,
+					   activitySnap.maximum,
+					   activitySnap.count);
+		}
 	}
 }
 

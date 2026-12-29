@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKBaseObject.h"
@@ -55,14 +56,23 @@ public:
 	/** Returns the Vulkan instance. */
 	virtual MVKInstance* getInstance() = 0;
 
-	/** Gets the debug object name of this instance. */
-	NSString* getDebugName() { return _debugName; }
+	/** Gets the debug object name of this instance (autoreleased under lock). */
+	NSString* getDebugName();
+
+	/** Returns a retained copy of the debug object name of this instance, or nil. Caller must release. */
+	NSString* copyDebugName() const;
+
+	/** Returns whether a non-empty debug object name is set on this instance. */
+	bool hasDebugName() const;
 
 	/** Sets the debug object name of this instance. */
 	VkResult setDebugName(const char* pObjectName);
 
 	/** Sets the label of the Metal object. */
 	void setMetalObjectLabel(id mtlObj, NSString* label);
+
+	/** Snapshots this object's debug name under lock and applies it as the Metal object's label. */
+	void setMetalObjectDebugLabel(id mtlObj);
 
 	/** Returns the MVKVulkanAPIObject instance referenced by the object of the given type. */
 	static MVKVulkanAPIObject* getMVKVulkanAPIObject(VkDebugReportObjectTypeEXT objType, uint64_t object);

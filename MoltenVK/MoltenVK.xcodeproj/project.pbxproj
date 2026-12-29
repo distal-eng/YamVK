@@ -2650,6 +2650,7 @@
 					"SPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross",
 					"MVK_FRAMEWORK_VERSION=${CURRENT_PROJECT_VERSION}",
 					"MVK_APPLE_SILICON_ONLY=1",
+					"_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS=1",
 				);
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -2685,6 +2686,9 @@
 					"-Wheader-hygiene",
 					"-Wunused-but-set-variable",
 					"-Wno-vla-cxx-extension",
+					"-Werror=thread-safety",
+					"-Werror=thread-safety-beta",
+					"-Werror=thread-safety-precise",
 					"-ffile-prefix-map=$(SRCROOT:dir)=./",
 					"-fmacro-prefix-map=$(SRCROOT:dir)=./",
 					"-ffile-prefix-map=$(SRCROOT)/..=.",
@@ -2735,6 +2739,7 @@
 					"SPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross",
 					"MVK_FRAMEWORK_VERSION=${CURRENT_PROJECT_VERSION}",
 					"MVK_APPLE_SILICON_ONLY=1",
+					"_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS=1",
 				);
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -2774,6 +2779,9 @@
 					"-Wheader-hygiene",
 					"-Wunused-but-set-variable",
 					"-Wno-vla-cxx-extension",
+					"-Werror=thread-safety",
+					"-Werror=thread-safety-beta",
+					"-Werror=thread-safety-precise",
 					"-ffile-prefix-map=$(SRCROOT:dir)=./",
 					"-fmacro-prefix-map=$(SRCROOT:dir)=./",
 					"-ffile-prefix-map=$(SRCROOT)/..=.",

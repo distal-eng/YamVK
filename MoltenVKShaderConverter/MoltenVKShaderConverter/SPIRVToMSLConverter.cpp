@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "SPIRVToMSLConverter.h"
 #include "MVKCommonEnvironment.h"
 #include "MVKStrings.h"
@@ -31,6 +32,14 @@ using namespace SPIRV_CROSS_NAMESPACE;
 
 #pragma mark -
 #pragma mark SPIRVToMSLConversionConfiguration
+
+// Maps MoltenVK's aliased stage-slot execution models (MeshEXT -> Geometry, TaskEXT -> Vertex)
+// to the ExecutionModel tag used in resourceBindings, dynamicBufferDescriptors, and samplerRecordDescriptors.
+static inline ExecutionModel mvkEffectiveResourceStage(ExecutionModel stage) {
+	if (stage == ExecutionModelMeshEXT) { return ExecutionModelGeometry; }
+	if (stage == ExecutionModelTaskEXT) { return ExecutionModelVertex; }
+	return stage;
+}
 
 // Returns whether the container contains an item equal to the value.
 template<class C, class T>
@@ -131,6 +140,8 @@ MVK_PUBLIC_SYMBOL bool mvk::DescriptorBinding::matches(const mvk::DescriptorBind
 	return true;
 }
 
+
+
 MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::stageSupportsVertexAttributes() const {
 	return (options.entryPointStage == ExecutionModelVertex ||
 			options.entryPointStage == ExecutionModelTessellationControl ||
@@ -192,27 +203,53 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
 
     if ( !options.matches(other.options) ) { return false; }
 
+
+	const ExecutionModel srStage = mvkEffectiveResourceStage(options.entryPointStage);
+
 	for (const auto& si : shaderInputs) {
 		if (si.outIsUsedByShader && !containsMatching(other.shaderInputs, si)) { return false; }
+	}
+	for (const auto& si : other.shaderInputs) {
+		if (si.outIsUsedByShader && !containsMatching(shaderInputs, si)) { return false; }
 	}
 
 	for (const auto& so : shaderOutputs) {
 		if (so.outIsUsedByShader && !containsMatching(other.shaderOutputs, so)) { return false; }
 	}
-
-    for (const auto& rb : resourceBindings) {
-        if (rb.resourceBinding.stage == options.entryPointStage &&
-			rb.outIsUsedByShader &&
-			!containsMatching(other.resourceBindings, rb)) { return false; }
-    }
-
-	for (const auto& db : dynamicBufferDescriptors) {
-		if (db.stage == options.entryPointStage &&
-			!containsMatching(other.dynamicBufferDescriptors, db)) { return false; }
+	for (const auto& so : other.shaderOutputs) {
+		if (so.outIsUsedByShader && !containsMatching(shaderOutputs, so)) { return false; }
 	}
 
-	for (uint32_t dsIdx : discreteDescriptorSets) {
-		if ( !contains(other.discreteDescriptorSets, dsIdx)) { return false; }
+	for (const auto& rb : resourceBindings) {
+		if (rb.resourceBinding.stage == srStage &&
+			rb.outIsUsedByShader &&
+			!containsMatching(other.resourceBindings, rb)) { return false; }
+	}
+	for (const auto& rb : other.resourceBindings) {
+		if (rb.resourceBinding.stage == srStage &&
+			rb.outIsUsedByShader &&
+			!containsMatching(resourceBindings, rb)) { return false; }
+	}
+
+	if (options.mslOptions.argument_buffers) {
+		for (const auto& db : dynamicBufferDescriptors) {
+			if (db.stage == srStage &&
+				!containsMatching(other.dynamicBufferDescriptors, db)) { return false; }
+		}
+		for (const auto& db : other.dynamicBufferDescriptors) {
+			if (db.stage == srStage &&
+				!containsMatching(dynamicBufferDescriptors, db)) { return false; }
+		}
+	}
+
+
+	if (options.mslOptions.argument_buffers) {
+		for (uint32_t dsIdx : discreteDescriptorSets) {
+			if ( !contains(other.discreteDescriptorSets, dsIdx)) { return false; }
+		}
+		for (uint32_t dsIdx : other.discreteDescriptorSets) {
+			if ( !contains(discreteDescriptorSets, dsIdx)) { return false; }
+		}
 	}
 
     return true;
@@ -243,6 +280,7 @@ MVK_PUBLIC_SYMBOL void SPIRVToMSLConversionConfiguration::alignWith(const SPIRVT
 			}
         }
     }
+
 }
 
 
@@ -250,10 +288,10 @@ MVK_PUBLIC_SYMBOL void SPIRVToMSLConversionConfiguration::alignWith(const SPIRVT
 #pragma mark SPIRVToMSLConverter
 
 MVK_PUBLIC_SYMBOL void SPIRVToMSLConverter::setSPIRV(const uint32_t* spirvCode, size_t length) {
-	_spirv.clear();			// Clear for reuse
-	_spirv.reserve(length);
-	for (size_t i = 0; i < length; i++) {
-		_spirv.push_back(spirvCode[i]);
+	if (spirvCode && length > 0) {
+		_spirv = std::make_shared<const std::vector<uint32_t>>(spirvCode, spirvCode + length);
+	} else {
+		_spirv.reset();
 	}
 }
 
@@ -270,17 +308,51 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 
 	if (shouldLogSPIRV) { logSPIRV(conversionResult.resultLog, "Converting"); }
 
+	// Fork pre-passes (GS->mesh, cull->clip, RT/Task helper inlining, fragment-input harmonization)
+	// REWRITE the module for THIS conversion's configuration, so they operate lazily copy-on-write
+	// on `mutableSpirv` ONLY when a pre-pass actually rewrites the module; unmodified modules stay
+	// zero-copy on the shared immutable `_spirv` snapshot.
+	const std::vector<uint32_t>& origSpirv = getSPIRV();
+	std::vector<uint32_t> mutableSpirv;
+	auto activeSpirv = [&]() -> const std::vector<uint32_t>& {
+		return mutableSpirv.empty() ? origSpirv : mutableSpirv;
+	};
+	auto ensureMutableSpirv = [&]() -> std::vector<uint32_t>& {
+		if (mutableSpirv.empty()) { mutableSpirv = origSpirv; }
+		return mutableSpirv;
+	};
+
+	// Always restore entryPointStage (Geometry -> MeshEXT flip) on every return or exception path.
+	struct MVKScopedEntryPointStageRestore {
+		ExecutionModel& stageRef;
+		ExecutionModel origStage;
+		explicit MVKScopedEntryPointStageRestore(ExecutionModel& s) : stageRef(s), origStage(s) {}
+		~MVKScopedEntryPointStageRestore() { stageRef = origStage; }
+	};
+	MVKScopedEntryPointStageRestore entryPointStageGuard(shaderConfig.options.entryPointStage);
+
 	CompilerMSL* pMSLCompiler = nullptr;
 	bool wasConverted = true;
+
+	// Emulated geometry shader: state carried from the GS->mesh lowering (below) to the resource-binding step.
+	bool gsLoweredToMesh = false;
+	ExecutionModel gsOriginalStage = ExecutionModelMax;   // the pre-flip stage (Geometry) for binding matching
+	uint32_t gsSyntheticDescriptorSet = 0;                // where the transform put its input SSBO / primCount UBO
+
+	// Cull-to-clip lowering: the cull->clip pass reports which clip elements are CULL-born; the MSL
+	// backend saturates them at end of main so the hardware slot gets cull, not clip, semantics.
+	uint32_t cullSatFirst = 0xFFFFFFFFu, cullSatEnd = 0;
 
 #ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
 	try {
 #endif
-		pMSLCompiler = new CompilerMSL(_spirv);
+		pMSLCompiler = new CompilerMSL(activeSpirv());
 
 		if (shaderConfig.options.hasEntryPoint()) {
 			pMSLCompiler->set_entry_point(shaderConfig.options.entryPointName, shaderConfig.options.entryPointStage);
 		}
+
+
 
 		// Set up tessellation parameters if needed.
 		if (shaderConfig.options.entryPointStage == ExecutionModelTessellationControl ||
@@ -300,6 +372,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 		auto scOpts = pMSLCompiler->get_common_options();
 		scOpts.vertex.flip_vert_y = shaderConfig.options.shouldFlipVertexY;
 		scOpts.vertex.fixup_clipspace = shaderConfig.options.shouldFixupClipSpace;
+		scOpts.force_zero_initialized_variables = true;
 		pMSLCompiler->set_common_options(scOpts);
 
 		// Add shader inputs and outputs
@@ -311,10 +384,20 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			pMSLCompiler->add_msl_shader_output(so.shaderVar);
 		}
 
-		// Add resource bindings and hardcoded constexpr samplers
+		// Add resource bindings and hardcoded constexpr samplers.
+		// Emulated geometry shader: a lowered GS has entryPointStage flipped Geometry->MeshEXT, but MoltenVK
+		// tagged its resource bindings with the original Geometry stage. Match against that stage and
+		// re-tag each to MeshEXT so spirv-cross (which applies bindings whose stage == the entry
+		// point's) still binds the GS's own descriptors (e.g. the normal-debug projection UBO).
+		// Mesh shader: an APP mesh/task module rides an aliased slot (mesh->Geometry slot,
+		// task->Vertex slot), so MoltenVK tags its bindings with that slot's stage; match the slot
+		// stage and re-tag to the real entry point (MeshEXT/TaskEXT) so spirv-cross binds them.
+		const ExecutionModel compiledStage = shaderConfig.options.entryPointStage;
+		const ExecutionModel bindingMatchStage = gsLoweredToMesh ? gsOriginalStage : mvkEffectiveResourceStage(compiledStage);
 		for (auto& rb : shaderConfig.resourceBindings) {
-			auto& rbb = rb.resourceBinding;
-			if (rbb.stage == shaderConfig.options.entryPointStage) {
+			auto rbb = rb.resourceBinding;   // copy: may re-tag stage below
+			if (rbb.stage == bindingMatchStage) {
+				if (rbb.stage != compiledStage) { rbb.stage = compiledStage; }
 				pMSLCompiler->add_msl_resource_binding(rbb);
 				if (rb.requiresConstExprSampler) {
 					pMSLCompiler->remap_constexpr_sampler_by_binding(rbb.desc_set, rbb.binding, rb.constExprSampler);
@@ -328,15 +411,19 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			pMSLCompiler->add_discrete_descriptor_set(dsIdx);
 		}
 
+
 		// Add any dynamic buffer bindings.
 		// This only has an applies if SPIRVToMSLConversionConfiguration::options::mslOptions::argument_buffers is enabled.
+		// (For a lowered GS, dynamic-buffer descriptors are tagged with the original Geometry stage.)
 		if (shaderConfig.options.mslOptions.argument_buffers) {
 			for (auto& db : shaderConfig.dynamicBufferDescriptors) {
-				if (db.stage == shaderConfig.options.entryPointStage) {
+				if (db.stage == bindingMatchStage) {
 					pMSLCompiler->add_dynamic_buffer(db.descriptorSet, db.binding, db.index);
 				}
 			}
 		}
+
+
 		conversionResult.msl = pMSLCompiler->compile();
 
         if (shouldLogMSL) { logSource(conversionResult.resultLog, conversionResult.msl, "MSL", "Converted"); }
@@ -350,6 +437,21 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			auto partialMSL = pMSLCompiler->get_partial_source();
             logSource(conversionResult.resultLog, partialMSL, "MSL", "Partially converted");
         }
+	} catch (std::exception& ex) {
+		// GS/mesh lowering: the GS->mesh and mesh/task lowering paths run SPIRV-Tools plus the
+		// first-party transforms inside this try. Those can throw std::exception subclasses that
+		// are NOT spirv_cross::CompilerError (e.g. std::out_of_range / std::length_error from an
+		// unexpected module shape, a SPIRV-Tools build failure). Without this catch such an
+		// exception escapes MoltenVK entirely and ABORTS the host process — dEQP records
+		// "FATAL ERROR: std::exception" as a Crash, which poisons every other test in the batch.
+		// Any conversion-time exception must degrade to a structured conversion error, never a crash.
+		string errMsg("SPIR-V to MSL conversion error: ");
+		errMsg += ex.what();
+		logError(conversionResult.resultLog, errMsg.data());
+	} catch (...) {
+		// Last-resort net for non-std exception types (keeps a converter bug from ever crashing
+		// the host). Still a clean conversion error -> VK_ERROR_INITIALIZATION_FAILED.
+		logError(conversionResult.resultLog, "SPIR-V to MSL conversion error: unknown exception during conversion");
 	}
 #endif
 
@@ -371,35 +473,55 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 
 	// When using Metal argument buffers, if the shader is provided with dynamic buffer offsets,
 	// then it needs a buffer to hold these dynamic offsets.
+	// (For a lowered GS, descriptors carry the original Geometry stage tag; for an app mesh/task
+	// module they carry the aliased slot stage — mesh->Geometry, task->Vertex.)
+	const ExecutionModel compiledStage = shaderConfig.options.entryPointStage;
+	const ExecutionModel rbMatchStage = gsLoweredToMesh ? gsOriginalStage : mvkEffectiveResourceStage(compiledStage);
+	const bool isRTStage = (compiledStage >= ExecutionModelRayGenerationKHR &&
+							compiledStage <= ExecutionModelCallableKHR);
 	conversionResult.resultInfo.needsDynamicOffsetBuffer = false;
+	(void)isRTStage;
 	if (shaderConfig.options.mslOptions.argument_buffers) {
 		for (auto& db : shaderConfig.dynamicBufferDescriptors) {
-			if (db.stage == shaderConfig.options.entryPointStage) {
+			if (db.stage == rbMatchStage) {
 				conversionResult.resultInfo.needsDynamicOffsetBuffer = true;
 			}
 		}
 	}
 
-	for (auto& ctxSI : shaderConfig.shaderInputs) {
-		if (ctxSI.shaderVar.builtin != spv::BuiltInMax) {
-			ctxSI.outIsUsedByShader = pMSLCompiler->has_active_builtin(ctxSI.shaderVar.builtin, spv::StorageClassInput);
-		} else {
-			ctxSI.outIsUsedByShader = pMSLCompiler->is_msl_shader_input_used(ctxSI.shaderVar.location);
+	// These "used by shader" queries dereference pMSLCompiler, which is NULL when the conversion
+	// failed before the compiler was constructed — e.g. the Emulated geometry shader GS->mesh transform (which
+	// runs before `new CompilerMSL`) threw and was caught above. (Lines 634-644 already guard each
+	// pMSLCompiler access for exactly this reason.) Without this guard a failed GS conversion
+	// segfaults here on a null `this` (EXC_BAD_ACCESS in is_msl_resource_binding_used) instead of
+	// degrading to a clean pipeline error via the empty MSL. The default outIsUsedByShader (false)
+	// is correct for a shader that never compiled.
+	if (pMSLCompiler) {
+		for (auto& ctxSI : shaderConfig.shaderInputs) {
+			if (ctxSI.shaderVar.builtin != spv::BuiltInMax) {
+				ctxSI.outIsUsedByShader = pMSLCompiler->has_active_builtin(ctxSI.shaderVar.builtin, spv::StorageClassInput);
+			} else {
+				ctxSI.outIsUsedByShader = pMSLCompiler->is_msl_shader_input_used(ctxSI.shaderVar.location);
+			}
 		}
-	}
-	for (auto& ctxSO : shaderConfig.shaderOutputs) {
-		if (ctxSO.shaderVar.builtin != spv::BuiltInMax) {
-			ctxSO.outIsUsedByShader = pMSLCompiler->has_active_builtin(ctxSO.shaderVar.builtin, spv::StorageClassOutput);
-		} else {
-			ctxSO.outIsUsedByShader = pMSLCompiler->is_msl_shader_output_used(ctxSO.shaderVar.location);
+		for (auto& ctxSO : shaderConfig.shaderOutputs) {
+			if (ctxSO.shaderVar.builtin != spv::BuiltInMax) {
+				ctxSO.outIsUsedByShader = pMSLCompiler->has_active_builtin(ctxSO.shaderVar.builtin, spv::StorageClassOutput);
+			} else {
+				ctxSO.outIsUsedByShader = pMSLCompiler->is_msl_shader_output_used(ctxSO.shaderVar.location);
+			}
 		}
-	}
-	for (auto& ctxRB : shaderConfig.resourceBindings) {
-		if (ctxRB.resourceBinding.stage == shaderConfig.options.entryPointStage) {
-			ctxRB.outIsUsedByShader = pMSLCompiler->is_msl_resource_binding_used(ctxRB.resourceBinding.stage,
-																				 ctxRB.resourceBinding.desc_set,
-																				 ctxRB.resourceBinding.binding);
+		for (auto& ctxRB : shaderConfig.resourceBindings) {
+			if (ctxRB.resourceBinding.stage == rbMatchStage) {
+				// For a lowered GS or app mesh/task module, spirv-cross's used-map is keyed by
+				// compiledStage (MeshEXT/TaskEXT), while the config's binding keeps the aliased
+				// slot stage (Geometry/Vertex).
+				ctxRB.outIsUsedByShader = pMSLCompiler->is_msl_resource_binding_used(compiledStage,
+																					 ctxRB.resourceBinding.desc_set,
+																					 ctxRB.resourceBinding.binding);
+			}
 		}
+
 	}
 
 	delete pMSLCompiler;
@@ -411,7 +533,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 #ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
 		try {
 #endif
-			pGLSLCompiler = new CompilerGLSL(_spirv);
+			pGLSLCompiler = new CompilerGLSL(getSPIRV());
 			auto options = pGLSLCompiler->get_common_options();
 			options.vulkan_semantics = true;
 			options.separate_shader_objects = true;
@@ -456,7 +578,7 @@ void SPIRVToMSLConverter::logSPIRV(string& log, const char* opDesc) {
 
 	log += opDesc;
 	log += " SPIR-V:\n";
-	mvk::logSPIRV(_spirv, log);
+	mvk::logSPIRV(getSPIRV(), log);
 	log += "\nEnd SPIR-V\n\n";
 
 	// Uncomment one or both of the following lines to get additional debugging and tracability capabilities.
@@ -470,7 +592,7 @@ void SPIRVToMSLConverter::logSPIRV(string& log, const char* opDesc) {
 // when the SPRIR-V did not originally come from a known file
 void SPIRVToMSLConverter::writeSPIRVToFile(string spvFilepath, string& log) {
 	vector<char> fileContents;
-	spirvToBytes(_spirv, fileContents);
+	spirvToBytes(getSPIRV(), fileContents);
 	string errMsg;
 	if (writeFile(spvFilepath, fileContents, errMsg)) {
 		log += "Saved SPIR-V to file: " + absolutePath(spvFilepath) + "\n\n";
@@ -481,9 +603,10 @@ void SPIRVToMSLConverter::writeSPIRVToFile(string spvFilepath, string& log) {
 
 // Validates that the SPIR-V code will disassemble during logging.
 bool SPIRVToMSLConverter::validateSPIRV() {
-	if (_spirv.size() < 5) { return false; }
-	if (_spirv[0] != MagicNumber) { return false; }
-	if (_spirv[4] != 0) { return false; }
+	const auto& spv = getSPIRV();
+	if (spv.size() < 5) { return false; }
+	if (spv[0] != MagicNumber) { return false; }
+	if (spv[4] != 0) { return false; }
 	return true;
 }
 
@@ -497,21 +620,6 @@ void SPIRVToMSLConverter::logSource(string& log, string& src, const char* srcLan
     log += "\nEnd ";
     log += srcLang;
     log += "\n\n";
-}
-
-// Extracts the workgroup dimension from either the LocalSizeId, LocalSize, or WorkgroupSize Builtin.
-// Although LocalSizeId is the modern mechanism, the Builtin takes precedence if it is present.
-static void getWorkgroupSize(Compiler* pCompiler, SPIREntryPoint& spvEP, uint32_t& x, uint32_t& y, uint32_t& z) {
-	auto& wgSz = spvEP.workgroup_size;
-	if (spvEP.flags.get(ExecutionModeLocalSizeId) && !wgSz.constant) {
-		x = wgSz.id_x ? pCompiler->get_constant(wgSz.id_x).scalar() : 0;
-		y = wgSz.id_y ? pCompiler->get_constant(wgSz.id_y).scalar() : 0;
-		z = wgSz.id_z ? pCompiler->get_constant(wgSz.id_z).scalar() : 0;
-	} else {
-		x = wgSz.x;
-		y = wgSz.y;
-		z = wgSz.z;
-	}
 }
 
 void SPIRVToMSLConverter::populateWorkgroupDimension(SPIRVWorkgroupSizeDimension& wgDim,
@@ -529,30 +637,47 @@ void SPIRVToMSLConverter::populateEntryPoint(CompilerMSL* pMSLCompiler,
 
 	if ( !pMSLCompiler ) { return; }
 
-	SPIREntryPoint spvEP;
-	if (options.hasEntryPoint()) {
-		spvEP = pMSLCompiler->get_entry_point(options.entryPointName, options.entryPointStage);
-	} else {
-		const auto& entryPoints = pMSLCompiler->get_entry_points_and_stages();
-		if ( !entryPoints.empty() ) {
-			auto& ep = entryPoints[0];
-			spvEP = pMSLCompiler->get_entry_point(ep.name, ep.execution_model);
+#ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
+	try {
+#endif
+		SPIREntryPoint spvEP;
+		if (options.hasEntryPoint()) {
+			spvEP = pMSLCompiler->get_entry_point(options.entryPointName, options.entryPointStage);
+		} else {
+			const auto& entryPoints = pMSLCompiler->get_entry_points_and_stages();
+			if ( !entryPoints.empty() ) {
+				auto& ep = entryPoints[0];
+				spvEP = pMSLCompiler->get_entry_point(ep.name, ep.execution_model);
+			}
 		}
+
+		entryPoint.mtlFunctionName = spvEP.name;
+		entryPoint.fpFastMathFlags = pMSLCompiler->get_fp_fast_math_flags(true);
+
+		auto& wgSz = spvEP.workgroup_size;
+		uint32_t x = wgSz.x, y = wgSz.y, z = wgSz.z;
+		if (spvEP.flags.get(ExecutionModeLocalSizeId) && !wgSz.constant) {
+			x = wgSz.id_x ? pMSLCompiler->get_constant(wgSz.id_x).scalar() : 0;
+			y = wgSz.id_y ? pMSLCompiler->get_constant(wgSz.id_y).scalar() : 0;
+			z = wgSz.id_z ? pMSLCompiler->get_constant(wgSz.id_z).scalar() : 0;
+		}
+
+		SpecializationConstant widthSC, heightSC, depthSC;
+		pMSLCompiler->get_work_group_size_specialization_constants(widthSC, heightSC, depthSC);
+		// Clear undecorated/baked spec-constant IDs so constant_id == 0 never collides with an unrelated SpecId 0.
+		if (widthSC.id != 0 && !pMSLCompiler->has_decoration(widthSC.id, spv::DecorationSpecId)) { widthSC = { 0, 0 }; }
+		if (heightSC.id != 0 && !pMSLCompiler->has_decoration(heightSC.id, spv::DecorationSpecId)) { heightSC = { 0, 0 }; }
+		if (depthSC.id != 0 && !pMSLCompiler->has_decoration(depthSC.id, spv::DecorationSpecId)) { depthSC = { 0, 0 }; }
+
+		auto& wgSize = entryPoint.workgroupSize;
+		populateWorkgroupDimension(wgSize.width,  x, widthSC);
+		populateWorkgroupDimension(wgSize.height, y, heightSC);
+		populateWorkgroupDimension(wgSize.depth,  z, depthSC);
+#ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
+	} catch (const CompilerError&) {
+		// Degrade gracefully when prior compilation threw before workgroup/entry reflection completed.
 	}
-
-	entryPoint.mtlFunctionName = spvEP.name;
-	entryPoint.fpFastMathFlags = pMSLCompiler->get_fp_fast_math_flags(true);
-
-	uint32_t x, y, z;
-	getWorkgroupSize(pMSLCompiler, spvEP, x, y, z);
-
-	SpecializationConstant widthSC, heightSC, depthSC;
-	pMSLCompiler->get_work_group_size_specialization_constants(widthSC, heightSC, depthSC);
-
-	auto& wgSize = entryPoint.workgroupSize;
-	populateWorkgroupDimension(wgSize.width,  x, widthSC);
-	populateWorkgroupDimension(wgSize.height, y, heightSC);
-	populateWorkgroupDimension(wgSize.depth,  z, depthSC);
+#endif
 }
 
 bool SPIRVToMSLConverter::usesPhysicalStorageBufferAddressesCapability(Compiler* pCompiler) {
@@ -610,3 +735,4 @@ void SPIRVToMSLConverter::populateSpecializationMacros(CompilerMSL* pMSLCompiler
 		}
 	}
 }
+

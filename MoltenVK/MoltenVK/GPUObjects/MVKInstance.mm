@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKInstance.h"
 #include "MVKDevice.h"
 #include "MVKFoundation.h"
@@ -126,7 +127,7 @@ MVKDebugReportCallback* MVKInstance::createDebugReportCallback(const VkDebugRepo
 
 	MVKDebugReportCallback* mvkDRCB = new MVKDebugReportCallback(this, pCreateInfo, _useCreationCallbacks);
 	_debugReportCallbacks.push_back(mvkDRCB);
-	_hasDebugReportCallbacks = true;
+	_hasDebugReportCallbacks.store(true, std::memory_order_release);
 	return mvkDRCB;
 }
 
@@ -137,7 +138,7 @@ void MVKInstance::destroyDebugReportCallback(MVKDebugReportCallback* mvkDRCB,
 	lock_guard<mutex> lock(_dcbLock);
 
 	mvkRemoveAllOccurances(_debugReportCallbacks, mvkDRCB);
-	_hasDebugReportCallbacks = (_debugReportCallbacks.size() != 0);
+	_hasDebugReportCallbacks.store((_debugReportCallbacks.size() != 0), std::memory_order_release);
 	mvkDRCB->destroy();
 }
 
@@ -150,7 +151,7 @@ void MVKInstance::debugReportMessage(VkDebugReportFlagsEXT flags,
 									 const char* pMessage) {
 
 	// Fail fast to avoid further unnecessary processing and locking.
-	if ( !(_hasDebugReportCallbacks) ) { return; }
+	if ( !_hasDebugReportCallbacks.load(std::memory_order_acquire) ) { return; }
 
 	lock_guard<mutex> lock(_dcbLock);
 
@@ -171,7 +172,7 @@ MVKDebugUtilsMessenger* MVKInstance::createDebugUtilsMessenger(const VkDebugUtil
 
 	MVKDebugUtilsMessenger* mvkDUM = new MVKDebugUtilsMessenger(this, pCreateInfo, _useCreationCallbacks);
 	_debugUtilMessengers.push_back(mvkDUM);
-	_hasDebugUtilsMessengers = true;
+	_hasDebugUtilsMessengers.store(true, std::memory_order_release);
 	return mvkDUM;
 }
 
@@ -182,7 +183,7 @@ void MVKInstance::destroyDebugUtilsMessenger(MVKDebugUtilsMessenger* mvkDUM,
 	lock_guard<mutex> lock(_dcbLock);
 
 	mvkRemoveAllOccurances(_debugUtilMessengers, mvkDUM);
-	_hasDebugUtilsMessengers = (_debugUtilMessengers.size() != 0);
+	_hasDebugUtilsMessengers.store((_debugUtilMessengers.size() != 0), std::memory_order_release);
 	mvkDUM->destroy();
 }
 
@@ -191,7 +192,7 @@ void MVKInstance::debugUtilsMessage(VkDebugUtilsMessageSeverityFlagBitsEXT messa
 									const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData) {
 
 	// Fail fast to avoid further unnecessary processing and locking.
-	if ( !(_hasDebugUtilsMessengers) ) { return; }
+	if ( !_hasDebugUtilsMessengers.load(std::memory_order_acquire) ) { return; }
 
 	lock_guard<mutex> lock(_dcbLock);
 
@@ -209,20 +210,21 @@ void MVKInstance::debugUtilsMessage(VkDebugUtilsMessageSeverityFlagBitsEXT messa
 
 void MVKInstance::debugReportMessage(MVKVulkanAPIObject* mvkAPIObj, MVKConfigLogLevel logLevel, const char* pMessage) {
 
-	if (_hasDebugReportCallbacks) {
+	if (_hasDebugReportCallbacks.load(std::memory_order_acquire)) {
 		VkDebugReportFlagsEXT flags = getVkDebugReportFlagsFromLogLevel(logLevel);
 		uint64_t object = (uint64_t)(mvkAPIObj ? mvkAPIObj->getVkHandle() : nullptr);
 		VkDebugReportObjectTypeEXT objectType = mvkAPIObj ? mvkAPIObj->getVkDebugReportObjectType() : VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT;
 		debugReportMessage(flags, objectType, object, 0, 0, _debugReportCallbackLayerPrefix, pMessage);
 	}
 
-	if (_hasDebugUtilsMessengers) {
+	if (_hasDebugUtilsMessengers.load(std::memory_order_acquire)) {
+		NSString* objName = mvkAPIObj ? mvkAPIObj->copyDebugName() : nil;
 		VkDebugUtilsObjectNameInfoEXT duObjName = {
 			.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
 			.pNext = nullptr,
 			.objectType = mvkAPIObj ? mvkAPIObj->getVkObjectType() : VK_OBJECT_TYPE_UNKNOWN,
 			.objectHandle = (uint64_t)(mvkAPIObj ? mvkAPIObj->getVkHandle() : nullptr),
-			.pObjectName = mvkAPIObj ? mvkAPIObj->getDebugName().UTF8String : nullptr
+			.pObjectName = objName ? objName.UTF8String : nullptr
 		};
 		VkDebugUtilsMessengerCallbackDataEXT dumcbd = {
 			.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT,
@@ -241,6 +243,7 @@ void MVKInstance::debugReportMessage(MVKVulkanAPIObject* mvkAPIObj, MVKConfigLog
 		debugUtilsMessage(getVkDebugUtilsMessageSeverityFlagBitsFromLogLevel(logLevel),
 						  getVkDebugUtilsMessageTypesFlagBitsFromLogLevel(logLevel),
 						  &dumcbd);
+		[objName release];
 	}
 }
 
@@ -341,8 +344,8 @@ MVKInstance::MVKInstance(const VkInstanceCreateInfo* pCreateInfo) : _enabledExte
 
 void MVKInstance::initDebugCallbacks(const VkInstanceCreateInfo* pCreateInfo) {
 	_useCreationCallbacks = true;
-	_hasDebugReportCallbacks = false;
-	_hasDebugUtilsMessengers = false;
+	_hasDebugReportCallbacks.store(false, std::memory_order_release);
+	_hasDebugUtilsMessengers.store(false, std::memory_order_release);
 	_debugReportCallbackLayerPrefix = getDriverLayer()->getName();
 
 	for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {

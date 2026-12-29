@@ -67,7 +67,7 @@ MVKQueueFamily::~MVKQueueFamily() {
 #pragma mark -
 #pragma mark MVKQueue
 
-void MVKQueue::propagateDebugName() { setMetalObjectLabel(_mtlQueue, _debugName); }
+void MVKQueue::propagateDebugName() { setMetalObjectDebugLabel(_mtlQueue); }
 
 
 #pragma mark Queue submissions

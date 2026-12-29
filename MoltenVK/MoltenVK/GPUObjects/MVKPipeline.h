@@ -542,6 +542,8 @@ struct MVKRTRaygenTelemetrySlot {
 	}
 };
 
+struct MVKRayTracingSamplerLoweringState;
+
 /** Represents a Vulkan pipeline cache. */
 class MVKPipelineCache : public MVKVulkanAPIDeviceObject {
 
@@ -572,6 +574,13 @@ public:
 
 	/** Merges the contents of the specified number of pipeline caches into this cache. */
 	VkResult mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
+
+	/**
+	 * Returns whether the app has promised to externally synchronize all access to this
+	 * cache (VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT). MoltenVK must not
+	 * internally parallelize creation work through such a cache.
+	 */
+	bool isExternallySynchronized() { return _isExternallySynchronized; }
 
 	/** Acquires the pipeline cache lock and clears cached serialization size. */
 	void markDirtySynchronized() MVK_EXCLUDES(_shaderCacheLock);
@@ -664,6 +673,8 @@ protected:
 	bool compileComplete(id<MTLRenderPipelineState> pipelineState, NSError *error);
 
 	id<MTLRenderPipelineState> _mtlRenderPipelineState = nil;
+	MTLMeshRenderPipelineDescriptor* _asyncMeshDescCopy = nil;	// retained until ~MVKRenderPipelineCompiler()
+	MTLRenderPipelineDescriptor* _asyncRenderDescCopy = nil;	// retained until ~MVKRenderPipelineCompiler()
 	id<MTLBinaryArchive> _asyncBinArch = nil;					// retained until ~MVKRenderPipelineCompiler
 	bool _asyncBinaryArchiveHit = false;
 };
@@ -703,6 +714,7 @@ protected:
 	bool compileComplete(id<MTLComputePipelineState> pipelineState, NSError *error);
 
 	id<MTLComputePipelineState> _mtlComputePipelineState = nil;
+	MTLComputePipelineDescriptor* _asyncComputeDescCopy = nil;
 	id<MTLBinaryArchive> _asyncBinArch = nil;
 	bool _asyncBinaryArchiveHit = false;
 };

@@ -946,7 +946,7 @@ void MVKImageMemoryBinding::propagateDebugName() {
         _image->_planes[planeIndex]->propagateDebugName();
     }
     if (_ownsTexelBuffer) {
-        setMetalObjectLabel(_mtlTexelBuffer, _image->_debugName);
+        setMetalObjectDebugLabel(_mtlTexelBuffer);
     }
 }
 
@@ -4010,10 +4010,17 @@ void MVKSampler::destroy() {
 
 // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
 void MVKSampler::detachMemory() {
-	@synchronized (getMTLDevice()) {
-		if (_mtlSamplerState)
-			_device->getLiveResources().remove(_mtlSamplerState);
-		[_mtlSamplerState release];
+	_gpuResourceID = MTLResourceID{0};
+	id<MTLSamplerState> samp = nil;
+	auto mtlDev = getMTLDevice();
+	@synchronized (mtlDev) {
+		samp = _mtlSamplerState;
 		_mtlSamplerState = nil;
+	}
+	if (samp) {
+		_device->getLiveResources().remove(samp);
+		@synchronized (mtlDev) {
+			[samp release];
+		}
 	}
 }

@@ -30,6 +30,7 @@
 #include "MTLRenderPipelineDescriptor+MoltenVK.h"
 #include "mvk_datatypes.hpp"
 #include <sys/stat.h>
+#include <atomic>
 #include <sstream>
 #include <unistd.h>
 
@@ -717,14 +718,24 @@ static void warnIfUnsupportedRobustnessEnabled(MVKPipeline* pipeline, const T* p
 	}
 }
 
-static MVKShaderModule* getOrCreateShaderModule(MVKDevice* device, const VkPipelineShaderStageCreateInfo* pCreateInfo,
-                                                   bool& ownsShaderModule) {
+static MVKShaderModule* getOrCreateShaderModule(MVKPipeline* pipeline, MVKDevice* device, const VkPipelineShaderStageCreateInfo* pCreateInfo, bool& ownsModule);
+[[maybe_unused]] static MVKShaderModule* getOrCreateShaderModule(MVKDevice* device, const VkPipelineShaderStageCreateInfo* pCreateInfo, bool& ownsModule) {
+	return getOrCreateShaderModule(nullptr, device, pCreateInfo, ownsModule);
+}
+static MVKShaderModule* getOrCreateShaderModule(MVKPipeline* pipeline, MVKDevice* device,
+                                                const VkPipelineShaderStageCreateInfo* pCreateInfo,
+                                                bool& ownsShaderModule) {
 	if (pCreateInfo && pCreateInfo->module == VK_NULL_HANDLE) {
 		for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
 			switch (next->sType) {
-				case VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO:
+				case VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: {
 					ownsShaderModule = true;
-					return new MVKShaderModule(device, (VkShaderModuleCreateInfo*)next);
+					MVKShaderModule* mod = new MVKShaderModule(device, (VkShaderModuleCreateInfo*)next);
+					if (pipeline && mod && !mod->wasConfigurationSuccessful()) {
+						pipeline->setConfigurationResult(mod->getConfigurationResult());
+					}
+					return mod;
+				}
 				default:
 					break;
 			}
@@ -2687,6 +2698,43 @@ MVKComputePipeline::~MVKComputePipeline() {
 	}
 }
 
+// With Metal3 argument buffers, the [[id(n)]] layout within each descriptor set's
+// argument buffer is identical for every stage (indices derive from the set layout,
+// not the stage), so the compute-stage bindings describe the ray tracing stages too.
+// SPIRV-Cross matches bindings by execution model, so add retagged copies for the
+// RT stage being converted.
+static void addRTStageResourceBindings(SPIRVToMSLConversionConfiguration& shaderConfig, spv::ExecutionModel stage) {
+	if (false) {
+		size_t rbCnt = shaderConfig.resourceBindings.size();
+		for (size_t i = 0; i < rbCnt; i++) {
+			auto rb = shaderConfig.resourceBindings[i];
+			if (rb.resourceBinding.stage != spv::ExecutionModelGLCompute) { continue; }
+			rb.resourceBinding.stage = stage;
+			rb.outIsUsedByShader = false;
+			shaderConfig.resourceBindings.push_back(rb);
+		}
+		size_t dbCnt = shaderConfig.dynamicBufferDescriptors.size();
+		for (size_t i = 0; i < dbCnt; i++) {
+			auto db = shaderConfig.dynamicBufferDescriptors[i];
+			if (db.stage != spv::ExecutionModelGLCompute) { continue; }
+			db.stage = stage;
+			shaderConfig.dynamicBufferDescriptors.push_back(db);
+		}
+		return;
+	}
+	for (auto& rb : shaderConfig.resourceBindings) {
+		if (rb.resourceBinding.stage == spv::ExecutionModelGLCompute) {
+			rb.resourceBinding.stage = stage;
+			rb.outIsUsedByShader = false;
+		}
+	}
+	for (auto& db : shaderConfig.dynamicBufferDescriptors) {
+		if (db.stage == spv::ExecutionModelGLCompute) {
+			db.stage = stage;
+		}
+	}
+}
+
 
 #pragma mark -
 #pragma mark MVKPipelineCache
@@ -2942,6 +2990,15 @@ void MVKPipelineCache::markDirty() {
 void MVKPipelineCache::markDirtySynchronized() {
 	lock_guard<mutex> lock(_shaderCacheLock);
 	markDirty();
+}
+
+static void mvkCaptureArchiveWarning(std::string& outWarning, const char* prefix, NSError* err) {
+	if (!outWarning.empty()) { return; }
+	@autoreleasepool {
+		NSString* desc = err.localizedDescription;
+		NSString* formatted = [NSString stringWithFormat: @"%s: %s", prefix, desc ? desc.UTF8String : "(null)"];
+		if (formatted) { outWarning = formatted.UTF8String; }
+	}
 }
 
 VkResult MVKPipelineCache::mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches) {

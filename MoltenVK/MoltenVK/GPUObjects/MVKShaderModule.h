@@ -25,6 +25,7 @@
 #include "MVKSmallVector.h"
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 #include <mutex>
+#include <atomic>
 #include <set>
 
 #import <Metal/Metal.h>
@@ -33,6 +34,17 @@ class MVKPipelineCache;
 class MVKShaderCacheIterator;
 class MVKShaderLibraryCache;
 class MVKShaderModule;
+
+/**
+ * Shared thread-safe handle to a live non-externally-synchronized MVKPipelineCache.
+ * Lazy sampler-lowering twins hold a shared_ptr to this handle so they can populate
+ * the app's cache and binary archive if it is still alive, and cleanly fall back to
+ * uncached compilation once the cache has been destroyed.
+ */
+struct MVKLivePipelineCacheHandle {
+	mutable std::shared_mutex lock;
+	MVKPipelineCache* cache = nullptr;
+};
 
 /**
  * Emits one line to MVK_SAMPLER_OBS_LOG (stderr if "1", else atomically appended via O_APPEND
@@ -188,7 +200,7 @@ protected:
 	void compileLibrary(const std::string& msl,
 						const std::vector<std::pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef = nullptr);
 	void compressMSL(const std::string& msl);
-	void decompressMSL(std::string& msl);
+	bool decompressMSL(std::string& msl);
 	MVKCompressor<std::string>& getCompressedMSL() { return _compressedMSL; }
 
 	MVKVulkanAPIDeviceObject* _owner;
@@ -206,6 +218,10 @@ protected:
 	 * subsequent clones and specializations run lock-free.
 	 */
 	std::shared_ptr<MVKShaderLibraryHydrationGate> _hydrationGate;
+	std::atomic<uint32_t> _directWorkgroupSizeX{0};
+	std::atomic<uint32_t> _directWorkgroupSizeY{0};
+	std::atomic<uint32_t> _directWorkgroupSizeZ{0};
+	std::atomic<bool> _hasDirectWorkgroupSize{false};
 };
 
 
@@ -313,6 +329,19 @@ public:
 protected:
 };
 
+/** Per-(set, binding) sampler lowering needs reflected from SPIR-V for a specific entry point. */
+struct MVKSamplerLoweringBindingUsage {
+	uint32_t descriptorSet = 0;
+	uint32_t binding = 0;
+	uint8_t loweringMask = 0; /**< MVKSamplerLoweringBits mask (lod-bias and/or reduction). */
+};
+
+/** Aggregated sampler lowering needs for one shader module entry point. */
+struct MVKSamplerLoweringUsage {
+	bool valid = false; /**< False for direct-MSL modules or malformed SPIR-V; callers fall back conservatively. */
+	std::vector<MVKSamplerLoweringBindingUsage> bindings;
+};
+
 /** Represents a Vulkan shader module. */
 class MVKShaderModule : public MVKVulkanAPIDeviceObject {
 
@@ -351,6 +380,8 @@ protected:
 	friend MVKShaderCacheIterator;
 
 	void propagateDebugName() override {}
+	std::shared_ptr<const std::vector<uint32_t>> getSPIRVSnapshotLocked() MVK_REQUIRES(_accessLock) MVK_EXCLUDES(_compressedSPIRVLock);
+	void trimUncompressedSPIRV() MVK_EXCLUDES(_accessLock);
 	std::vector<MVKSPIRVSpecConstantDesc> getSPIRVSpecConstantDescs() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 	MVKShaderLibraryCache _shaderLibraryCache;
 	mvk::SPIRVToMSLConverter _spvConverter;
@@ -358,6 +389,23 @@ protected:
 	MVKShaderModuleKey _key;
     std::mutex _accessLock;
 	std::shared_ptr<const std::vector<uint32_t>> _spirvSnapshot MVK_GUARDED_BY(_accessLock);
+	// SpecIds of spec constants that structurally reshape generated MSL at conversion time (see
+	// fixedSpecConstants in SPIRVToMSLConverter.h). Keyed by (entryPointStage, entryPointName) under
+	// _accessLock because ExecutionModeLocalSizeId OpSpecConstantOp SpecIds are entry-point-specific.
+	struct IOArraySizeSpecIDsCacheEntry {
+		spv::ExecutionModel execModel = spv::ExecutionModelMax;
+		std::string entryPointName;
+		std::vector<uint32_t> specIDs;
+	};
+	std::vector<IOArraySizeSpecIDsCacheEntry> _ioArraySizeSpecIDsCache MVK_GUARDED_BY(_accessLock);
+	struct SamplerLoweringUsageCacheEntry {
+		spv::ExecutionModel execModel = spv::ExecutionModelMax;
+		std::string entryPointName;
+		bool texture1DAs2D = false;
+		bool emulateCubeArray = false;
+		MVKSamplerLoweringUsage usage;
+	};
+	std::vector<SamplerLoweringUsageCacheEntry> _samplerLoweringUsageCache MVK_GUARDED_BY(_accessLock);
 	uint32_t _twinResolvesInFlight MVK_GUARDED_BY(_accessLock) = 0;
 	MVKSmallVector<MVKShaderLibrary*, 8> _deferredTwinDestroyLibs MVK_GUARDED_BY(_accessLock);
 	bool _spirvSpecConstantsCached MVK_GUARDED_BY(_accessLock) = false;
@@ -408,6 +456,7 @@ protected:
 	bool compileComplete(id<MTLLibrary> mtlLibrary, NSError *error);
 	void handleError() override;
 	void logCompilation(MTLCompileOptions*);
+	std::string formatCompilationLog(MTLCompileOptions*);
 
 	id<MTLLibrary> _mtlLibrary = nil;
 };
@@ -431,7 +480,8 @@ public:
 	 * If the Metal function compiler does not return within MVKConfiguration::metalCompileTimeout
 	 * nanoseconds, an error will be generated and logged, and nil will be returned.
 	 */
-	id<MTLFunction> newMTLFunction(id<MTLLibrary> mtlLibrary, NSString* funcName, MTLFunctionConstantValues* constantValues);
+	id<MTLFunction> newMTLFunction(id<MTLLibrary> mtlLibrary, NSString* funcName, MTLFunctionConstantValues* constantValues,
+								   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 
 
 #pragma mark Construction

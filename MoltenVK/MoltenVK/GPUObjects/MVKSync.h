@@ -774,9 +774,33 @@ VkResult mvkWaitSemaphores(MVKDevice* device,
  */
 void mvkEmitMetalCompileObs(const std::string& record);
 
+/**
+ * Buffers compile errors, warnings, and observation records produced while a caller holds a
+ * mutex (such as MVKShaderLibraryHydrationGate::lock, _meshSlabLock, or liveCache->lock) so
+ * logging, VkDebugUtilsMessengerEXT callbacks, and file I/O execute strictly outside locks.
+ */
+struct MVKDeferredCompileDiagnostics {
+	struct Entry {
+		MVKVulkanAPIDeviceObject* owner = nullptr;
+		bool isWarningOnly = false;
+		MVKConfigLogLevel logLevel = MVK_CONFIG_LOG_LEVEL_ERROR;
+		std::string message;
+	};
+	MVKSmallVector<Entry, 2> entries;
+	MVKSmallVector<std::string, 2> compileObs;
+	MVKSmallVector<std::pair<const char*, std::string>, 2> fileObs;
 
-#pragma mark -
-#pragma mark MVKMetalCompiler
+	MVKDeferredCompileDiagnostics() = default;
+	MVKDeferredCompileDiagnostics(const MVKDeferredCompileDiagnostics&) = delete;
+	MVKDeferredCompileDiagnostics& operator=(const MVKDeferredCompileDiagnostics&) = delete;
+	~MVKDeferredCompileDiagnostics();
+
+	void recordDiagnostic(MVKVulkanAPIDeviceObject* owner, bool isWarningOnly, std::string message);
+	void recordWarning(MVKVulkanAPIDeviceObject* owner, std::string message);
+	void clearEntries();
+	void appendFrom(MVKDeferredCompileDiagnostics& other);
+	void emit();
+};
 
 /**
  * Abstract class that creates Metal objects that require compilation, such as
@@ -797,19 +821,34 @@ public:
 
 #pragma mark Construction
 
-	MVKMetalCompiler(MVKVulkanAPIDeviceObject* owner) : MVKBaseDeviceObject(owner->getDevice()), _owner(owner) {}
+	MVKMetalCompiler(MVKVulkanAPIDeviceObject* owner) :
+		MVKBaseDeviceObject(owner->getDevice()),
+		_owner(owner),
+		_mtlDevice([owner->getMTLDevice() retain]) {}
 
 	~MVKMetalCompiler() override;
 
 protected:
-	void compile(std::unique_lock<std::mutex>& lock, dispatch_block_t block);
+	// ⚠ THE LOCK ARRIVES ALREADY HELD AND IS STILL HELD ON RETURN (_blocker.wait_for()
+	// re-acquires it), so EVERY LINE OF compile() RUNS UNDER _completionLock — a lock the Metal
+	// compile-completion handler also takes. The Y observation record is therefore FORMATTED
+	// here into obsOut and WRITTEN by the caller after its lock scope has ended, via
+	// mvkEmitMetalCompileObs . Do not add I/O to this call chain.
+	void compile(std::unique_lock<std::mutex>& lock, dispatch_block_t block) { std::string unused; compile(lock, unused, block); }
+	void compile(std::unique_lock<std::mutex>& lock, std::string& obsOut, dispatch_block_t block,
+				 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+	void awaitCompile(std::unique_lock<std::mutex>& lock, std::string& obsOut,
+					  MVKDeferredCompileDiagnostics& deferredDiag);
 	virtual void handleError();
+	virtual void deferError(MVKDeferredCompileDiagnostics& diag);
 	bool endCompile(NSError* compileError);
 	bool markDestroyed();
 
 	MVKVulkanAPIDeviceObject* _owner;
+	id<MTLDevice> _mtlDevice = nil;
 	NSError* _compileError = nil;
 	uint64_t _startTime = 0;
+	uint64_t _compObsStartNs = 0;
 	bool _isCompileDone = false;
 	bool _isDestroyed = false;
 	std::mutex _completionLock;

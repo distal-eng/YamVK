@@ -233,10 +233,10 @@ void MVKShaderLibrary::setEntryPointName(string& funcName) {
 }
 
 void MVKShaderLibrary::setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z) {
-	auto& wgSize = _shaderConversionResultInfo.entryPoint.workgroupSize;
-	wgSize.width.size = x;
-	wgSize.height.size = y;
-	wgSize.depth.size = z;
+	_directWorkgroupSizeX.store(x, std::memory_order_relaxed);
+	_directWorkgroupSizeY.store(y, std::memory_order_relaxed);
+	_directWorkgroupSizeZ.store(z, std::memory_order_relaxed);
+	_hasDirectWorkgroupSize.store(true, std::memory_order_release);
 }
 
 // Sets the cached MSL source code, after first compressing it.
@@ -247,10 +247,11 @@ void MVKShaderLibrary::compressMSL(const string& msl) {
 }
 
 // Decompresses the cached MSL into the string.
-void MVKShaderLibrary::decompressMSL(string& msl) {
+bool MVKShaderLibrary::decompressMSL(string& msl) {
 	uint64_t startTime = getPerformanceTimestamp();
-	_compressedMSL.decompress(msl);
+	bool ok = _compressedMSL.decompress(msl);
 	addPerformanceInterval(getPerformanceStats().shaderCompilation.mslDecompress, startTime);
+	return ok;
 }
 
 MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
@@ -582,6 +583,29 @@ std::vector<MVKSPIRVSpecConstantDesc> MVKShaderModule::getSPIRVSpecConstantDescs
 	return _spirvSpecConstants;
 }
 
+static bool mvkWriteDumpFileAtomic(const char* finalPath,
+									 const void* p1, size_t n1,
+									 const void* p2 = nullptr, size_t n2 = 0) {
+	if (!finalPath || !*finalPath) { return false; }
+	static std::atomic<uint64_t> sDumpSeq{0};
+	uint64_t seq = sDumpSeq.fetch_add(1, std::memory_order_relaxed);
+	char tmpPath[PATH_MAX];
+	int tlen = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%ld.%llu",
+						finalPath, (long)getpid(), (unsigned long long)seq);
+	if (tlen <= 0 || static_cast<size_t>(tlen) >= sizeof(tmpPath)) { return false; }
+	FILE* file = fopen(tmpPath, "wb");
+	if (!file) { return false; }
+	bool ok = true;
+	if (p1 && n1 > 0 && fwrite(p1, 1, n1, file) != n1) { ok = false; }
+	if (ok && p2 && n2 > 0 && fwrite(p2, 1, n2, file) != n2) { ok = false; }
+	if (fclose(file) != 0) { ok = false; }
+	if (!ok || rename(tmpPath, finalPath) != 0) {
+		unlink(tmpPath);
+		return false;
+	}
+	return true;
+}
+
 
 #pragma mark -
 #pragma mark MVKShaderModule
@@ -660,6 +684,39 @@ bool MVKShaderModule::convert(SPIRVToMSLConversionConfiguration* pShaderConfig,
 		reportError(VK_ERROR_INITIALIZATION_FAILED, "Unable to convert SPIR-V to MSL:\n%s", conversionResult.resultLog.c_str());
 	}
 	return wasConverted;
+}
+
+std::shared_ptr<const std::vector<uint32_t>> MVKShaderModule::getSPIRVSnapshotLocked() {
+	if (_spirvSnapshot && !_spirvSnapshot->empty()) {
+		return _spirvSnapshot;
+	}
+	{
+		lock_guard<mutex> compLock(_compressedSPIRVLock);
+		if (!_compressedSPIRV._compressed.empty()) {
+			std::vector<uint8_t> rawBytes;
+			if (!_compressedSPIRV.decompress(rawBytes, SIZE_MAX)) {
+				static const auto kEmpty = std::make_shared<const std::vector<uint32_t>>();
+				return kEmpty;
+			}
+			auto vec = std::make_shared<std::vector<uint32_t>>(rawBytes.size() / sizeof(uint32_t));
+			if (!vec->empty()) {
+				memcpy(vec->data(), rawBytes.data(), vec->size() * sizeof(uint32_t));
+			}
+			// Deliberately NOT stored in _spirvSnapshot so trimmed modules stay trimmed (U2 64 MiB cap).
+			return vec;
+		}
+	}
+	static const auto kEmpty = std::make_shared<const std::vector<uint32_t>>();
+	return kEmpty;
+}
+
+void MVKShaderModule::trimUncompressedSPIRV() {
+	lock_guard<mutex> accessLock(_accessLock);
+	_spirvSnapshot.reset();
+	for (auto& slPair : _shaderLibraryCache._shaderLibraries) {
+		slPair.second->destroy();
+	}
+	_shaderLibraryCache._shaderLibraries.clear();
 }
 
 void MVKShaderModule::setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z) {
@@ -894,11 +951,57 @@ void MVKShaderLibraryCompiler::logCompilation(MTLCompileOptions* mtlCompOpt) {
 	}
 }
 
+std::string MVKShaderLibraryCompiler::formatCompilationLog(MTLCompileOptions* mtlCompOpt) {
+	if ( !getMVKConfig().debugMode ) { return ""; }
+
+#if MVK_XCODE_16
+	if ([mtlCompOpt respondsToSelector: @selector(mathMode)]) {
+		const char* mathModeName = "Unknown";
+		switch (mtlCompOpt.mathMode) {
+			case MTLMathModeFast:
+				mathModeName = "Fast";
+				break;
+			case MTLMathModeRelaxed:
+				mathModeName = "Relaxed";
+				break;
+			case MTLMathModeSafe:
+				mathModeName = "Safe";
+				break;
+			default:
+				break;
+		}
+		const char* mathFPFName = "Unknown";
+		switch (mtlCompOpt.mathFloatingPointFunctions) {
+			case MTLMathFloatingPointFunctionsFast:
+				mathFPFName = "Fast";
+				break;
+			case MTLMathFloatingPointFunctionsPrecise:
+				mathFPFName = "Precise";
+				break;
+			default:
+				break;
+		}
+		NSString* msg = [NSString stringWithFormat: @"Compiling Metal shader with MathMode %s, MathFloatingPointFunctions %s, and PreserveInvariance %sabled.",
+						 mathModeName, mathFPFName, mtlCompOpt.preserveInvariance ? "en" : "dis"];
+		return msg ? msg.UTF8String : "";
+	} else
+#endif
+	{
+		NSString* msg = [NSString stringWithFormat: @"Compiling Metal shader with FastMath %sabled and PreserveInvariance %sabled.",
+						 mtlCompOpt.fastMathEnabled ? "en" : "dis", mtlCompOpt.preserveInvariance ? "en" : "dis"];
+		return msg ? msg.UTF8String : "";
+	}
+}
+
 
 #pragma mark Construction
 
 MVKShaderLibraryCompiler::~MVKShaderLibraryCompiler() {
-	[_mtlLibrary release];
+	if (_mtlLibrary) {
+		@synchronized (_mtlDevice) {
+			[_mtlLibrary release];
+		}
+	}
 }
 
 
@@ -907,19 +1010,49 @@ MVKShaderLibraryCompiler::~MVKShaderLibraryCompiler() {
 
 id<MTLFunction> MVKFunctionSpecializer::newMTLFunction(id<MTLLibrary> mtlLibrary,
 													   NSString* funcName,
-													   MTLFunctionConstantValues* constantValues) {
-	unique_lock<mutex> lock(_completionLock);
+													   MTLFunctionConstantValues* constantValues,
+													   MVKDeferredCompileDiagnostics* pDeferredDiag) {
+	// Always route compile diagnostics and Y-records through pActiveDiag and emit
+	// strictly after _completionLock releases, so no reportError(), stderr/file I/O, or reentrant
+	// VkDebugUtilsMessengerEXT callback ever runs under _completionLock.
+	id<MTLDevice> mtlDev = _mtlDevice;
+	const bool holdDevLock = false;
+	MTLFunctionConstantValues* cvCopy = [constantValues copy];
+	MVKDeferredCompileDiagnostics localDiag;
+	MVKDeferredCompileDiagnostics* pActiveDiag = pDeferredDiag ? pDeferredDiag : &localDiag;
+	std::string compObs;
+	id<MTLFunction> mtlFn = nil;
+	{
+		unique_lock<mutex> lock(_completionLock);
 
-	compile(lock, ^{
-		[mtlLibrary newFunctionWithName: funcName
-						 constantValues: constantValues
-					  completionHandler: ^(id<MTLFunction> mtlFunc, NSError* error) {
-						  bool isLate = compileComplete(mtlFunc, error);
-						  if (isLate) { destroy(); }
-					  }];
-	});
+		compile(lock, compObs, ^{
+			auto startSpec = [&]() {
+				[mtlLibrary newFunctionWithName: funcName
+								 constantValues: cvCopy
+							  completionHandler: ^(id<MTLFunction> mtlFunc, NSError* error) {
+								  bool isLate = compileComplete(mtlFunc, error);
+								  if (isLate) { destroy(); }
+							  }];
+			};
+			if (holdDevLock) {
+				startSpec();
+			} else {
+				@synchronized (mtlDev) {
+					startSpec();
+				}
+			}
+		}, pActiveDiag);
 
-	return [_mtlFunction retain];
+		mtlFn = [_mtlFunction retain];
+	}
+	[cvCopy release];
+	if (!compObs.empty()) {
+		pActiveDiag->compileObs.push_back(std::move(compObs));
+	}
+	if (!pDeferredDiag) {
+		localDiag.emit();
+	}
+	return mtlFn;
 }
 
 bool MVKFunctionSpecializer::compileComplete(id<MTLFunction> mtlFunction, NSError* compileError) {
@@ -932,6 +1065,10 @@ bool MVKFunctionSpecializer::compileComplete(id<MTLFunction> mtlFunction, NSErro
 #pragma mark Construction
 
 MVKFunctionSpecializer::~MVKFunctionSpecializer() {
-	[_mtlFunction release];
+	if (_mtlFunction) {
+		@synchronized (_mtlDevice) {
+			[_mtlFunction release];
+		}
+	}
 }
 

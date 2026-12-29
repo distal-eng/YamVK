@@ -1808,6 +1808,9 @@ protected:
 	os_unfair_lock _residencyLock = OS_UNFAIR_LOCK_INIT;
 	std::atomic<bool> _residencyDirty{false};
 #endif
+	std::mutex _sparseLock;
+	dispatch_queue_t _sparseEventQueue MVK_GUARDED_BY(_sparseLock) = nullptr;
+	MTLSharedEventListener* _sparseEventListener MVK_GUARDED_BY(_sparseLock) = nil;
 	std::mutex _sparseSubmitMutex;
 	std::mutex _sparseFinishMutex;
 	uint32_t _visibilityBufferCount = 0;

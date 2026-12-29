@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKLayers.h"
@@ -24,6 +25,7 @@
 #include <unordered_map>
 #include <string>
 #include <mutex>
+#include <atomic>
 
 class MVKPhysicalDevice;
 class MVKDevice;
@@ -167,7 +169,10 @@ public:
 	void debugReportMessage(MVKVulkanAPIObject* mvkAPIObj, MVKConfigLogLevel logLevel, const char* pMessage);
 
 	/** Returns whether debug callbacks are being used. */
-	bool hasDebugCallbacks() { return _hasDebugReportCallbacks || _hasDebugUtilsMessengers; }
+	bool hasDebugCallbacks() {
+		return _hasDebugReportCallbacks.load(std::memory_order_acquire) ||
+			   _hasDebugUtilsMessengers.load(std::memory_order_acquire);
+	}
 
 
 #pragma mark Object Creation
@@ -214,8 +219,8 @@ protected:
 	std::unordered_map<std::string, MVKEntryPoint> _entryPoints;
 	std::string _mvkConfigStringHolders[kMVKConfigurationStringCount] = {};
 	std::mutex _dcbLock;
-	bool _hasDebugReportCallbacks;
-	bool _hasDebugUtilsMessengers;
+	std::atomic<bool> _hasDebugReportCallbacks{false};
+	std::atomic<bool> _hasDebugUtilsMessengers{false};
 	bool _useCreationCallbacks;
 	const char* _debugReportCallbackLayerPrefix;
 };

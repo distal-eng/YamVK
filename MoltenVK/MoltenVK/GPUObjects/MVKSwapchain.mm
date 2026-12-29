@@ -321,11 +321,12 @@ using namespace std;
 #pragma mark MVKSwapchain
 
 void MVKSwapchain::propagateDebugName() {
-	if (_debugName) {
+	if (NSString* dbName = copyDebugName()) {
 		size_t imgCnt = _presentableImages.size();
 		for (size_t imgIdx = 0; imgIdx < imgCnt; imgIdx++) {
-			_presentableImages[imgIdx]->setDebugName([NSString stringWithFormat: @"%@(%lu)", _debugName, imgIdx].UTF8String);
+			_presentableImages[imgIdx]->setDebugName([NSString stringWithFormat: @"%@(%lu)", dbName, imgIdx].UTF8String);
 		}
+		[dbName release];
 	}
 }
 
@@ -464,9 +465,13 @@ void MVKSwapchain::markFrameInterval() {
 	bool shouldLogOnFrames = mvkCfg.performanceTracking && mvkCfg.activityPerformanceLoggingStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_FRAME_COUNT;
 	if (shouldLogOnFrames && (mvkCfg.performanceLoggingFrameCount > 0) && (++_currentPerfLogFrameCount >= mvkCfg.performanceLoggingFrameCount)) {
 		_currentPerfLogFrameCount = 0;
+		MVKPerformanceStatistics perfSnap = {};
+		_device->getPerformanceStatistics(&perfSnap);
+		double avgIntervalMs = perfSnap.queue.frameInterval.average;
+		double avgFPS = (avgIntervalMs > 0.0) ? (1000.0 / avgIntervalMs) : 0.0;
 		MVKLogInfo("Performance statistics reporting every: %d frames, avg FPS: %.2f, elapsed time: %.3f seconds:",
 				   mvkCfg.performanceLoggingFrameCount,
-				   (1000.0 / getPerformanceStats().queue.frameInterval.average),
+				   avgFPS,
 				   mvkGetElapsedMilliseconds() / 1000.0);
 		if (getMVKConfig().activityPerformanceLoggingStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_FRAME_COUNT) {
 			_device->logPerformanceSummary();
