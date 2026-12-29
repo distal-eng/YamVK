@@ -859,6 +859,45 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newConvertUint8IndicesMTL
 	return newMTLComputePipelineState("convertUint8Indices", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSGatherStripToListMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdDrawGSGatherStripToList", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSRestartSanitizeIndicesMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState(type == MTLIndexTypeUInt16 ? "cmdDrawGSSanitizeIndices16"
+																 : "cmdDrawGSSanitizeIndices32", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState(indexed
+									  ? "cmdDrawIndexedIndirectGSConvertBuffers"
+									  : "cmdDrawIndirectGSConvertBuffers", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSCopyIndexBufferMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState(type == MTLIndexTypeUInt16
+									  ? "cmdDrawGSCopyIndex16Buffer"
+									  : "cmdDrawGSCopyIndex32Buffer", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSCopySanitizeIndexBufferMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState(type == MTLIndexTypeUInt16
+									  ? "cmdDrawGSCopySanitizeIndex16Buffer"
+									  : "cmdDrawGSCopySanitizeIndex32Buffer", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndexedIndirectGSConvertBuffersRestartMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdDrawIndexedIndirectGSConvertBuffersRestart", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSRestartScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdDrawGSRestartScan", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawGSGatherRestartToListMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdDrawGSGatherRestartToList", owner);
+}
+
 
 #pragma mark Support methods
 

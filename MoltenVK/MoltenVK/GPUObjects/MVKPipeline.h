@@ -177,6 +177,11 @@ static const uint32_t kMVKTessEvalLevelBufferBinding = 2;
 // reports whether the GS captures); the 6 extra slots only bind when it does.
 static const uint32_t kMVKGeometryNumReservedBuffers = 8;
 static const uint32_t kMVKGeometryNonXfbNumReservedBuffers = 2;
+static const uint32_t kMVKGeometryMeshInputBufferBinding = 0;
+static const uint32_t kMVKGeometryMeshPrimCountBufferBinding = 1;
+static const uint32_t kMVKGeometryMeshXfbParamsBufferBinding = 2;
+static const uint32_t kMVKGeometryMeshXfbBufferBindingBase = 3;   // ..Base+3 = xfb buffers 0..3
+static const uint32_t kMVKGeometryMeshXfbCountsBufferBinding = 7; // multi-stream dynamic-emit counts
 
 // Mesh shader slab dispatch: Metal drops a directly-dispatched mesh grid whose TOTAL threadgroup count
 // reaches maxTotalThreadgroupsPerMeshGrid (2^20 on Apple silicon) — and the limit is EXCLUSIVE:
@@ -431,6 +436,12 @@ public:
 	/** Returns the fixed post-pre-rasterization output topology class, or MTLPrimitiveTopologyClassUnspecified if IA-driven. */
 	MTLPrimitiveTopologyClass getOutputPrimitiveTopologyClass() const { return _outputPrimitiveTopologyClass; }
 
+	/** Returns the effective Metal primitive type entering the rasterizer. */
+	MTLPrimitiveType getEffectiveOutputPrimitiveType(const MVKVulkanGraphicsCommandEncoderState& vk) const;
+
+	/** Returns the effective Metal primitive topology class entering the rasterizer. */
+	MTLPrimitiveTopologyClass getEffectiveOutputTopologyClass(const MVKVulkanGraphicsCommandEncoderState& vk) const;
+
 	/**
 	 * TRUE iff this pipeline's indirect draws are plain Metal pass-throughs
 	 * with NO per-draw convert chain, per-draw implicit-buffer updates, or CPU-side
@@ -600,6 +611,8 @@ public:
 	const MVKRenderStateData& getStaticStateData() const { return _staticStateData; }
 	/** Returns a list of the vertex buffers used by this pipeline by Vulkan buffer ID */
 	const MVKStaticBitSet<kMVKMaxBufferCount>& getVkVertexBuffers() const { return _vkVertexBuffers; }
+	/** Returns the static VkVertexInputBindingDescription stride for a Vulkan vertex binding (0 if unused or dynamic). */
+	uint32_t getVkVertexBufferStride(uint32_t binding) const { return (binding < kMVKMaxBufferCount) ? _vkVertexBufferStrides[binding] : 0u; }
 	/** Returns a list of the vertex buffers used by this pipeline by Metal buffer ID */
 	const MVKStaticBitSet<kMVKMaxBufferCount>& getMtlVertexBuffers() const { return _mtlVertexBuffers; }
 	const VkViewport* getViewports() const { return _viewports; }
@@ -646,6 +659,7 @@ protected:
     MTLComputePipelineDescriptor* newMTLTessVertexStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS, MVKMTLFunction* pVtxFunctions);
 	MTLComputePipelineDescriptor* newMTLTessControlStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB, const VkPipelineShaderStageCreateInfo* pVertexSS, const VkPipelineShaderStageCreateInfo* pTessEvalSS);
 	MTLRenderPipelineDescriptor* newMTLTessRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS);
+	MTLComputePipelineDescriptor* newMTLGSFeederStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, MVKMTLFunction* pVtxFunctions);
 	bool addVertexShaderToPipeline(MTLRenderPipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo*& pFragmentSS);
 	bool addVertexShaderToPipeline(MTLComputePipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, SPIRVShaderInputs& nextInputs, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, MVKMTLFunction* pVtxFunctions);
 	bool addTessCtlShaderToPipeline(MTLComputePipelineDescriptor* plDesc, const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, SPIRVShaderOutputs& prevOutput, SPIRVShaderInputs& nextInputs, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB);
@@ -714,6 +728,7 @@ protected:
 	MVKShaderModule* _vertexModule = nullptr;
 	MVKShaderModule* _tessCtlModule = nullptr;
 	MVKShaderModule* _tessEvalModule = nullptr;
+	MVKShaderModule* _geometryModule = nullptr;
 	MVKShaderModule* _fragmentModule = nullptr;
 	// Mesh shader: app-supplied VK_EXT_mesh_shader modules. _meshModule rides the Geometry stage
 	// slot; _taskModule rides the Vertex slot.
@@ -722,6 +737,7 @@ protected:
 	bool _ownsVertexModule = false;
 	bool _ownsTessCtlModule = false;
 	bool _ownsTessEvalModule = false;
+	bool _ownsGeometryModule = false;
 	bool _ownsFragmentModule = false;
 	bool _ownsMeshModule = false;
 	bool _ownsTaskModule = false;
@@ -730,6 +746,11 @@ protected:
 	uint32_t _gsMeshThreadsPerThreadgroup = 0;
 	uint32_t _gsInputVertsPerPrim = 0;
 	uint32_t _gsInputRecordStride = 0;
+	uint32_t _gsXfbRecordsPerInputPrim = 0;
+	uint32_t _gsXfbBufferStream[4] = {};				/**< Transform feedback: stream captured to each xfb buffer. */
+	uint32_t _gsXfbStreamRecordsPerInputPrim[4] = {};	/**< Transform feedback: capture records per input prim, per stream. */
+	uint32_t _gsRasterizationStream = 0;				/**< Transform feedback: the rasterizing vertex stream. */
+
 	// Mesh shader: app VK_EXT_mesh_shader pipeline. _meshThreadsPerThreadgroup is the mesh module's
 	// LocalSize (x,y,z) — the draw's threadsPerMeshThreadgroup; its product is the PSO's
 	// maxTotalThreadsPerMeshThreadgroup. _hasTaskStage marks an object-stage (task) module.
@@ -996,6 +1017,9 @@ public:
 	 */
 	void drainArchiveAddQueue() MVK_EXCLUDES(_shaderCacheLock);
 
+	/** Returns the live thread-safe handle to this cache (null if created EXTERNALLY_SYNCHRONIZED). */
+	std::shared_ptr<MVKLivePipelineCacheHandle> getLiveHandle() const { return _liveHandle; }
+
 	/** Acquires the pipeline cache lock and clears cached serialization size. */
 	void markDirtySynchronized() MVK_EXCLUDES(_shaderCacheLock);
 
@@ -1031,6 +1055,7 @@ protected:
 	std::unordered_map<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>> _pipelineSamplerLodBiasMasks;
 	std::unordered_map<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>> _pipelineSamplerReductionMasks;
 	std::unordered_map<uint64_t, uint64_t> _pipelineActive2DRaygenMasks;
+	std::shared_ptr<MVKLivePipelineCacheHandle> _liveHandle;
 	size_t _dataSize = 0;
 	std::mutex _shaderCacheLock;
 	dispatch_queue_t _archiveAddQueue = nil;	// serial overcommit queue for async post-compile add* (null when EXTERNALLY_SYNCHRONIZED)

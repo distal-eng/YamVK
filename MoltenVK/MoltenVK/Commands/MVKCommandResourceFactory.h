@@ -451,6 +451,45 @@ public:
 	id<MTLComputePipelineState> newConvertUint8IndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
 	/**
+	 * Returns a new MTLComputePipelineState for expanding the strip/fan-ordered vertex records
+	 * captured by an emulated geometry shader's feeder into list order for the mesh stage.
+	 */
+	id<MTLComputePipelineState> newCmdDrawGSGatherStripToListMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for sanitizing a restart-enabled index buffer ahead
+	 * of an emulated geometry-shader draw's feeder (sentinels -> 0, plus a validity map).
+	 */
+	id<MTLComputePipelineState> newCmdDrawGSRestartSanitizeIndicesMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for the restart-aware gather's segmented prefix
+	 * scan over an emulated geometry-shader draw's cut windows (writes the primitive source
+	 * table plus the GPU-side mesh/gather dispatch arguments).
+	 */
+	id<MTLComputePipelineState> newCmdDrawGSRestartScanMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	id<MTLComputePipelineState> newCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState for copying a per-draw index range into a fresh
+	 *  buffer for a vkCmdDrawIndexedIndirect + GS draw's feeder (GPU-side firstIndex offset). */
+	id<MTLComputePipelineState> newCmdDrawGSCopyIndexBufferMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState for copying + sanitizing a per-draw index range for a
+	 *  restart-enabled vkCmdDrawIndexedIndirect + GS draw. */
+	id<MTLComputePipelineState> newCmdDrawGSCopySanitizeIndexBufferMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState for the restart variant of the indexed-indirect
+	 *  convert kernel. */
+	id<MTLComputePipelineState> newCmdDrawIndexedIndirectGSConvertBuffersRestartMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
+	 * Returns a new MTLComputePipelineState for expanding restart-cut strip/fan vertex records
+	 * into list order from the scan's primitive source table (indirectly dispatched).
+	 */
+	id<MTLComputePipelineState> newCmdDrawGSGatherRestartToListMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/**
 	 * Returns the retained named function from the build-time internal-shader metallib
 	 * embedded in the dylib, or nil if this build carries no embedded metallib (the
 	 * caller must then compile the shader from its runtime MSL source).

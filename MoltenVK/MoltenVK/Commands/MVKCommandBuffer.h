@@ -1240,6 +1240,12 @@ public:
                                                    int siteLine = __builtin_LINE(),
                                                    bool latchOnOOM = true);
 
+    inline const MVKMTLBufferAllocation* tryGetTempMTLBuffer(NSUInteger length, bool isPrivate = false, bool isDedicated = false,
+                                                             const char* siteFile = __builtin_FILE(),
+                                                             int siteLine = __builtin_LINE()) {
+        return getTempMTLBuffer(length, isPrivate, isDedicated, siteFile, siteLine, /*latchOnOOM=*/false);
+    }
+
 	/**
 	 * Records that an encode-time temporary-buffer allocation was refused.
 	 *

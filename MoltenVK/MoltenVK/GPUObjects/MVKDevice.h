@@ -207,6 +207,22 @@ struct MVKPhysicalDeviceArgumentBufferSizes {
 	Entry ulong;	/**< MTLDataTypeULong: an acceleration-structure descriptor's address slot. */
 };
 
+/** Per-stage and per-set descriptor capacity families for a physical device. */
+struct MVKDescriptorCapacity {
+	struct Counts {
+		uint32_t samplers;
+		uint32_t uniformBuffers;
+		uint32_t storageBuffers;
+		uint32_t sampledImages;
+		uint32_t storageImages;
+		uint32_t resources;
+	};
+	Counts bindingTable;
+	Counts bindingTablePerSet;
+	Counts argumentBuffer;
+	uint32_t perSetDescriptors;
+};
+
 /** Represents a Vulkan physical GPU device. */
 class MVKPhysicalDevice : public MVKDispatchableVulkanAPIObject {
 

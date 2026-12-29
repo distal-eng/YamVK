@@ -288,6 +288,48 @@ public:
 	id<MTLComputePipelineState> getConvertUint8IndicesMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/**
+	 * Returns a MTLComputePipelineState for expanding the strip/fan-ordered vertex records
+	 * captured by an emulated geometry shader's feeder into list order for the mesh stage.
+	 */
+	id<MTLComputePipelineState> getCmdDrawGSGatherStripToListMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLComputePipelineState for sanitizing a restart-enabled index buffer ahead
+	 * of an emulated geometry-shader draw's feeder (sentinels -> 0, plus a validity map).
+	 */
+	id<MTLComputePipelineState> getCmdDrawGSRestartSanitizeIndicesMTLComputePipelineState(MTLIndexType type) MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLComputePipelineState for the restart-aware gather's segmented prefix scan
+	 * over an emulated geometry-shader draw's cut windows.
+	 */
+	id<MTLComputePipelineState> getCmdDrawGSRestartScanMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLComputePipelineState for expanding restart-cut strip/fan vertex records
+	 * into list order from the scan's primitive source table.
+	 */
+	id<MTLComputePipelineState> getCmdDrawGSGatherRestartToListMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for converting indirect-draw arguments into the
+	 *  emulated geometry-shader pipeline chain's dispatch args + params (Emulated geometry shader). The
+	 *  indexed variant reads MTLDrawIndexedPrimitivesIndirectArguments and drives the feeder
+	 *  stage-in origin from baseVertex (vkCmdDrawIndexedIndirect). */
+	id<MTLComputePipelineState> getCmdDrawIndirectGSConvertBuffersMTLComputePipelineState(bool indexed) MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for copying a per-draw index range into a fresh buffer
+	 *  for a vkCmdDrawIndexedIndirect + GS draw's feeder (GPU-side firstIndex offset). */
+	id<MTLComputePipelineState> getCmdDrawGSCopyIndexBufferMTLComputePipelineState(MTLIndexType type) MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for copying + sanitizing a per-draw index range for a
+	 *  restart-enabled vkCmdDrawIndexedIndirect + GS draw (GPU firstIndex + sentinel->0 + validity). */
+	id<MTLComputePipelineState> getCmdDrawGSCopySanitizeIndexBufferMTLComputePipelineState(MTLIndexType type) MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for the restart variant of the indexed-indirect convert
+	 *  kernel (feeder args + GPU-side scan/gather params; the scan writes the mesh/gather args). */
+	id<MTLComputePipelineState> getCmdDrawIndexedIndirectGSConvertBuffersRestartMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/**
 	 * Deletes all the internal resources. Only for a moment when no command buffer allocated from
 	 * this pool can be pending or executable: destruction, and the diagnostic knob.
 	 */

@@ -20,6 +20,7 @@
 #ifndef __SPIRVToMSLConverter_h_
 #define __SPIRVToMSLConverter_h_ 1
 
+#include "SPIRVFeederRecordLayout.h"
 #include <spirv.hpp>
 #include <spirv_msl.hpp>
 #include <string>
@@ -48,6 +49,18 @@ namespace mvk {
 		uint32_t numTessControlPoints = 0;
 		bool shouldFlipVertexY = true;
 		bool shouldFixupClipSpace = false;
+
+		/**
+		 * Emulated geometry shader: reserved Metal buffer indices for the synthetic resources the GS->mesh
+		 * transform injects, set by MoltenVK when entryPointStage == Geometry (mapped via
+		 * add_msl_resource_binding onto (GSToMeshConfig::syntheticDescriptorSet, 0/1)). Ignored for
+		 * every other stage. MoltenVK binds the feeder's vertex-record SSBO / the primCount UBO at
+		 * these indices at draw time.
+		 */
+		uint32_t gsMeshInputBufferIndex = 0;
+		uint32_t gsMeshPrimCountBufferIndex = 0;
+		/// Provoking vertex mode for GS->Mesh OutputTriangleStrip & per-prim builtins.
+		GSProvokingVertexMode gsProvokingVertexMode = GSProvokingVertexMode::First;
 
 		/**
 		 * Returns whether the specified options match this one.
@@ -204,6 +217,13 @@ namespace mvk {
 	} MSLFramebufferFetchSlotMap;
 	static_assert(sizeof(MSLFramebufferFetchSlotMap) == 25, "MSLFramebufferFetchSlotMap layout changed; update Cereal archive padding.");
 
+	/// Bit flags for gsKeptVertexOutputBuiltins / SPIRVToMSLConversionResultInfo::gsInputBuiltins
+	/// live in SPIRVFeederRecordLayout.h (R3 SSOT).
+	static_assert(kGSInputBuiltinPointSize == (1u << 0) &&
+	              kGSInputBuiltinClipDistance == (1u << 1) &&
+	              kGSInputBuiltinCullDistance == (1u << 2),
+	              "kGSInputBuiltin* SSOT parity check");
+
 	/**
 	 * Configuration passed to the SPIRVToMSLConverter.
 	 *
@@ -218,10 +238,26 @@ namespace mvk {
 		std::vector<uint32_t> discreteDescriptorSets;
 		std::vector<DescriptorBinding> dynamicBufferDescriptors;
 
+		// Emulated geometry shader: when compiling the vertex stage as the compute feeder of an
+		// emulated geometry pipeline, the captured output record must contain exactly the GS's
+		// inputs. (location, component) pairs listed here plus, when the flag is set, the
+		// PointSize/ClipDistance/CullDistance builtins are masked out of the vertex stage's output
+		// interface (mask_stage_output_by_*). Empty/false for every other pipeline kind.
+		std::vector<std::pair<uint32_t, uint32_t>> gsMaskedVertexOutputLocComps;
+		bool gsMaskVertexOutputBuiltins = false;
 		/** shaderInputs (the previous stage's outputs) is a COMPLETE description of that
 		 stage's user-location interface. Gates the fragment harmonization pre-pass's zero-fill
 		 of inputs at locations the previous stage never writes. Part of conversion identity. */
 		bool prevStageOutputsComplete = false;
+		/** kGSInputBuiltin* bitmask of builtins the GS reads from gl_in: these stay UNMASKED in the
+		 feeder's capture (record members after gl_Position) when gsMaskVertexOutputBuiltins is set. */
+		uint32_t gsKeptVertexOutputBuiltins = 0;
+		/** Cull-to-clip/GS lowering: set for EVERY stage of an emulated-geometry pipeline. Suppresses the
+		 cull->clip lowering pre-pass (transformCullDistanceToClip): the GS path keeps RAW cull for
+		 its per-primitive CullPrimitiveEXT rider, so the feeder VS must capture (and the fragment
+		 stage must consume) the raw, unmerged clip/cull interface. Part of conversion identity —
+		 the same VS/FS module converts differently inside and outside a geometry pipeline. */
+		bool gsSuppressCullToClipLowering = false;
 		/** Specialization constants to resolve to literals BEFORE MSL generation, as sorted
 		 (constantID, value) pairs. Needed when a spec constant sizes an INPUT/OUTPUT interface
 		 array: the flattened stage-in/out struct's member COUNT bakes into the MSL text, so the
@@ -347,6 +383,32 @@ namespace mvk {
 		bool needsMeshSlabSpecConstant = false;
 		bool hasDemotedFramebufferFetchInput = false;
 		std::map<uint32_t, MSLSpecializationMacroInfo> specializationMacros;
+
+		// Emulated geometry shader: set when a geometry shader was lowered to a MeshEXT function
+		// (mvk::transformGeometryToMesh). gsMeshThreadsPerThreadgroup is the batch factor B (mesh
+		// threads per threadgroup, also the required maxTotalThreadsPerMeshThreadgroup); gsInputVertsPerPrim
+		// is the input vertices per primitive (points=1/lines=2/triangles=3) the VS feeder writes;
+		// gsInputRecordStride is the byte stride of one input-vertex record in the synthetic input
+		// SSBO (== the feeder capture struct's stride; sizes the per-draw capture buffer). All 0
+		// when the shader is not a lowered geometry shader.
+		uint32_t gsMeshThreadsPerThreadgroup = 0;
+		uint32_t gsInputVertsPerPrim = 0;
+		uint32_t gsInputRecordStride = 0;
+		/// Authoritative recursive Metal C++ feeder record node arena.
+		/// MoltenVK shapes the feeder's masked/padded output interface from this.
+		std::vector<MVKGSRecordNode> gsRecordNodes;
+		/// kGSInputBuiltin* bitmask of gl_in builtins (beyond gl_Position) the GS reads — record
+		/// members after gl_Position; the feeder must keep the matching VS outputs unmasked and
+		/// declare them next-stage inputs so the capture carries their values.
+		uint32_t gsInputBuiltins = 0;
+		/// Declared gl_in ClipDistance/CullDistance float-array lengths (valid iff the matching
+		/// gsInputBuiltins flag is set). The record carries that many scalar floats per builtin;
+		/// the feeder must verify the VS declares the same lengths (record <-> capture byte match).
+		uint32_t gsInputClipDistances = 0;
+		uint32_t gsInputCullDistances = 0;
+
+		bool     gsInputIsAdjacency = false;
+		uint8_t  gsInvocations = 0;
 
 		// Mesh shader (VK_EXT_mesh_shader): taskPayloadSize is the reflected reachable
 		// TaskPayloadWorkgroupEXT byte size of a TASK module (0 for a mesh module or a task with

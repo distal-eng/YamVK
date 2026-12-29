@@ -1105,14 +1105,17 @@ bool MVKVulkanGraphicsCommandEncoderState::isBresenhamLines() const {
 	if (pickRenderState(MVKRenderStateFlag::LineRasterizationMode).lineRasterizationMode != MVKLineRasterizationMode::Bresenham)
 		return false;
 
-	switch (pickRenderState(MVKRenderStateFlag::PrimitiveTopology).primitiveType) {
+	switch (_pipeline->getEffectiveOutputPrimitiveType(*this)) {
 		case MTLPrimitiveTypeLine:
 		case MTLPrimitiveTypeLineStrip:
 			return true;
 
 		case MTLPrimitiveTypeTriangle:
-		case MTLPrimitiveTypeTriangleStrip:
-			return pickRenderState(MVKRenderStateFlag::PolygonMode).polygonMode == MVKPolygonMode::Lines;
+		case MTLPrimitiveTypeTriangleStrip: {
+			MVKPolygonMode polyMode = pickRenderState(MVKRenderStateFlag::PolygonMode).polygonMode;
+			return polyMode == MVKPolygonMode::Lines ||
+				   (_pipeline->isAnyMeshRasterPipeline() && polyMode == MVKPolygonMode::Point);
+		}
 
 		default:
 			return false;

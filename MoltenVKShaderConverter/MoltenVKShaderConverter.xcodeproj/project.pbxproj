@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		285C24E6EA442A3FCFFC7EC2 /* GSToMeshTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 0D3738EFEBAD023504C2ADE3 /* GSToMeshTransform.cpp */; };
 		2FEA0D012490381A00EEF3AD /* SPIRVReflection.h in Headers */ = {isa = PBXBuildFile; fileRef = 450A4F5E220CB180007203D7 /* SPIRVReflection.h */; };
 		2FEA0D022490381A00EEF3AD /* MVKStrings.h in Headers */ = {isa = PBXBuildFile; fileRef = A98149651FB6A98A005F00B4 /* MVKStrings.h */; };
 		2FEA0D042490381A00EEF3AD /* SPIRVConversion.h in Headers */ = {isa = PBXBuildFile; fileRef = A928C9171D0488DC00071B88 /* SPIRVConversion.h */; };
@@ -17,6 +18,9 @@
 		2FEA0D0B2490381A00EEF3AD /* SPIRVConversion.mm in Sources */ = {isa = PBXBuildFile; fileRef = A928C9181D0488DC00071B88 /* SPIRVConversion.mm */; };
 		450A4F61220CB180007203D7 /* SPIRVReflection.h in Headers */ = {isa = PBXBuildFile; fileRef = 450A4F5E220CB180007203D7 /* SPIRVReflection.h */; };
 		450A4F62220CB180007203D7 /* SPIRVReflection.h in Headers */ = {isa = PBXBuildFile; fileRef = 450A4F5E220CB180007203D7 /* SPIRVReflection.h */; };
+		79D6DA2E2862B8003215B75A /* GSToMeshTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 0D3738EFEBAD023504C2ADE3 /* GSToMeshTransform.cpp */; };
+		7E43AB334BEA371F897F62ED /* GSToMeshTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 0D3738EFEBAD023504C2ADE3 /* GSToMeshTransform.cpp */; };
+		A012EEDCFF590FCB95AD913F /* GSToMeshTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 0D3738EFEBAD023504C2ADE3 /* GSToMeshTransform.cpp */; };
 		A909408A1C58013E0094110D /* SPIRVToMSLConverter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A9093F5A1C58013E0094110D /* SPIRVToMSLConverter.cpp */; };
 		A909408B1C58013E0094110D /* SPIRVToMSLConverter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A9093F5A1C58013E0094110D /* SPIRVToMSLConverter.cpp */; };
 		A909408C1C58013E0094110D /* SPIRVToMSLConverter.h in Headers */ = {isa = PBXBuildFile; fileRef = A9093F5B1C58013E0094110D /* SPIRVToMSLConverter.h */; };
@@ -78,6 +82,14 @@
 		C25A00030000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */; };
 		C25A00040000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */; };
 		C25A00050000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */; };
+		C25A00020000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A0001000000000000000A /* SPIRVFeederRecordLayout.cpp */; };
+		C25A00030000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A0001000000000000000A /* SPIRVFeederRecordLayout.cpp */; };
+		C25A00040000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A0001000000000000000A /* SPIRVFeederRecordLayout.cpp */; };
+		C25A00050000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C25A0001000000000000000A /* SPIRVFeederRecordLayout.cpp */; };
+		C25A0002000000000000000A /* SPIRVFeederRecordLayout.h in Headers */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000009 /* SPIRVFeederRecordLayout.h */; };
+		C25A0003000000000000000A /* SPIRVFeederRecordLayout.h in Headers */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000009 /* SPIRVFeederRecordLayout.h */; };
+		C25A0004000000000000000A /* SPIRVFeederRecordLayout.h in Headers */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000009 /* SPIRVFeederRecordLayout.h */; };
+		C25A0005000000000000000A /* SPIRVFeederRecordLayout.h in Headers */ = {isa = PBXBuildFile; fileRef = C25A00010000000000000009 /* SPIRVFeederRecordLayout.h */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -91,8 +103,10 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		0D3738EFEBAD023504C2ADE3 /* GSToMeshTransform.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = GSToMeshTransform.cpp; sourceTree = "<group>"; };
 		2FEA0D142490381A00EEF3AD /* libMoltenVKShaderConverter.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libMoltenVKShaderConverter.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		450A4F5E220CB180007203D7 /* SPIRVReflection.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SPIRVReflection.h; sourceTree = "<group>"; };
+		567DF822F7FC3976E0CCE49F /* GSToMeshTransform.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = GSToMeshTransform.h; sourceTree = "<group>"; };
 		A9093F5A1C58013E0094110D /* SPIRVToMSLConverter.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = SPIRVToMSLConverter.cpp; sourceTree = "<group>"; };
 		A9093F5B1C58013E0094110D /* SPIRVToMSLConverter.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SPIRVToMSLConverter.h; sourceTree = "<group>"; };
 		A925B70A1C7754B2006E7ECD /* FileSupport.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = FileSupport.mm; sourceTree = "<group>"; };
@@ -126,6 +140,8 @@
 		C25A00010000000000000006 /* StageControlInlineTransform.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = StageControlInlineTransform.cpp; sourceTree = "<group>"; };
 		C25A00010000000000000007 /* FragmentInterfaceHarmonizeTransform.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = FragmentInterfaceHarmonizeTransform.h; sourceTree = "<group>"; };
 		C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = FragmentInterfaceHarmonizeTransform.cpp; sourceTree = "<group>"; };
+		C25A00010000000000000009 /* SPIRVFeederRecordLayout.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = SPIRVFeederRecordLayout.h; sourceTree = "<group>"; };
+		C25A0001000000000000000A /* SPIRVFeederRecordLayout.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = SPIRVFeederRecordLayout.cpp; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -189,6 +205,8 @@
 				A9546B242672A3B8004BA3E6 /* SPIRVSupport.h */,
 				A9093F5A1C58013E0094110D /* SPIRVToMSLConverter.cpp */,
 				A9093F5B1C58013E0094110D /* SPIRVToMSLConverter.h */,
+				0D3738EFEBAD023504C2ADE3 /* GSToMeshTransform.cpp */,
+				567DF822F7FC3976E0CCE49F /* GSToMeshTransform.h */,
 				C25A00010000000000000001 /* SPIRVTransformIR.h */,
 				C25A00010000000000000002 /* SPIRVTransformIR.cpp */,
 				C25A00010000000000000003 /* CullDistanceToClipTransform.h */,
@@ -197,6 +215,8 @@
 				C25A00010000000000000006 /* StageControlInlineTransform.cpp */,
 				C25A00010000000000000007 /* FragmentInterfaceHarmonizeTransform.h */,
 				C25A00010000000000000008 /* FragmentInterfaceHarmonizeTransform.cpp */,
+				C25A00010000000000000009 /* SPIRVFeederRecordLayout.h */,
+				C25A0001000000000000000A /* SPIRVFeederRecordLayout.cpp */,
 			);
 			path = MoltenVKShaderConverter;
 			sourceTree = "<group>";
@@ -273,6 +293,7 @@
 				2FEA0D042490381A00EEF3AD /* SPIRVConversion.h in Headers */,
 				2FEA0D052490381A00EEF3AD /* SPIRVToMSLConverter.h in Headers */,
 				2FEA0D062490381A00EEF3AD /* MVKCommonEnvironment.h in Headers */,
+				C25A0002000000000000000A /* SPIRVFeederRecordLayout.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -286,6 +307,7 @@
 				A928C9191D0488DC00071B88 /* SPIRVConversion.h in Headers */,
 				A909408C1C58013E0094110D /* SPIRVToMSLConverter.h in Headers */,
 				A9F042B21FB4D060009FCCB8 /* MVKCommonEnvironment.h in Headers */,
+				C25A0003000000000000000A /* SPIRVFeederRecordLayout.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -299,6 +321,7 @@
 				A928C91A1D0488DC00071B88 /* SPIRVConversion.h in Headers */,
 				A909408D1C58013E0094110D /* SPIRVToMSLConverter.h in Headers */,
 				A9F042B31FB4D060009FCCB8 /* MVKCommonEnvironment.h in Headers */,
+				C25A0004000000000000000A /* SPIRVFeederRecordLayout.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -312,6 +335,7 @@
 				DCFD7F752A45BDA0007BBBF7 /* SPIRVConversion.h in Headers */,
 				DCFD7F772A45BDA0007BBBF7 /* SPIRVToMSLConverter.h in Headers */,
 				DCFD7F782A45BDA0007BBBF7 /* MVKCommonEnvironment.h in Headers */,
+				C25A0005000000000000000A /* SPIRVFeederRecordLayout.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -542,10 +566,12 @@
 				2FEA0D092490381A00EEF3AD /* SPIRVToMSLConverter.cpp in Sources */,
 				2FEA0D0B2490381A00EEF3AD /* SPIRVConversion.mm in Sources */,
 				A9546B272672A3B8004BA3E6 /* SPIRVSupport.cpp in Sources */,
+				7E43AB334BEA371F897F62ED /* GSToMeshTransform.cpp in Sources */,
 				C25A00020000000000000001 /* SPIRVTransformIR.cpp in Sources */,
 				C25A00020000000000000003 /* CullDistanceToClipTransform.cpp in Sources */,
 				C25A00020000000000000005 /* StageControlInlineTransform.cpp in Sources */,
 				C25A00020000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
+				C25A00020000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -569,10 +595,12 @@
 				A909408A1C58013E0094110D /* SPIRVToMSLConverter.cpp in Sources */,
 				A928C91B1D0488DC00071B88 /* SPIRVConversion.mm in Sources */,
 				A9546B262672A3B8004BA3E6 /* SPIRVSupport.cpp in Sources */,
+				79D6DA2E2862B8003215B75A /* GSToMeshTransform.cpp in Sources */,
 				C25A00030000000000000001 /* SPIRVTransformIR.cpp in Sources */,
 				C25A00030000000000000003 /* CullDistanceToClipTransform.cpp in Sources */,
 				C25A00030000000000000005 /* StageControlInlineTransform.cpp in Sources */,
 				C25A00030000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
+				C25A00030000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -584,10 +612,12 @@
 				A909408B1C58013E0094110D /* SPIRVToMSLConverter.cpp in Sources */,
 				A928C91C1D0488DC00071B88 /* SPIRVConversion.mm in Sources */,
 				A9546B282672A3B8004BA3E6 /* SPIRVSupport.cpp in Sources */,
+				285C24E6EA442A3FCFFC7EC2 /* GSToMeshTransform.cpp in Sources */,
 				C25A00040000000000000001 /* SPIRVTransformIR.cpp in Sources */,
 				C25A00040000000000000003 /* CullDistanceToClipTransform.cpp in Sources */,
 				C25A00040000000000000005 /* StageControlInlineTransform.cpp in Sources */,
 				C25A00040000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
+				C25A00040000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -599,10 +629,12 @@
 				DCFD7F7D2A45BDA0007BBBF7 /* SPIRVToMSLConverter.cpp in Sources */,
 				DCFD7F7E2A45BDA0007BBBF7 /* SPIRVConversion.mm in Sources */,
 				DCFD7F7F2A45BDA0007BBBF7 /* SPIRVSupport.cpp in Sources */,
+				A012EEDCFF590FCB95AD913F /* GSToMeshTransform.cpp in Sources */,
 				C25A00050000000000000001 /* SPIRVTransformIR.cpp in Sources */,
 				C25A00050000000000000003 /* CullDistanceToClipTransform.cpp in Sources */,
 				C25A00050000000000000005 /* StageControlInlineTransform.cpp in Sources */,
 				C25A00050000000000000007 /* FragmentInterfaceHarmonizeTransform.cpp in Sources */,
+				C25A00050000000000000009 /* SPIRVFeederRecordLayout.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

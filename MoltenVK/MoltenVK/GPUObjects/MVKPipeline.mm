@@ -205,6 +205,7 @@ static spv::ExecutionModel spvExecModelForStage(MVKShaderStage stage) {
 		case kMVKShaderStageVertex:   return spv::ExecutionModelVertex;
 		case kMVKShaderStageTessCtl:  return spv::ExecutionModelTessellationControl;
 		case kMVKShaderStageTessEval: return spv::ExecutionModelTessellationEvaluation;
+		case kMVKShaderStageGeometry: return spv::ExecutionModelGeometry;
 		case kMVKShaderStageFragment: return spv::ExecutionModelFragment;
 		case kMVKShaderStageCompute:  return spv::ExecutionModelGLCompute;
 		case kMVKShaderStageCount:
@@ -690,6 +691,7 @@ struct MVKGraphicsCompileContext {
 	uint32_t gsMeshThreadsPerThreadgroup = 0;
 	uint32_t gsInputVertsPerPrim = 0;
 	uint32_t gsInputRecordStride = 0;
+	std::vector<mvk::MVKGSRecordNode> gsRecordNodes;
 	uint32_t gsInputBuiltins = 0;
 	uint32_t gsInputClipDistances = 0;
 	uint32_t gsInputCullDistances = 0;
@@ -1132,6 +1134,31 @@ static inline MTLPrimitiveTopologyClass mvkMTLPrimitiveTopologyClassFromMTLPrimi
 	}
 }
 
+MTLPrimitiveType MVKGraphicsPipeline::getEffectiveOutputPrimitiveType(const MVKVulkanGraphicsCommandEncoderState& vk) const {
+	if (_rasterOutputTopology != VK_PRIMITIVE_TOPOLOGY_MAX_ENUM &&
+		(_isMeshShaderPipeline || !false)) {
+		switch (_rasterOutputTopology) {
+			case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:     return MTLPrimitiveTypePoint;
+			case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:      return MTLPrimitiveTypeLine;
+			case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:     return MTLPrimitiveTypeLineStrip;
+			case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:  return MTLPrimitiveTypeTriangle;
+			case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return MTLPrimitiveTypeTriangleStrip;
+			default: break;
+		}
+	}
+	return _dynamicStateFlags.has(MVKRenderStateFlag::PrimitiveTopology)
+		? static_cast<MTLPrimitiveType>(vk._renderState.primitiveType)
+		: static_cast<MTLPrimitiveType>(_staticStateData.primitiveType);
+}
+
+MTLPrimitiveTopologyClass MVKGraphicsPipeline::getEffectiveOutputTopologyClass(const MVKVulkanGraphicsCommandEncoderState& vk) const {
+	if (_outputPrimitiveTopologyClass != MTLPrimitiveTopologyClassUnspecified &&
+		(_isMeshShaderPipeline || !false)) {
+		return _outputPrimitiveTopologyClass;
+	}
+	return mvkMTLPrimitiveTopologyClassFromMTLPrimitiveType(getEffectiveOutputPrimitiveType(vk));
+}
+
 // The vertex guard's half of the same decision.  Only the vertex stage fetches vertex inputs, so
 // only its stage-level structure can speak for the `vertexInputs` member.
 static bool mvkPipelineNeedsVertexInputRobustness(MVKGraphicsPipeline* pipeline, const VkGraphicsPipelineCreateInfo* pCreateInfo) {
@@ -1376,6 +1403,7 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 	// Emulated geometry shader: a geometry pipeline is emulated as a VS-as-compute feeder + a Metal mesh
 	// stage (the GS lowered by the GS->mesh transform). Combinations the emulation cannot
 	// express are rejected up front with a structured error — never garbage.
+	_isGeometryPipeline = (pGeometrySS != nullptr);
 	_isMeshShaderPipeline = (pMeshSS != nullptr);
 	_hasTaskStage = (pTaskSS != nullptr);
 	// T1.4 (VUID-VkGraphicsPipelineCreateInfo-pStages-02095): mesh/task stages are mutually
@@ -1386,6 +1414,18 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
 										   "Mesh and task shader stages cannot be combined with vertex, tessellation, or geometry shader stages (VUID-VkGraphicsPipelineCreateInfo-pStages-02095)."));
 		return;
+	}
+	if (_isGeometryPipeline) {
+		if (pTessCtlSS || pTessEvalSS) {
+			_hasValidMTLPipelineStates = false;
+			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "Geometry shaders combined with tessellation are not supported by this geometry-shader emulation."));
+			return;
+		}
+		if (mvkIsMultiview(pRendInfo->viewMask)) {
+			_hasValidMTLPipelineStates = false;
+			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "Geometry shaders combined with multiview rendering are not supported by this geometry-shader emulation."));
+			return;
+		}
 	}
 
 	// Mesh shader (VK_EXT_mesh_shader): a mesh pipeline is ONE MTLMeshRenderPipelineDescriptor
@@ -1474,7 +1514,25 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 		// Reflect post-pre-rasterization output topology from GS or TessEval before
 		// _primitiveTopologyClass / _isRasterizing / state pruning read it, keeping
 		// _vkPrimitiveTopology untouched for IA input validation.
-		if (pTessEvalSS || pTessCtlSS) {
+		if (_isGeometryPipeline && pGeometrySS) {
+			const uint32_t* code = nullptr;
+			size_t wordCount = 0;
+			MVKScopedModuleSPIRV gsSPV(pGeometrySS->module != VK_NULL_HANDLE ? (MVKShaderModule*)pGeometrySS->module : nullptr);
+			extractStageSPIRV(pGeometrySS, gsSPV, code, wordCount);
+			const char* epName = pGeometrySS->pName ? pGeometrySS->pName : "";
+			spv::ExecutionMode gsTopo;
+			if (mvk::getGeometryOutputTopology(code, wordCount, epName, gsTopo)) {
+				switch (gsTopo) {
+					case spv::ExecutionModeOutputTriangleStrip: _rasterOutputTopology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
+					case spv::ExecutionModeOutputLineStrip:     _rasterOutputTopology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
+					case spv::ExecutionModeOutputPoints:        _rasterOutputTopology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
+					default: break;
+				}
+			}
+			// reflect ExecutionModeXfb before initReservedVertexAttributeBufferCount so
+			// non-XFB GS reserves 2 top slots (29..30) instead of 8 (23..30), freeing +6 direct slots.
+			// Fail-safe to 8 when SPIR-V is unavailable (direct MSL).
+		} else if (pTessEvalSS || pTessCtlSS) {
 			// Vulkan §23.2 permits PointMode and the tessellation domain on either TCS or TES;
 			// scan both stages so PointMode on either stage takes precedence over domain.
 			bool tessPointMode = false;
@@ -1533,6 +1591,7 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 	_vertexModule = getOrCreateShaderModule(this, device, pVertexSS, _ownsVertexModule);
 	_tessCtlModule = getOrCreateShaderModule(this, device, pTessCtlSS, _ownsTessCtlModule);
 	_tessEvalModule = getOrCreateShaderModule(this, device, pTessEvalSS, _ownsTessEvalModule);
+	_geometryModule = getOrCreateShaderModule(this, device, pGeometrySS, _ownsGeometryModule);
 	_fragmentModule = getOrCreateShaderModule(this, device, pFragmentSS, _ownsFragmentModule);
 	_taskModule = getOrCreateShaderModule(this, device, pTaskSS, _ownsTaskModule);
 	_meshModule = getOrCreateShaderModule(this, device, pMeshSS, _ownsMeshModule);
@@ -2682,6 +2741,493 @@ MTLRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLTessRasterStageDescripto
 	return plDesc;
 }
 
+// Returns a retained MTLComputePipelineDescriptor for the VS-as-compute feeder stage of an
+// emulated geometry-shader draw, or nil if an error occurs. The feeder captures post-VS vertex
+// records into the buffer the lowered GS (mesh stage) reads, so the vertex output interface is
+// forced to be exactly the record's members: VS outputs the record does not contain are masked
+// out, and the record's members are declared as next-stage inputs (padding any the VS lacks).
+// The record member list comes from the GS->mesh lowering itself (_gsRecordNodes — the GS
+// module's own reflection flattens per-vertex arrays, so it cannot provide true locations or
+// recursive C++ struct layout), which is why the mesh stage must be converted before this is called.
+// It is the responsibility of the caller to release the returned descriptor.
+MTLComputePipelineDescriptor* MVKGraphicsPipeline::newMTLGSFeederStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo,
+																				 SPIRVToMSLConversionConfiguration& shaderConfig,
+																				 MVKGraphicsCompileContext& ctx,
+																				 const VkPipelineShaderStageCreateInfo* pVertexSS,
+																				 VkPipelineCreationFeedback* pVertexFB,
+																				 MVKMTLFunction* pVtxFunctions) {
+	MTLComputePipelineDescriptor* plDesc = [MTLComputePipelineDescriptor new];	// retained
+	shaderConfig.gsMaskedVertexOutputLocComps.clear();
+
+	SPIRVShaderOutputs vtxOutputs;
+	std::string errorLog;
+	MVKScopedModuleSPIRV vtxSPV(ctx.vertexModule);
+	SPIRVToMSLConversionConfiguration vtxReflectCfg;
+	vtxReflectCfg.options.entryPointStage = spv::ExecutionModelVertex;
+	vtxReflectCfg.options.entryPointName = pVertexSS->pName;
+	if (!getShaderOutputs(vtxSPV.get(), spv::ExecutionModelVertex, pVertexSS->pName, vtxOutputs, errorLog,
+						  vtxReflectCfg.fixedSpecConstants, /*split64BitIntStageIO=*/false) ) {
+		if (!ctx.isTwinCompile) {
+			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get vertex outputs: %s", errorLog.c_str()));
+		} else {
+			MVKLogError("Failed to get vertex outputs for sampler-reduction twin: %s", errorLog.c_str());
+		}
+		[plDesc release];
+		return nil;
+	}
+
+	auto isCompositeKind = [](mvk::GSRecordNodeKind k) {
+		return k == mvk::GSRecordNodeKind::Struct ||
+		       k == mvk::GSRecordNodeKind::Array ||
+		       k == mvk::GSRecordNodeKind::Matrix ||
+		       k == mvk::GSRecordNodeKind::EmptyStruct1B;
+	};
+	auto spirBaseTypeForRecordScalar = [](mvk::GSRecordScalarKind s) -> SPIRType::BaseType {
+		switch (s) {
+			case mvk::GSRecordScalarKind::Float32: return SPIRType::Float;
+			case mvk::GSRecordScalarKind::Int32:   return SPIRType::Int;
+			case mvk::GSRecordScalarKind::UInt32:  return SPIRType::UInt;
+			case mvk::GSRecordScalarKind::Float16: return SPIRType::Half;
+			case mvk::GSRecordScalarKind::Int16:   return SPIRType::Short;
+			case mvk::GSRecordScalarKind::UInt16:  return SPIRType::UShort;
+			case mvk::GSRecordScalarKind::Int8:    return SPIRType::SByte;
+			case mvk::GSRecordScalarKind::UInt8:   return SPIRType::UByte;
+			case mvk::GSRecordScalarKind::Int64:   return SPIRType::Int64;
+			case mvk::GSRecordScalarKind::UInt64:  return SPIRType::UInt64;
+			case mvk::GSRecordScalarKind::Float64: return SPIRType::Double;
+		}
+		return SPIRType::Float;
+	};
+
+	std::vector<uint32_t> gsRootIndices;
+	bool hasCompositeGSRoot = false;
+	for (uint32_t ni = 0; ni < ctx.gsRecordNodes.size(); ++ni) {
+		if (ctx.gsRecordNodes[ni].isRoot) {
+			gsRootIndices.push_back(ni);
+			if (isCompositeKind(ctx.gsRecordNodes[ni].kind)) { hasCompositeGSRoot = true; }
+		}
+	}
+
+	// Fast O(types-section) word scan stopping at the first OpFunction (< 5 us): returns true
+	// iff the VS declares any non-builtin Output variable whose pointee is OpTypeArray,
+	// OpTypeMatrix, or a non-builtin OpTypeStruct (including EmptyStruct1B). Skips the full
+	// SPIRV-Tools BuildModule double-parse on simple scalar/vector VSes when !hasCompositeGSRoot.
+	auto spirvMayHaveCompositeOutput = [](const std::vector<uint32_t>& spv) -> bool {
+		if (spv.size() < 5u || spv[0] != 0x07230203u) { return true; }
+		std::unordered_set<uint32_t> builtinIds, structHasBuiltin, structHasLoc, compositeTypes;
+		std::unordered_map<uint32_t, uint32_t> outPtrPointee;
+		std::vector<std::pair<uint32_t, uint32_t>> outVars;  // (ptrTypeId, varId)
+		size_t idx = 5u;
+		while (idx < spv.size()) {
+			uint32_t hdr = spv[idx];
+			uint32_t wc = hdr >> 16;
+			uint32_t op = hdr & 0xFFFFu;
+			if (wc == 0u || wc > spv.size() - idx) { return true; }
+			if (op == uint32_t(spv::OpFunction)) { break; }
+			switch (op) {
+				case uint32_t(spv::OpGroupDecorate):
+				case uint32_t(spv::OpGroupMemberDecorate):
+					return true;  // conservative fallback for decoration groups
+				case uint32_t(spv::OpDecorate):
+					if (wc >= 3u && spv[idx + 2u] == uint32_t(spv::DecorationBuiltIn)) {
+						builtinIds.insert(spv[idx + 1u]);
+					}
+					break;
+				case uint32_t(spv::OpMemberDecorate):
+					if (wc >= 4u) {
+						uint32_t dec = spv[idx + 3u];
+						if (dec == uint32_t(spv::DecorationBuiltIn)) { structHasBuiltin.insert(spv[idx + 1u]); }
+						else if (dec == uint32_t(spv::DecorationLocation)) { structHasLoc.insert(spv[idx + 1u]); }
+					}
+					break;
+				case uint32_t(spv::OpTypeArray):
+				case uint32_t(spv::OpTypeMatrix):
+					if (wc >= 2u) { compositeTypes.insert(spv[idx + 1u]); }
+					break;
+				case uint32_t(spv::OpTypeStruct):
+					if (wc >= 2u) {
+						uint32_t sid = spv[idx + 1u];
+						if (!structHasBuiltin.count(sid) || structHasLoc.count(sid)) {
+							compositeTypes.insert(sid);
+						}
+					}
+					break;
+				case uint32_t(spv::OpTypePointer):
+					if (wc >= 4u && spv[idx + 2u] == uint32_t(spv::StorageClassOutput)) {
+						outPtrPointee[spv[idx + 1u]] = spv[idx + 3u];
+					}
+					break;
+				case uint32_t(spv::OpVariable):
+					if (wc >= 4u && spv[idx + 3u] == uint32_t(spv::StorageClassOutput)) {
+						outVars.emplace_back(spv[idx + 1u], spv[idx + 2u]);
+					}
+					break;
+				default:
+					break;
+			}
+			idx += wc;
+		}
+		if (compositeTypes.empty()) { return false; }
+		for (const auto& ov : outVars) {
+			if (builtinIds.count(ov.second)) { continue; }
+			auto pit = outPtrPointee.find(ov.first);
+			if (pit != outPtrPointee.end() && compositeTypes.count(pit->second)) { return true; }
+		}
+		return false;
+	};
+
+	// Reflect VS recursive output nodes for composite VS<->GS ABI parity & EmptyStruct1B detection.
+	std::vector<mvk::MVKGSRecordNode> vsNodes;
+	std::vector<uint32_t> vsRootIndices;
+	bool hasVSNodes = false;
+	if (hasCompositeGSRoot || ((!gsRootIndices.empty() || !vtxOutputs.empty()) && spirvMayHaveCompositeOutput(vtxSPV.get()))) {
+		std::string vsNodeErr;
+		if (mvk::getShaderOutputRecordNodes(vtxSPV.get(), spv::ExecutionModelVertex, pVertexSS->pName,
+											vsNodes, vsNodeErr, vtxReflectCfg.fixedSpecConstants,
+											shaderConfig.options.mslOptions.demote_fp64_to_fp32)) {
+			hasVSNodes = true;
+			for (uint32_t ni = 0; ni < vsNodes.size(); ++ni) {
+				if (vsNodes[ni].isRoot) { vsRootIndices.push_back(ni); }
+			}
+		} else if (hasCompositeGSRoot) {
+			if (!ctx.isTwinCompile) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "Failed to reflect vertex composite output layout: %s", vsNodeErr.c_str()));
+			}
+			[plDesc release];
+			return nil;
+		}
+	}
+
+	// Mask every VS user output (location, component) whose 32-bit component occupancy does not
+	// overlap any GS record root node covering that location (eliminates partial-
+	// location over-emission shear when VS writes extra components at a shared Location).
+	auto outOverlapsGSRecord = [&](uint32_t outLoc, uint32_t outComp, uint32_t outVecWidth, SPIRType::BaseType baseType) -> bool {
+		bool is64 = (baseType == SPIRType::Int64 || baseType == SPIRType::UInt64 || baseType == SPIRType::Double);
+		uint32_t compWidth = is64 ? std::min<uint32_t>(std::max<uint32_t>(outVecWidth, 1u) * 2u, 4u)
+		                          : std::max<uint32_t>(outVecWidth, 1u);
+		uint8_t outMask = (outComp < 4u) ? uint8_t((((1u << compWidth) - 1u) << outComp) & 0x0Fu) : 0x0Fu;
+		uint32_t outSpan = (is64 && outVecWidth >= 3u) ? 2u : 1u;
+		for (uint32_t ri : gsRootIndices) {
+			const auto& gn = ctx.gsRecordNodes[ri];
+			uint32_t span = mvk::gsRecordNodeLocationSpan(ctx.gsRecordNodes, ri);
+			if (gn.kind == mvk::GSRecordNodeKind::EmptyStruct1B) {
+				if (outLoc == gn.location) { return true; }
+				continue;
+			}
+			if (span == 0u) { continue; }
+			if (outLoc + outSpan <= gn.location || outLoc >= gn.location + span) { continue; }
+			if (span > 1u || outSpan > 1u || isCompositeKind(gn.kind)) { return true; }
+			if ((gn.componentMask & outMask) != 0u) { return true; }
+		}
+		return false;
+	};
+	for (auto& out : vtxOutputs) {
+		if (out.builtin != spv::BuiltInMax) { continue; }		// builtins are masked via the flag below
+		if (outOverlapsGSRecord(out.location, out.component, out.vecWidth, out.baseType)) { continue; }
+		std::pair<uint32_t, uint32_t> locComp{ out.location, out.component };
+		if ( !mvkContains(shaderConfig.gsMaskedVertexOutputLocComps, locComp) ) {
+			shaderConfig.gsMaskedVertexOutputLocComps.push_back(locComp);
+		}
+	}
+	// Also mask any VS EmptyStruct1B output absent from the GS record (flatten-based vtxOutputs
+	// omits 0-leaf empty structs, while CompilerMSL still emits 1 B `struct _N {}` in main0_out).
+	std::vector<uint32_t> vsEmptyStructLocs;
+	if (hasVSNodes) {
+		for (uint32_t vri : vsRootIndices) {
+			const auto& vn = vsNodes[vri];
+			if (vn.kind != mvk::GSRecordNodeKind::EmptyStruct1B) { continue; }
+			bool gsHasEmptyAtLoc = false;
+			for (uint32_t gri : gsRootIndices) {
+				if (ctx.gsRecordNodes[gri].location == vn.location &&
+					ctx.gsRecordNodes[gri].kind == mvk::GSRecordNodeKind::EmptyStruct1B) {
+					gsHasEmptyAtLoc = true;
+					break;
+				}
+			}
+			if (gsHasEmptyAtLoc) {
+				vsEmptyStructLocs.push_back(vn.location);
+			} else {
+				std::pair<uint32_t, uint32_t> locComp{ vn.location, 0u };
+				if ( !mvkContains(shaderConfig.gsMaskedVertexOutputLocComps, locComp) ) {
+					shaderConfig.gsMaskedVertexOutputLocComps.push_back(locComp);
+				}
+			}
+		}
+	}
+
+	// Verify composite VS<->GS layout parity for all unmasked composite roots so nested-struct
+	// alignment or tail-padding mismatches fail cleanly instead of silently shearing main0_out.
+	if (hasVSNodes && !gsRootIndices.empty()) {
+		auto alignUp = [](uint32_t v, uint32_t a) -> uint32_t {
+			return (a <= 1u) ? v : ((v + a - 1u) & ~(a - 1u));
+		};
+		auto isVSRootMasked = [&](uint32_t vri) -> bool {
+			const auto& vn = vsNodes[vri];
+			if (vn.kind == mvk::GSRecordNodeKind::EmptyStruct1B) {
+				return mvkContains(shaderConfig.gsMaskedVertexOutputLocComps, std::pair<uint32_t, uint32_t>{ vn.location, 0u });
+			}
+			if (vn.kind == mvk::GSRecordNodeKind::ComponentVec) {
+				for (uint32_t ci = 0; ci < vn.arrayCount && (vn.firstChild + ci) < vsNodes.size(); ++ci) {
+					const auto& ch = vsNodes[vn.firstChild + ci];
+					if (!mvkContains(shaderConfig.gsMaskedVertexOutputLocComps,
+									 std::pair<uint32_t, uint32_t>{ ch.location, uint32_t(ch.component) })) {
+						return false;
+					}
+				}
+				return true;
+			}
+			return mvkContains(shaderConfig.gsMaskedVertexOutputLocComps,
+							   std::pair<uint32_t, uint32_t>{ vn.location, uint32_t(vn.component) });
+		};
+		for (uint32_t gri : gsRootIndices) {
+			const auto& gn = ctx.gsRecordNodes[gri];
+			if (!isCompositeKind(gn.kind)) { continue; }
+			uint32_t gSpan = mvk::gsRecordNodeLocationSpan(ctx.gsRecordNodes, gri);
+			std::vector<uint32_t> overlapVS;
+			for (uint32_t vri : vsRootIndices) {
+				if (isVSRootMasked(vri)) { continue; }
+				const auto& vn = vsNodes[vri];
+				uint32_t vSpan = mvk::gsRecordNodeLocationSpan(vsNodes, vri);
+				if (gn.kind == mvk::GSRecordNodeKind::EmptyStruct1B) {
+					if (vn.location == gn.location) { overlapVS.push_back(vri); }
+				} else if (vSpan > 0u && !(vn.location + vSpan <= gn.location || vn.location >= gn.location + gSpan)) {
+					overlapVS.push_back(vri);
+				}
+			}
+			if (overlapVS.empty()) { continue; }	// Wholly omitted by VS -> synthesized via composite_byte_size/align
+			bool match = false;
+			if (overlapVS.size() == 1u) {
+				const auto& vn = vsNodes[overlapVS[0]];
+				uint32_t vSpan = mvk::gsRecordNodeLocationSpan(vsNodes, overlapVS[0]);
+				if (vn.location == gn.location && vSpan == gSpan &&
+					vn.byteSize == gn.byteSize && vn.byteAlign == gn.byteAlign) {
+					match = true;
+				}
+			} else {
+				// Multiple VS roots spanning a composite GS root (e.g. VS flat members vs GS Array/Matrix):
+				// verify exact packed Metal C++ footprint & alignment parity.
+				uint32_t cursor = 0u, maxAl = 1u;
+				for (uint32_t vri : overlapVS) {
+					const auto& vn = vsNodes[vri];
+					uint32_t al = std::max<uint32_t>(vn.byteAlign, 1u);
+					cursor = alignUp(cursor, al) + vn.byteSize;
+					maxAl = std::max(maxAl, al);
+				}
+				uint32_t packedSize = alignUp(cursor, maxAl);
+				if (vsNodes[overlapVS.front()].location == gn.location &&
+					cursor == gn.byteSize && packedSize == gn.byteSize && maxAl == gn.byteAlign) {
+					match = true;
+				}
+			}
+			if (!match) {
+				if (!ctx.isTwinCompile) {
+					setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+													   "Vertex-to-geometry composite varying layout mismatch at location %u (GS expects %u B align %u).",
+													   gn.location, gn.byteSize, gn.byteAlign));
+				}
+				[plDesc release];
+				return nil;
+			}
+		}
+		// Also guard the symmetric case: an unmasked VS composite root overlapping >= 1 GS root
+		// (including 1-root subset reads where masking higher locations cannot shrink a composite
+		// rooted at vn.location in CompilerMSL's main0_out).
+		for (uint32_t vri : vsRootIndices) {
+			if (isVSRootMasked(vri)) { continue; }
+			const auto& vn = vsNodes[vri];
+			if (!isCompositeKind(vn.kind) || vn.kind == mvk::GSRecordNodeKind::EmptyStruct1B) { continue; }
+			uint32_t vSpan = mvk::gsRecordNodeLocationSpan(vsNodes, vri);
+			std::vector<uint32_t> overlapGS;
+			for (uint32_t gri : gsRootIndices) {
+				const auto& gn = ctx.gsRecordNodes[gri];
+				uint32_t gSpan = mvk::gsRecordNodeLocationSpan(ctx.gsRecordNodes, gri);
+				if (gSpan > 0u && !(gn.location + gSpan <= vn.location || gn.location >= vn.location + vSpan)) {
+					overlapGS.push_back(gri);
+				}
+			}
+			if (!overlapGS.empty()) {
+				uint32_t cursor = 0u, maxAl = 1u;
+				for (uint32_t gri : overlapGS) {
+					const auto& gn = ctx.gsRecordNodes[gri];
+					uint32_t al = std::max<uint32_t>(gn.byteAlign, 1u);
+					cursor = alignUp(cursor, al) + gn.byteSize;
+					maxAl = std::max(maxAl, al);
+				}
+				uint32_t packedSize = alignUp(cursor, maxAl);
+				if (ctx.gsRecordNodes[overlapGS.front()].location != vn.location ||
+					cursor != vn.byteSize || packedSize != vn.byteSize || maxAl != vn.byteAlign) {
+					if (!ctx.isTwinCompile) {
+						setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+														   "Vertex composite output at location %u (%u B align %u) does not match geometry input layout (%u B align %u).",
+														   vn.location, vn.byteSize, vn.byteAlign, packedSize, maxAl));
+					}
+					[plDesc release];
+					return nil;
+				}
+			}
+		}
+	}
+
+	shaderConfig.gsMaskVertexOutputBuiltins = true;
+	// gl_in builtins the GS reads (beyond gl_Position) are record members: keep the matching VS
+	// outputs unmasked so the capture carries their values (gl_in plumb-through).
+	shaderConfig.gsKeptVertexOutputBuiltins = ctx.gsInputBuiltins;
+
+	// Helper: when the VS partially writes a location L, inherit the VS's existing scalar baseType
+	// so CompilerMSL widens meta.location_meta[L] without a heterogeneous type conflict.
+	auto inheritedVSBaseTypeAt = [&](uint32_t loc, SPIRType::BaseType fallback) -> SPIRType::BaseType {
+		for (const auto& out : vtxOutputs) {
+			if (out.builtin == spv::BuiltInMax && out.location == loc &&
+				!mvkContains(shaderConfig.gsMaskedVertexOutputLocComps,
+							 std::pair<uint32_t, uint32_t>{ out.location, out.component })) {
+				return out.baseType;
+			}
+		}
+		return fallback;
+	};
+
+	// Next-stage inputs = the record's user root nodes + gl_Position + plumbed gl_in builtins.
+	SPIRVShaderInputs recordInputs;
+	uint32_t maxRecordLoc = 0;
+	for (uint32_t gri : gsRootIndices) {
+		const auto& gn = ctx.gsRecordNodes[gri];
+		uint32_t span = mvk::gsRecordNodeLocationSpan(ctx.gsRecordNodes, gri);
+		maxRecordLoc = std::max(maxRecordLoc, gn.location + (span > 0u ? span - 1u : 0u));
+		if (gn.kind == mvk::GSRecordNodeKind::ScalarOrVector) {
+			SPIRVShaderInterfaceVariable var = {};
+			var.baseType = inheritedVSBaseTypeAt(gn.location, spirBaseTypeForRecordScalar(gn.scalar));
+			var.vecWidth = gn.vecWidth ? gn.vecWidth : 1u;
+			var.location = gn.location;
+			var.component = gn.component;
+			var.builtin = spv::BuiltInMax;
+			var.isUsed = true;
+			recordInputs.push_back(var);
+		} else if (gn.kind == mvk::GSRecordNodeKind::ComponentVec) {
+			for (uint32_t ci = 0; ci < gn.arrayCount && (gn.firstChild + ci) < ctx.gsRecordNodes.size(); ++ci) {
+				const auto& ch = ctx.gsRecordNodes[gn.firstChild + ci];
+				SPIRVShaderInterfaceVariable var = {};
+				var.baseType = inheritedVSBaseTypeAt(ch.location, spirBaseTypeForRecordScalar(ch.scalar));
+				var.vecWidth = ch.vecWidth ? ch.vecWidth : 1u;
+				var.location = ch.location;
+				var.component = ch.component;
+				var.builtin = spv::BuiltInMax;
+				var.isUsed = true;
+				recordInputs.push_back(var);
+			}
+		} else {
+			// Composite root (Struct, Array, Matrix, EmptyStruct1B):
+			// If VS already declares an EmptyStruct1B at this location, do NOT emit a synthetic
+			// 1 B pad (location_outputs_in_use does not track 0-location structs, so emitting a pad
+			// would duplicate the 1-byte member). For all other wholly-unwritten composites,
+			// compositeByteSize/Align causes spirv_msl.cpp to synthesize spvUnsafeArray<T_Al, Sz/Al>.
+			if (gn.kind == mvk::GSRecordNodeKind::EmptyStruct1B && mvkContains(vsEmptyStructLocs, gn.location)) {
+				continue;
+			}
+			SPIRVShaderInterfaceVariable var = {};
+			var.baseType = SPIRType::UInt;
+			var.vecWidth = 1;
+			var.location = gn.location;
+			var.component = 0;
+			var.builtin = spv::BuiltInMax;
+			var.compositeByteSize = gn.byteSize;
+			var.compositeByteAlign = gn.byteAlign;
+			var.isUsed = true;
+			recordInputs.push_back(var);
+		}
+	}
+	{
+		SPIRVShaderInterfaceVariable pos = {};
+		pos.baseType = SPIRType::Float;
+		pos.vecWidth = 4;
+		pos.location = gsRootIndices.empty() ? 0 : maxRecordLoc + 1;	// non-colliding; matched by builtin
+		pos.builtin = spv::BuiltInPosition;
+		pos.isUsed = true;
+		recordInputs.push_back(pos);
+	}
+	if (ctx.gsInputBuiltins & mvk::kGSInputBuiltinPointSize) {
+		// The GS reads gl_in[].gl_PointSize: a float record member follows gl_Position, so the
+		// capture struct must declare (and pad, if the VS never writes it) the PointSize builtin.
+		SPIRVShaderInterfaceVariable ps = {};
+		ps.baseType = SPIRType::Float;
+		ps.vecWidth = 1;
+		ps.location = recordInputs.back().location + 1;	// non-colliding; matched by builtin
+		ps.builtin = spv::BuiltInPointSize;
+		ps.isUsed = true;
+		recordInputs.push_back(ps);
+	}
+	// The GS reads gl_in[].gl_ClipDistance / gl_CullDistance: the record carries one scalar float
+	// member per element after gl_Position (+PointSize), byte-matching the capture struct's
+	// spvUnsafeArray<float, N>. Declared per-element, the shape the tess input path already feeds
+	// through add_msl_shader_output. Unlike PointSize there is no single-float pad for a missing
+	// VS output, so the VS must declare the same array — verified against its reflection: a
+	// length mismatch would silently shear every record member after the array.
+	auto addDistanceInputs = [&](spv::BuiltIn builtin, uint32_t gsLen, const char* name) -> bool {
+		uint32_t vsLen = 0;
+		for (auto& out : vtxOutputs) { if (out.builtin == builtin) { vsLen++; } }
+		if (vsLen != gsLen) {
+			if (!ctx.isTwinCompile) {
+				setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+												   "Geometry shader reads gl_in %s[%u] but the vertex shader declares %u element(s).",
+												   name, gsLen, vsLen));
+			}
+			return false;
+		}
+		for (uint32_t i = 0; i < gsLen; ++i) {
+			SPIRVShaderInterfaceVariable dv = {};
+			dv.baseType = SPIRType::Float;
+			dv.vecWidth = 1;
+			dv.location = recordInputs.back().location + 1;	// non-colliding; matched by builtin
+			dv.builtin = builtin;
+			dv.isUsed = true;
+			recordInputs.push_back(dv);
+		}
+		return true;
+	};
+	if (ctx.gsInputBuiltins & mvk::kGSInputBuiltinClipDistance) {
+		if (!addDistanceInputs(spv::BuiltInClipDistance, ctx.gsInputClipDistances, "gl_ClipDistance")) {
+			[plDesc release];
+			return nil;
+		}
+	}
+	if (ctx.gsInputBuiltins & mvk::kGSInputBuiltinCullDistance) {
+		if (!addDistanceInputs(spv::BuiltInCullDistance, ctx.gsInputCullDistances, "gl_CullDistance")) {
+			[plDesc release];
+			return nil;
+		}
+	}
+
+	// Add shader stages.
+	if (!addVertexShaderToPipeline(plDesc, pCreateInfo, shaderConfig, ctx, recordInputs, pVertexSS, pVertexFB, pVtxFunctions)) {
+		[plDesc release];
+		return nil;
+	}
+
+	// The GS draw path unconditionally binds the captured-record buffer to the mesh stage
+	// (mvkEncodeGSMeshDispatch dereferences it): a VS with NO outputs at all (a class-2 GS
+	// synthesizes its own positions and reads nothing) reflects no capture struct, so the
+	// Output implicit buffer would stay unmarked and the draw would deref a null allocation.
+	// Mark it needed for every geometry pipeline; the capture-less feeder simply never writes it.
+	ctx.stageResources[kMVKShaderStageVertex].implicitBuffers.needed.add(MVKImplicitBuffer::Output);
+
+	// Vertex input
+	plDesc.stageInputDescriptor = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+	if (!addVertexInputToPipeline(plDesc.stageInputDescriptor, pCreateInfo->pVertexInputState, shaderConfig, ctx)) {
+		[plDesc release];
+		return nil;
+	}
+	plDesc.stageInputDescriptor.indexBufferIndex = ctx.stageResources[kMVKShaderStageVertex].implicitBuffers.ids[MVKImplicitBuffer::Index];
+
+	plDesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+
+	// Metal does not allow the name of the pipeline to be changed after it has been created,
+	// and we need to create the Metal pipeline immediately to provide error feedback to app.
+	// The best we can do at this point is set the pipeline name from the layout.
+	((MVKPipelineLayout*)pCreateInfo->layout)->setMetalObjectDebugLabel(plDesc);
+
+	return plDesc;
+}
+
 static constexpr const char* getImplicitBufferName(MVKImplicitBuffer buffer) {
 	switch (buffer) {
 		case MVKImplicitBuffer::PushConstant:   return "push constant";
@@ -3027,6 +3573,8 @@ bool MVKGraphicsPipeline::addAppMeshShaderToPipeline(MTLMeshRenderPipelineDescri
 	shaderConfig.options.mslOptions.mesh_slab_dispatch = enableSlabDispatch;
 	setEmulatedReversedDepthViewportConfig(shaderConfig, implicit, false);
 	// Not a GS: no feeder vertex-stage state, no synthetic input SSBO / primCount / xfb.
+	shaderConfig.gsMaskedVertexOutputLocComps.clear();
+	shaderConfig.gsMaskVertexOutputBuiltins = false;
 	shaderConfig.shaderInputs.clear();
 	shaderConfig.shaderOutputs.clear();
 
@@ -3206,6 +3754,8 @@ bool MVKGraphicsPipeline::addTaskShaderToPipeline(MTLMeshRenderPipelineDescripto
 	// The object stage never rasterizes and has no vertex/point-size interface; the point-size /
 	// prev-stage riders that the mesh conversion needs do not apply here.
 	setEmulatedReversedDepthViewportConfig(shaderConfig, implicit, false);
+	shaderConfig.gsMaskedVertexOutputLocComps.clear();
+	shaderConfig.gsMaskVertexOutputBuiltins = false;
 	shaderConfig.shaderInputs.clear();
 	shaderConfig.shaderOutputs.clear();
 
@@ -3468,7 +4018,7 @@ bool MVKGraphicsPipeline::addFragmentShaderToPipeline(T* plDesc,
 		// remain conservative until their output reflections cover every lowered slot.
 		shaderConfig.prevStageOutputsComplete =
 			(std::is_same<T, MTLRenderPipelineDescriptor>::value && !isTessellationPipeline()) ||
-			(std::is_same<T, MTLMeshRenderPipelineDescriptor>::value);
+			(std::is_same<T, MTLMeshRenderPipelineDescriptor>::value && !isGeometryPipeline());
 		addPrevStageOutputToShaderConversionConfig(shaderConfig, shaderOutputs);
 
 		const bool captureFragSRFC = std::is_same<T, MTLRenderPipelineDescriptor>::value && ctx.allowSamplerRecordFC;
@@ -4323,25 +4873,34 @@ void MVKGraphicsPipeline::addNextStageInputToShaderConversionConfig(SPIRVToMSLCo
         sosv.builtin = si.builtin;
         sosv.vecsize = si.vecWidth;
 		sosv.rate = si.perPatch ? MSL_SHADER_VARIABLE_RATE_PER_PATCH : MSL_SHADER_VARIABLE_RATE_PER_VERTEX;
+		sosv.composite_byte_size = si.compositeByteSize;
+		sosv.composite_byte_align = si.compositeByteAlign;
 
-        switch (getPixelFormats()->getFormatType(mvkFormatFromOutput(si) ) ) {
-            case kMVKFormatColorUInt8:
-                sosv.format = MSL_SHADER_VARIABLE_FORMAT_UINT8;
+        switch (si.baseType) {
+            case SPIRType::SByte:
+            case SPIRType::UByte:
+                sosv.format = MSL_SHADER_VARIABLE_FORMAT_ANY8;
                 break;
 
-            case kMVKFormatColorUInt16:
+            case SPIRType::UShort:
                 sosv.format = MSL_SHADER_VARIABLE_FORMAT_UINT16;
                 break;
 
-			case kMVKFormatColorHalf:
-			case kMVKFormatColorInt16:
+			case SPIRType::Half:
+			case SPIRType::Short:
 				sosv.format = MSL_SHADER_VARIABLE_FORMAT_ANY16;
 				break;
 
-			case kMVKFormatColorFloat:
-			case kMVKFormatColorInt32:
-			case kMVKFormatColorUInt32:
+			case SPIRType::Float:
+			case SPIRType::Int:
+			case SPIRType::UInt:
 				sosv.format = MSL_SHADER_VARIABLE_FORMAT_ANY32;
+				break;
+
+			case SPIRType::Int64:
+			case SPIRType::UInt64:
+			case SPIRType::Double:
+				sosv.format = MSL_SHADER_VARIABLE_FORMAT_ANY64;
 				break;
 
             default:
@@ -4547,6 +5106,7 @@ MVKGraphicsPipeline::~MVKGraphicsPipeline() {
 	if (_ownsVertexModule && _vertexModule) { _vertexModule->destroy(); }
 	if (_ownsTessCtlModule && _tessCtlModule) { _tessCtlModule->destroy(); }
 	if (_ownsTessEvalModule && _tessEvalModule) { _tessEvalModule->destroy(); }
+	if (_ownsGeometryModule && _geometryModule) { _geometryModule->destroy(); }
 	if (_ownsFragmentModule && _fragmentModule) { _fragmentModule->destroy(); }
 	if (_ownsMeshModule && _meshModule) { _meshModule->destroy(); }
 	if (_ownsTaskModule && _taskModule) { _taskModule->destroy(); }
@@ -5496,7 +6056,10 @@ namespace mvk {
 				opt.tessPatchKind,
 				opt.numTessControlPoints,
 				opt.shouldFlipVertexY,
-				opt.shouldFixupClipSpace);
+				opt.shouldFixupClipSpace,
+				opt.gsMeshInputBufferIndex,
+				opt.gsMeshPrimCountBufferIndex,
+				opt.gsProvokingVertexMode);
 	}
 
 	template<class Archive>
@@ -5531,6 +6094,22 @@ namespace mvk {
 				fb.binding);
 	}
 
+	template<class Archive>
+	void serialize(Archive & archive, MVKGSRecordNode& rn) {
+		archive(rn.location,
+				rn.byteOffset,
+				rn.byteSize,
+				rn.arrayCount,
+				rn.firstChild,
+				rn.byteAlign,
+				rn.component,
+				rn.vecWidth,
+				rn.columns,
+				rn.kind,
+				rn.scalar,
+				rn.componentMask,
+				rn.isRoot);
+	}
 
 	template<class Archive>
 	void serialize(Archive & archive, MSLSubpassInputColorEntry& entry) {
@@ -5553,7 +6132,11 @@ namespace mvk {
 				cfg.resourceBindings,
 				cfg.discreteDescriptorSets,
 				cfg.dynamicBufferDescriptors,
+				cfg.gsMaskedVertexOutputLocComps,
+				cfg.gsMaskVertexOutputBuiltins,
 				cfg.prevStageOutputsComplete,
+				cfg.gsKeptVertexOutputBuiltins,
+				cfg.gsSuppressCullToClipLowering,
 				cfg.fixedSpecConstants,
 				cfg.outFallbackUsedBindings,
 				cfg.fbFetchSlotMap);
@@ -5579,6 +6162,15 @@ namespace mvk {
 				scr.emitsMeshSlabDispatch,
 				scr.needsMeshSlabSpecConstant,
 				scr.hasDemotedFramebufferFetchInput,
+				scr.gsMeshThreadsPerThreadgroup,
+				scr.gsInputVertsPerPrim,
+				scr.gsInputRecordStride,
+				scr.gsRecordNodes,
+				scr.gsInputBuiltins,
+				scr.gsInputClipDistances,
+				scr.gsInputCullDistances,
+				scr.gsInputIsAdjacency,
+				scr.gsInvocations,
 				scr.taskPayloadSize,
 				scr.meshSlabSpecConstantID);
 	}
@@ -5958,15 +6550,16 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(28);		// sizeof 216, archive 188, pad 28 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(35);		// sizeof 232, archive 197, pad 35 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFallbackUsedBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(154);		// sizeof 424, archive 270, pad 154 (contains collections)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(37);		// sizeof 112, archive 75, pad 37 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(179);		// sizeof 472, archive 293, pad 179 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(59);		// sizeof 168, archive 109, pad 59 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection

@@ -23,6 +23,7 @@
 #include "MVKStrings.h"
 #include "FileSupport.h"
 #include "SPIRVSupport.h"
+#include "GSToMeshTransform.h"
 #include "CullDistanceToClipTransform.h"
 #include "StageControlInlineTransform.h"
 #include "FragmentInterfaceHarmonizeTransform.h"
@@ -67,6 +68,9 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionOptions::matches(const SPIRVToMSLConv
 	if (numTessControlPoints != other.numTessControlPoints) { return false; }
 	if (shouldFlipVertexY != other.shouldFlipVertexY) { return false; }
 	if (shouldFixupClipSpace != other.shouldFixupClipSpace) { return false; }
+	if (gsMeshInputBufferIndex != other.gsMeshInputBufferIndex) { return false; }
+	if (gsMeshPrimCountBufferIndex != other.gsMeshPrimCountBufferIndex) { return false; }
+	if (gsProvokingVertexMode != other.gsProvokingVertexMode) { return false; }
 	return true;
 }
 
@@ -228,6 +232,13 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
 
     if ( !options.matches(other.options) ) { return false; }
 
+	// Emulated geometry shader: the feeder-output mask changes the generated capture struct, so it is part
+	// of conversion identity. MoltenVK builds the list deterministically (ascending reflection
+	// order), so plain equality suffices.
+	if (gsMaskedVertexOutputLocComps != other.gsMaskedVertexOutputLocComps) { return false; }
+	if (gsMaskVertexOutputBuiltins != other.gsMaskVertexOutputBuiltins) { return false; }
+	if (gsKeptVertexOutputBuiltins != other.gsKeptVertexOutputBuiltins) { return false; }
+	if (gsSuppressCullToClipLowering != other.gsSuppressCullToClipLowering) { return false; }
 	if (prevStageOutputsComplete != other.prevStageOutputsComplete) { return false; }
 	// Baked spec-constant values change the emitted interface structs (member counts), so they
 	// are part of conversion identity. MVKShaderModule builds the list sorted by constant ID,
@@ -659,6 +670,39 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 #ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
 	try {
 #endif
+		// Emulated geometry shader: a geometry shader is first lowered to a VK_EXT_mesh_shader module by the
+		// first-party SPIR-V transform, then consumed by the STOCK CompilerMSL mesh path (its 2a/2b
+		// geometry guard stays frozen as defense-in-depth; after the transform the module is MeshEXT,
+		// so the guard never fires). An unsupported GS class is a structured conversion error, never
+		// garbage. (Dormant until Increment 4 flips geometryShader; the VS feeder + draw/PSO wiring
+		// that consume gsMeshThreadsPerThreadgroup / gsInputVertsPerPrim land in the rest of Increment 3.)
+		if (shaderConfig.options.entryPointStage == ExecutionModelGeometry) {
+			mvk::GSToMeshConfig gsCfg;
+			// CompilerMSL is the single authoritative owner of fixup_clipspace and
+			// flip_vert_y for MeshEXT (both native app-mesh and lowered GS->Mesh).
+			gsCfg.fixupClipSpace = false;
+			gsCfg.entryPointName = shaderConfig.options.entryPointName;
+			gsCfg.fixedSpecConstants = shaderConfig.fixedSpecConstants;
+			gsCfg.demoteFp64ToFp32 = shaderConfig.options.mslOptions.demote_fp64_to_fp32;
+			gsCfg.provokingVertexMode = shaderConfig.options.gsProvokingVertexMode;
+			if ( !mvk::transformGeometryToMesh(ensureMutableSpirv(), gsCfg) ) {
+				conversionResult.resultLog += "\nGeometry-shader lowering failed: " + gsCfg.errorMsg + "\n";
+				return false;
+			}
+			gsOriginalStage = ExecutionModelGeometry;
+			shaderConfig.options.entryPointStage = ExecutionModelMeshEXT;   // the module is now a mesh shader
+			gsLoweredToMesh = true;
+			gsSyntheticDescriptorSet = gsCfg.syntheticDescriptorSet;
+			conversionResult.resultInfo.gsMeshThreadsPerThreadgroup = gsCfg.batchSize;
+			conversionResult.resultInfo.gsInputVertsPerPrim = gsCfg.inputVertsPerPrim;
+			conversionResult.resultInfo.gsInputRecordStride = gsCfg.inputRecordStride;
+			conversionResult.resultInfo.gsRecordNodes = std::move(gsCfg.recordNodes);
+			conversionResult.resultInfo.gsInputIsAdjacency = gsCfg.inputIsAdjacency;
+			conversionResult.resultInfo.gsInvocations = static_cast<uint8_t>(std::min<uint32_t>(gsCfg.invocations, 255u));
+			conversionResult.resultInfo.gsInputBuiltins = gsCfg.inputBuiltins;
+			conversionResult.resultInfo.gsInputClipDistances = gsCfg.inputClipDistances;
+			conversionResult.resultInfo.gsInputCullDistances = gsCfg.inputCullDistances;
+		}
 		// Cull-to-clip lowering tier A: for plain (non-geometry) graphics stages, lower BuiltIn
 		// CullDistance onto the hardware clip path — Metal has no cull distance, and the stock
 		// backend's vertex-stage cull codegen does not compile. The geometry path deliberately
@@ -673,11 +717,12 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 		// otherwise ride inert user(cullN) varyings and nothing ever culls
 		// (mesh_shader.ext.builtin.cull_distance render mismatch). The merged module's saturation
 		// runs in the mesh copy-out's [[clip_distance]] twin store, not the raster epilogue.
-		if ((shaderConfig.options.entryPointStage == ExecutionModelVertex ||
+		else if ((shaderConfig.options.entryPointStage == ExecutionModelVertex ||
 				  shaderConfig.options.entryPointStage == ExecutionModelTessellationControl ||
 				  shaderConfig.options.entryPointStage == ExecutionModelTessellationEvaluation ||
 				  shaderConfig.options.entryPointStage == ExecutionModelMeshEXT ||
-				  shaderConfig.options.entryPointStage == ExecutionModelFragment)) {
+				  shaderConfig.options.entryPointStage == ExecutionModelFragment) &&
+				 !shaderConfig.gsSuppressCullToClipLowering) {
 			if (mvk::hasCullDistanceDecoration(activeSpirv())) {
 				std::string c2cErr;
 				if (mvk::transformCullDistanceToClip(activeSpirv(), mutableSpirv, c2cErr,
@@ -879,6 +924,26 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			pMSLCompiler->add_msl_shader_output(so.shaderVar);
 		}
 
+		// Emulated geometry shader: for the VS-as-compute feeder of an emulated geometry pipeline, mask the
+		// vertex outputs the GS does not consume, so the captured output record contains exactly
+		// the GS's inputs (user inputs by location, gl_Position last — the transform's input ABI).
+		for (const auto& lc : shaderConfig.gsMaskedVertexOutputLocComps) {
+			pMSLCompiler->mask_stage_output_by_location(lc.first, lc.second);
+		}
+		if (shaderConfig.gsMaskVertexOutputBuiltins) {
+			// Builtins the GS reads from gl_in stay unmasked: they are record members after
+			// gl_Position, and the feeder capture must carry their values (gl_in plumb-through).
+			if ( !(shaderConfig.gsKeptVertexOutputBuiltins & mvk::kGSInputBuiltinPointSize) ) {
+				pMSLCompiler->mask_stage_output_by_builtin(spv::BuiltInPointSize);
+			}
+			if ( !(shaderConfig.gsKeptVertexOutputBuiltins & mvk::kGSInputBuiltinClipDistance) ) {
+				pMSLCompiler->mask_stage_output_by_builtin(spv::BuiltInClipDistance);
+			}
+			if ( !(shaderConfig.gsKeptVertexOutputBuiltins & mvk::kGSInputBuiltinCullDistance) ) {
+				pMSLCompiler->mask_stage_output_by_builtin(spv::BuiltInCullDistance);
+			}
+		}
+
 		// Add resource bindings and hardcoded constexpr samplers.
 		// Emulated geometry shader: a lowered GS has entryPointStage flipped Geometry->MeshEXT, but MoltenVK
 		// tagged its resource bindings with the original Geometry stage. Match against that stage and
@@ -897,6 +962,43 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 				if (rb.requiresConstExprSampler) {
 					pMSLCompiler->remap_constexpr_sampler_by_binding(rbb.desc_set, rbb.binding, rb.constExprSampler);
 				}
+			}
+		}
+
+		// Emulated geometry shader: map the transform's synthetic resources (input vertex-record SSBO at
+		// (syntheticSet, 0), primCount UBO at (syntheticSet, 1)) onto the MoltenVK-reserved Metal
+		// buffer indices, so the feeder/draw code (Increment 3) binds the real buffers where the
+		// generated mesh MSL expects them. The set was chosen by the transform above every user set.
+		if (gsLoweredToMesh) {
+			auto addSyntheticBuffer = [&](uint32_t binding, uint32_t mslBuffer) {
+				SPIRV_CROSS_NAMESPACE::MSLResourceBinding rb;
+				rb.stage      = ExecutionModelMeshEXT;
+				rb.basetype   = SPIRType::Void;   // MoltenVK's buffer convention; Struct trips the argument-buffer padding registrar
+				rb.desc_set   = gsSyntheticDescriptorSet;
+				rb.binding    = binding;
+				rb.count      = 1;
+				rb.msl_buffer = mslBuffer;
+				pMSLCompiler->add_msl_resource_binding(rb);
+			};
+			addSyntheticBuffer(0, shaderConfig.options.gsMeshInputBufferIndex);
+			addSyntheticBuffer(1, shaderConfig.options.gsMeshPrimCountBufferIndex);
+			// and the whole synthetic set is exempt from robustBufferAccess2's clamps. Every
+			// binding above is bound DIRECTLY by MoltenVK (setMeshBuffer / setMeshBytes at the
+			// reserved indices), so none of them is a Vulkan descriptor and nothing ever writes
+			// their entry in the buffer-size buffer. SPIRV-Cross exempts its own implicit buffers by
+			// the ABSENCE of DescriptorSet/Binding decorations, which these must carry for the
+			// remap above to match them — so the exemption has to be stated. MEASURED without it:
+			// the mesh body's primitive count clamped to 0, every invocation early-returned, and a
+			// robustBufferAccess2 device drew NOTHING from any emulated geometry shader
+			// (without it, geometry culling fails on both drawn
+			// triangles while its CULLED expectation still "passed", which is why that arm alone
+			// could never have caught this).
+			// The synthetic set is not a Vulkan descriptor set: MoltenVK binds both buffers
+			// directly (setMeshBuffer/setMeshBytes at the reserved indices), so it must bypass
+			// Metal argument buffers — otherwise the argument-buffer padding pass rejects the
+			// synthetic entries ("all descriptor set resources must be supplied with a base type").
+			if (shaderConfig.options.mslOptions.argument_buffers) {
+				pMSLCompiler->add_discrete_descriptor_set(gsSyntheticDescriptorSet);
 			}
 		}
 

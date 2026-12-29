@@ -286,6 +286,284 @@ void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
     cmdEncoder->getState().bindIndexBuffer(_binding);
 }
 
+// Authoritative GS topology gather modes; numeric values MUST match
+// cmdDrawGSGatherStripToList, cmdDrawGSRestartScan, cmdDrawGSGatherRestartToList, and
+// mvkGSConvertOne in MVKCommandPipelineStateFactoryShaderSource.h.
+enum MVKGSGatherMode : uint32_t {
+	kMVKGSGatherLineStrip                  = 0,
+	kMVKGSGatherTriangleStrip              = 1,
+	kMVKGSGatherTriangleFan                = 2,
+	kMVKGSGatherLineListWithAdjacency      = 3,
+	kMVKGSGatherLineStripWithAdjacency     = 4,
+	kMVKGSGatherTriangleListWithAdjacency  = 5,
+	kMVKGSGatherTriangleStripWithAdjacency = 6,
+	kMVKGSGatherPointListRestart           = 7,
+	kMVKGSGatherLineListRestart            = 8,
+	kMVKGSGatherTriangleListRestart        = 9,
+	kMVKGSGatherNone                       = ~0u,
+};
+
+// Primitives a strip/fan/adjacency/list-restart draw assembles from the given vertex count
+// (shared by the GS gather and the transform-feedback expansion — one formula, so the raster and capture
+// paths can never disagree), and the vertex count of the xfb capture's primitive-order expansion.
+static uint32_t mvkGSGatherIVP(MVKGSGatherMode mode) {
+	switch (mode) {
+		case kMVKGSGatherPointListRestart:           return 1;
+		case kMVKGSGatherLineStrip:
+		case kMVKGSGatherLineListRestart:            return 2;
+		case kMVKGSGatherTriangleStrip:
+		case kMVKGSGatherTriangleFan:
+		case kMVKGSGatherTriangleListRestart:        return 3;
+		case kMVKGSGatherLineListWithAdjacency:
+		case kMVKGSGatherLineStripWithAdjacency:     return 4;
+		case kMVKGSGatherTriangleListWithAdjacency:
+		case kMVKGSGatherTriangleStripWithAdjacency: return 6;
+		default:                                     return 0;
+	}
+}
+static uint32_t mvkStripFanPrimCount(MVKGSGatherMode mode, uint32_t vtxCount) {
+	switch (mode) {
+		case kMVKGSGatherLineStrip:                  return vtxCount >= 2 ? (vtxCount - 1) : 0;
+		case kMVKGSGatherTriangleStrip:
+		case kMVKGSGatherTriangleFan:                return vtxCount >= 3 ? (vtxCount - 2) : 0;
+		case kMVKGSGatherLineListWithAdjacency:      return vtxCount / 4;
+		case kMVKGSGatherLineStripWithAdjacency:     return vtxCount >= 4 ? (vtxCount - 3) : 0;
+		case kMVKGSGatherTriangleListWithAdjacency:  return vtxCount / 6;
+		case kMVKGSGatherTriangleStripWithAdjacency: return vtxCount >= 6 ? ((vtxCount - 4) / 2) : 0;
+		case kMVKGSGatherPointListRestart:           return vtxCount;
+		case kMVKGSGatherLineListRestart:            return vtxCount / 2;
+		case kMVKGSGatherTriangleListRestart:        return vtxCount / 3;
+		default:                                     return 0;
+	}
+}
+
+// Reject both nullptr (> 64 KiB OOM) and shared 64 KiB emergency buffers
+// (isEmergency()) before encoding any GPU compute/mesh write against GS temp buffers.
+// getTempMTLBuffer() has already latched noteEncodingOutOfMemory() on either refusal.
+static inline bool mvkValidWritableTempAlloc(const MVKMTLBufferAllocation* alloc) {
+	if (!alloc || !alloc->_mtlBuffer) { return false; }
+	return !alloc->isEmergency() || false;
+}
+
+// The feeder writes its capture records at spvOut[gid.y * spvStageInputSize.x + gid.x], and
+// spvStageInputSize is the STAGE-IN REGION's size ([[grid_size]] under setStageInRegion) — the
+// EXACT vertex count, regardless of whether the dispatch itself is exact (dispatchThreads) or
+// threadgroup-rounded (dispatchThreadgroups / indirect). The record row stride is therefore
+// always the draw's vertex count. (An earlier version returned the TG-rounded dispatch width
+// for the dispatchThreadgroups case — wrong per the SPIRV-Cross capture codegen, but
+// unreachable on hardware with nonUniformThreadgroups; caught by the indirect-draw slice,
+// whose TG-based dispatch made the difference visible.)
+static uint32_t mvkGSFeederRowVerts(uint32_t vtxCount) { return vtxCount; }
+
+// Encodes the strip/fan -> list gather dispatch on the feeder's compute encoder: expands the
+// captured vertex records into a fresh temp buffer holding one record per input-primitive vertex
+// in list order (the ABI the mesh stage consumes), one row per draw instance. Returns the
+// expanded buffer, which replaces the feeder capture as the mesh stage's input, or nullptr if
+// the gather pipeline state is unavailable (already reported; the caller must abort the draw
+// rather than mis-render).
+static const MVKMTLBufferAllocation* mvkEncodeGSGatherStripToList(MVKCommandEncoder* cmdEncoder,
+																  id<MTLComputeCommandEncoder> mtlComputeEnc,
+																  MVKGraphicsPipeline* pipeline,
+																  const MVKMTLBufferAllocation* vtxOutBuff,
+																  uint32_t gsPrimCount,
+																  MVKGSGatherMode gatherMode,
+																  uint32_t srcRowVerts,
+																  uint32_t instanceCount,
+																  const MVKMTLBufferAllocation* preallocListBuff = nullptr) {
+	id<MTLComputePipelineState> cps = cmdEncoder->getCommandEncodingPool()->getCmdDrawGSGatherStripToListMTLComputePipelineState();
+	if ( !cps ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the strip/fan gather compute pipeline for an emulated geometry-shader draw.");
+		return nullptr;
+	}
+	uint32_t ivp = pipeline->getGSInputVertsPerPrim();
+	uint32_t stride = pipeline->getGSInputRecordStride();
+	size_t outVtxCount = size_t(gsPrimCount) * ivp;
+	const MVKMTLBufferAllocation* listBuff = preallocListBuff
+		? preallocListBuff
+		: cmdEncoder->getTempMTLBuffer(outVtxCount * instanceCount * stride, true);
+	if ( !mvkValidWritableTempAlloc(listBuff) ) { return nullptr; }
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	state.bindPipeline(mtlComputeEnc, cps);
+	state.bindBuffer(mtlComputeEnc, vtxOutBuff->_mtlBuffer, vtxOutBuff->_offset, 0);
+	state.bindBuffer(mtlComputeEnc, listBuff->_mtlBuffer, listBuff->_offset, 1);
+	struct { uint32_t primCount, mode, stride16, srcRowVerts; } params = { gsPrimCount, gatherMode, stride / 16, srcRowVerts };
+	state.bindStructBytes(mtlComputeEnc, &params, 2);
+	//  : 100% SIMD-coalesced uint4 (16 B) word dispatch (1 thread per output uint4 word).
+	size_t outWords = outVtxCount * (stride / 16);
+	if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
+		[mtlComputeEnc dispatchThreads: MTLSizeMake(outWords, instanceCount, 1)
+				 threadsPerThreadgroup: MTLSizeMake(cps.threadExecutionWidth, 1, 1)];
+	} else {
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(outWords, cps.threadExecutionWidth), instanceCount, 1)
+					  threadsPerThreadgroup: MTLSizeMake(cps.threadExecutionWidth, 1, 1)];
+	}
+	return listBuff;
+}
+
+// The threadgroup width of the cmdDrawGSRestartScan kernel. MUST match
+// MVK_GS_RESTART_SCAN_TG_WIDTH in MVKCommandPipelineStateFactoryShaderSource.h (the scan is
+// dispatched as exactly one threadgroup of this width).
+static const uint32_t kMVKGSRestartScanTGWidth = 256;
+
+// Encodes the first phase of a restart-enabled indexed geometry-shader draw, BEFORE the feeder
+// runs: replaces restart sentinels with index 0 in a temp copy (so the feeder's stage-in fetch
+// never reads vertex attributes out of bounds) and records each index position's validity for
+// the restart scan. The sanitized copy must be bound as the feeder's index buffer in place of
+// the app's. Returns false if the pipeline state is unavailable (already reported).
+static bool mvkEncodeGSRestartSanitize(MVKCommandEncoder* cmdEncoder,
+									   id<MTLComputeCommandEncoder> mtlComputeEnc,
+									   const MVKIndexMTLBufferBinding& ibb,
+									   VkDeviceSize idxBuffOffset,
+									   uint32_t indexCount,
+									   const MVKMTLBufferAllocation*& sanIdxBuff,
+									   const MVKMTLBufferAllocation*& validBuff) {
+	id<MTLComputePipelineState> cps = cmdEncoder->getCommandEncodingPool()->getCmdDrawGSRestartSanitizeIndicesMTLComputePipelineState((MTLIndexType)ibb.mtlIndexType);
+	if ( !cps ) {
+		cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the restart index-sanitize compute pipeline for an emulated geometry-shader draw.");
+		return false;
+	}
+	size_t idxSize = mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibb.mtlIndexType);
+	if ( !sanIdxBuff ) { sanIdxBuff = cmdEncoder->getTempMTLBuffer(size_t(indexCount) * idxSize, true); }
+	if ( !validBuff )  { validBuff  = cmdEncoder->getTempMTLBuffer(indexCount, true); }
+	if ( !mvkValidWritableTempAlloc(sanIdxBuff) || !mvkValidWritableTempAlloc(validBuff) ) { return false; }
+	// The restart sentinel VALUE in this stream. Usually the index type's max, but the
+	// uint8->uint16 conversion under the Metal private API keeps the raw 0xFF sentinel
+	// (convertUint8IndicesRaw — the hardware restart index is programmable there), while the
+	// standard conversion promotes it to 0xFFFF.
+	uint32_t sentinel = (ibb.mtlIndexType == MTLIndexTypeUInt16) ? 0xFFFFu : 0xFFFFFFFFu;
+#if MVK_USE_METAL_PRIVATE_API
+	if (ibb.vkIndexType == VK_INDEX_TYPE_UINT8 && cmdEncoder->getMVKConfig().useMetalPrivateAPI) { sentinel = 0xFFu; }
+#endif
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	state.bindPipeline(mtlComputeEnc, cps);
+	state.bindBuffer(mtlComputeEnc, ibb.mtlBuffer, idxBuffOffset, 0);
+	state.bindBuffer(mtlComputeEnc, sanIdxBuff->_mtlBuffer, sanIdxBuff->_offset, 1);
+	state.bindBuffer(mtlComputeEnc, validBuff->_mtlBuffer, validBuff->_offset, 2);
+	struct { uint32_t indexCount, sentinel; } sanitizeParams = { indexCount, sentinel };
+	state.bindStructBytes(mtlComputeEnc, &sanitizeParams, 3);
+	if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
+		[mtlComputeEnc dispatchThreads: MTLSizeMake(indexCount, 1, 1)
+				 threadsPerThreadgroup: MTLSizeMake(cps.threadExecutionWidth, 1, 1)];
+	} else {
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(indexCount, cps.threadExecutionWidth), 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(cps.threadExecutionWidth, 1, 1)];
+	}
+	return true;
+}
+
+// CPU-side mirrors of the GSIndirectArgs / GSConvertParams structs the
+// cmdDrawIndirectGSConvertBuffers kernel writes/consumes (MVKCommandPipelineStateFactoryShaderSource.h)
+// — sizes and member order MUST match. The kernel's per-draw params land in TWO separate
+// buffers (GSMeshDrawParams / GSGatherStripToListParams), each stride-aligned per draw.
+struct MVKGSIndirectArgs {
+	MTLStageInRegionIndirectArguments feederSI;
+	MTLDispatchThreadgroupsIndirectArguments copyIdx;
+	MTLDispatchThreadgroupsIndirectArguments feeder;
+	MTLDispatchThreadgroupsIndirectArguments mesh;
+	MTLDispatchThreadgroupsIndirectArguments gather;
+};
+struct MVKGSConvertParams {
+	uint32_t srcStride;
+	uint32_t drawCount;
+	uint32_t gatherMode;
+	uint32_t ivp;
+	uint32_t feederTEW;
+	uint32_t batchSize;
+	uint32_t gatherTGWidth;
+	uint32_t stride16;
+	uint32_t capRecords;
+	uint32_t capIndices;
+	uint32_t gsInvocations;
+	uint32_t flags;			// bit 0 = (provokingVertexMode == MTLProvokingVertexModeLast)
+};
+
+// Shared indirect GS convert dispatch (non-indexed, indexed, and indexed-restart).
+static void mvkEncodeGSIndirectConvert(MVKCommandEncoder* cmdEncoder,
+									   id<MTLComputeCommandEncoder> mtlComputeEnc,
+									   id<MTLComputePipelineState> convertCPS,
+									   id<MTLBuffer> srcIndirectBuff,
+									   VkDeviceSize srcIndirectOfst,
+									   const MVKMTLBufferAllocation* tempIndirectBuff,
+									   const MVKMTLBufferAllocation* paramsBuff,
+									   const MVKMTLBufferAllocation* gatherParamsBuff,
+									   const MVKGSConvertParams& gsConvertParams,
+									   uint32_t gsParamsStride,
+									   uint32_t drawCount) {
+	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+	state.bindPipeline(mtlComputeEnc, convertCPS);
+	state.bindBuffer(mtlComputeEnc, srcIndirectBuff,              srcIndirectOfst,          0);
+	state.bindBuffer(mtlComputeEnc, tempIndirectBuff->_mtlBuffer, tempIndirectBuff->_offset, 1);
+	state.bindBuffer(mtlComputeEnc, paramsBuff->_mtlBuffer,       paramsBuff->_offset,       2);
+	if (gatherParamsBuff) {
+		state.bindBuffer(mtlComputeEnc, gatherParamsBuff->_mtlBuffer, gatherParamsBuff->_offset, 5);
+	} else {
+		// List mode: binding 5 is a never-written placeholder (Metal still requires a
+		// buffer bound). It ALIASES the mesh params, so the kernel MUST keep its
+		// list-mode guard around the gather-params store — an unconditional write
+		// would clobber vertsPerInstance with the gather mode (~0u).
+		state.bindBuffer(mtlComputeEnc, paramsBuff->_mtlBuffer, paramsBuff->_offset, 5);
+	}
+	state.bindStructBytes(mtlComputeEnc, &gsConvertParams, 3);
+	state.bindStructBytes(mtlComputeEnc, &gsParamsStride, 4);
+	if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
+		[mtlComputeEnc dispatchThreads: MTLSizeMake(drawCount, 1, 1)
+				 threadsPerThreadgroup: MTLSizeMake(convertCPS.threadExecutionWidth, 1, 1)];
+	} else {
+		[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(drawCount, convertCPS.threadExecutionWidth), 1, 1)
+					  threadsPerThreadgroup: MTLSizeMake(convertCPS.threadExecutionWidth, 1, 1)];
+	}
+}
+
+// Shared indirect GS feeder compute dispatch (non-indexed, indexed, and indexed-restart).
+// Callers pass non-null vtxOutBuff/idxBuff to bind Output/Index here, or nullptr if already bound.
+static void mvkEncodeGSIndirectFeederDispatch(MVKCommandEncoder* cmdEncoder,
+											  id<MTLComputeCommandEncoder> mtlComputeEnc,
+											  MVKGraphicsPipeline* pipeline,
+											  int useLowered,
+											  const MVKMTLBufferAllocation* vtxOutBuff,
+											  const MVKMTLBufferAllocation* idxBuff,
+											  const MVKMTLBufferAllocation* tempIndirectBuff,
+											  NSUInteger gsArgsBase,
+											  uint32_t gsCapRecords,
+											  NSUInteger feederTEW) {
+	if (vtxOutBuff && pipeline->needsVertexOutputBuffer()) {
+		cmdEncoder->getMtlCompute().bindBuffer(mtlComputeEnc, vtxOutBuff->_mtlBuffer, vtxOutBuff->_offset,
+											   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]);
+	}
+	if (idxBuff) {
+		cmdEncoder->getMtlCompute().bindBuffer(mtlComputeEnc, idxBuff->_mtlBuffer, idxBuff->_offset,
+											   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]);
+	}
+	[mtlComputeEnc setStageInRegion: MTLRegionMake2D(0, 0, gsCapRecords, gsCapRecords)];
+	[mtlComputeEnc setStageInRegionWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+								 indirectBufferOffset: gsArgsBase + offsetof(MVKGSIndirectArgs, feederSI)];
+	[mtlComputeEnc dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+									 indirectBufferOffset: gsArgsBase + offsetof(MVKGSIndirectArgs, feeder)
+									threadsPerThreadgroup: MTLSizeMake(feederTEW, 1, 1)];
+}
+
+// Shared indirect GS non-restart strip/fan gather compute dispatch.
+static void mvkEncodeGSIndirectGatherDispatch(MVKCommandEncoder* cmdEncoder,
+											  id<MTLComputeCommandEncoder> mtlComputeEnc,
+											  id<MTLComputePipelineState> gsGatherCPS,
+											  const MVKMTLBufferAllocation* vtxOutBuff,
+											  const MVKMTLBufferAllocation* gsListBuff,
+											  const MVKMTLBufferAllocation* gsGatherParamsBuff,
+											  VkDeviceSize gatherParamsOfst,
+											  const MVKMTLBufferAllocation* tempIndirectBuff,
+											  NSUInteger gsArgsBase) {
+	MVKMetalComputeCommandEncoderState& gsState = cmdEncoder->getMtlCompute();
+	gsState.bindPipeline(mtlComputeEnc, gsGatherCPS);
+	gsState.bindBuffer(mtlComputeEnc, vtxOutBuff->_mtlBuffer, vtxOutBuff->_offset, 0);
+	gsState.bindBuffer(mtlComputeEnc, gsListBuff->_mtlBuffer, gsListBuff->_offset, 1);
+	// The gather's params struct is GPU-written: bind the per-draw block
+	// (same kernel ABI as the direct path's setBytes).
+	gsState.bindBuffer(mtlComputeEnc, gsGatherParamsBuff->_mtlBuffer, gatherParamsOfst, 2);
+	[mtlComputeEnc dispatchThreadgroupsWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
+									 indirectBufferOffset: gsArgsBase + offsetof(MVKGSIndirectArgs, gather)
+									threadsPerThreadgroup: MTLSizeMake(gsGatherCPS.threadExecutionWidth, 1, 1)];
+}
+
 
 // Returns the MVKVtxAdj adjacency mode for a topology, and zero for everything else. This is
 // the ONE place a topology is classified as adjacency — the draw-encode re-route gate and the

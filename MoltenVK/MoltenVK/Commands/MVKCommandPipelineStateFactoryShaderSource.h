@@ -1240,6 +1240,842 @@ kernel void convertUint8IndicesRaw(device uint8_t* src [[ buffer(0) ]],
 	dst[pos] = idx;
 }
 
+typedef struct {
+	uint32_t primCount;		// number of list-expanded input primitives, per draw instance
+	uint32_t mode;			// MVKGSGatherMode 0..9
+	uint32_t stride16;		// vertex record stride, in 16-byte units (records end with a vec4, so stride is always 16-aligned)
+	uint32_t srcRowVerts;	// feeder capture row stride, in records (one row per draw instance)
+} GSGatherStripToListParams;
+
+// Input vertices per primitive for authoritative MVKGSGatherMode 0..9.
+static inline uint32_t mvkGSGatherIVP(uint32_t mode) {
+	switch (mode) {
+		case 7u:  return 1u;	// point list restart
+		case 0u:				// line strip
+		case 8u:  return 2u;	// line list restart
+		case 1u:				// triangle strip
+		case 2u:				// triangle fan
+		case 9u:  return 3u;	// triangle list restart
+		case 3u:				// line list with adjacency
+		case 4u:  return 4u;	// line strip with adjacency
+		case 5u:				// triangle list with adjacency
+		case 6u:  return 6u;	// triangle strip with adjacency
+		default:  return 3u;
+	}
+}
+
+// Vulkan §21.1.9 exact 5-case triangle-strip-with-adjacency vertex mapping.
+static inline uint32_t mvkTriStripAdjSrcVtx(uint32_t base, uint32_t winStart, bool isFirst, bool isLast, bool isOdd, uint32_t k) {
+	if (!isOdd) {
+		switch (k) {
+			case 0u: return base;
+			case 1u: return isFirst ? (winStart + 1u) : (base - 2u);
+			case 2u: return base + 2u;
+			case 3u: return isLast ? (base + 5u) : (base + 6u);
+			case 4u: return base + 4u;
+			default: return base + 3u;
+		}
+	} else {
+		switch (k) {
+			case 0u: return base;
+			case 1u: return base + 3u;
+			case 2u: return base + 4u;
+			case 3u: return isLast ? (base + 5u) : (base + 6u);
+			case 4u: return base + 2u;
+			default: return base - 2u;
+		}
+	}
+}
+
+// GS non-restart gather source-vertex lookup across MVKGSGatherMode 0..9.
+static inline uint32_t mvkGSGatherSrcVtx(uint32_t mode, uint32_t prim, uint32_t primCount, uint32_t k) {
+	switch (mode) {
+		case 0u: return prim + k;
+		case 1u: return prim + (((prim & 1u) && k > 0u) ? (3u - k) : k);
+		case 2u: return (k == 2u) ? 0u : (prim + 1u + k);
+		case 3u: return prim * 4u + k;
+		case 4u: return prim + k;
+		case 5u: return prim * 6u + k;
+		case 6u: return mvkTriStripAdjSrcVtx(prim * 2u, 0u, prim == 0u, (prim + 1u) == primCount, (prim & 1u) != 0u, k);
+		case 7u: return prim;
+		case 8u: return prim * 2u + k;
+		case 9u: return prim * 3u + k;
+		default: return prim + k;
+	}
+}
+
+// 100% SIMD-coalesced uint4 (16 B) word gather (0 per-lane strided loops,
+// 0 udiv i64). pos.x indexes output uint4 words within one instance row; pos.y indexes draw instance.
+kernel void cmdDrawGSGatherStripToList(const device uint4* srcBuff [[ buffer(0) ]],
+                                       device uint4* dstBuff [[ buffer(1) ]],
+                                       constant GSGatherStripToListParams& params [[ buffer(2) ]],
+                                       uint2 pos [[thread_position_in_grid]]) {
+	uint32_t ivp = mvkGSGatherIVP(params.mode);
+	uint32_t rowVerts = params.primCount * ivp;
+	uint32_t rowWords = rowVerts * params.stride16;
+	if (pos.x >= rowWords) { return; }
+	uint32_t outSlot = pos.x / params.stride16;
+	uint32_t w = pos.x - outSlot * params.stride16;
+	uint32_t prim = outSlot / ivp;
+	uint32_t k = outSlot - prim * ivp;
+	uint32_t srcVtx = mvkGSGatherSrcVtx(params.mode, prim, params.primCount, k);
+	ulong srcRec = ulong(pos.y) * ulong(params.srcRowVerts) + ulong(srcVtx);
+	dstBuff[ulong(pos.y) * ulong(rowWords) + ulong(pos.x)] = srcBuff[srcRec * ulong(params.stride16) + ulong(w)];
+}
+
+typedef struct {
+	uint32_t indexCount;
+	uint32_t sentinel;	// the restart sentinel VALUE in this stream — NOT always the type max:
+						// the uint8->uint16 conversion under the Metal private API keeps the raw
+						// 0xFF sentinel (convertUint8IndicesRaw); see mvkEncodeGSRestartSanitize.
+} GSSanitizeIndicesParams;
+
+// Replaces primitive-restart sentinel indices with index 0 so the feeder's stage-in fetch never
+// reads vertex attributes out of bounds (sentinel positions then produce placeholder records the
+// restart-aware gather never references), and records each position's validity for the scan.
+kernel void cmdDrawGSSanitizeIndices16(const device ushort* src [[ buffer(0) ]],
+                                       device ushort* dst [[ buffer(1) ]],
+                                       device uchar* valid [[ buffer(2) ]],
+                                       constant GSSanitizeIndicesParams& params [[ buffer(3) ]],
+                                       uint pos [[thread_position_in_grid]]) {
+	if (pos >= params.indexCount) { return; }
+	ushort v = src[pos];
+	bool ok = (uint32_t(v) != params.sentinel);
+	dst[pos] = ok ? v : ushort(0u);
+	valid[pos] = ok ? uchar(1u) : uchar(0u);
+}
+
+kernel void cmdDrawGSSanitizeIndices32(const device uint32_t* src [[ buffer(0) ]],
+                                       device uint32_t* dst [[ buffer(1) ]],
+                                       device uchar* valid [[ buffer(2) ]],
+                                       constant GSSanitizeIndicesParams& params [[ buffer(3) ]],
+                                       uint pos [[thread_position_in_grid]]) {
+	if (pos >= params.indexCount) { return; }
+	uint32_t v = src[pos];
+	bool ok = (v != params.sentinel);
+	dst[pos] = ok ? v : 0u;
+	valid[pos] = ok ? uchar(1u) : uchar(0u);
+}
+
+typedef struct {
+	uint32_t indexCount;	// index positions to scan
+	uint32_t mode;			// bits 0..7 = MVKGSGatherMode 0..9; bits 8..15 = gsInvocations (0/1=1); bit 16 = provLast
+	uint32_t batchSize;		// mesh threadgroup size B (shapes the mesh dispatch args)
+	uint32_t instanceCount;
+	uint32_t gatherTGWidth;	// threadsPerThreadgroup.x the indirect gather dispatch will use
+} GSRestartScanParams;
+
+// GPU-written draw params for an emulated geometry-shader draw (16 B GSMeshDrawParamsV2).
+// MUST match the synthetic params UBO emitted by GSToMeshTransform.cpp.
+typedef struct {
+	uint32_t primCount;			// input primitives per draw instance (unmultiplied by gsInvocations)
+	uint32_t vertsPerInstance;	// list-expanded record row stride, in records
+	uint32_t flags;				// bit 0 = (provokingVertexMode == MTLProvokingVertexModeLast)
+	uint32_t _pad;
+} GSMeshDrawParams;
+static_assert(sizeof(GSMeshDrawParams) == 16, "GSMeshDrawParams must match 16 B non-restart floor");
+
+// The threadgroup width of cmdDrawGSRestartScan and the multi-TG restart scan kernels.
+// MUST match kMVKGSRestartScanTGWidth in MVKCmdDraw.mm.
+#define MVK_GS_RESTART_SCAN_TG_WIDTH 256
+
+// Uniform-flow inclusive prefix max within one simdgroup (0 TG memory, 0 bank conflicts).
+static inline uint32_t mvkSimdPrefixMaxInclusive(uint32_t v, uint sgLid, uint sgSize) {
+	uint32_t t;
+	t = simd_shuffle_up(v, 1u);  if (sgLid >= 1u)  { v = max(v, t); }
+	t = simd_shuffle_up(v, 2u);  if (sgLid >= 2u)  { v = max(v, t); }
+	t = simd_shuffle_up(v, 4u);  if (sgLid >= 4u)  { v = max(v, t); }
+	if (sgSize > 8u) {
+		t = simd_shuffle_up(v, 8u);  if (sgLid >= 8u)  { v = max(v, t); }
+	}
+	if (sgSize > 16u) {
+		t = simd_shuffle_up(v, 16u); if (sgLid >= 16u) { v = max(v, t); }
+	}
+	if (sgSize > 32u) {
+		t = simd_shuffle_up(v, 32u); if (sgLid >= 32u) { v = max(v, t); }
+	}
+	return v;
+}
+
+// Halo-only primitive emission predicate for the 5 stride==1 core restart topologies {0, 1, 2, 4, 7}.
+// Zero dependency on prior blocks' carryWin (TRIANGLE_FAN i > winStart <=> i >= 1 && valid[i - 1]).
+static inline bool mvkGSRestartCoreIsPrim(uint32_t mode, uint32_t i, uint32_t n, bool v, const device uchar* valid) {
+	if (!v) { return false; }
+	switch (mode) {
+		case 0u:  return (i + 1u < n) && (valid[i + 1u] != 0u);
+		case 1u:  return (i + 2u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u);
+		case 2u:  return (i >= 1u) && (valid[i - 1u] != 0u) && (i + 1u < n) && (valid[i + 1u] != 0u);
+		case 4u:  return (i + 3u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u) && (valid[i + 3u] != 0u);
+		case 7u:  return true;
+		default:  return false;
+	}
+}
+
+// General primitive emission predicate across all 10 MVKGSGatherMode values (0..9), given global winStart.
+// Returns bitmask: bit 0 = isPrim, bit 1 = isLastInWin (value return -> 0 alloca in Metal AIR).
+static inline uint32_t mvkGSRestartEvalPrim(uint32_t mode, uint32_t i, uint32_t n, bool v, uint32_t winStart,
+                                            const device uchar* valid) {
+	if (!v) { return 0u; }
+	const uint32_t rel = i - winStart;
+	bool isPrim = false;
+	bool isLastInWin = false;
+	switch (mode) {
+		case 0u:  isPrim = (i + 1u < n) && (valid[i + 1u] != 0u); break;
+		case 1u:  isPrim = (i + 2u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u); break;
+		case 2u:  isPrim = (i + 1u < n) && (valid[i + 1u] != 0u) && (i > winStart); break;
+		case 3u:  isPrim = ((rel & 3u) == 0u) && (i + 3u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u) && (valid[i + 3u] != 0u); break;
+		case 4u:  isPrim = (i + 3u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u) && (valid[i + 3u] != 0u); break;
+		case 5u:  isPrim = ((rel % 6u) == 0u) && (i + 5u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u) && (valid[i + 3u] != 0u) && (valid[i + 4u] != 0u) && (valid[i + 5u] != 0u); break;
+		case 6u:
+			isPrim = ((rel & 1u) == 0u) && (i + 5u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u) && (valid[i + 3u] != 0u) && (valid[i + 4u] != 0u) && (valid[i + 5u] != 0u);
+			isLastInWin = isPrim && !((i + 7u < n) && (valid[i + 6u] != 0u) && (valid[i + 7u] != 0u));
+			break;
+		case 7u:  isPrim = true; break;
+		case 8u:  isPrim = ((rel & 1u) == 0u) && (i + 1u < n) && (valid[i + 1u] != 0u); break;
+		case 9u:  isPrim = ((rel % 3u) == 0u) && (i + 2u < n) && (valid[i + 1u] != 0u) && (valid[i + 2u] != 0u); break;
+		default:  break;
+	}
+	return (isPrim ? 1u : 0u) | (isLastInWin ? 2u : 0u);
+}
+
+// 3-Pass Fused Multi-TG Restart Scan Pass 1 of 3 for core stride==1
+// topologies {0, 1, 2, 4, 7}. Computes BOTH exclMeta (exclLocal | isPrim<<31) AND localWinOut
+// in 2 barriers total using conflict-free tgWin[32]/tgSum[32] covering SIMD8/16/32/64.
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdGSRestartBlockCountAndLocalWin(const device uchar* valid [[ buffer(0) ]],
+                                              device uint32_t* exclMeta [[ buffer(1) ]],
+                                              device uint32_t* localWinOut [[ buffer(2) ]],
+                                              device uint32_t* blockSums [[ buffer(3) ]],
+                                              device uint32_t* blockWins [[ buffer(4) ]],
+                                              constant GSRestartScanParams& params [[ buffer(5) ]],
+                                              uint tgid [[threadgroup_position_in_grid]],
+                                              uint lid [[thread_position_in_threadgroup]],
+                                              uint sgLid [[thread_index_in_simdgroup]],
+                                              uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                              uint sgSize [[threads_per_simdgroup]],
+                                              uint sgCnt [[simdgroups_per_threadgroup]]) {
+	const uint32_t n = params.indexCount;
+	const uint32_t numBlocks = (n + 255u) >> 8u;
+	if (tgid >= numBlocks) { return; }
+	threadgroup uint32_t tgWin[32];
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockWin, tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t mode = params.mode & 0xFFu;
+	const uint32_t i = (tgid << 8u) + lid;
+	const bool v = (i < n) && (valid[i] != 0u);
+	const uint32_t winVal = (i < n && !v) ? (i + 1u) : 0u;
+	const bool isPrim = mvkGSRestartCoreIsPrim(mode, i, n, v, valid);
+	const uint32_t pVal = isPrim ? 1u : 0u;
+
+	const uint32_t wIncl = mvkSimdPrefixMaxInclusive(winVal, sgLid, sgSize);
+	const uint32_t pExcl = simd_prefix_exclusive_sum(pVal);
+	if (sgLid == sgSize - 1u && sgIdx < 32u) {
+		tgWin[sgIdx] = wIncl;
+		tgSum[sgIdx] = pExcl + pVal;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (nSg <= sgSize) {
+		if (sgIdx == 0u) {
+			uint32_t wVal = (sgLid < nSg) ? tgWin[sgLid] : 0u;
+			uint32_t wScan = mvkSimdPrefixMaxInclusive(wVal, sgLid, sgSize);
+			uint32_t wPrev = simd_shuffle_up(wScan, 1u);
+			uint32_t wExcl = (sgLid > 0u) ? wPrev : 0u;
+			uint32_t sVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+			uint32_t sExcl = simd_prefix_exclusive_sum(sVal);
+			if (sgLid < nSg) {
+				tgWin[sgLid] = wExcl;
+				tgSum[sgLid] = sExcl;
+			}
+			if (sgLid + 1u == nSg) {
+				tgBlockWin = wScan;
+				tgBlockSum = sExcl + sVal;
+			}
+		}
+	} else if (lid == 0u) {
+		uint32_t accW = 0u, accS = 0u;
+		for (uint k = 0u; k < nSg; k++) {
+			uint32_t vw = tgWin[k], vs = tgSum[k];
+			tgWin[k] = accW;
+			tgSum[k] = accS;
+			accW = max(accW, vw);
+			accS += vs;
+		}
+		tgBlockWin = accW;
+		tgBlockSum = accS;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (i < n) {
+		uint32_t sgWinBase = (sgIdx < 32u) ? tgWin[sgIdx] : 0u;
+		uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+		localWinOut[i] = max(wIncl, sgWinBase);
+		exclMeta[i] = (pExcl + sgSumBase) | (isPrim ? 0x80000000u : 0u);
+	}
+	if (lid == 0u) {
+		blockSums[tgid] = tgBlockSum;
+		blockWins[tgid] = tgBlockWin;
+	}
+}
+
+// 5-Pass Modulo-Phase Multi-TG Restart Scan Pass 1 of 5 (modes {3,5,6,8,9}).
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdGSRestartModWinBlock(const device uchar* valid [[ buffer(0) ]],
+                                    device uint32_t* localWinOut [[ buffer(1) ]],
+                                    device uint32_t* blockWins [[ buffer(2) ]],
+                                    constant GSRestartScanParams& params [[ buffer(3) ]],
+                                    uint tgid [[threadgroup_position_in_grid]],
+                                    uint lid [[thread_position_in_threadgroup]],
+                                    uint sgLid [[thread_index_in_simdgroup]],
+                                    uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                    uint sgSize [[threads_per_simdgroup]],
+                                    uint sgCnt [[simdgroups_per_threadgroup]]) {
+	const uint32_t n = params.indexCount;
+	const uint32_t numBlocks = (n + 255u) >> 8u;
+	if (tgid >= numBlocks) { return; }
+	threadgroup uint32_t tgWin[32];
+	threadgroup uint32_t tgBlockWin;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t i = (tgid << 8u) + lid;
+	const bool v = (i < n) && (valid[i] != 0u);
+	const uint32_t winVal = (i < n && !v) ? (i + 1u) : 0u;
+	const uint32_t wIncl = mvkSimdPrefixMaxInclusive(winVal, sgLid, sgSize);
+	if (sgLid == sgSize - 1u && sgIdx < 32u) { tgWin[sgIdx] = wIncl; }
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (nSg <= sgSize) {
+		if (sgIdx == 0u) {
+			uint32_t wVal = (sgLid < nSg) ? tgWin[sgLid] : 0u;
+			uint32_t wScan = mvkSimdPrefixMaxInclusive(wVal, sgLid, sgSize);
+			uint32_t wPrev = simd_shuffle_up(wScan, 1u);
+			uint32_t wExcl = (sgLid > 0u) ? wPrev : 0u;
+			if (sgLid < nSg) { tgWin[sgLid] = wExcl; }
+			if (sgLid + 1u == nSg) { tgBlockWin = wScan; }
+		}
+	} else if (lid == 0u) {
+		uint32_t acc = 0u;
+		for (uint k = 0u; k < nSg; k++) {
+			uint32_t w = tgWin[k];
+			tgWin[k] = acc;
+			acc = max(acc, w);
+		}
+		tgBlockWin = acc;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (i < n) {
+		uint32_t sgWinBase = (sgIdx < 32u) ? tgWin[sgIdx] : 0u;
+		localWinOut[i] = max(wIncl, sgWinBase);
+	}
+	if (lid == 0u) { blockWins[tgid] = tgBlockWin; }
+}
+
+// 5-Pass Modulo-Phase Multi-TG Restart Scan Pass 2 of 5 (single-TG {1,1,1}).
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdGSRestartModWinSpine(device uint32_t* blockWins [[ buffer(0) ]],
+                                    constant GSRestartScanParams& params [[ buffer(1) ]],
+                                    uint lid [[thread_position_in_threadgroup]],
+                                    uint sgLid [[thread_index_in_simdgroup]],
+                                    uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                    uint sgSize [[threads_per_simdgroup]],
+                                    uint sgCnt [[simdgroups_per_threadgroup]]) {
+	threadgroup uint32_t tgWin[32];
+	threadgroup uint32_t tgBlockWin;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t numBlocks = (params.indexCount + 255u) >> 8u;
+	uint32_t carryWin = 0u;
+	for (uint32_t base = 0u; base < numBlocks; base += MVK_GS_RESTART_SCAN_TG_WIDTH) {
+		uint32_t b = base + lid;
+		uint32_t wVal = (b < numBlocks) ? blockWins[b] : 0u;
+		uint32_t wIncl = mvkSimdPrefixMaxInclusive(wVal, sgLid, sgSize);
+		uint32_t wPrev = simd_shuffle_up(wIncl, 1u);
+		uint32_t wLaneExcl = (sgLid > 0u) ? wPrev : 0u;
+		if (sgLid == sgSize - 1u && sgIdx < 32u) { tgWin[sgIdx] = wIncl; }
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (nSg <= sgSize) {
+			if (sgIdx == 0u) {
+				uint32_t gwVal = (sgLid < nSg) ? tgWin[sgLid] : 0u;
+				uint32_t gwIncl = mvkSimdPrefixMaxInclusive(gwVal, sgLid, sgSize);
+				uint32_t gwPrev = simd_shuffle_up(gwIncl, 1u);
+				uint32_t gwExcl = (sgLid > 0u) ? gwPrev : 0u;
+				if (sgLid < nSg) { tgWin[sgLid] = gwExcl; }
+				if (sgLid + 1u == nSg) { tgBlockWin = gwIncl; }
+			}
+		} else if (lid == 0u) {
+			uint32_t acc = 0u;
+			for (uint k = 0u; k < nSg; k++) {
+				uint32_t w = tgWin[k];
+				tgWin[k] = acc;
+				acc = max(acc, w);
+			}
+			tgBlockWin = acc;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (b < numBlocks) {
+			uint32_t sgWinBase = (sgIdx < 32u) ? tgWin[sgIdx] : 0u;
+			blockWins[b] = max(carryWin, max(wLaneExcl, sgWinBase));
+		}
+		carryWin = max(carryWin, tgBlockWin);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+}
+
+// 5-Pass Modulo-Phase Multi-TG Restart Scan Pass 3 of 5.
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdGSRestartModCountBlock(const device uchar* valid [[ buffer(0) ]],
+                                      const device uint32_t* localWinOut [[ buffer(1) ]],
+                                      const device uint32_t* blockWins [[ buffer(2) ]],
+                                      device uint32_t* exclMeta [[ buffer(3) ]],
+                                      device uint32_t* blockSums [[ buffer(4) ]],
+                                      constant GSRestartScanParams& params [[ buffer(5) ]],
+                                      uint tgid [[threadgroup_position_in_grid]],
+                                      uint lid [[thread_position_in_threadgroup]],
+                                      uint sgLid [[thread_index_in_simdgroup]],
+                                      uint sgIdx [[simdgroup_index_in_threadgroup]],
+                                      uint sgSize [[threads_per_simdgroup]],
+                                      uint sgCnt [[simdgroups_per_threadgroup]]) {
+	const uint32_t n = params.indexCount;
+	const uint32_t numBlocks = (n + 255u) >> 8u;
+	if (tgid >= numBlocks) { return; }
+	threadgroup uint32_t tgSum[32];
+	threadgroup uint32_t tgBlockSum;
+	const uint nSg = min(sgCnt, 32u);
+	const uint32_t mode = params.mode & 0xFFu;
+	const uint32_t i = (tgid << 8u) + lid;
+	const bool v = (i < n) && (valid[i] != 0u);
+	const uint32_t globalWin = (i < n) ? max(localWinOut[i], blockWins[tgid]) : 0u;
+	const uint32_t evalBits = mvkGSRestartEvalPrim(mode, i, n, v, globalWin, valid);
+	const bool isPrim = (evalBits & 1u) != 0u;
+	const bool isLastInWin = (evalBits & 2u) != 0u;
+	const uint32_t pVal = isPrim ? 1u : 0u;
+	const uint32_t pExcl = simd_prefix_exclusive_sum(pVal);
+	if (sgLid == sgSize - 1u && sgIdx < 32u) { tgSum[sgIdx] = pExcl + pVal; }
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (nSg <= sgSize) {
+		if (sgIdx == 0u) {
+			uint32_t sVal = (sgLid < nSg) ? tgSum[sgLid] : 0u;
+			uint32_t sExcl = simd_prefix_exclusive_sum(sVal);
+			if (sgLid < nSg) { tgSum[sgLid] = sExcl; }
+			if (sgLid + 1u == nSg) { tgBlockSum = sExcl + sVal; }
+		}
+	} else if (lid == 0u) {
+		uint32_t acc = 0u;
+		for (uint k = 0u; k < nSg; k++) {
+			uint32_t s = tgSum[k];
+			tgSum[k] = acc;
+			acc += s;
+		}
+		tgBlockSum = acc;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (i < n) {
+		uint32_t sgSumBase = (sgIdx < 32u) ? tgSum[sgIdx] : 0u;
+		exclMeta[i] = (pExcl + sgSumBase) | (isPrim ? 0x80000000u : 0u) | (isLastInWin ? 0x40000000u : 0u);
+	}
+	if (lid == 0u) { blockSums[tgid] = tgBlockSum; }
+}
+
+// Shared final Scatter pass for both 3-pass core and 5-pass modulo scans.
+[[max_total_threads_per_threadgroup(MVK_GS_RESTART_SCAN_TG_WIDTH)]]
+kernel void cmdGSRestartScatter(const device uint32_t* exclMeta [[ buffer(0) ]],
+                                const device uint32_t* localWinOut [[ buffer(1) ]],
+                                const device uint32_t* blockSums [[ buffer(2) ]],
+                                const device uint32_t* blockWins [[ buffer(3) ]],
+                                device uint2* primSrc [[ buffer(4) ]],
+                                constant GSRestartScanParams& params [[ buffer(5) ]],
+                                uint tgid [[threadgroup_position_in_grid]],
+                                uint lid [[thread_position_in_threadgroup]]) {
+	const uint32_t i = (tgid << 8u) + lid;
+	if (i >= params.indexCount) { return; }
+	const uint32_t meta = exclMeta[i];
+	if ((meta & 0x80000000u) == 0u) { return; }
+	const uint32_t globalWin = max(localWinOut[i], blockWins[tgid]);
+	const uint32_t outIdx = blockSums[tgid] + (meta & 0x3FFFFFFFu);
+	const uint32_t winWord = globalWin | ((meta & 0x40000000u) != 0u ? 0x80000000u : 0u);
+	primSrc[outIdx] = uint2(i, winWord);
+}
+
+typedef struct {
+	uint32_t mode;			// MVKGSGatherMode 0..9
+	uint32_t stride16;		// vertex record stride, in 16-byte units
+	uint32_t srcRowVerts;	// feeder capture row stride, in records (one row per draw instance)
+	uint32_t instanceCount;
+} GSGatherRestartParams;
+
+// 100% SIMD-coalesced 2D uint4 word restart gather across all MVKGSGatherMode 0..9.
+// pos.x indexes output uint4 words within one instance row; pos.y indexes draw instance.
+// Dispatched indirectly off the scan/spine pass's dispatchArgs[1].
+kernel void cmdDrawGSGatherRestartToList(const device uint4* srcBuff [[ buffer(0) ]],
+                                         device uint4* dstBuff [[ buffer(1) ]],
+                                         const device uint2* primSrc [[ buffer(2) ]],
+                                         const device GSMeshDrawParams& meshParams [[ buffer(3) ]],
+                                         constant GSGatherRestartParams& params [[ buffer(4) ]],
+                                         uint2 pos [[thread_position_in_grid]]) {
+	if (pos.y >= params.instanceCount) { return; }
+	uint32_t ivp = mvkGSGatherIVP(params.mode);
+	uint32_t rowVerts = meshParams.primCount * ivp;
+	uint32_t rowWords = rowVerts * params.stride16;
+	if (pos.x >= rowWords) { return; }
+	uint32_t outVtx = pos.x / params.stride16;
+	uint32_t w = pos.x - outVtx * params.stride16;
+	uint32_t prim = outVtx / ivp;
+	uint32_t k = outVtx - prim * ivp;
+	uint2 src = primSrc[prim];
+	uint32_t winStart = src.y & 0x7FFFFFFFu;
+	bool isLastInWin = (src.y & 0x80000000u) != 0u;
+	uint32_t srcVtx;
+	switch (params.mode) {
+		case 0u:
+		case 3u:
+		case 4u:
+		case 5u:
+		case 7u:
+		case 8u:
+		case 9u:
+			srcVtx = src.x + k;
+			break;
+		case 1u: {
+			uint32_t odd = (src.x - winStart) & 1u;
+			srcVtx = src.x + ((odd != 0u && k > 0u) ? (3u - k) : k);
+			break;
+		}
+		case 2u:
+			srcVtx = (k == 2u) ? winStart : (src.x + k);
+			break;
+		case 6u: {
+			uint32_t triIdx = (src.x - winStart) >> 1u;
+			srcVtx = mvkTriStripAdjSrcVtx(src.x, winStart, triIdx == 0u, isLastInWin, (triIdx & 1u) != 0u, k);
+			break;
+		}
+		default:
+			srcVtx = src.x + k;
+			break;
+	}
+	ulong srcRec = ulong(pos.y) * ulong(params.srcRowVerts) + ulong(srcVtx);
+	dstBuff[ulong(pos.y) * ulong(rowWords) + ulong(pos.x)] = srcBuff[srcRec * ulong(params.stride16) + ulong(w)];
+}
+
+typedef struct {
+	uint32_t srcStride;		// app indirect-buffer stride, in bytes
+	uint32_t drawCount;
+	uint32_t gatherMode;	// 0/1/2 = strip-fan gather modes, ~0u = list (no gather)
+	uint32_t ivp;			// GS input vertices per primitive
+	uint32_t feederTEW;		// feeder pipeline threadExecutionWidth
+	uint32_t batchSize;		// mesh threadgroup size B
+	uint32_t gatherTGWidth;	// threadsPerThreadgroup.x of the gather dispatch
+	uint32_t stride16;		// vertex record stride, in 16-byte units
+	uint32_t capRecords;	// feeder-capture record budget (rowVerts * instances is clamped to it)
+	uint32_t capIndices;	// per-draw index-copy/sanitize budget (<= capRecords; == capRecords when non-indexed)
+	uint32_t gsInvocations;	// GS Invocations count (1..255; 1-thread-per-(prim, inv) dispatch)
+	uint32_t flags;			// bit 0 = (provokingVertexMode == MTLProvokingVertexModeLast)
+} GSConvertParams;
+
+// Per-draw GPU-side argument block for an INDIRECT emulated geometry-shader draw. The encode
+// side steps through these with matching offsets — keep the member order in sync with
+// MVKCmdDraw.mm's MVKGSIndirectArgs struct.
+typedef struct {
+	MTLStageInRegionIndirectArguments feederSI;			// feeder stage-in region
+	MTLDispatchThreadgroupsIndirectArguments copyIdx;	// 1D (y=1) index copy/sanitize dispatch
+	MTLDispatchThreadgroupsIndirectArguments feeder;	// 2D (y=inst) feeder (VS-as-compute) dispatch
+	MTLDispatchThreadgroupsIndirectArguments mesh;		// mesh-stage draw threadgroups
+	MTLDispatchThreadgroupsIndirectArguments gather;	// strip/fan gather dispatch (gather modes)
+} GSIndirectArgs;
+
+// Converts one MTLDraw[Indexed]PrimitivesIndirectArguments per draw into the dispatch
+// arguments + params of the emulated-GS pipeline chain (feeder -> optional strip/fan gather ->
+// mesh draw). The vertex/instance counts are GPU-side, so everything the direct path computes
+// on the CPU (mvkGSFeederRowVerts, primCount by topology, dispatch sizes, the params UBO)
+// is computed here instead. Counts are CLAMPED to the caller's capture budget (capRecords /
+// capIndices): an absurd indirect draw degrades to fewer instances/vertices rather than writing
+// past the worst-case temp buffers (never garbage). The mesh and gather params land in SEPARATE
+// per-draw-strided buffers so each setBuffer bind stays on the constant-buffer offset
+// alignment (a combined struct would put the gather block at +8, fine on Apple-family GPUs
+// but a contract violation everywhere else).
+static inline void mvkGSConvertOne(uint32_t vertexCount, uint32_t instanceCount,
+                                   uint32_t firstVertex, uint32_t firstInstance,
+                                   constant GSConvertParams& p,
+                                   device GSIndirectArgs& args,
+                                   device GSMeshDrawParams& meshParams,
+                                   device GSGatherStripToListParams& gatherParams) {
+	uint32_t v = min(vertexCount, min(p.capRecords, p.capIndices));
+	// The feeder's capture row stride is spvStageInputSize.x — the STAGE-IN REGION width
+	// ([[grid_size]]), i.e. the EXACT vertex count — NOT the TG-rounded dispatch width.
+	uint32_t rowVerts = v;
+	uint32_t inst = (rowVerts > 0u) ? min(instanceCount, p.capRecords / rowVerts) : 0u;
+	uint32_t primCount;
+	switch (p.gatherMode) {
+		case 0u:  primCount = (v >= 2u) ? v - 1u : 0u; break;			// line strip
+		case 1u:														// triangle strip
+		case 2u:  primCount = (v >= 3u) ? v - 2u : 0u; break;			// triangle fan
+		case 3u:  primCount = v / 4u; break;							// line list with adjacency
+		case 4u:  primCount = (v >= 4u) ? v - 3u : 0u; break;			// line strip with adjacency
+		case 5u:  primCount = v / 6u; break;							// triangle list with adjacency
+		case 6u:  primCount = (v >= 6u) ? ((v - 4u) / 2u) : 0u; break;	// triangle strip with adjacency
+		case 7u:  primCount = v; break;									// point list restart
+		case 8u:  primCount = v / 2u; break;							// line list restart
+		case 9u:  primCount = v / 3u; break;							// triangle list restart
+		default:  primCount = v / p.ivp; break;							// list order (no gather)
+	}
+	if (inst == 0u) { primCount = 0u; }
+	const bool hasGather = (p.gatherMode != ~0u);
+	args.feederSI.stageInOrigin[0] = firstVertex;
+	args.feederSI.stageInOrigin[1] = firstInstance;
+	args.feederSI.stageInOrigin[2] = 0u;
+	args.feederSI.stageInSize[0] = v;
+	args.feederSI.stageInSize[1] = inst;
+	args.feederSI.stageInSize[2] = 1u;
+	uint32_t copyGroupsX = (v > 0u && inst > 0u) ? ((v + p.feederTEW - 1u) / p.feederTEW) : 0u;
+	args.copyIdx.threadgroupsPerGrid[0] = copyGroupsX;
+	args.copyIdx.threadgroupsPerGrid[1] = (copyGroupsX > 0u) ? 1u : 0u;
+	args.copyIdx.threadgroupsPerGrid[2] = 1u;
+	args.feeder.threadgroupsPerGrid[0] = (v + p.feederTEW - 1u) / p.feederTEW;
+	args.feeder.threadgroupsPerGrid[1] = inst;
+	args.feeder.threadgroupsPerGrid[2] = 1u;
+	// Coalesced uint4 word gather dispatch width (1 thread per output uint4 word).
+	uint32_t outWords = hasGather ? (primCount * p.ivp * p.stride16) : 0u;
+	args.gather.threadgroupsPerGrid[0] = (outWords + p.gatherTGWidth - 1u) / p.gatherTGWidth;
+	args.gather.threadgroupsPerGrid[1] = inst;
+	args.gather.threadgroupsPerGrid[2] = 1u;
+	uint32_t gsInv = max(1u, p.gsInvocations);
+	ulong totalWork = ulong(primCount) * ulong(gsInv);
+	uint32_t tw32 = uint32_t(min(totalWork, ulong(0xFFFFFFFFu)));
+	uint32_t bsz = max(1u, p.batchSize);
+	args.mesh.threadgroupsPerGrid[0] = (tw32 / bsz) + ((tw32 % bsz) != 0u ? 1u : 0u);
+	args.mesh.threadgroupsPerGrid[1] = inst;
+	args.mesh.threadgroupsPerGrid[2] = 1u;
+	meshParams.primCount = primCount;
+	meshParams.vertsPerInstance = hasGather ? (primCount * p.ivp) : rowVerts;
+	meshParams.flags = p.flags & 1u;
+	meshParams._pad = 0u;
+	// List mode has no gather pass and the caller may alias the gather-params slot onto the
+	// mesh params as scratch — writing it there would clobber vertsPerInstance.
+	if (hasGather) {
+		gatherParams.primCount = primCount;
+		gatherParams.mode = p.gatherMode;
+		gatherParams.stride16 = p.stride16;
+		gatherParams.srcRowVerts = rowVerts;
+	}
+}
+
+kernel void cmdDrawIndirectGSConvertBuffers(const device char* srcBuff [[ buffer(0) ]],
+                                            device GSIndirectArgs* argsBuff [[ buffer(1) ]],
+                                            device char* meshParamsBuff [[ buffer(2) ]],
+                                            constant GSConvertParams& p [[ buffer(3) ]],
+                                            constant uint32_t& paramsStride [[ buffer(4) ]],
+                                            device char* gatherParamsBuff [[ buffer(5) ]],
+                                            uint idx [[thread_position_in_grid]]) {
+	if (idx >= p.drawCount) { return; }
+	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(p.srcStride));
+	device auto& meshParams = *reinterpret_cast<device GSMeshDrawParams*>(meshParamsBuff + ulong(idx) * ulong(paramsStride));
+	device auto& gatherParams = *reinterpret_cast<device GSGatherStripToListParams*>(gatherParamsBuff + ulong(idx) * ulong(paramsStride));
+	mvkGSConvertOne(src.vertexCount, src.instanceCount, src.vertexStart, src.baseInstance,
+	                p, argsBuff[idx], meshParams, gatherParams);
+}
+
+// INDEXED variant of cmdDrawIndirectGSConvertBuffers (vkCmdDrawIndexedIndirect + GS). The only
+// differences from the non-indexed kernel: the source is MTLDrawIndexedPrimitivesIndirectArguments
+// and the feeder's stage-in ORIGIN comes from baseVertex, NOT indexStart. The app's firstIndex
+// (indexStart) is applied GPU-side by the index-copy pass (cmdDrawGSCopyIndex*Buffer) that writes
+// the draw's index range to a fresh buffer at position 0; the indexed feeder then reads that copy
+// from position 0 and adds baseVertex as the vertex-fetch base — exactly the direct indexed path's
+// MTLRegionMake2D(_vertexOffset, _firstInstance, _indexCount, _instanceCount). indexCount takes
+// vertexCount's role. Restart-enabled indexed indirect GS draws route to the dedicated
+// cmdDrawGSCopySanitizeIndex* + cmdDrawIndexedIndirectGSConvertBuffersRestart path below.
+kernel void cmdDrawIndexedIndirectGSConvertBuffers(const device char* srcBuff [[ buffer(0) ]],
+                                                   device GSIndirectArgs* argsBuff [[ buffer(1) ]],
+                                                   device char* meshParamsBuff [[ buffer(2) ]],
+                                                   constant GSConvertParams& p [[ buffer(3) ]],
+                                                   constant uint32_t& paramsStride [[ buffer(4) ]],
+                                                   device char* gatherParamsBuff [[ buffer(5) ]],
+                                                   uint idx [[thread_position_in_grid]]) {
+	if (idx >= p.drawCount) { return; }
+	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(p.srcStride));
+	device auto& meshParams = *reinterpret_cast<device GSMeshDrawParams*>(meshParamsBuff + ulong(idx) * ulong(paramsStride));
+	device auto& gatherParams = *reinterpret_cast<device GSGatherStripToListParams*>(gatherParamsBuff + ulong(idx) * ulong(paramsStride));
+	mvkGSConvertOne(src.indexCount, src.instanceCount, uint32_t(src.baseVertex), src.baseInstance,
+	                p, argsBuff[idx], meshParams, gatherParams);
+}
+
+// Copies one draw's index range [indexStart, indexStart+indexCount) into a fresh buffer at
+// position 0 for a vkCmdDrawIndexedIndirect + GS draw's feeder — Metal cannot GPU-offset a bound
+// index buffer, and the app's firstIndex (indexStart) is GPU-side. The copy is bounds-guarded on
+// both dst capacity (min(indexCount, capIndices)) and bound src length (srcIndexCount), and
+// dispatched via the 1D (y=1) copyIdx indirect args.
+typedef struct {
+	uint32_t capIndices;	// right-sized index-copy dst budget
+	uint32_t srcIndexCount;	// total indices in the bound app index buffer from ibb.offset
+} GSCopyIndexParams;
+
+kernel void cmdDrawGSCopyIndex32Buffer(const device uint32_t* src [[ buffer(0) ]],
+                                       device uint32_t* dst [[ buffer(1) ]],
+                                       const device MTLDrawIndexedPrimitivesIndirectArguments& params [[ buffer(2) ]],
+                                       constant GSCopyIndexParams& cp [[ buffer(3) ]],
+                                       uint i [[thread_position_in_grid]]) {
+	if (i >= min(params.indexCount, cp.capIndices)) { return; }
+	ulong srcIdx = ulong(params.indexStart) + ulong(i);
+	dst[i] = (srcIdx < ulong(cp.srcIndexCount)) ? src[srcIdx] : 0u;
+}
+
+// GPU-side divisor-0 (MTLStepFunctionConstant) firstInstance gather for indirect GS.
+// Reads each draw's GPU firstInstance directly from the indirect buffer (including MTLStorageModePrivate),
+// bounds-checks against remaining vertex-buffer length (zero-filling on OOB), and packs one
+// 16-byte-aligned element per draw into dstScratch[drawIdx * slotStride].
+typedef struct {
+	uint32_t drawCount;
+	uint32_t indirectStride;      // byte stride between indirect commands
+	uint32_t firstInstByteOffset; // 12 for VkDrawIndirectCommand, 16 for VkDrawIndexedIndirectCommand
+	uint32_t elemStride;          // vertex binding stride in bytes (indexes firstInstance)
+	uint32_t copyBytes;           // bytes to copy per draw: max(elemStride, maxAttrEnd)
+	uint32_t slotStride;          // 16-byte-aligned per-draw slot stride in dstScratch (>= copyBytes)
+	uint32_t srcAlignMask;        // low 2 bits of bound srcVB base offset (0 when 4B-aligned)
+	uint32_t _pad;
+	ulong    vbRemLength;         // remaining valid bytes from bound vb.offset + translationOffset
+} GSGatherZeroDivParams;
+
+kernel void cmdDrawIndirectGSGatherZeroDivisor(const device uchar* indBuff [[ buffer(0) ]],
+                                               const device uchar* srcVB [[ buffer(1) ]],
+                                               device uchar* dstScratch [[ buffer(2) ]],
+                                               constant GSGatherZeroDivParams& p [[ buffer(3) ]],
+                                               uint drawIdx [[thread_position_in_grid]]) {
+	if (drawIdx >= p.drawCount) { return; }
+	uint32_t firstInst = *reinterpret_cast<const device uint32_t*>(
+		indBuff + ulong(drawIdx) * ulong(p.indirectStride) + ulong(p.firstInstByteOffset));
+	ulong srcByteOff = ulong(firstInst) * ulong(p.elemStride);
+	ulong dstByteOff = ulong(drawIdx) * ulong(p.slotStride);
+	ulong avail = (srcByteOff < p.vbRemLength) ? (p.vbRemLength - srcByteOff) : 0ul;
+	uint32_t nCopy = uint32_t(min(ulong(p.copyBytes), avail));
+	uint32_t b = 0u;
+	if (((srcByteOff | ulong(nCopy) | ulong(p.srcAlignMask)) & 3ul) == 0ul) {
+		const device uint32_t* srcW = reinterpret_cast<const device uint32_t*>(srcVB + srcByteOff);
+		device uint32_t* dstW = reinterpret_cast<device uint32_t*>(dstScratch + dstByteOff);
+		uint32_t nWords = nCopy >> 2u;
+		for (uint32_t w = 0u; w < nWords; w++) { dstW[w] = srcW[w]; }
+		b = nCopy;
+	} else {
+		for (; b < nCopy; b++) { dstScratch[dstByteOff + ulong(b)] = srcVB[srcByteOff + ulong(b)]; }
+	}
+	for (; b < p.slotStride; b++) { dstScratch[dstByteOff + ulong(b)] = uchar(0u); }
+}
+
+// --- Restart-enabled vkCmdDrawIndexedIndirect + GS (GPU sanitize + segmented scan) ---------------
+// The restart path folds the index copy AND the sanitize into one pass (cmdDrawGSCopySanitizeIndex*),
+// then reuses the existing restart scan (cmdDrawGSRestartScan) + restart gather
+// (cmdDrawGSGatherRestartToList), fed the GPU-side indexCount/instanceCount via GPU-written params
+// (the restart convert kernel writes them) instead of setBytes.
+
+typedef struct {
+	uint32_t capIndices;	// right-sized copy+sanitize dst budget
+	uint32_t sentinel;		// the restart sentinel VALUE in this stream (see mvkEncodeGSRestartSanitize)
+	uint32_t srcIndexCount;	// total indices in the bound app index buffer from ibb.offset
+} GSCopySanitizeParams;
+
+// Copy + sanitize in one pass for a restart-enabled vkCmdDrawIndexedIndirect + GS draw: reads the
+// app index buffer at the GPU-side firstIndex (indexStart), writes the sanitized value (restart
+// sentinel -> 0, so the feeder's stage-in fetch never reads vertex attributes out of bounds) into
+// a fresh buffer at position 0, and records each position's validity for the scan. Bounds-guarded
+// on both min(indexCount, capIndices) and srcIndexCount, dispatched via 1D (y=1) copyIdx args.
+kernel void cmdDrawGSCopySanitizeIndex16Buffer(const device ushort* src [[ buffer(0) ]],
+                                               device ushort* dst [[ buffer(1) ]],
+                                               device uchar* valid [[ buffer(2) ]],
+                                               const device MTLDrawIndexedPrimitivesIndirectArguments& params [[ buffer(3) ]],
+                                               constant GSCopySanitizeParams& cp [[ buffer(4) ]],
+                                               uint i [[thread_position_in_grid]]) {
+	if (i >= min(params.indexCount, cp.capIndices)) { return; }
+	ulong srcIdx = ulong(params.indexStart) + ulong(i);
+	if (srcIdx >= ulong(cp.srcIndexCount)) {
+		dst[i] = ushort(0u);
+		valid[i] = uchar(0u);
+		return;
+	}
+	ushort v = src[srcIdx];
+	bool ok = (uint32_t(v) != cp.sentinel);
+	dst[i] = ok ? v : ushort(0u);
+	valid[i] = ok ? uchar(1u) : uchar(0u);
+}
+
+kernel void cmdDrawGSCopySanitizeIndex32Buffer(const device uint32_t* src [[ buffer(0) ]],
+                                               device uint32_t* dst [[ buffer(1) ]],
+                                               device uchar* valid [[ buffer(2) ]],
+                                               const device MTLDrawIndexedPrimitivesIndirectArguments& params [[ buffer(3) ]],
+                                               constant GSCopySanitizeParams& cp [[ buffer(4) ]],
+                                               uint i [[thread_position_in_grid]]) {
+	if (i >= min(params.indexCount, cp.capIndices)) { return; }
+	ulong srcIdx = ulong(params.indexStart) + ulong(i);
+	if (srcIdx >= ulong(cp.srcIndexCount)) {
+		dst[i] = 0u;
+		valid[i] = uchar(0u);
+		return;
+	}
+	uint32_t v = src[srcIdx];
+	bool ok = (v != cp.sentinel);
+	dst[i] = ok ? v : 0u;
+	valid[i] = ok ? uchar(1u) : uchar(0u);
+}
+
+// Per-draw GPU-side argument block for restart-enabled indexed-indirect GS.
+// First 3 fields match GSIndirectArgs offsets identically (0, 24, 36).
+typedef struct {
+	MTLStageInRegionIndirectArguments        feederSI;
+	MTLDispatchThreadgroupsIndirectArguments copyIdx;
+	MTLDispatchThreadgroupsIndirectArguments feeder;
+	MTLDispatchThreadgroupsIndirectArguments scanBlocksArgs;
+	MTLDispatchThreadgroupsIndirectArguments meshAndGather[2];
+} GSRestartIndirectArgsV2;
+
+// Restart variant of the indexed-indirect convert kernel ( V2). Writes feeder stage-in +
+// copyIdx/feeder/scanBlocksArgs plus GSRestartScanParams (@2, with stride16 packed in gatherTGWidth>>16)
+// and GSGatherRestartParams (@5). Spine writes meshAndGather[0..1] + GSMeshDrawParams.
+kernel void cmdDrawIndexedIndirectGSConvertBuffersRestart(const device char* srcBuff [[ buffer(0) ]],
+                                                          device GSRestartIndirectArgsV2* argsBuff [[ buffer(1) ]],
+                                                          device char* scanParamsBuff [[ buffer(2) ]],
+                                                          constant GSConvertParams& p [[ buffer(3) ]],
+                                                          constant uint32_t& paramsStride [[ buffer(4) ]],
+                                                          device char* gatherParamsBuff [[ buffer(5) ]],
+                                                          uint idx [[thread_position_in_grid]]) {
+	if (idx >= p.drawCount) { return; }
+	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + ulong(idx) * ulong(p.srcStride));
+	uint32_t v = min(src.indexCount, min(p.capRecords, p.capIndices));
+	uint32_t inst = (v > 0u) ? min(src.instanceCount, p.capRecords / v) : 0u;
+	if (inst == 0u) { v = 0u; }
+	device auto& args = argsBuff[idx];
+	args.feederSI.stageInOrigin[0] = uint32_t(src.baseVertex);
+	args.feederSI.stageInOrigin[1] = src.baseInstance;
+	args.feederSI.stageInOrigin[2] = 0u;
+	args.feederSI.stageInSize[0] = v;
+	args.feederSI.stageInSize[1] = inst;
+	args.feederSI.stageInSize[2] = 1u;
+	uint32_t copyGroupsX = (v > 0u && inst > 0u) ? ((v + p.feederTEW - 1u) / p.feederTEW) : 0u;
+	args.copyIdx.threadgroupsPerGrid[0] = copyGroupsX;
+	args.copyIdx.threadgroupsPerGrid[1] = (copyGroupsX > 0u) ? 1u : 0u;
+	args.copyIdx.threadgroupsPerGrid[2] = 1u;
+	args.feeder.threadgroupsPerGrid[0] = (v + p.feederTEW - 1u) / p.feederTEW;
+	args.feeder.threadgroupsPerGrid[1] = inst;
+	args.feeder.threadgroupsPerGrid[2] = 1u;
+	uint32_t scanBlocks = (v > 0u) ? ((v + 255u) >> 8u) : 0u;
+	args.scanBlocksArgs.threadgroupsPerGrid[0] = scanBlocks;
+	args.scanBlocksArgs.threadgroupsPerGrid[1] = (scanBlocks > 0u) ? 1u : 0u;
+	args.scanBlocksArgs.threadgroupsPerGrid[2] = 1u;
+	// The spine writes meshAndGather[0..1]; leave them zero here.
+	args.meshAndGather[0].threadgroupsPerGrid[0] = 0u; args.meshAndGather[0].threadgroupsPerGrid[1] = 0u; args.meshAndGather[0].threadgroupsPerGrid[2] = 0u;
+	args.meshAndGather[1].threadgroupsPerGrid[0] = 0u; args.meshAndGather[1].threadgroupsPerGrid[1] = 0u; args.meshAndGather[1].threadgroupsPerGrid[2] = 0u;
+	device auto& sp = *reinterpret_cast<device GSRestartScanParams*>(scanParamsBuff + ulong(idx) * ulong(paramsStride));
+	sp.indexCount = v;
+	sp.mode = (p.gatherMode & 0xFFu) | (clamp(p.gsInvocations, 1u, 255u) << 8u) | ((p.flags & 1u) << 16u);
+	sp.batchSize = p.batchSize;
+	sp.instanceCount = inst;
+	sp.gatherTGWidth = (p.gatherTGWidth & 0xFFFFu) | ((p.stride16 & 0xFFFFu) << 16u);
+	device auto& gp = *reinterpret_cast<device GSGatherRestartParams*>(gatherParamsBuff + ulong(idx) * ulong(paramsStride));
+	gp.mode = p.gatherMode;
+	gp.stride16 = p.stride16;
+	gp.srcRowVerts = v;
+	gp.instanceCount = inst;
+}
+
+static inline uint32_t mvkXfbSelectCounter(uint32_t b,
+                                           const device uint32_t* c0,
+                                           const device uint32_t* c1,
+                                           const device uint32_t* c2,
+                                           const device uint32_t* c3) {
+	return (b == 0u) ? c0[0] : (b == 1u) ? c1[0] : (b == 2u) ? c2[0] : c3[0];
+}
+
 #if __METAL_VERSION__ >= 300
 // Mesh shader slab dispatch: object stub of the mesh-only slab-companion PSO. Metal drops any
 // directly-dispatched (or single-spawned) mesh grid whose TOTAL threadgroup count reaches
