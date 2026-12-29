@@ -104,15 +104,22 @@ public:
 						   VkQueryResultFlags flags);
 
 	/**
-	 * Defers a request to copy the results of the specified queries into device memory, to be
-	 * encoded when all specified queries are ready.
+	 * If any of the specified queries is not yet device-available, defers a request to copy their
+	 * results into device memory, to be encoded by the endQuery() that makes them ready, and returns
+	 * true. Returns false, deferring nothing, when they are all available already.
+	 *
+	 * ⚠ : THE CHECK AND THE DEFERRAL ARE ONE STEP UNDER _availabilityLock. endQuery marks
+	 * queries available and collects the deferred copies they make ready under that same lock. A
+	 * check made outside it could read "unavailable", lose the race to an endQuery() on another
+	 * encoding thread, and then defer the copy AFTER the only scan that would ever run it. The range
+	 * is clamped first, so the check can neither wrap nor read past the pool.
 	 */
-	void deferCopyResults(uint32_t firstQuery,
-						  uint32_t queryCount,
-						  MVKBuffer* destBuffer,
-						  VkDeviceSize destOffset,
-						  VkDeviceSize stride,
-						  VkQueryResultFlags flags);
+	bool deferCopyResultsIfUnavailable(uint32_t firstQuery,
+									   uint32_t queryCount,
+									   MVKBuffer* destBuffer,
+									   VkDeviceSize destOffset,
+									   VkDeviceSize stride,
+									   VkQueryResultFlags flags);
 
 	/**
 	 * Writes the results of the specified queries directly into host-visible destination
@@ -273,6 +280,7 @@ class MVKTimestampQueryPool : public MVKGPUCounterQueryPool {
 
 public:
 	void endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) override;
+	void endQuery(uint32_t query, VkPipelineStageFlags2 stage, MVKCommandEncoder* cmdEncoder);
 	void finishQueries(MVKArrayRef<const uint32_t> queries) override;
 	/** TS record: the span of the available timestamps an app read (MVK_PRESENT_OBS_FILE armed). */
 	void noteResultsRead(uint32_t firstQuery, uint32_t queryCount, NSData* srcData, std::string& obsOut) override;

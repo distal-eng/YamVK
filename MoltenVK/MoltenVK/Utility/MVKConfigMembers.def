@@ -90,7 +90,10 @@ MVK_CONFIG_MEMBER(liveCheckAllResources,                  VkBool32,             
 MVK_CONFIG_MEMBER(cbErrorAttribution,                     VkBool32,                                 CB_ERROR_ATTRIBUTION)
 MVK_CONFIG_MEMBER(presentStrict,                          VkBool32,                                 PRESENT_STRICT)
 MVK_CONFIG_MEMBER(immediateDrawableSlack,                 VkBool32,                                 IMMEDIATE_DRAWABLE_SLACK)
+MVK_CONFIG_MEMBER(consolidateComputeBarriers,             VkBool32,                                 CONSOLIDATE_COMPUTE_BARRIERS)
 MVK_CONFIG_MEMBER(presentLate,                            VkBool32,                                 PRESENT_LATE)
+MVK_CONFIG_MEMBER(consolidateXStageBarriers,              VkBool32,                                 CONSOLIDATE_XSTAGE_BARRIERS)
+MVK_CONFIG_MEMBER(concurrentComputeDispatch,              VkBool32,                                 CONCURRENT_COMPUTE_DISPATCH)
 MVK_CONFIG_MEMBER(untrackedVulkanResources,               VkBool32,                                 UNTRACKED_VULKAN_RESOURCES)
 
 #undef MVK_CONFIG_MEMBER
@@ -107,5 +110,5 @@ MVK_CONFIG_MEMBER(untrackedVulkanResources,               VkBool32,             
  * Once  MVKConfiguration and the list above are in agreement, it may be necessary to modify
  * this value if the internal padding has changed as a result of new MVKConfiguration members.
  */
-#define kMVKConfigurationInternalPaddingByteCount  8	/* sizeof(MVKConfiguration) == 208 - .def sum 200 = 8. */
+#define kMVKConfigurationInternalPaddingByteCount  4	/* sizeof(MVKConfiguration) == 216 - .def sum 212 = 4. */
 

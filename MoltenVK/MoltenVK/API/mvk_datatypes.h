@@ -317,9 +317,9 @@ MTLSamplerMinMagFilter mvkMTLSamplerMinMagFilterFromVkFilter(VkFilter vkFilter);
  */
 MTLSamplerMipFilter mvkMTLSamplerMipFilterFromVkSamplerMipmapMode(VkSamplerMipmapMode vkMode);
 
-#if MVK_XCODE_26 && !MVK_TVOS && !MVK_VISIONOS
+#if MVK_XCODE_26
 MTLSamplerReductionMode mvkMTLSamplerReductionModeFromVkSamplerReductionMode(VkSamplerReductionMode vkMode)
-	API_AVAILABLE(macos(26.0), ios(26.0));
+	API_AVAILABLE(macos(26.0), ios(26.0), tvos(26.0), visionos(26.0));
 #endif
 
 
@@ -331,6 +331,7 @@ typedef enum {
 	kMVKShaderStageVertex = 0,
 	kMVKShaderStageTessCtl,
 	kMVKShaderStageTessEval,
+	kMVKShaderStageGeometry,	/**< Emulated: lowered to a Metal mesh stage (Emulated geometry shader). */
 	kMVKShaderStageFragment,
 	kMVKShaderStageCompute,
 	kMVKShaderStageCount,
@@ -342,6 +343,8 @@ typedef enum {
 	kMVKBarrierStageFragment,
 	kMVKBarrierStageCompute,
 	kMVKBarrierStageCopy,
+	kMVKBarrierStageAccelerationStructure,
+	kMVKBarrierStageObjectMesh,
 	kMVKBarrierStageNone,
 	kMVKBarrierStageCount = kMVKBarrierStageNone
 } MVKBarrierStage;
@@ -460,6 +463,16 @@ MVKShaderStage mvkShaderStageFromVkShaderStageFlagBits(VkShaderStageFlagBits vkS
 /** Returns the Vulkan VkShaderStageFlagBits corresponding to the specified MoltenVK MVKShaderStage. */
 VkShaderStageFlagBits mvkVkShaderStageFlagBitsFromMVKShaderStage(MVKShaderStage mvkStage);
 
+/**
+ * Returns EVERY Vulkan shader-stage bit that the specified MVKShaderStage slot serves, including
+ * the Mesh shader mesh/task aliases: the mesh stage rides the Geometry slot and the task
+ * stage rides the Vertex slot. Use this — never the single-bit form above — whenever the question
+ * is "does this VkShaderStageFlags mask name work that runs on this slot?", which is what every
+ * descriptor and resource-binding filter is asking. See the definition for the defect that made
+ * this function necessary.
+ */
+VkShaderStageFlags mvkVkShaderStageFlagsFromMVKShaderStage(MVKShaderStage mvkStage);
+
 /** Returns the Metal MTLWinding corresponding to the specified SPIR-V spv::ExecutionMode. */
 MTLWinding mvkMTLWindingFromSpvExecutionMode(uint32_t spvMode);
 
@@ -539,6 +552,10 @@ MTLCPUCacheMode mvkMTLCPUCacheModeFromVkMemoryPropertyFlags(VkMemoryPropertyFlag
 
 /** Returns the Metal resource option flags corresponding to the Metal storage mode and cache mode. */
 MTLResourceOptions mvkMTLResourceOptions(MTLStorageMode mtlStorageMode, MTLCPUCacheMode mtlCPUCacheMode);
+
+/** Returns baseOpts with its MTLHazardTrackingMode bits replaced by trackingMode. */
+MTLResourceOptions mvkMTLResourceOptionsWithHazardTracking(MTLResourceOptions baseOpts,
+                                                           MTLHazardTrackingMode trackingMode);
 
 
 #ifdef __cplusplus

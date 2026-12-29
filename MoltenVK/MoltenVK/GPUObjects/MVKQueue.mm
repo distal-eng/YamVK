@@ -210,6 +210,20 @@ id<MTLCommandBuffer> MVKQueue::getMTLCommandBuffer(MVKCommandUse cmdUse, bool re
 	return mtlCmdBuff;
 }
 
+void MVKQueue::attachCommandBufferErrorHandler(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandBufferFaultSummary faultSummary) {
+	if (!mtlCmdBuff) { return; }
+	MVKDevice* mvkDev = _device;
+	retain();
+	mvkDev->beginAsyncCompletion();
+	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
+		if (mtlCB.status == MTLCommandBufferStatusError) {
+			this->handleMTLCommandBufferError(mtlCB, &faultSummary);
+		}
+		this->release();
+		mvkDev->endAsyncCompletion();
+	}];
+}
+
 NSString* MVKQueue::getMTLCommandBufferLabel(MVKCommandUse cmdUse) {
 #define CASE_GET_LABEL(cu)  \
 	case kMVKCommandUse ##cu:  \
@@ -816,12 +830,38 @@ static inline void mvkRecordMTLCommandBufferGPUInterval(
 	}
 }
 
-// Commits the current active MTLCommandBuffer, if it exists, and sets a new active MTLCommandBuffer.
-void MVKQueueCommandBufferSubmission::setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff) {
+void MVKQueueCommandBufferSubmission::setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled) {
+	bool handoff = !false;
 
-	if (_activeMTLCommandBuffer) { commitActiveMTLCommandBuffer(); }
+	// Case B: a prefilled CB arrives first in this submission (`_activeMTLCommandBuffer == nil`),
+	// while persistent live slots (1..63) or a pending MetalFX post-encode MTLEvent remain outstanding
+	// on this queue from an earlier submission. Materialize a live handoff CB before enqueuing the prefilled CB.
+	const bool needFenceHandoff = getDevice()->barriersUseFences() && _encodingContext.fenceSlots.hasAnyLiveSlot();
+	const bool needMetalFXHandoff = (_queue && false);
+	if (isPrefilled && !_activeMTLCommandBuffer && handoff && (needFenceHandoff || needMetalFXHandoff)) {
+		getActiveMTLCommandBuffer();
+	}
+
+	if (_activeMTLCommandBuffer) {
+		// Case A / Case C: commit the preceding CB before replacing `_activeMTLCommandBuffer`.
+		// Only sync to canonical slot 0 if a live CB precedes a prefilled CB and wasn't already prefilled.
+		if (isPrefilled && !_activeCBIsPrefilled && handoff && getDevice()->barriersUseFences()) {
+			_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer);
+			_encodingContext.resetPrefillCanonical();
+		}
+		commitActiveMTLCommandBuffer(false);
+		if (isPrefilled && handoff && _queue && false) {
+			getActiveMTLCommandBuffer();		// creates live handoff CB + emits encodePendingMetalFXPostEventWait
+			commitActiveMTLCommandBuffer(false);
+		}
+	}
+
+	if (isPrefilled && handoff) {
+		_encodingContext.resetPrefillCanonical();
+	}
 
 	_activeMTLCommandBuffer = [mtlCmdBuff retain];		// retained to handle prefilled
+	_activeCBIsPrefilled = isPrefilled;
 	[_activeMTLCommandBuffer enqueue];
 }
 
@@ -916,6 +956,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 	_commandUse(cmdUse) {
 	
 	if (_fence) { _fence->retain(); }
+	_encodingContext.mvkQueue = queue;
 
 	// pSubmit can be null if just tracking the fence alone
 	if (pSubmit) {
@@ -923,7 +964,14 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 		_signalSemaphores.reserve(ssCnt);
 		for (uint32_t i = 0; i < ssCnt; i++) {
 			_signalSemaphores.emplace_back(pSubmit->pSignalSemaphoreInfos[i]);
+			if (_signalSemaphores.back().isBinarySemaphore()) {
+				_signalSemaphores.back().value = _signalSemaphores.back().getSemaphore()->reserveSignalToken();
+			}
 		}
+	}
+	if (_queue && _queue->_execQueue && !_signalSemaphores.empty()) {
+		for (const auto& ss : _signalSemaphores) { ss.retainUnreadyBinarySignal(); }
+		_asyncExecHeldUnreadySignals = true;
 	}
 }
 

@@ -77,6 +77,7 @@ public:
 	VkDependencyFlags getDependencyFlags() const { return _dependencyFlags; }
 	bool hasBarrierLayoutChange(size_t idx) const { return barrierHasLayoutChange(idx); }
 	bool hasOnlyZeroSourceBarriers() const;
+	bool canAbsorbZeroSourceGapBarrier(const MVKCommandEncoder* cmdEncoder, const MVKCmdBeginRenderingBase* p1) const;
 
 	MVKCommandKind getKind() const override { return kMVKCommandKindSyncInsidePass; }
 	bool isPipelineBarrier() const override { return true; }
@@ -120,6 +121,7 @@ public:
 						const VkImageMemoryBarrier* pImageMemoryBarriers);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool provablyConsolidatesIntoOpenCompute(MVKCommandEncoder* cmdEncoder) override;
 	MVKArrayRef<const MVKPipelineBarrier> getBarriers() const override { return _barriers.contents(); }
 
 protected:

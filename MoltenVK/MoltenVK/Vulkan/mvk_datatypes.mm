@@ -812,6 +812,19 @@ MTLTessellationPartitionMode mvkMTLTessellationPartitionModeFromSpvExecutionMode
 
 MVK_PUBLIC_SYMBOL MTLRenderStages mvkMTLRenderStagesFromVkPipelineStageFlags(VkPipelineStageFlags2 vkStages,
 																			 bool placeBarrierBefore) {
+	// NOTE: this function has no task/mesh case on purpose. Its only caller is the
+	// in-renderpass `memoryBarrierWithScope:afterStages:beforeStages:` path in
+	// MVKCmdPipelineBarrier::encode(), which is gated on `mtlFeats.memoryBarriers` — and that is
+	// FALSE on every Apple GPU ("Apple GPUs don't support them, and Metal's validation layer will
+	// complain", MVKDevice.mm). Adding an Object/Mesh mapping here is therefore dead code on Apple
+	// silicon: it was written, built and measured against
+	// mesh_shader.ext.synchronization.task_to_mesh.storage_image.subpass_dependency, changed
+	// nothing, and was reverted rather than shipped unexercised. The real gap for that test is
+	// elsewhere: a SELF dependency (srcSubpass == dstSubpass) orders work INSIDE a subpass, and Apple
+	// GPUs cannot express an intra-renderpass barrier at all, so closing it needs render-pass
+	// SPLITTING at the point the dependency is consumed — MVKCmdPipelineBarrier::encode()'s restart
+	// path. MVKRenderPass::encodeSubpassDependencyBarriers() does record self dependencies' fence
+	// waits, but subpass entry is too early to split: there are no draws yet to flush.
 	// Although there are many combined render/compute/host stages in Vulkan, there are only two render
 	// stages in Metal. If the Vulkan stage did not map ONLY to a specific Metal render stage, then if the
 	// barrier is to be placed before the render stages, it should come before the vertex stage, otherwise
@@ -834,24 +847,28 @@ MVK_PUBLIC_SYMBOL MTLRenderStages mvkMTLRenderStagesFromVkPipelineStageFlags(VkP
 	}
 }
 
-MVK_PUBLIC_SYMBOL MTLBarrierScope mvkMTLBarrierScopeFromVkAccessFlags(VkAccessFlags2 vkAccess) {
+
+// The mapping, unchanged (upstream's). It ignored every access bit above bit 31, so a barrier
+// described only with the synchronization2 shader bits (SHADER_SAMPLED_READ / SHADER_STORAGE_READ /
+// SHADER_STORAGE_WRITE) got scope 0, and one mixing them with a buffer-only bit got Buffers only.
+static MTLBarrierScope mvkMTLBarrierScopeFromVkAccessFlagsLegacy(VkAccessFlags2 vkAccess) {
 	MTLBarrierScope mtlScope = MTLBarrierScope(0);
-	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | 
+	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
 										VK_ACCESS_2_INDEX_READ_BIT |
-										VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | 
+										VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
 										VK_ACCESS_2_UNIFORM_READ_BIT)) ) {
 		mtlScope |= MTLBarrierScopeBuffers;
 	}
-	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_SHADER_READ_BIT | 
+	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_SHADER_READ_BIT |
 										VK_ACCESS_2_SHADER_WRITE_BIT |
-										VK_ACCESS_2_MEMORY_READ_BIT | 
+										VK_ACCESS_2_MEMORY_READ_BIT |
 										VK_ACCESS_2_MEMORY_WRITE_BIT)) ) {
 		mtlScope |= MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
 	}
 #if MVK_MACOS
-	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | 
+	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
 										VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-										VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | 
+										VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
 										VK_ACCESS_2_MEMORY_READ_BIT |
 										VK_ACCESS_2_MEMORY_WRITE_BIT)) ) {
 		mtlScope |= MTLBarrierScopeRenderTargets;
@@ -860,23 +877,128 @@ MVK_PUBLIC_SYMBOL MTLBarrierScope mvkMTLBarrierScopeFromVkAccessFlags(VkAccessFl
 	return mtlScope;
 }
 
-uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags) {
-    uint64_t result = 0;
+// every access class a later access can observe through a buffer or a texture binding maps to
+// that scope, and none that this driver exposes maps to nothing. The rule, from the registry (vk.xml
+// <syncequivalent>): VK_ACCESS_2_SHADER_READ_BIT IS the union of SHADER_SAMPLED_READ, SHADER_STORAGE_READ,
+// SHADER_BINDING_TABLE_READ and SHADER_TILE_ATTACHMENT_READ_QCOM, and VK_ACCESS_2_SHADER_WRITE_BIT of
+// SHADER_STORAGE_WRITE and SHADER_TILE_ATTACHMENT_WRITE_QCOM, so a barrier spelled with the parts must order what
+// the same barrier spelled with the whole orders (Buffers | Textures). Sampled reads are Buffers | Textures and not
+// Textures alone: a uniform texel buffer is buffer memory (validusage.json carries the SHADER_SAMPLED_READ VU
+// family 03905 on VkBufferMemoryBarrier2 as well as on VkImageMemoryBarrier2). The per-bit audit — every
+// VK_ACCESS_2_* value in vulkan_core.h, with the reason for each — is pinned bit by bit, both slices, by
+// static barrier-scope checks, which also fail if the header grows an unnamed bit.
+//   Buffers:  indirect/index/vertex-attribute/uniform reads, transform feedback (buffer-emulated here) and its
+//             counters, acceleration-structure read/write, descriptor-buffer reads, and the shader binding table (buffer-resident here);
+//   Buffers | Textures:  shader read/write and their three sync2 parts, transfer read/write, host read/write;
+//   + RenderTargets (macOS): memory read/write (all three), input-attachment read (also Textures:
+//             while 1x TBDR color subpass inputs can use framebuffer fetch [[color(N)]], D/S, MSAA,
+//             external, and non-TBDR input attachments still read via texture bindings), and color/D/S attachments;
+//   nothing:  the bits of extensions this driver does not expose (video, conditional rendering, device-generated
+//             commands, shading-rate/density maps, advanced-blend non-coherent reads, descriptor heaps,
+//             micromaps, optical flow, QCOM tile shading, ARM data graphs, memory decompression, HUAWEI masks) —
+//             no valid barrier can carry them, and regression pins them at 0 so exposing one forces this audit.
+// The union of a barrier's src and dst masks is what its callers encode (MVKCmdPipelineBarrier::encode()).
+MVK_PUBLIC_SYMBOL MTLBarrierScope mvkMTLBarrierScopeFromVkAccessFlags(VkAccessFlags2 vkAccess) {
+	if (false) { return mvkMTLBarrierScopeFromVkAccessFlagsLegacy(vkAccess); }
 
+	MTLBarrierScope mtlScope = MTLBarrierScope(0);
+	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+										VK_ACCESS_2_INDEX_READ_BIT |
+										VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+										VK_ACCESS_2_UNIFORM_READ_BIT |
+										VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+										VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+										VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
+										VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+										VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+										VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+										VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR)) ) {
+		mtlScope |= MTLBarrierScopeBuffers;
+	}
+	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_SHADER_READ_BIT |
+										VK_ACCESS_2_SHADER_WRITE_BIT |
+										VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+										VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+										VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+										VK_ACCESS_2_TRANSFER_READ_BIT |
+										VK_ACCESS_2_TRANSFER_WRITE_BIT |
+										VK_ACCESS_2_HOST_READ_BIT |
+										VK_ACCESS_2_HOST_WRITE_BIT |
+										VK_ACCESS_2_MEMORY_READ_BIT |
+										VK_ACCESS_2_MEMORY_WRITE_BIT)) ) {
+		mtlScope |= MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+	}
+	if ( mvkIsAnyFlagEnabled(vkAccess, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT) ) {
+		mtlScope |= MTLBarrierScopeTextures;
+	}
+#if MVK_MACOS
+	if ( mvkIsAnyFlagEnabled(vkAccess, (VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+										VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+										VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+										VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+										VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+										VK_ACCESS_2_MEMORY_READ_BIT |
+										VK_ACCESS_2_MEMORY_WRITE_BIT)) ) {
+		mtlScope |= MTLBarrierScopeRenderTargets;
+	}
+#endif
+	return mtlScope;
+}
+
+
+uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags) {
+    return mvkBarrierStagesFromPipelineStageFlags(flags, nullptr);
+}
+
+uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags, const MVKDevice* device, bool* outOmittedObjectMesh) {
+    uint64_t result = 0;
+    const VkPipelineStageFlags2 meshStages = false ? 0 :
+        (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT);
+    // Diagnostic: restore folding of Task/Mesh/GS into Vertex+Fragment instead of ObjectMesh.
+    const bool foldMeshToFrag = device ? false : false;
+    const VkPipelineStageFlags2 foldedPreRasterStages = foldMeshToFrag
+        ? (meshStages | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
+        : 0;
+    const VkPipelineStageFlags2 foldedVertexMeshStages = foldMeshToFrag ? meshStages : 0;
+
+    // Preserve VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT on kMVKBarrierStageVertex because GS->Mesh
+    // lowering also runs its VS-as-compute feeder on kMVKCommandUseTessellationVertexTessCtl (Vertex bucket).
     if (flags & (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
                  VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
                  VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
                  VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+                 foldedVertexMeshStages |
                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
         result |= 1 << kMVKBarrierStageVertex;
 
+    // Note (Fence-2): omit ObjectMesh from broad/GS masks when the device
+    // has zero active Object/Mesh/GS pipelines (explicit task/mesh stage flags always stay armed).
+    constexpr VkPipelineStageFlags2 kBroadOMMask =
+        VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+    const bool trackObjectMeshBroad = !device || device->hasObjectMeshPipelines() || false;
+    if (!foldMeshToFrag) {
+        if ((flags & meshStages) || (trackObjectMeshBroad && (flags & kBroadOMMask))) {
+            result |= 1 << kMVKBarrierStageObjectMesh;
+        } else if (outOmittedObjectMesh && !trackObjectMeshBroad && (flags & kBroadOMMask)) {
+            *outOmittedObjectMesh = true;
+        }
+    }
+
+    // Fragment fences are only added for Fragment-owning Vulkan stages (unless FOLD_MESH_TO_FRAGMENT=1).
     if (flags & (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT |
+                 foldedPreRasterStages |
                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
         result |= 1 << kMVKBarrierStageFragment;
 
-    if (flags & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+    // Ray tracing pipeline dispatches execute on the Metal compute encoder.
+    // Compute indirect dispatch/trace-rays consume DRAW_INDIRECT buffers inside Metal compute encoders.
+    if (flags & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                 (false ? VkPipelineStageFlags2(0) : VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) |
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
                  VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
         result |= 1 << kMVKBarrierStageCompute;
 
@@ -885,6 +1007,10 @@ uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags) {
                  VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
                  VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
         result |= 1 << kMVKBarrierStageCopy;
+
+    if (flags & (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+        result |= 1 << kMVKBarrierStageAccelerationStructure;
 
     return result;
 }
@@ -923,4 +1049,14 @@ MVK_PUBLIC_SYMBOL MTLCPUCacheMode mvkMTLCPUCacheModeFromVkMemoryPropertyFlags(Vk
 MVK_PUBLIC_SYMBOL MTLResourceOptions mvkMTLResourceOptions(MTLStorageMode mtlStorageMode,
 														   MTLCPUCacheMode mtlCPUCacheMode) {
 	return (mtlStorageMode << MTLResourceStorageModeShift) | (mtlCPUCacheMode << MTLResourceCPUCacheModeShift);
+}
+
+MVK_PUBLIC_SYMBOL MTLResourceOptions mvkMTLResourceOptionsWithHazardTracking(MTLResourceOptions baseOpts,
+                                                                             MTLHazardTrackingMode trackingMode) {
+	MTLResourceOptions masked = baseOpts & ~MTLResourceHazardTrackingModeMask;
+	switch (trackingMode) {
+		case MTLHazardTrackingModeUntracked: return masked | MTLResourceHazardTrackingModeUntracked;
+		case MTLHazardTrackingModeTracked:   return masked | MTLResourceHazardTrackingModeTracked;
+		default:                             return masked | MTLResourceHazardTrackingModeDefault;
+	}
 }

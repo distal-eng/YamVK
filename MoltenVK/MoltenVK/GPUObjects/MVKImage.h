@@ -101,9 +101,16 @@ protected:
 	void applyImageMemoryBarrier(MVKPipelineBarrier& barrier,
 								 MVKCommandEncoder* cmdEncoder,
 								 MVKCommandUse cmdUse);
+	// ⚠  — mappedRange IS BY VALUE, AND MUST STAY BY VALUE. This parameter used to be
+	// `const MVKMappedMemoryRange&`, and the implementation captures it in an
+	// addCompletedHandler: block that outlives the caller's frame. An Objective-C block copies
+	// a C++ reference variable as its ADDRESS, not by copying the referent, and the caller
+	// bound it to a ternary prvalue — a temporary even on the non-null branch. Measured by
+	// tests on x86_64: the block read
+	// 0xDEADBEEFCAFEF00D out of the reused frame.
 	void pullFromDeviceOnCompletion(MVKCommandEncoder* cmdEncoder,
 									MVKImageSubresource& subresource,
-									const MVKMappedMemoryRange& mappedRange);
+									MVKMappedMemoryRange mappedRange);
 
     MVKImagePlane(MVKImage* image, uint8_t planeIndex);
 

@@ -814,10 +814,38 @@ void MVKImagePlane::applyImageMemoryBarrier(MVKPipelineBarrier& barrier,
 // device memory is currently mapped to host memory
 void MVKImagePlane::pullFromDeviceOnCompletion(MVKCommandEncoder* cmdEncoder,
 											   MVKImageSubresource& subresource,
-											   const MVKMappedMemoryRange& mappedRange) {
+											   MVKMappedMemoryRange mappedRange) {
+	if ( !cmdEncoder || !cmdEncoder->_mtlCmdBuffer ) { return; }
 
+	// ⚠  — NOTHING NAMED INSIDE THIS BLOCK MAY BE A REFERENCE. A block copies a C++
+	// reference variable by ADDRESS, so a reference parameter becomes a pointer into a frame
+	// that is gone by the time Metal runs the handler. `mappedRange` is therefore a by-value
+	// parameter and the block copies the struct.
+	//
+	// `subresource` is taken as a pointer for the same reason, and unlike the range its
+	// referent DOES outlive the block: it is &_subresources[i], and _subresources is filled once
+	// by initSubresources() (reserve + push_back) and never resized afterwards, so the element
+	// address is stable for the plane's lifetime. The block also uses `this` implicitly to call
+	// getMTLTextureContent, so the plane must outlive the handler regardless — the pointer adds
+	// no lifetime requirement that was not already there. It is written as a pointer so that the
+	// distinction is visible in the source and pinnable by tests
+	MVKDevice* mvkDev = _image->_device;
+	MVKImage* mvkImg = _image;
+	MVKDeviceMemory* dvcMem = getMemoryBinding()->getDeviceMemory();
+	const bool skipRetain = false;
+	if ( !skipRetain ) {
+		mvkImg->retain();
+		if (dvcMem) { dvcMem->retain(); }
+	}
+	cmdEncoder->beginAsyncCompletion();
+	MVKImageSubresource* pSubRez = &subresource;
 	[cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
-		getMTLTextureContent(subresource, mappedRange.offset, mappedRange.size);
+		getMTLTextureContent(*pSubRez, mappedRange.offset, mappedRange.size);
+		if ( !skipRetain ) {
+			if (dvcMem) { dvcMem->release(); }
+			mvkImg->release();
+		}
+		mvkDev->endAsyncCompletion();
 	}];
 }
 

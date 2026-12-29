@@ -442,6 +442,100 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * in Metal-argument-buffer + residency-set mode, let an eligible
+ * outside-renderpass pipeline barrier be encoded INTO the live compute encoder
+ * (memoryBarrierWithScope:) instead of ending that encoder and routing ordering
+ * through the cross-encoder MTLFence slot matrix. Ordering for anything that is
+ * not a later dispatch in the same encoder is preserved by synthesizing the
+ * matrix setBarrier() when the encoder does eventually close — Metal allows only
+ * one open encoder per command buffer, so every other consumer necessarily
+ * passes through that close.
+ *
+ * Motivation: high-throughput GPU-driven
+ * dispatch->barrier->dispatch chains become ~350 compute encoders per frame with
+ * an 8 us median occupancy, a ~490-encoder main command buffer, ~1,750
+ * waitForFence: calls per frame at encoder opens, and a 64-slot barrier fence
+ * pool that wraps ~5x per frame.
+ *
+ * Eligibility is deliberately narrow ( consolidation predicates): compute-only source
+ * stages, no image barriers, no host destinations, no diagnostic encoder
+ * serialization, and no Compute encoder closed since the submission's last Compute barrier.
+ * MVK_DEBUG_BARRIER_STATS=1 logs the per-command-buffer eligibility histogram.
+ *
+ * Default ON previously (design): the in-game A/B measured 1.31x fewer
+ * compute-encoder opens per frame (471 -> 382 p50, ~590 waitForFence: removed,
+ * the 568-encoder streaming CBs collapsed to <= 76), the
+ * 15,383-case both-knob CTS sweep was verdict-identical outside the documented
+ * memory_model race family, and the knob-ON gameplay leg showed no vanish-family
+ * signature. MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS=0 restores the legacy
+ * split-per-barrier path (the A/B control).
+ */
+#ifndef MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS
+#   define MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS 1
+#endif
+
+/**
+ * open the Metal compute encoders that carry APP dispatches
+ * (kMVKCommandUseDispatch: vkCmdDispatch*, vkCmdTraceRays*) as MTLDispatchTypeConcurrent
+ * instead of MTLDispatchTypeSerial, so barrier-free dispatches recorded back to back may
+ * overlap on the GPU exactly as Vulkan allows. Every MoltenVK-internal compute use
+ * (indirect-draw conversion, tessellation stages, transfers via compute, query copies,
+ * acceleration-structure work) stays serial. Ordering between app dispatches then comes only
+ * from the app's barriers: a consolidated in-encoder vkCmdPipelineBarrier is encoded as
+ * memoryBarrierWithScope: Buffers|Textures, and every other barrier ends the encoder and
+ * routes through the MTLFence matrix. The driver's own producer->consumer pairs inside such
+ * an encoder (the indirect ray-tracing launch-size conversion, the MVK_PRODUCER_OBS_FILE
+ * sampler) carry their own memoryBarrierWithScope:.
+ *
+ * Applies ONLY on Apple GPUs (Metal MTLGPUFamilyApple1 support, never the reported or spoofed
+ * Vulkan identity) and only while barriers use the fence matrix (a residency set), because only
+ * then does vkCmdPipelineBarrier order compute at all. Never on AMD or Intel: upstream's
+ * concurrent-compute change (PR #2431) broke compute on AMD RX 6000 and was reverted.
+ *
+ * Risk: an app that omits a barrier Vulkan requires between dependent dispatches can race.
+ * Desktop drivers overlap barrier-free dispatches too, so that is an app bug, not a spec gap.
+ * MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH=0 restores serial dispatch (the A/B control and the
+ * escape).
+ *
+ * Measured record (notes): "earlier, afternoon — CONCURRENT
+ * compute dispatch as a scratch prototype", "earlier, night — the TITLE A/B of concurrent
+ * compute dispatch" and "earlier, midnight — contrarian review of the concurrent-compute
+ * prototype and of this session's claims".
+ *
+ * Enabled by default.
+ */
+#ifndef MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH
+#   define MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH 1
+#endif
+
+/**
+ * extend compute-barrier consolidation to barriers whose source stages are
+ * NOT strictly the Compute bucket — predicate predicate (the "mid-encoder wait"
+ * extension). This predicate exists because an in-encoder `memoryBarrierWithScope:` can only order
+ * producers living in THIS encoder, so a Vertex/Fragment/Copy/AS source — naming work in
+ * some earlier encoder — forced the split. The extension keeps the encoder open and
+ * encodes, into it, exactly the fence waits the freshly-opened encoder would have taken:
+ * `waitForFence:` on each non-Compute source stage's CURRENT update slot, which is what
+ * `setBarrier` would have written into `wait[Compute][stage]` a moment later. Under
+ * MTLDispatchTypeSerial the wait orders every dispatch encoded after it, and the pending
+ * masks still synthesize the full `setBarrier` when the encoder finally closes, so
+ * consumers in other encoders are ordered exactly as before.
+ *
+ * Barrier telemetry indicates compute-only source eligibility is the
+ * dominant blocker at 60.7% of all barriers, and 45,318 barriers — 20.4% of the whole
+ * ineligible population (combo 0x10). Their source masks are
+ * Vertex|Fragment|Compute (41,002), Vertex|Fragment|Compute|Copy (2,158) and
+ * Compute|AccelStruct (2,158).
+ *
+ * Disabled by default: experimental opt-in, and the split it removes
+ * is load-bearing for ordering. Promote only on a measured leg plus a CTS sweep, the way
+ * MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS was previously.
+ */
+#ifndef MVK_CONFIG_CONSOLIDATE_XSTAGE_BARRIERS
+#   define MVK_CONFIG_CONSOLIDATE_XSTAGE_BARRIERS 0
+#endif
+
+/**
  * attach MTLCommandBufferErrorOptionEncoderExecutionStatus to every
  * MTLCommandBuffer so a GPU execution fault reports which encoder faulted (the
  * existing per-encoder walk in MVKQueue::handleMTLCommandBufferError). The same

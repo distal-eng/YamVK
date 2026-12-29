@@ -729,6 +729,12 @@ void mvkDelaySignalVisibility(uint32_t scopeBit);
 /** Advances the presented-frame count that arms the delay lever. */
 void mvkNoteDelayLeverPresent();
 
+/**
+ * Frames presented so far. Diagnostics normalise per FRAME rather than per second —
+ * a lever that changes frame rate otherwise fakes a change in any per-second rate.
+ */
+uint64_t mvkDelayLeverPresentCount();
+
 /** 
  * Blocks the current thread until any or all of the specified 
  * fences have been signaled, or the specified timeout occurs.

@@ -143,10 +143,36 @@ inline VkResult MVKCmdCopyImage<N>::validate(MVKCommandBuffer* cmdBuff, const Vk
 }
 
 
+static inline uint64_t mvkImageCopyRegionBytes(MVKImage* image,
+											   MVKPixelFormats* pixFmts,
+											   const VkImageSubresourceLayers& subresource,
+											   const VkExtent3D& extent) {
+	uint8_t planeIndex = MVKImage::getPlaneFromVkImageAspectFlags(subresource.aspectMask);
+	MTLPixelFormat mtlPixFmt = image->getMTLPixelFormat(planeIndex);
+	uint32_t layerCount = subresource.layerCount == VK_REMAINING_ARRAY_LAYERS ?
+		image->getLayerCount() - subresource.baseArrayLayer :
+		subresource.layerCount;
+	uint64_t bytesPerRow = pixFmts->getBytesPerRow(mtlPixFmt, extent.width);
+	uint64_t bytesPerLayer = pixFmts->getBytesPerLayer(mtlPixFmt, bytesPerRow, extent.height);
+	return bytesPerLayer * (uint64_t)extent.depth * (uint64_t)layerCount;
+}
+
 template <size_t N>
 void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse commandUse) {
+	if ((_srcImage && _srcImage->isSparseAliased()) || (_dstImage && _dstImage->isSparseAliased())) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
     MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
     uint32_t copyCnt = (uint32_t)_vkImageCopies.size();
+    if (cmdEncoder->hasLiveBlitEncoder() && cmdEncoder->hasPendingBarriers()) {
+        uint64_t transferBytes = 0;
+        for (uint32_t copyIdx = 0; copyIdx < copyCnt; copyIdx++) {
+            const auto& vkIC = _vkImageCopies[copyIdx];
+            transferBytes += mvkImageCopyRegionBytes(_srcImage, pixFmts, vkIC.srcSubresource, vkIC.extent);
+            if (transferBytes >= MVKCommandEncoder::kMVKLargeBlitDeferFlushThresholdBytes) { break; }
+        }
+        cmdEncoder->flushBlitEncoderIfPendingBarriersAndLarge(transferBytes);
+    }
     VkBufferImageCopy vkSrcCopies[copyCnt];
     VkBufferImageCopy vkDstCopies[copyCnt];
     size_t tmpBuffSize = 0;
@@ -1157,12 +1183,24 @@ inline VkResult MVKCmdBufferImageCopy<N>::validate(MVKCommandBuffer *cmdBuff) {
     
 template <size_t N>
 void MVKCmdBufferImageCopy<N>::encode(MVKCommandEncoder* cmdEncoder) {
+	if ((_buffer && _buffer->isSparseAliased()) || (_image && _image->isSparseAliased())) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
     id<MTLBuffer> mtlBuffer = _buffer->getMTLBuffer();
     if ( !mtlBuffer ) { return; }
 
 	NSUInteger mtlBuffOffsetBase = _buffer->getMTLBufferOffset();
     MVKCommandUse cmdUse = _toImage ? kMVKCommandUseCopyBufferToImage : kMVKCommandUseCopyImageToBuffer;
 	MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
+
+	if (cmdEncoder->hasLiveBlitEncoder() && cmdEncoder->hasPendingBarriers()) {
+		uint64_t transferBytes = 0;
+		for (const auto& cpyRgn : _bufferImageCopyRegions) {
+			transferBytes += mvkImageCopyRegionBytes(_image, pixFmts, cpyRgn.imageSubresource, cpyRgn.imageExtent);
+			if (transferBytes >= MVKCommandEncoder::kMVKLargeBlitDeferFlushThresholdBytes) { break; }
+		}
+		cmdEncoder->flushBlitEncoderIfPendingBarriersAndLarge(transferBytes);
+	}
 
     for (auto& cpyRgn : _bufferImageCopyRegions) {
         uint8_t planeIndex = MVKImage::getPlaneFromVkImageAspectFlags(cpyRgn.imageSubresource.aspectMask);
@@ -1741,6 +1779,9 @@ VkResult MVKCmdFillBuffer::setContent(MVKCommandBuffer* cmdBuff,
 
 void MVKCmdFillBuffer::encode(MVKCommandEncoder* cmdEncoder) {
 	if (_wordCount == 0) { return; }
+	if (_dstBuffer && _dstBuffer->isSparseAliased()) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
 
 	id<MTLBuffer> dstMTLBuff = _dstBuffer->getMTLBuffer();
 	NSUInteger dstMTLBuffOffset = _dstBuffer->getMTLBufferOffset() + _dstOffset;
@@ -1800,14 +1841,26 @@ VkResult MVKCmdUpdateBuffer::setContent(MVKCommandBuffer* cmdBuff,
 }
 
 void MVKCmdUpdateBuffer::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_dstBuffer && _dstBuffer->isSparseAliased()) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
 
     id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseUpdateBuffer);
 
     id<MTLBuffer> dstMTLBuff = _dstBuffer->getMTLBuffer();
     NSUInteger dstMTLBuffOffset = _dstBuffer->getMTLBufferOffset() + _dstOffset;
 
-    // Copy data to the source MTLBuffer
-    MVKMTLBufferAllocation* srcMTLBufferAlloc = cmdEncoder->getCommandEncodingPool()->acquireMTLBufferAllocation(_dataSize);
+    // Copy data to the source MTLBuffer.
+    // ⚠ : through getTempMTLBuffer, which is the funnel the other 100 consumers already use.
+    // This was the ONE direct acquireMTLBufferAllocation() consumer in the driver, and it carried
+    // both halves of the shape: an immediate unguarded getContents below, and an unguarded
+    // returnToPool() in a completion handler that any fix making the first survive would have armed.
+    // Routing it here gets the null test, the OOM latch and the emergency region in one edit; the
+    // handler is now getTempMTLBuffer()'s, registered only for a real pooled allocation.
+    // _dataSize is at most 65536 (VUID-vkCmdUpdateBuffer-dataSize-00037), so this consumer always
+    // fits the emergency region and this early return is reachable only when the region is absent.
+    const MVKMTLBufferAllocation* srcMTLBufferAlloc = cmdEncoder->getTempMTLBuffer(_dataSize);
+    if ( !srcMTLBufferAlloc ) { return; }
     void* pBuffData = srcMTLBufferAlloc->getContents();
     memcpy(pBuffData, _srcDataCache.data(), _dataSize);
 
@@ -1816,10 +1869,5 @@ void MVKCmdUpdateBuffer::encode(MVKCommandEncoder* cmdEncoder) {
                       toBuffer: dstMTLBuff
              destinationOffset: dstMTLBuffOffset
                           size: _dataSize];
-
-    // Return the MTLBuffer allocation to the pool once the command buffer is done with it
-    [cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
-        srcMTLBufferAlloc->returnToPool();
-    }];
 }
 

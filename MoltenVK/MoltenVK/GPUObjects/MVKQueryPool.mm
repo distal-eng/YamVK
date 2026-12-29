@@ -347,15 +347,29 @@ void MVKQueryPool::encodeDirectCopyResults(MVKCommandEncoder* cmdEncoder,
 							 size: stride * queryCount];
 }
 
-void MVKQueryPool::deferCopyResults(uint32_t firstQuery,
-									uint32_t queryCount,
-									MVKBuffer* destBuffer,
-									VkDeviceSize destOffset,
-									VkDeviceSize stride,
-									VkQueryResultFlags flags) {
+bool MVKQueryPool::deferCopyResultsIfUnavailable(uint32_t firstQuery,
+												 uint32_t queryCount,
+												 MVKBuffer* destBuffer,
+												 VkDeviceSize destOffset,
+												 VkDeviceSize stride,
+												 VkQueryResultFlags flags) {
+	// the caller used to pass an unclamped `first + count`, a uint32_t sum that wraps, into a
+	// loop that indexes _availability with no bound. Clamped, the sum is at most the pool size.
+	clampQueryRange(firstQuery, queryCount);
 
-	lock_guard<mutex> lock(_deferredCopiesLock);
+	if (false) {		// the shape (see the knob): check, THEN defer
+		if (areQueriesDeviceAvailable(firstQuery, firstQuery + queryCount)) { return false; }
+		lock_guard<mutex> copyLock(_deferredCopiesLock);
+		_deferredCopies.push_back({firstQuery, queryCount, destBuffer, destOffset, stride, flags});
+		return true;
+	}
+
+	// The same lock order as endQuery(): _availabilityLock, then _deferredCopiesLock.
+	lock_guard<mutex> lock(_availabilityLock);
+	if (areQueriesDeviceAvailable(firstQuery, firstQuery + queryCount)) { return false; }
+	lock_guard<mutex> copyLock(_deferredCopiesLock);
 	_deferredCopies.push_back({firstQuery, queryCount, destBuffer, destOffset, stride, flags});
+	return true;
 }
 
 
@@ -487,7 +501,11 @@ MVKGPUCounterQueryPool::~MVKGPUCounterQueryPool() {
 #pragma mark MVKTimestampQueryPool
 
 void MVKTimestampQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) {
-	cmdEncoder->markTimestamp(this, query);
+	endQuery(query, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cmdEncoder);
+}
+
+void MVKTimestampQueryPool::endQuery(uint32_t query, VkPipelineStageFlags2 stage, MVKCommandEncoder* cmdEncoder) {
+	cmdEncoder->markTimestamp(this, query, stage);
 	MVKQueryPool::endQuery(query, cmdEncoder);
 }
 

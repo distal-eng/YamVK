@@ -1055,6 +1055,12 @@ public:
 	void encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage);
 
 	void noteASConditionAllocation(bool pooled);
+
+	void beginAsyncCompletion(uint64_t count = 1) {
+		if (count > 0) {
+			_asyncCompletionState.fetch_add(count, std::memory_order_acq_rel);
+		}
+	}
 	void endAsyncCompletion() MVK_EXCLUDES(_asyncCompletionMutex) {
 		uint64_t expected = _asyncCompletionState.load(std::memory_order_acquire);
 		for (;;) {
@@ -1087,6 +1093,7 @@ public:
 			}
 		}
 	}
+	void waitAsyncCompletionsIdle() MVK_EXCLUDES(_asyncCompletionMutex);
 	void recordCommandBufferCompletionPerf(uint64_t startTime, id<MTLCommandBuffer> mtlCB);
 
 	/** Adds the specified host semaphore to be woken upon device loss. */
@@ -1351,6 +1358,7 @@ public:
 
 	/** Returns true when internal DEVICE_LOCAL Metal resources use MTLHazardTrackingModeUntracked. */
 	bool shouldUseUntrackedMetalResources() const { return _useUntrackedMetalResources; }
+	bool computeShouldUseUntrackedMetalResources();
 
 	/**
 	 * MoltenVK : whether the compute encoders that carry APP dispatches (kMVKCommandUseDispatch:
@@ -1365,6 +1373,17 @@ public:
 	 * Every MoltenVK-internal compute use stays serial whatever this answers.
 	 */
 	bool concurrentAppCompute() { return _concurrentAppComputeArmed && barriersUseFences(); }
+
+	/**
+	 * MoltenVK : whether independent internal helper compute encoders
+	 * (AS-convert and multi-draw IndirectCountPrep)
+	 * open MTLDispatchTypeConcurrent. Same Apple-GPU + fence-matrix safety predicate as
+	 * concurrentAppCompute(), without gating on the app-compute knob.
+	 */
+	bool concurrentInternalCompute() { return _isAppleGPU && barriersUseFences(); }
+
+	/** MoltenVK : ONE MVKLogInfo line per device, at the first concurrent app compute encoder it OPENS. */
+	void noteConcurrentComputeEncoderOpened();
 
 	/**
 	 * OBSERVATION ONLY -- it mutates nothing and is never on a submission path. Answers
@@ -1428,8 +1447,10 @@ public:
 
 #pragma mark Barriers
 
-	/** Returns a Metal fence to update for the given barrier stage. */
-	id<MTLFence> getBarrierStageFence(id<MTLCommandBuffer> mtlCommandBuffer, MVKBarrierStage stage);
+	/** Returns true when this device uses implicit single-queue semaphore synchronization. */
+	bool usesSingleQueueSemaphores() const {
+		return _physicalDevice->_vkSemaphoreStyle == MVKSemaphoreStyleSingleQueue;
+	}
 
 	/** Returns a Metal fence by its stage and slot index. */
 	id<MTLFence> getFence(MVKBarrierStage stage, int index) {
@@ -1766,6 +1787,14 @@ protected:
 	bool _isAppleGPU = false;								/**< MoltenVK : MTLGPUFamilyApple1 capability on the underlying Metal device. */
 	bool _concurrentAppComputeArmed = false;				/**< MoltenVK : concurrentComputeDispatch AND an MTLGPUFamilyApple1 Metal device (set in the constructor). */
 	bool _useUntrackedMetalResources = false;
+	std::atomic<bool> _concurrentComputeAnnounced = false;	/**< MoltenVK : the once-per-device log line was written. */
+	std::atomic<uint32_t> _emulationLogMask{0};				/**< MoltenVK : lock-free once-per-device diagnostic bitmask (4B padding slot). */
+	/**
+	 * MoltenVK: the null acceleration-structure range. Written
+	 * ONCE, in the constructor, before the VkDevice handle exists — buffer first, address last —
+	 * and read lock-free on every descriptor write afterwards. See getNullAccelerationStructureAddress().
+	 */
+	id<MTLBuffer> _nullASRangeMTLBuffer = nil;
 	/** MoltenVK : one emergency temp-buffer region per allocator role, device-lifetime. Any entry may be nil. */
 	id<MTLBuffer> _emergencyMTLBuffers[kMVKEmergencyRegionRoleCount] = { nil, nil, nil };
 	NSUInteger _emergencyRegionLength = 0;
@@ -1812,13 +1841,16 @@ protected:
 	static constexpr uint32_t kAsyncDrainGenMask     = 0x7FFFu;
 	static constexpr uint32_t kAsyncDrainNotifierShift = 32u;
 	static constexpr uint64_t kAsyncDrainNotifierOne   = 1ull << kAsyncDrainNotifierShift;
+	static constexpr uint64_t kAsyncDrainNotifiersMask = 0xFFFFull << kAsyncDrainNotifierShift;
 	static constexpr uint64_t kAsyncDrainCountMask     = 0xFFFFFFFFull;
 	std::atomic<uint64_t> _asyncCompletionState{0};
 	std::mutex _asyncCompletionMutex;
 	std::condition_variable _asyncCompletionCV;
 	bool _asyncCompletionsDrained MVK_GUARDED_BY(_asyncCompletionMutex) = false;
+	uint32_t _asyncDrainWaiters MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	uint64_t _asyncDrainTargetEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	uint64_t _asyncDrainedEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
+	std::atomic<uint64_t> _asyncDrainCalls{0};
 	std::atomic<uint64_t> _bdaUseResourceCalls{0};
 	std::atomic<uint64_t> _bdaUseResourceBuffers{0};
 	std::atomic<uint64_t> _asConditionPooledCount{0};

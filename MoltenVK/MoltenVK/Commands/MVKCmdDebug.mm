@@ -43,6 +43,13 @@ MVKCmdDebugMarker::~MVKCmdDebugMarker() {
 // Vulkan debug groups are more general than Metal's.
 // If a renderpass is active, push on the render command encoder, otherwise push on the command buffer.
 void MVKCmdDebugMarkerBegin::encode(MVKCommandEncoder* cmdEncoder) {
+	if (cmdEncoder->isInCoalescedRenderGap()) {
+		cmdEncoder->deferCoalescedCmdBufDebugPush(_markerName);
+		if (cmdEncoder->_mtlRenderEncoder) {
+			[cmdEncoder->_mtlRenderEncoder insertDebugSignpost: _markerName];
+		}
+		return;
+	}
 	id<MTLRenderCommandEncoder> mtlCmdEnc = cmdEncoder->_mtlRenderEncoder;
 	if (mtlCmdEnc) {
 		[mtlCmdEnc pushDebugGroup: _markerName];
@@ -60,6 +67,10 @@ VkResult MVKCmdDebugMarkerEnd::setContent(MVKCommandBuffer* cmdBuff) { return VK
 // Vulkan debug groups are more general than Metal's.
 // If a renderpass is active, pop from the render command encoder, otherwise pop from the command buffer.
 void MVKCmdDebugMarkerEnd::encode(MVKCommandEncoder* cmdEncoder) {
+	if (cmdEncoder->isInCoalescedRenderGap()) {
+		cmdEncoder->deferCoalescedCmdBufDebugPop();
+		return;
+	}
 	id<MTLRenderCommandEncoder> mtlCmdEnc = cmdEncoder->_mtlRenderEncoder;
 	if (mtlCmdEnc) {
 		[mtlCmdEnc popDebugGroup];

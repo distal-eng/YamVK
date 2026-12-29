@@ -124,6 +124,9 @@ public:
 	/** Returns a Metal command buffer from the Metal queue. */
 	id<MTLCommandBuffer> getMTLCommandBuffer(MVKCommandUse cmdUse, bool retainRefs = false);
 
+	/** Attaches the standalone fault-diagnostic completion handler to mtlCmdBuff. */
+	void attachCommandBufferErrorHandler(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandBufferFaultSummary faultSummary);
+
 	/** Logs diagnostics and applies device-loss policy for a faulted MTLCommandBuffer. */
 	void handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff, const MVKCommandBufferFaultSummary* pSummary = nullptr);
 
@@ -131,6 +134,9 @@ public:
 
 	/** Lazily initializes (once per stage) and returns this queue's MTLFence for (stage, index). */
 	id<MTLFence> getFence(MVKBarrierStage stage, int index);
+
+	/** Returns the queue's persistent barrier fence slot state across submissions. */
+	BarrierFenceSlots& getBarrierFenceSlots() { return _barrierFenceSlots; }
 
 	uint64_t acquireRetainTicket();
 	void retainTicketRef(uint64_t ticket);
@@ -193,6 +199,11 @@ protected:
 	MVKGPUCaptureScope* _submissionCaptureScope = nil;
 	id<MTLFence> _barrierFences[kMVKBarrierStageCount][kMVKBarrierFenceCount] = {};
 	std::once_flag _barrierStageFencesOnce[kMVKBarrierStageCount];
+	BarrierFenceSlots _barrierFenceSlots = [] {
+		BarrierFenceSlots slots;
+		slots.resetUnsignaled();
+		return slots;
+	}();
 	float _priority;
 	VkQueueGlobalPriority _globalPriority;
 	uint32_t _index;
@@ -340,7 +351,7 @@ protected:
 	friend MVKCommandBuffer;
 
 	id<MTLCommandBuffer> getActiveMTLCommandBuffer();
-	void setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff);
+	void setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled = false);
 	void clearActiveCBIsPrefilled() { _activeCBIsPrefilled = false; }
 	VkResult commitActiveMTLCommandBuffer(bool signalCompletion = false);
 	void finish() override;

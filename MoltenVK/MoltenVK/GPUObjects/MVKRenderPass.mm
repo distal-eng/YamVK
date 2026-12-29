@@ -1114,6 +1114,67 @@ VkExtent2D MVKRenderPass::getRenderAreaGranularity() {
     return { 1, 1 };
 }
 
+// Records the fence waits for every dependency INTO dstSubpass, at the point the encoder enters it.
+//
+// SELF dependencies (srcSubpass == dstSubpass) are included: their stage masks still have to reach
+// setBarrier() so the Metal encoder this subpass is about to open waits on the producing stages.
+// What they must not do here is split the render pass, which fails twice over:
+//   - MVKCommandEncoder::setSubpass() calls us AFTER endCurrentMetalEncoding() but BEFORE it assigns
+//     _renderSubpassIndex / _multiviewPassIndex / _canUseLayeredRendering, so a beginMetalRenderPass()
+//     from in here resolves getSubpass() to the PREVIOUS subpass and builds an encoder over the wrong
+//     attachments — which the caller's own beginMetalRenderPass() then immediately tears down.
+//   - Subpass entry is the wrong place regardless: a self dependency orders work INSIDE the subpass,
+//     and there are no draws yet to flush. The split has to happen where the dependency is consumed,
+//     which is MVKCmdPipelineBarrier::encode()'s renderpass-restart path.
+// (The waits are not consumed by being encoded — barrierWait() only reads fenceSlots.wait — so the
+// pass the caller opens next still picks them up.)
+static bool mvkSubpassDependencyNeedsSparseAliasSplit(const MVKSubpassDependency& spDep,
+													  MVKCommandEncoder* cmdEncoder) {
+	if (spDep.srcSubpass == spDep.dstSubpass) { return false; }
+	MVKDevice* mvkDvc = cmdEncoder->getDevice();
+	MVKCommandEncodingContext* ctx = cmdEncoder->_pEncodingContext;
+	const bool conservativePendingWait = mvkDvc && ctx && ctx->submissionHasPendingWait && mvkDvc->hasSparseAliasedResources();
+	const bool canHitSparseAlias = mvkDvc && !false &&
+								   (mvkDvc->hasActiveSparsePhysicalAliases() ||
+									conservativePendingWait ||
+									(false && mvkDvc->hasSparseAliasedResources()));
+	if (!canHitSparseAlias) { return false; }
+	if (false && mvkDvc->hasSparseAliasedResources()) { return true; }
+	constexpr VkAccessFlags2 kMVKSubpassReadOnlyAccessMask =
+		VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+		VK_ACCESS_2_INDEX_READ_BIT |
+		VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+		VK_ACCESS_2_UNIFORM_READ_BIT |
+		VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_SHADER_READ_BIT |
+		VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+		VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_TRANSFER_READ_BIT |
+		VK_ACCESS_2_HOST_READ_BIT |
+		VK_ACCESS_2_MEMORY_READ_BIT |
+		VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+		VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+		VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+		VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
+		VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+		VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+		VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+	const bool isPureExec = (spDep.srcAccessMask == 0u && spDep.dstAccessMask == 0u);
+	const bool hasUnsplitRPWrite = ctx && ctx->activeCBHasUnsplitSparseAliasWrite;
+	const bool isPureRAR = !hasUnsplitRPWrite &&
+						   (spDep.srcAccessMask != 0u && spDep.dstAccessMask != 0u) &&
+						   (((spDep.srcAccessMask | spDep.dstAccessMask) & ~kMVKSubpassReadOnlyAccessMask) == 0u);
+	if (isPureExec || isPureRAR) { return false; }
+	const bool aliasTouched = !ctx || ctx->activeCBMayHaveTouchedSparseAlias ||
+							  (conservativePendingWait ? mvkDvc->hasSparseAliasedBDAResources() : mvkDvc->hasActiveSparseAliasedBDABuffers()) ||
+							  false ||
+							  cmdEncoder->hasSparseAliasedAttachment(conservativePendingWait);
+	return aliasTouched;
+}
+
 void MVKRenderPass::encodeSubpassDependencyBarriers(MVKCommandEncoder* cmdEncoder, uint32_t dstSubpass) {
 	for (auto& spDep : _subpassDependencies) {
 		if (spDep.dstSubpass != dstSubpass || spDep.srcSubpass == spDep.dstSubpass) { continue; }

@@ -57,6 +57,10 @@ VkResult MVKCmdBindVertexBuffers<N>::setContent(MVKCommandBuffer* cmdBuff,
 
 template <size_t N>
 void MVKCmdBindVertexBuffers<N>::encode(MVKCommandEncoder* cmdEncoder) {
+	for (size_t i = 0; i < _bindings.size(); ++i) {
+		const bool isSA = (i < 32u) && (((_sparseAliasedMask >> i) & 1u) != 0u);
+		cmdEncoder->noteBoundVertexBufferSparseAlias(_firstBinding + (uint32_t)i, isSA);
+	}
 	cmdEncoder->getState().bindVertexBuffers(_firstBinding, _bindings.contents());
 }
 
@@ -99,6 +103,7 @@ VkResult MVKCmdBindIndexBuffer::setContent(MVKCommandBuffer* cmdBuff,
 }
 
 void MVKCmdBindIndexBuffer::encode(MVKCommandEncoder* cmdEncoder) {
+	cmdEncoder->noteBoundIndexBufferSparseAlias(_isSparseAliased);
     if (_binding.mtlBuffer == nullptr) {
         // In the null buffer case, offset must be 0, and since we don't support nullDescriptor, the indices are undefined.
         // Thus, we can use a simple temporary buffer to stand in for the index buffer here.

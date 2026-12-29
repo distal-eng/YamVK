@@ -96,7 +96,7 @@ void MVKCmdWriteTimestamp::encode(MVKCommandEncoder* cmdEncoder) {
     uint32_t query = _query;
     if (cmdEncoder->getMultiviewPassIndex() > 0)
         query += cmdEncoder->getSubpass()->getViewCountUpToMetalPass(cmdEncoder->getMultiviewPassIndex() - 1);
-    _queryPool->endQuery(query, cmdEncoder);
+    static_cast<MVKTimestampQueryPool*>(_queryPool)->endQuery(query, _stage, cmdEncoder);
 }
 
 
@@ -151,12 +151,16 @@ bool MVKCmdCopyQueryPoolResults::isHostDeferredQueryCopy() const {
 }
 
 void MVKCmdCopyQueryPoolResults::encode(MVKCommandEncoder* cmdEncoder) {
+	if (_destBuffer && _destBuffer->isSparseAliased()) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
     // What happens now depends on whether or not I was added before or after the query ended.
-    if (!_queryPool->areQueriesDeviceAvailable(_query, _queryCount) && mvkIsAnyFlagEnabled(_flags, VK_QUERY_RESULT_WAIT_BIT)) {
-        // Defer this until the queries will be done.
-        _queryPool->deferCopyResults(_query, _queryCount, _destBuffer, _destOffset, _destStride, _flags);
-    } else {
-        _queryPool->encodeCopyResults(cmdEncoder, _query, _queryCount, _destBuffer, _destOffset, _destStride, _flags);
+    // a WAIT copy whose queries are not yet available is deferred until they are, and the
+    // check and the deferral are ONE step under the pool's lock (see deferCopyResultsIfUnavailable).
+    if (mvkIsAnyFlagEnabled(_flags, VK_QUERY_RESULT_WAIT_BIT) &&
+        _queryPool->deferCopyResultsIfUnavailable(_query, _queryCount, _destBuffer, _destOffset, _destStride, _flags)) {
+        return;
     }
+    _queryPool->encodeCopyResults(cmdEncoder, _query, _queryCount, _destBuffer, _destOffset, _destStride, _flags);
 }
 

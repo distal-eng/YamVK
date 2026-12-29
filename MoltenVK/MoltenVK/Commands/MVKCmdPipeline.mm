@@ -28,6 +28,38 @@
 #include "mvk_datatypes.hpp"
 
 
+
+
+
+
+
+// Shared pipeline-barrier stage mapping helpers (used identically by both
+// provablyConsolidatesIntoOpenCompute() and MVKCmdPipelineBarrier::encode()).
+// Per Vulkan 1.3 §7.4: TOP_OF_PIPE in src specifies no stages (strip when other src stages
+// are present OR srcAccessMask == 0; fail-closed on solo TOP_OF_PIPE with non-zero srcAccessMask),
+// and BOTTOM_OF_PIPE in dst specifies no stages.
+static inline uint64_t mvkBarrierSrcStagesForPipelineBarrier(const MVKPipelineBarrier& b,
+															 const MVKDevice* mvkDvc,
+															 bool legacyZeroSrc) {
+	if (!legacyZeroSrc &&
+		((b.srcStageMask & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) != 0 || b.srcAccessMask == 0)) {
+		return mvkBarrierSrcStagesFromPipelineStageFlags(b.srcStageMask, mvkDvc);
+	}
+	return mvkBarrierStagesFromPipelineStageFlags(b.srcStageMask, mvkDvc);
+}
+
+static inline uint64_t mvkBarrierDstStagesForPipelineBarrier(const MVKPipelineBarrier& b,
+															 const MVKDevice* mvkDvc,
+															 bool legacyZeroSrc,
+															 bool* outOmittedOM = nullptr) {
+	if (!legacyZeroSrc &&
+		((b.dstStageMask & ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) != 0 || b.dstAccessMask == 0)) {
+		return mvkBarrierDstStagesFromPipelineStageFlags(b.dstStageMask, mvkDvc, outOmittedOM);
+	}
+	return mvkBarrierStagesFromPipelineStageFlags(b.dstStageMask, mvkDvc, outOmittedOM);
+}
+
+
 #pragma mark -
 #pragma mark MVKCmdExecuteCommands
 
@@ -55,6 +87,72 @@ template class MVKCmdExecuteCommands<1>;
 template class MVKCmdExecuteCommands<16>;
 
 
+#pragma mark -
+#pragma mark MVKCmdPipelineBarrier
+
+static inline bool mvkSparseAliasNeedsConservativeCheck(const MVKDevice* mvkDvc,
+														const MVKCommandEncodingContext* ctx) {
+	return mvkDvc && ctx && ctx->submissionHasPendingWait && mvkDvc->hasSparseAliasedResources();
+}
+
+static inline bool mvkBarrierCoversSparseAlias(const MVKPipelineBarrier& b,
+											   bool imageHasLayoutChange,
+											   const MVKDevice* mvkDvc,
+											   const MVKCommandEncodingContext* ctx,
+											   bool assumeMemoryTouched = false,
+											   bool assumeUnsplitRPWrite = false,
+											   bool hasBoundDB = false) {
+	if (!mvkDvc || false) { return false; }
+	if (false && mvkDvc->hasSparseAliasedResources()) { return true; }
+	const bool conservativePendingWait = mvkSparseAliasNeedsConservativeCheck(mvkDvc, ctx);
+	if (!mvkDvc->hasActiveSparsePhysicalAliases() && !conservativePendingWait) { return false; }
+	constexpr VkAccessFlags2 kMVKReadOnlyAccessMask =
+		VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+		VK_ACCESS_2_INDEX_READ_BIT |
+		VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+		VK_ACCESS_2_UNIFORM_READ_BIT |
+		VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_SHADER_READ_BIT |
+		VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+		VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_TRANSFER_READ_BIT |
+		VK_ACCESS_2_HOST_READ_BIT |
+		VK_ACCESS_2_MEMORY_READ_BIT |
+		VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+		VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+		VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+		VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
+		VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+		VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+		VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+	const bool hasLayoutChange = (b.type == MVKPipelineBarrier::Image) && imageHasLayoutChange;
+	const bool isPureExec = (b.srcAccessMask == 0u && b.dstAccessMask == 0u);
+	// Pure Read-After-Read requires BOTH masks non-zero and read-only so Sync2 split
+	// availability (WRITE -> 0) and visibility (0 -> READ) half-barriers are never skipped.
+	// Disabled after an unsplit render-pass write to a sparse-aliased resource.
+	const bool hasUnsplitRPWrite = assumeUnsplitRPWrite || (ctx && ctx->activeCBHasUnsplitSparseAliasWrite);
+	const bool isPureRAR = !hasUnsplitRPWrite &&
+						   (b.srcAccessMask != 0u && b.dstAccessMask != 0u) &&
+						   (((b.srcAccessMask | b.dstAccessMask) & ~kMVKReadOnlyAccessMask) == 0u);
+	if (!hasLayoutChange && (isPureExec || isPureRAR)) { return false; }
+	switch (b.type) {
+		case MVKPipelineBarrier::Buffer:
+			return b.mvkBuffer && (conservativePendingWait ? b.mvkBuffer->isSparseAliased() : b.mvkBuffer->isActivelySparseAliased());
+		case MVKPipelineBarrier::Image:
+			return b.mvkImage && (conservativePendingWait ? b.mvkImage->isSparseAliased() : b.mvkImage->isActivelySparseAliased());
+		case MVKPipelineBarrier::Memory:
+			return assumeMemoryTouched || !ctx || ctx->activeCBMayHaveTouchedSparseAlias ||
+				   (conservativePendingWait ? mvkDvc->hasSparseAliasedBDAResources() : mvkDvc->hasActiveSparseAliasedBDABuffers()) ||
+				   hasBoundDB;
+		case MVKPipelineBarrier::None:
+		default:
+			return false;
+	}
+}
+
 bool MVKCmdPipelineBarrierBase::hasOnlyZeroSourceBarriers() const {
 	MVKArrayRef<const MVKPipelineBarrier> bars = getBarriers();
 	for (size_t i = 0; i < bars.size(); ++i) {
@@ -66,6 +164,84 @@ bool MVKCmdPipelineBarrierBase::hasOnlyZeroSourceBarriers() const {
 		if (!isRawZeroSrc) { return false; }
 		if (mvkIsAnyFlagEnabled(b.dstStageMask, VK_PIPELINE_STAGE_2_HOST_BIT) ||
 			mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool MVKCmdPipelineBarrierBase::canAbsorbZeroSourceGapBarrier(const MVKCommandEncoder* cmdEncoder,
+															   const MVKCmdBeginRenderingBase* p1) const {
+	if (!cmdEncoder || !p1) { return false; }
+	const MVKDevice* mvkDvc = cmdEncoder->getDevice();
+	const MVKCommandEncodingContext* ctx = cmdEncoder->getEncodingContext();
+	if (!mvkDvc || !ctx) { return false; }
+
+	const bool allowUnsafe = false;
+	if (!allowUnsafe && false) { return false; }
+
+	// Fast-reject non-zero-source (RAW/WAR) or HOST-synced barriers BEFORE touching P1 attachments
+	// or sparse-alias queries — every RAW/WAR barrier in a failed lookahead storm exits here in O(1).
+	MVKArrayRef<const MVKPipelineBarrier> bars = getBarriers();
+	bool anyImageBarrier = false;
+	for (size_t i = 0; i < bars.size(); ++i) {
+		const MVKPipelineBarrier& b = bars[i];
+		if (!allowUnsafe) {
+			const bool isRawZeroSrc =
+				(b.srcStageMask == VK_PIPELINE_STAGE_2_NONE ||
+				 b.srcStageMask == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) &&
+				(b.srcAccessMask == 0u);
+			if (!isRawZeroSrc) { return false; }
+		}
+		if (mvkIsAnyFlagEnabled(b.dstStageMask, VK_PIPELINE_STAGE_2_HOST_BIT) ||
+			mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) {
+			return false;
+		}
+		if (b.type == MVKPipelineBarrier::Image) {
+			if (!b.mvkImage || b.mvkImage->needsHostSyncOrPull(b)) { return false; }
+			anyImageBarrier = true;
+		}
+	}
+
+	MVKImage* activeAttImgs[kMVKMaxColorAttachmentCount + 2];
+	uint32_t activeAttCnt = 0;
+	bool anyActiveAttSparseAliased = false;
+	const bool checkSparse = !false;
+	if (checkSparse && false && mvkDvc->hasSparseAliasedResources()) {
+		return false;
+	}
+	const bool activeSparseAlias = checkSparse &&
+		(mvkDvc->hasActiveSparsePhysicalAliases() || mvkSparseAliasNeedsConservativeCheck(mvkDvc, ctx));
+	if (activeSparseAlias || (anyImageBarrier && !allowUnsafe)) {
+		auto noteAtt = [&](const VkRenderingAttachmentInfo* att) {
+			if (!att || att->imageView == VK_NULL_HANDLE) { return; }
+			MVKImageView* iv = (MVKImageView*)att->imageView;
+			MVKImage* img = iv ? iv->getImage() : nullptr;
+			if (!img) { return; }
+			if (img->isSparseAliased()) { anyActiveAttSparseAliased = true; }
+			if (activeAttCnt < (kMVKMaxColorAttachmentCount + 2)) {
+				activeAttImgs[activeAttCnt++] = img;
+			}
+		};
+		const VkRenderingInfo& r1 = p1->getRenderingInfo();
+		const uint32_t caCnt = std::min(r1.colorAttachmentCount, kMVKMaxColorAttachmentCount);
+		for (uint32_t i = 0; i < caCnt; ++i) { noteAtt(&r1.pColorAttachments[i]); }
+		noteAtt(r1.pDepthAttachment);
+		noteAtt(r1.pStencilAttachment);
+		if (activeSparseAlias && anyActiveAttSparseAliased) { return false; }
+	}
+
+	for (size_t i = 0; i < bars.size(); ++i) {
+		const MVKPipelineBarrier& b = bars[i];
+		if (b.type == MVKPipelineBarrier::Image) {
+			if (!allowUnsafe) {
+				for (uint32_t j = 0; j < activeAttCnt; ++j) {
+					if (b.mvkImage == activeAttImgs[j]) { return false; }
+				}
+			}
+		}
+		if (activeSparseAlias &&
+			mvkBarrierCoversSparseAlias(b, hasBarrierLayoutChange(i), mvkDvc, ctx, true, true)) {
 			return false;
 		}
 	}
@@ -125,6 +301,95 @@ VkResult MVKCmdPipelineBarrier<N>::setContent(MVKCommandBuffer* cmdBuff,
 	}
 
 	return VK_SUCCESS;
+}
+
+template <size_t N>
+bool MVKCmdPipelineBarrier<N>::provablyConsolidatesIntoOpenCompute(MVKCommandEncoder* cmdEncoder) {
+	if (!cmdEncoder || cmdEncoder->isInRenderPass()) { return false; }
+	MVKDevice* mvkDvc = cmdEncoder->getDevice();
+	if (!mvkDvc || !mvkDvc->barriersUseFences() || mvkDvc->getEncoderSerialFence()) { return false; }
+	// Dry-run match of predicate + skipZeroSrcBarrier + sparse-alias exclusion (zero stats/state mutation).
+	const bool e7 = false
+		? !false
+		: mvkAreAllFlagsEnabled(cmdEncoder->_pEncodingContext->fenceSlots.updateDirtyBits, 1 << kMVKBarrierStageCompute);
+	if (!e7) { return false; }
+	const bool checkSparse = !false;
+	if (checkSparse && false && mvkDvc->hasSparseAliasedResources()) { return false; }
+	const bool activeSparseAlias = checkSparse &&
+		(mvkDvc->hasActiveSparsePhysicalAliases() || mvkSparseAliasNeedsConservativeCheck(mvkDvc, cmdEncoder->_pEncodingContext));
+	const bool legacyZeroSrc = false;
+	const size_t barCount = _barriers.size();
+	uint64_t totalSrcStages = 0;
+	uint64_t totalDstStages = 0;
+	uint8_t dstBySrc[kMVKBarrierStageCount] = {};
+	bool allSrcComputeLegacy = true;
+	for (size_t i = 0; i < barCount; ++i) {
+		MVKPipelineBarrier& b = _barriers[i];
+		if (mvkIsAnyFlagEnabled(b.dstStageMask, VK_PIPELINE_STAGE_HOST_BIT) ||
+			mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT) ||
+			(b.type == MVKPipelineBarrier::Image && b.mvkImage && b.mvkImage->needsHostSyncOrPull(b))) {
+			return false;
+		}
+		if (b.type != MVKPipelineBarrier::None && b.type != MVKPipelineBarrier::Memory &&
+			b.type != MVKPipelineBarrier::Buffer &&
+			(b.type != MVKPipelineBarrier::Image || false)) {
+			return false;
+		}
+		if (activeSparseAlias) {
+			// Conservative on Memory barriers: an intermediate scanned bind could touch a SPARSE_ALIASED set.
+			if (b.type == MVKPipelineBarrier::Memory) {
+				if (mvkBarrierCoversSparseAlias(b, false, mvkDvc, cmdEncoder->_pEncodingContext, true)) { return false; }
+			} else if (mvkBarrierCoversSparseAlias(b, barrierHasLayoutChange(i), mvkDvc, cmdEncoder->_pEncodingContext, false, false, false)) {
+				return false;
+			}
+		}
+		uint64_t bSrc = mvkBarrierSrcStagesForPipelineBarrier(b, mvkDvc, legacyZeroSrc);
+		totalSrcStages |= bSrc;
+		if (bSrc != (1ull << kMVKBarrierStageCompute)) { allSrcComputeLegacy = false; }
+		if (bSrc != 0 || legacyZeroSrc) {
+			uint64_t bDst = mvkBarrierDstStagesForPipelineBarrier(b, mvkDvc, legacyZeroSrc);
+			totalDstStages |= bDst;
+			MVKCommandEncoder::accumulateBarrierDstBySrc(bSrc, bDst, dstBySrc);
+		}
+	}
+	if (totalSrcStages == 0 && !legacyZeroSrc) { return true; }
+	const bool srcAllCompute = legacyZeroSrc ? allSrcComputeLegacy : (totalSrcStages == (1ull << kMVKBarrierStageCompute));
+	if (srcAllCompute) { return cmdEncoder->getMVKConfig().consolidateComputeBarriers != VK_FALSE; }
+	if (totalSrcStages == 0ull) { return false; }
+	// Pre-open sound Subsumed-XStage check — never inspect encoderSubsumedSlots[Compute]
+	// before encodeBarrierWaits(); admit only when every non-Compute producer has zero live slots.
+	if (cmdEncoder->getMVKConfig().consolidateComputeBarriers != VK_FALSE &&
+	    !false) {
+		constexpr uint64_t kInEncSrc = (1ull << kMVKBarrierStageCompute);
+		const bool targetsComputeOrCopy =
+			MVKCommandEncoder::subsumedXStageTargetsComputeOrCopy(totalSrcStages & kInEncSrc, totalDstStages, dstBySrc);
+		const bool copyGuardOk =
+			((totalSrcStages & (1ull << kMVKBarrierStageCopy)) == 0ull) ||
+			!false;
+		if (targetsComputeOrCopy && copyGuardOk) {
+			const auto& fs = cmdEncoder->_pEncodingContext->fenceSlots;
+			bool allOtherUnsignaled = true;
+			uint64_t otherSrc = totalSrcStages & ~kInEncSrc;
+			for (int i = 0; otherSrc && i < kMVKBarrierStageCount; ++i) {
+				if ((otherSrc & (1ull << i)) == 0ull) { continue; }
+				otherSrc &= ~(1ull << i);
+				if (fs.unionLiveSlotsForProducer(i) != 0ull) {
+					allOtherUnsignaled = false;
+					break;
+				}
+			}
+			if (allOtherUnsignaled &&
+			    (!cmdEncoder->hasLiveComputeEncoder() ||
+			     (cmdEncoder->getLiveComputeEncoderStageMask() & static_cast<uint32_t>(totalSrcStages & ~kInEncSrc)) == 0u)) {
+				return true;
+			}
+		}
+	}
+	if (cmdEncoder->getMVKConfig().consolidateXStageBarriers != VK_FALSE) {
+		return !cmdEncoder->hasLiveComputeEncoder() ||
+		       (cmdEncoder->getLiveComputeEncoderStageMask() & ~(1u << kMVKBarrierStageCompute)) == 0u;
+	}
+	return false;
 }
 
 template <size_t N>

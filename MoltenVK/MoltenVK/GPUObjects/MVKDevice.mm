@@ -4198,7 +4198,8 @@ VkResult MVKDevice::waitIdle() {
 			if(rslt == VK_SUCCESS) { rslt = qRslt; }
 		}
 	}
-	return rslt;
+	if (rslt == VK_SUCCESS) { waitAsyncCompletionsIdle(); }
+	return (rslt == VK_SUCCESS) ? getConfigurationResult() : rslt;
 }
 
 VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
@@ -5547,6 +5548,18 @@ VkResult MVKDevice::getMemoryMetalHandleProperties(VkExternalMemoryHandleTypeFla
 	return VK_SUCCESS;
 }
 
+NSString* mvkBarrierStageName(MVKBarrierStage stage) {
+	switch (stage) {
+	case kMVKBarrierStageVertex:                return @"Vertex";
+	case kMVKBarrierStageFragment:              return @"Fragment";
+	case kMVKBarrierStageCompute:               return @"Compute";
+	case kMVKBarrierStageCopy:                  return @"Copy";
+	case kMVKBarrierStageAccelerationStructure: return @"AccelStruct";
+	case kMVKBarrierStageObjectMesh:            return @"ObjectMesh";
+	default:                                    return [NSString stringWithFormat:@"Invalid (%d)", stage];
+	}
+}
+
 MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo* pCreateInfo) : _enabledExtensions(this) {
 
 	// If the physical device is lost, bail.
@@ -5631,6 +5644,22 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 
 // Perf stats that last the duration of the app process.
 static MVKPerformanceStatistics _processPerformanceStats = {};
+
+// the delivery record of MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH -- ONE info line per device,
+// written at the first MTLDispatchTypeConcurrent app compute encoder actually OPENED, so it says the path was
+// taken and not merely armed. The once-guard keeps it to one line however many encoders a device opens.
+void MVKDevice::noteConcurrentComputeEncoderOpened() {
+	if (_concurrentComputeAnnounced.load(std::memory_order_relaxed)) { return; }
+	if (_concurrentComputeAnnounced.exchange(true, std::memory_order_relaxed)) { return; }
+	MVKLogInfo("Concurrent compute dispatch: app compute encoders on GPU %s open MTLDispatchTypeConcurrent "
+			   "(MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH=0 restores serial dispatch).", getName());
+}
+
+bool MVKDevice::computeShouldUseUntrackedMetalResources() {
+	return getMVKConfig().untrackedVulkanResources &&
+	       barriersUseFences() &&
+	       !(usesSingleQueueSemaphores() && false);
+}
 
 // Perf stats that last the duration of the app process.
 static std::mutex _processPerformanceStatsLock;
@@ -6118,6 +6147,65 @@ void MVKDevice::releaseFreeDrawICBs() {
 		}
 	}
 	_retainedDrawICBBytes = 0;
+}
+
+void MVKDevice::waitAsyncCompletionsIdle() {
+	if (false || MVKQueue::isInCompletionCallback()) { return; }
+	MVKUniqueLock lock(_asyncCompletionMutex);
+	if (false) {
+		uint64_t prev = _asyncCompletionState.fetch_or(kAsyncDrainWaitingBit, std::memory_order_acq_rel);
+		if ((prev & kAsyncDrainCountMask) == 0) {
+			_asyncCompletionsDrained = true;
+			_asyncDrainCalls.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		while (!_asyncCompletionsDrained) {
+			_asyncCompletionCV.wait(lock.raw());
+		}
+		_asyncDrainCalls.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	while ((_asyncDrainTargetEpoch - _asyncDrainedEpoch) >= (kAsyncDrainGenMask / 2u) ||
+		   (_asyncCompletionState.load(std::memory_order_acquire) & kAsyncDrainNotifiersMask) != 0) {
+		_asyncCompletionCV.wait(lock.raw());
+	}
+	_asyncDrainWaiters++;
+	const uint64_t myEpoch = ++_asyncDrainTargetEpoch;
+	const uint32_t myGen = static_cast<uint32_t>(myEpoch & kAsyncDrainGenMask);
+	uint64_t expected = _asyncCompletionState.load(std::memory_order_acquire);
+	uint64_t desired = 0;
+	do {
+		desired = (expected & (kAsyncDrainNotifiersMask | kAsyncDrainCountMask))
+				| kAsyncDrainWaitingBit
+				| (uint64_t(myGen) << kAsyncDrainGenShift);
+	} while (!_asyncCompletionState.compare_exchange_weak(
+				 expected, desired, std::memory_order_acq_rel, std::memory_order_acquire));
+
+	if ((desired & kAsyncDrainCountMask) != 0) {
+		while (_asyncDrainedEpoch < myEpoch ||
+			   (_asyncCompletionState.load(std::memory_order_acquire) & kAsyncDrainNotifiersMask) != 0) {
+			_asyncCompletionCV.wait(lock.raw());
+		}
+	} else {
+		while ((_asyncCompletionState.load(std::memory_order_acquire) & kAsyncDrainNotifiersMask) != 0) {
+			_asyncCompletionCV.wait(lock.raw());
+		}
+		if (_asyncDrainedEpoch < myEpoch) {
+			_asyncDrainedEpoch = myEpoch;
+			if (_asyncDrainWaiters > 1) {
+				_asyncCompletionCV.notify_all();
+			}
+		}
+	}
+	if (--_asyncDrainWaiters == 0) {
+		uint64_t clr = _asyncCompletionState.load(std::memory_order_acquire);
+		while ((clr & kAsyncDrainWaitingBit) &&
+			   !_asyncCompletionState.compare_exchange_weak(
+				   clr, clr & ~kAsyncDrainWaitingBit,
+				   std::memory_order_acq_rel, std::memory_order_acquire)) {}
+		_asyncCompletionsDrained = false;
+	}
+	_asyncDrainCalls.fetch_add(1, std::memory_order_relaxed);
 }
 
 void MVKDevice::recordCommandBufferCompletionPerf(uint64_t startTime, id<MTLCommandBuffer> mtlCB) {

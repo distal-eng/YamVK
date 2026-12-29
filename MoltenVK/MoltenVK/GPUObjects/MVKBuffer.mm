@@ -150,6 +150,24 @@ bool MVKBuffer::overlaps(VkDeviceSize offset, VkDeviceSize size, VkDeviceSize &o
 
 #pragma mark Metal
 
+bool MVKBuffer::requiresTrackedMetalResource() const {
+	if (false) { return false; }
+	if (!_exportsMetalObject && _deviceMemory) {
+		if (_deviceMemory->_importsMetalHeap && _deviceMemory->getMTLHeap()) {
+			return _deviceMemory->getMTLHeap().hazardTrackingMode != MTLHazardTrackingModeUntracked;
+		}
+		if (_deviceMemory->_importsMetalBuffer && _deviceMemory->getMTLBuffer()) {
+			return _deviceMemory->getMTLBuffer().hazardTrackingMode != MTLHazardTrackingModeUntracked;
+		}
+	}
+	if (_externalMemoryHandleTypes != 0u || _exportsMetalObject) { return true; }
+	if (_device && _device->usesSingleQueueSemaphores() && !_device->shouldUseUntrackedMetalResources()) { return true; }
+	return false;
+}
+
+
+#pragma mark Metal
+
 id<MTLBuffer> MVKBuffer::getMTLBuffer() {
 	if (_mtlBuffer) { return _mtlBuffer; }
 	if (_deviceMemory) {

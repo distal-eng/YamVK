@@ -251,7 +251,10 @@ typedef struct {
 	VkBool32 cbErrorAttribution;                                               /**< MVK_CONFIG_CB_ERROR_ATTRIBUTION */
 	VkBool32 presentStrict;                                                    /**< MVK_CONFIG_PRESENT_STRICT */
 	VkBool32 immediateDrawableSlack;                                           /**< MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK */
+	VkBool32 consolidateComputeBarriers;                                       /**< MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS */
 	VkBool32 presentLate;                                                      /**< MVK_CONFIG_PRESENT_LATE */
+	VkBool32 consolidateXStageBarriers;                                        /**< MVK_CONFIG_CONSOLIDATE_XSTAGE_BARRIERS */
+	VkBool32 concurrentComputeDispatch;                                        /**< MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH */
 	VkBool32 untrackedVulkanResources;                                         /**< MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES */
 } MVKConfiguration;
 
