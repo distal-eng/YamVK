@@ -18,6 +18,7 @@
 
 // Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKPipeline.h"
+#include "MVKPersistentBinaryArchiveCache.h"
 #include "MVKCmdDispatch.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCommandEncodingPool.h"
@@ -60,7 +61,7 @@ using namespace std;
 // that change under this knob implicate exactly that class of defect — the remaining
 // way our stack could produce counted-but-unwritten indirect-draw records.
 // Costs a 32-step fold per reduction; diagnostic only, never a shipping default.
-static bool mvkGetSafeSubgroupReduce() {
+bool mvkGetSafeSubgroupReduce() {
 	static const bool enabled = [] {
 		const char* s = getenv("MVK_CONFIG_SAFE_SUBGROUP_REDUCE");
 		return s && strtoul(s, nullptr, 0) != 0;
@@ -77,7 +78,7 @@ static bool mvkGetSafeSubgroupReduce() {
 // opt-in; this is a correctness workaround for a defect present on the shipping OS, so the safe
 // state is armed and the knob exists to turn it OFF -- for an A/B, and for the day the platform is
 // fixed and the separators become pure cost.
-static bool mvkGetSubgroupOpBarrier() {
+bool mvkGetSubgroupOpBarrier() {
 	static const bool enabled = [] {
 		const char* s = getenv("MVK_CONFIG_SUBGROUP_OP_BARRIER");
 		return s ? (strtoul(s, nullptr, 0) != 0) : true;
@@ -2910,6 +2911,12 @@ static inline void mvkArchiveCompiledDescriptor(id<MTLDevice> mtlDev,
 												std::string& outWarning) {
 	mvkArchiveCompiledRenderDescriptor(mtlDev, desc, snap, outWarning);
 }
+static inline void mvkArchiveCompiledDescriptor(id<MTLDevice> mtlDev,
+												MTLMeshRenderPipelineDescriptor* desc,
+												const MVKBinaryArchiveSnapshot& snap,
+												std::string& outWarning) {
+	mvkArchiveCompiledMeshDescriptor(mtlDev, desc, snap, outWarning);
+}
 
 static MVKBinaryArchiveSnapshot mvkSnapshotLiveBinaryArchive(
 	const std::shared_ptr<MVKLivePipelineCacheHandle>& liveCache,
@@ -2972,6 +2979,16 @@ static void mvkCommitLiveBinaryArchiveAdd(
 	}
 }
 
+static bool mvkGraphicsCtxHasDirectMSLLibrary(const MVKGraphicsCompileContext& ctx) {
+	return (ctx.vertexModule && ctx.vertexModule->hasDirectMSLLibrary()) ||
+		   (ctx.tessCtlModule && ctx.tessCtlModule->hasDirectMSLLibrary()) ||
+		   (ctx.tessEvalModule && ctx.tessEvalModule->hasDirectMSLLibrary()) ||
+		   (ctx.geometryModule && ctx.geometryModule->hasDirectMSLLibrary()) ||
+		   (ctx.fragmentModule && ctx.fragmentModule->hasDirectMSLLibrary()) ||
+		   (ctx.taskModule && ctx.taskModule->hasDirectMSLLibrary()) ||
+		   (ctx.meshModule && ctx.meshModule->hasDirectMSLLibrary());
+}
+
 // Either returns an existing pipeline state or compiles a new one.
 id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc,
 																	 id<MTLRenderPipelineState>& plState,
@@ -2991,32 +3008,67 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 		MVKSamplerReductionCompileSink* localSink = ctx.isTwinCompile ? new MVKSamplerReductionCompileSink(_device) : nullptr;
 		MVKVulkanAPIDeviceObject* owner = localSink ? static_cast<MVKVulkanAPIDeviceObject*>(localSink) : static_cast<MVKVulkanAPIDeviceObject*>(this);
 		if (!ctx.isTwinCompile) {
-			if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
+			const bool failOnCompile = shouldFailOnPipelineCompileRequired();
+			const bool hasSubst = hasShaderSubstitute();
+			MVKDeferredCompileDiagnostics deferredDiag;
+			MVKBinaryArchiveLookupSet lookup;
+			if (!hasSubst) {
+				if (_pipelineCache) {
+					lookup.appSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
+				}
+				lookup.devCache = _device->getPersistentBinaryArchiveCache();
+				lookup.domain = MVKPersistDomain::General;
+				lookup.failOnCompileRequired = failOnCompile;
+				lookup.directMSLLibraryWithoutAppCache = (_pipelineCache == nullptr) && mvkGraphicsCtxHasDirectMSLLibrary(ctx);
+			}
+			const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+			MVKPipelineCache* coldMissCache = !hasSubst ? _pipelineCache : nullptr;
+			uint32_t hitMask = kMVKArchiveHitNone;
+			uint64_t devSnapEpoch = 0;
+
 			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(owner);
-			plState = plc->newMTLRenderPipelineState(plDesc);	// retained
+			plState = plc->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache);	// retained
 			plc->destroy();
 			if ( !plState && plDesc.supportIndirectCommandBuffers && !false ) {
 				plDesc.supportIndirectCommandBuffers = NO;
 				plDesc.binaryArchives = nil;
-				if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
 				ctx.plainPSOSupportsICB = false;   // gates the indirect-count ICB fast path -> non-ICB fallback
+				hitMask = kMVKArchiveHitNone;
+				devSnapEpoch = 0;
 				MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(owner);
-				plState = plcRetry->newMTLRenderPipelineState(plDesc);	// retained
+				plState = plcRetry->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache);	// retained
 				plcRetry->destroy();
 				if (plState && preCompileResult == VK_SUCCESS && !false) { clearConfigurationResult(); }
 			}
+			if (plState && !hasSubst && !failOnCompile) {
+				if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
+					mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
+				}
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+					lookup.devCache->enqueueRecordRender(MVKPersistDomain::General, plDesc, devSnapEpoch);
+				}
+			}
+			lookup.appSnap.release();
+			deferredDiag.emit();
 		} else {
-			// persist lazy graphics TwinSlot PSOs into live VkPipelineCache MTLBinaryArchive
+			// Persist lazy graphics TwinSlot PSOs into live VkPipelineCache and persistent archive
 			// strictly outside _shaderCacheLock / liveCache->lock via unlocked snapshot + commit.
+			const bool hasSubst = hasShaderSubstitute();
 			MVKDeferredCompileDiagnostics deferredDiag;
-			MVKBinaryArchiveSnapshot binArchSnap = mvkSnapshotLiveBinaryArchive(
-				ctx.livePipelineCache, nullptr, hasShaderSubstitute(), deferredDiag, owner);
-			const MVKBinaryArchiveSnapshot* pSnap = binArchSnap ? &binArchSnap : nullptr;
-			bool archiveHit = false;
+			MVKBinaryArchiveLookupSet lookup;
+			if (!hasSubst) {
+				lookup.appSnap = mvkSnapshotLiveBinaryArchive(
+					ctx.livePipelineCache, nullptr, false, deferredDiag, owner);
+				lookup.devCache = _device->getPersistentBinaryArchiveCache();
+				lookup.domain = MVKPersistDomain::General;
+			}
+			const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+			uint32_t hitMask = kMVKArchiveHitNone;
+			uint64_t devSnapEpoch = 0;
 			MVKDeferredCompileDiagnostics mainDiag;
 			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(owner);
-			plc->beginAsyncMTLRenderPipelineState(plDesc, pSnap, /*suppressOccupancyObs=*/false);
-			plState = plc->awaitMTLRenderPipelineState(mainDiag, &archiveHit);	// retained
+			plc->beginAsyncMTLRenderPipelineState(plDesc, pLookup, /*suppressOccupancyObs=*/false, &devSnapEpoch);
+			plState = plc->awaitMTLRenderPipelineState(mainDiag, &hitMask);	// retained
 			plc->destroy();
 			if (plState && plDesc.supportIndirectCommandBuffers && false) {
 				@synchronized (getMTLDevice()) {
@@ -3031,10 +3083,11 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 				plDesc.supportIndirectCommandBuffers = NO;
 				plDesc.binaryArchives = nil;
 				ctx.plainPSOSupportsICB = false;
-				archiveHit = false;
+				hitMask = kMVKArchiveHitNone;
+				devSnapEpoch = 0;
 				MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(owner);
-				plcRetry->beginAsyncMTLRenderPipelineState(plDesc, pSnap, /*suppressOccupancyObs=*/false);
-				plState = plcRetry->awaitMTLRenderPipelineState(retryDiag, &archiveHit);	// retained
+				plcRetry->beginAsyncMTLRenderPipelineState(plDesc, pLookup, /*suppressOccupancyObs=*/false, &devSnapEpoch);
+				plState = plcRetry->awaitMTLRenderPipelineState(retryDiag, &hitMask);	// retained
 				plcRetry->destroy();
 			}
 			if (ranICBRetry && plState) {
@@ -3044,14 +3097,19 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 			if (ranICBRetry) {
 				deferredDiag.appendFrom(retryDiag);
 			}
-			if (plState && binArchSnap && !archiveHit) {
-				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, binArchSnap, ctx.livePipelineCache, nullptr, deferredDiag, owner);
+			if (plState && !hasSubst) {
+				if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
+					mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, ctx.livePipelineCache, nullptr, deferredDiag, owner);
+				}
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+					lookup.devCache->enqueueRecordRender(MVKPersistDomain::General, plDesc, devSnapEpoch);
+				}
 			}
-			binArchSnap.release();
+			lookup.appSnap.release();
 			deferredDiag.emit();
 			if (plState) {
 				char obsLine[96];
-				snprintf(obsLine, sizeof(obsLine), "TWINARCH kind=graphics archive_hit=%u", archiveHit ? 1u : 0u);
+				snprintf(obsLine, sizeof(obsLine), "TWINARCH kind=graphics archive_hit=%u", (hitMask != kMVKArchiveHitNone) ? 1u : 0u);
 				mvkRecordSamplerObsLine(obsLine);
 			}
 		}
@@ -3330,20 +3388,36 @@ id MVKSamplerRecordSpecCache::compileVariantAsync(const State& st,
 		}
 	}
 
+	MVKBinaryArchiveLookupSet lookup;
+	if (!st.hasShaderSubstitute) {
+		lookup.appSnap = std::move(binArchSnap);
+		lookup.devCache = st.device ? st.device->getPersistentBinaryArchiveCache() : nullptr;
+		lookup.domain = MVKPersistDomain::General;
+	}
+	const MVKBinaryArchiveLookupSet* pLookup = (!st.hasShaderSubstitute && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+
 	id compiledPSO = nil;
 	if (!st.isGraphics) {
 		MTLComputePipelineDescriptor* descCopy = [(MTLComputePipelineDescriptor*)st.templateDesc copy];
 		if (descCopy) {
 			descCopy.computeFunction = specFns[0];
 			descCopy.binaryArchives = nil;
+			uint32_t hitMask = kMVKArchiveHitNone;
+			uint64_t devSnapEpoch = 0;
 			MVKDeferredCompileDiagnostics plcDiag;
 			MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(sink);
-			plc->beginAsyncMTLComputePipelineState(descCopy, binArchSnap ? &binArchSnap : nullptr);
-			compiledPSO = plc->awaitMTLComputePipelineState(plcDiag, &outArchiveHit); // +1 retained
+			plc->beginAsyncMTLComputePipelineState(descCopy, pLookup, &devSnapEpoch);
+			compiledPSO = plc->awaitMTLComputePipelineState(plcDiag, &hitMask); // +1 retained
 			plc->destroy();
 			deferredDiag.appendFrom(plcDiag);
-			if (compiledPSO && !outArchiveHit && binArchSnap) {
-				mvkCommitLiveBinaryArchiveAdd(st.mtlDevice, descCopy, binArchSnap, st.livePipelineCache, nullptr, deferredDiag, sink);
+			outArchiveHit = (hitMask != kMVKArchiveHitNone);
+			if (compiledPSO && !st.hasShaderSubstitute) {
+				if ((hitMask & kMVKArchiveHitApp) == 0 && lookup.appSnap) {
+					mvkCommitLiveBinaryArchiveAdd(st.mtlDevice, descCopy, lookup.appSnap, st.livePipelineCache, nullptr, deferredDiag, sink);
+				}
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+					lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, descCopy, devSnapEpoch);
+				}
 			}
 			@synchronized (st.mtlDevice) {
 				[descCopy release];
@@ -3356,16 +3430,24 @@ id MVKSamplerRecordSpecCache::compileVariantAsync(const State& st,
 			if (specFns[1]) { descCopy.fragmentFunction = specFns[1]; }
 			descCopy.supportIndirectCommandBuffers = st.requiredPlainPSOSupportsICB ? YES : NO;
 			descCopy.binaryArchives = nil;
+			uint32_t hitMask = kMVKArchiveHitNone;
+			uint64_t devSnapEpoch = 0;
 			MVKDeferredCompileDiagnostics plcDiag;
 			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(sink);
-			plc->beginAsyncMTLRenderPipelineState(descCopy, binArchSnap ? &binArchSnap : nullptr, /*suppressOccupancyObs=*/true);
-			compiledPSO = plc->awaitMTLRenderPipelineState(plcDiag, &outArchiveHit); // +1 retained
+			plc->beginAsyncMTLRenderPipelineState(descCopy, pLookup, /*suppressOccupancyObs=*/true, &devSnapEpoch);
+			compiledPSO = plc->awaitMTLRenderPipelineState(plcDiag, &hitMask); // +1 retained
 			plc->destroy();
 			deferredDiag.appendFrom(plcDiag);
+			outArchiveHit = (hitMask != kMVKArchiveHitNone);
 			// Graphics ICB parity guard: never retry with supportIndirectCommandBuffers = NO;
 			// returning nil marks this slot kFailed so callers stay on the ICB-capable fallbackPSO.
-			if (compiledPSO && !outArchiveHit && binArchSnap) {
-				mvkCommitLiveBinaryArchiveAdd(st.mtlDevice, descCopy, binArchSnap, st.livePipelineCache, nullptr, deferredDiag, sink);
+			if (compiledPSO && !st.hasShaderSubstitute) {
+				if ((hitMask & kMVKArchiveHitApp) == 0 && lookup.appSnap) {
+					mvkCommitLiveBinaryArchiveAdd(st.mtlDevice, descCopy, lookup.appSnap, st.livePipelineCache, nullptr, deferredDiag, sink);
+				}
+				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+					lookup.devCache->enqueueRecordRender(MVKPersistDomain::General, descCopy, devSnapEpoch);
+				}
 			}
 			@synchronized (st.mtlDevice) {
 				[descCopy release];
@@ -3373,7 +3455,7 @@ id MVKSamplerRecordSpecCache::compileVariantAsync(const State& st,
 		}
 	}
 
-	binArchSnap.release();
+	lookup.appSnap.release();
 	releaseSpecFns();
 	return compiledPSO;
 }
@@ -3636,51 +3718,37 @@ id<MTLComputePipelineState> MVKLazyFeederSlotBank::getOrCompile(uint32_t mode, M
 			id<MTLDevice> mtlDev = device ? device->getPhysicalDevice()->getMTLDevice() : nil;
 			MVKSamplerReductionCompileSink* sink = (descCopy && mtlDev) ? new MVKSamplerReductionCompileSink(device) : nullptr;
 			if (descCopy && sink) {
-				MVKBinaryArchiveSnapshot binArchSnap;
-				if (!hasSub && liveCache) {
-					std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
-					if (MVKPipelineCache* livePC = liveCache->cache) {
-						binArchSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, sink);
-					}
-				}
-
-				MVKDeferredCompileDiagnostics plcDiag;
-				bool archiveHit = false;
-				MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(sink, "Vertex stage pipeline for tessellation");
-				plc->beginAsyncMTLComputePipelineState(descCopy, binArchSnap ? &binArchSnap : nullptr);
-				compiledPSO = plc->awaitMTLComputePipelineState(plcDiag, &archiveHit);	// retained
-				plc->destroy();
-				deferredDiag.appendFrom(plcDiag);
-
-				if (compiledPSO && binArchSnap && !archiveHit) {
-					bool needInline = true;
+				MVKBinaryArchiveLookupSet lookup;
+				if (!hasSub) {
 					if (liveCache) {
 						std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
 						if (MVKPipelineCache* livePC = liveCache->cache) {
-							if (livePC->tryEnqueueArchiveAddAsync(mtlDev, descCopy, binArchSnap)) {
-								needInline = false;
-							}
-						} else {
-							needInline = false;	// cache destroyed mid-compile
+							lookup.appSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, sink);
 						}
 					}
-					if (needInline) {
-						std::string archWarn;
-						mvkArchiveCompiledComputeDescriptor(mtlDev, descCopy, binArchSnap, archWarn);
-						if (liveCache) {
-							std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
-							if (MVKPipelineCache* livePC = liveCache->cache) {
-								livePC->commitMTLBinaryArchiveAdd();
-							}
-						}
-						if (!archWarn.empty()) {
-							deferredDiag.recordWarning(sink, std::move(archWarn));
-						}
+					lookup.devCache = device->getPersistentBinaryArchiveCache();
+					lookup.domain = MVKPersistDomain::General;
+				}
+				const MVKBinaryArchiveLookupSet* pLookup = (!hasSub && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+
+				MVKDeferredCompileDiagnostics plcDiag;
+				uint32_t hitMask = kMVKArchiveHitNone;
+				uint64_t devSnapEpoch = 0;
+				MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(sink, "Vertex stage pipeline for tessellation");
+				plc->beginAsyncMTLComputePipelineState(descCopy, pLookup, &devSnapEpoch);
+				compiledPSO = plc->awaitMTLComputePipelineState(plcDiag, &hitMask);	// retained
+				plc->destroy();
+				deferredDiag.appendFrom(plcDiag);
+
+				if (compiledPSO && !hasSub) {
+					if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
+						mvkCommitLiveBinaryArchiveAdd(mtlDev, descCopy, lookup.appSnap, liveCache, nullptr, deferredDiag, sink);
+					}
+					if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+						lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, descCopy, devSnapEpoch);
 					}
 				}
-				if (binArchSnap) {
-					binArchSnap.release();
-				}
+				lookup.appSnap.release();
 				@synchronized (mtlDev) {
 					[descCopy release];
 				}
@@ -3757,19 +3825,25 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 		// compile fail, clear _meshPSOSupportsICB so the indirect-count path falls back to non-ICB
 		// execution for this PSO, and clear the spurious config-result error on a successful retry.
 		VkResult preCompileResult = getConfigurationResult();
+		const bool failOnCompile = !ctx.isTwinCompile && shouldFailOnPipelineCompileRequired();
+		const bool hasSubst = hasShaderSubstitute();
 		MVKDeferredCompileDiagnostics deferredDiag;
 		MVKSamplerReductionCompileSink* localSink = ctx.isTwinCompile ? new MVKSamplerReductionCompileSink(_device) : nullptr;
 		MVKVulkanAPIDeviceObject* mainOwner = localSink ? static_cast<MVKVulkanAPIDeviceObject*>(localSink) : static_cast<MVKVulkanAPIDeviceObject*>(this);
-		MVKBinaryArchiveSnapshot binArchSnap;
-		if (!hasShaderSubstitute()) {
+		MVKBinaryArchiveLookupSet lookup;
+		if (!hasSubst) {
 			if (!ctx.isTwinCompile && _pipelineCache) {
-				binArchSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
+				lookup.appSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
 			} else if (ctx.isTwinCompile && ctx.livePipelineCache) {
 				std::shared_lock<std::shared_mutex> cacheLock(ctx.livePipelineCache->lock);
 				if (MVKPipelineCache* livePC = ctx.livePipelineCache->cache) {
-					binArchSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, mainOwner);
+					lookup.appSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, mainOwner);
 				}
 			}
+			lookup.devCache = _device->getPersistentBinaryArchiveCache();
+			lookup.domain = MVKPersistDomain::General;
+			lookup.failOnCompileRequired = failOnCompile;
+			lookup.directMSLLibraryWithoutAppCache = (!ctx.isTwinCompile && _pipelineCache == nullptr) && mvkGraphicsCtxHasDirectMSLLibrary(ctx);
 		}
 
 		bool wantSlabCompanion = isMeshShaderPipeline() && !hasTaskStage() &&
@@ -3813,19 +3887,22 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 
 		MVKSamplerReductionCompileSink* compSink = (wantSlabCompanion || wantICBCompanion) ? new MVKSamplerReductionCompileSink(_device) : nullptr;
 
-		const MVKBinaryArchiveSnapshot* pSnap = binArchSnap ? &binArchSnap : nullptr;
+		const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+		const bool useParallelAppProbe = ((wantSlabCompanion && slabDesc) || (wantICBCompanion && icbDesc)) &&
+										 !(!ctx.isTwinCompile && _pipelineCache && _pipelineCache->isExternallySynchronized());
+		uint64_t mainEpoch = 0, slabEpoch = 0, icbEpoch = 0;
 		MVKRenderPipelineCompiler* mainPLC = new MVKRenderPipelineCompiler(mainOwner);
-		mainPLC->beginAsyncMTLRenderPipelineState(plDesc, pSnap, /*suppressOccupancyObs=*/false);
+		mainPLC->beginAsyncMTLRenderPipelineState(plDesc, pLookup, /*suppressOccupancyObs=*/false, &mainEpoch, useParallelAppProbe);
 
 		MVKRenderPipelineCompiler* slabPLC = nullptr;
 		if (wantSlabCompanion && slabDesc) {
 			slabPLC = new MVKRenderPipelineCompiler(compSink);
-			slabPLC->beginAsyncMTLRenderPipelineState(slabDesc, pSnap, /*suppressOccupancyObs=*/true);
+			slabPLC->beginAsyncMTLRenderPipelineState(slabDesc, pLookup, /*suppressOccupancyObs=*/true, &slabEpoch, useParallelAppProbe);
 		}
 		MVKRenderPipelineCompiler* icbPLC = nullptr;
 		if (wantICBCompanion && icbDesc) {
 			icbPLC = new MVKRenderPipelineCompiler(compSink);
-			icbPLC->beginAsyncMTLRenderPipelineState(icbDesc, pSnap, /*suppressOccupancyObs=*/true);
+			icbPLC->beginAsyncMTLRenderPipelineState(icbDesc, pLookup, /*suppressOccupancyObs=*/true, &icbEpoch, useParallelAppProbe);
 		}
 
 		// Local stubs have been retained by slabDesc/icbDesc; keep slabDesc/icbDesc alive until
@@ -3841,17 +3918,17 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 		MVKDeferredCompileDiagnostics retryDiag;
 		MVKDeferredCompileDiagnostics slabDiag;
 		MVKDeferredCompileDiagnostics icbDiag;
-		bool mainArchiveHit = false, slabArchiveHit = false, icbArchiveHit = false;
+		uint32_t mainHitMask = kMVKArchiveHitNone, slabHitMask = kMVKArchiveHitNone, icbHitMask = kMVKArchiveHitNone;
 		std::string mainArchWarn, slabArchWarn, icbArchWarn;
 
-		plState = mainPLC->awaitMTLRenderPipelineState(mainDiag, &mainArchiveHit);	// retained
+		plState = mainPLC->awaitMTLRenderPipelineState(mainDiag, &mainHitMask, &mainEpoch);	// retained
 		mainPLC->destroy();
 		if (slabPLC) {
-			ctx.meshSlabCompanionPSO = slabPLC->awaitMTLRenderPipelineState(slabDiag, &slabArchiveHit);	// retained
+			ctx.meshSlabCompanionPSO = slabPLC->awaitMTLRenderPipelineState(slabDiag, &slabHitMask, &slabEpoch);	// retained
 			slabPLC->destroy();
 		}
 		if (icbPLC) {
-			ctx.meshICBCompanionPSO = icbPLC->awaitMTLRenderPipelineState(icbDiag, &icbArchiveHit);	// retained
+			ctx.meshICBCompanionPSO = icbPLC->awaitMTLRenderPipelineState(icbDiag, &icbHitMask, &icbEpoch);	// retained
 			icbPLC->destroy();
 		}
 
@@ -3870,10 +3947,11 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 			plDesc.supportIndirectCommandBuffers = NO;
 			plDesc.binaryArchives = nil;
 			ctx.meshPSOSupportsICB = false;
-			mainArchiveHit = false;
+			mainHitMask = kMVKArchiveHitNone;
+			mainEpoch = 0;
 			MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(mainOwner);
-			plcRetry->beginAsyncMTLRenderPipelineState(plDesc, pSnap, /*suppressOccupancyObs=*/false);
-			plState = plcRetry->awaitMTLRenderPipelineState(retryDiag, &mainArchiveHit);	// retained
+			plcRetry->beginAsyncMTLRenderPipelineState(plDesc, pLookup, /*suppressOccupancyObs=*/false, &mainEpoch);
+			plState = plcRetry->awaitMTLRenderPipelineState(retryDiag, &mainHitMask);	// retained
 			plcRetry->destroy();
 			if (!ctx.isTwinCompile && plState && preCompileResult == VK_SUCCESS && !false) {
 				clearConfigurationResult();
@@ -3898,16 +3976,16 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 		// Populate MTLBinaryArchive strictly outside _shaderCacheLock / liveCache->lock.
 		// Non-EXTERNALLY_SYNCHRONIZED caches offload addMesh* asynchronously onto per-cache
 		// serial overcommit _archiveAddQueue (Branch B); EXTERNALLY_SYNCHRONIZED caches
-		// and fault-injection runs execute inline under leaf binArchSnap.gate->ioLock.
-		bool needMainArch = (plState && !mainArchiveHit);
-		bool needSlabArch = (ctx.meshSlabCompanionPSO && slabDesc && !slabArchiveHit);
-		bool needICBArch  = (!droppedICBForRetry && ctx.meshICBCompanionPSO && icbDesc && !icbArchiveHit);
+		// and fault-injection runs execute inline under leaf lookup.appSnap.gate->ioLock.
+		bool needMainArch = (plState && (mainHitMask & kMVKArchiveHitApp) == 0 && !failOnCompile);
+		bool needSlabArch = (ctx.meshSlabCompanionPSO && slabDesc && (slabHitMask & kMVKArchiveHitApp) == 0 && !failOnCompile);
+		bool needICBArch  = (!droppedICBForRetry && ctx.meshICBCompanionPSO && icbDesc && (icbHitMask & kMVKArchiveHitApp) == 0 && !failOnCompile);
 		bool ranInlineArch = false;
-		if (binArchSnap && (needMainArch || needSlabArch || needICBArch)) {
+		if (lookup.appSnap && (needMainArch || needSlabArch || needICBArch)) {
 			auto tryDispatchAll = [&](MVKPipelineCache* pc) {
-				if (needMainArch && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), plDesc, binArchSnap))   { needMainArch = false; }
-				if (needSlabArch && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), slabDesc, binArchSnap)) { needSlabArch = false; }
-				if (needICBArch  && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), icbDesc, binArchSnap))  { needICBArch  = false; }
+				if (needMainArch && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), plDesc, lookup.appSnap))   { needMainArch = false; }
+				if (needSlabArch && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), slabDesc, lookup.appSnap)) { needSlabArch = false; }
+				if (needICBArch  && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), icbDesc, lookup.appSnap))  { needICBArch  = false; }
 			};
 			if (!ctx.isTwinCompile && _pipelineCache) {
 				tryDispatchAll(_pipelineCache);
@@ -3919,9 +3997,21 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 					needMainArch = needSlabArch = needICBArch = false;	// cache destroyed mid-compile
 				}
 			}
-			if (needMainArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), plDesc, binArchSnap, mainArchWarn); ranInlineArch = true; }
-			if (needSlabArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), slabDesc, binArchSnap, slabArchWarn); ranInlineArch = true; }
-			if (needICBArch)  { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), icbDesc, binArchSnap, icbArchWarn); ranInlineArch = true; }
+			if (needMainArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), plDesc, lookup.appSnap, mainArchWarn); ranInlineArch = true; }
+			if (needSlabArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), slabDesc, lookup.appSnap, slabArchWarn); ranInlineArch = true; }
+			if (needICBArch)  { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), icbDesc, lookup.appSnap, icbArchWarn); ranInlineArch = true; }
+		}
+
+		if (lookup.devCache && !hasSubst && !failOnCompile && !false) {
+			if (plState && mainHitMask == kMVKArchiveHitNone) {
+				lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, plDesc, mainEpoch);
+			}
+			if (ctx.meshSlabCompanionPSO && slabDesc && slabHitMask == kMVKArchiveHitNone) {
+				lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, slabDesc, slabEpoch);
+			}
+			if (!droppedICBForRetry && ctx.meshICBCompanionPSO && icbDesc && icbHitMask == kMVKArchiveHitNone) {
+				lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, icbDesc, icbEpoch);
+			}
 		}
 
 		if (slabDesc || icbDesc) {
@@ -3936,7 +4026,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 		else if (!slabArchWarn.empty()) { archWarn = std::move(slabArchWarn); }
 		else if (!droppedICBForRetry && !icbArchWarn.empty()) { archWarn = std::move(icbArchWarn); }
 
-		if (binArchSnap) {
+		if (lookup.appSnap) {
 			if (ranInlineArch || !archWarn.empty()) {
 				if (!ctx.isTwinCompile && _pipelineCache) {
 					if (ranInlineArch) { _pipelineCache->commitMTLBinaryArchiveAdd(); }
@@ -3949,7 +4039,7 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 					}
 				}
 			}
-			binArchSnap.release();
+			lookup.appSnap.release();
 		}
 
 		deferredDiag.appendFrom(mainDiag);
@@ -4000,54 +4090,61 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 	MVKSamplerReductionCompileSink* f0Sink = new MVKSamplerReductionCompileSink(_device);
 	MVKSamplerReductionCompileSink* f32Sink = new MVKSamplerReductionCompileSink(_device);
 
-	MVKBinaryArchiveSnapshot binArchSnap;
-	if (!hasShaderSubstitute()) {
+	const bool failOnCompile = !ctx.isTwinCompile && shouldFailOnPipelineCompileRequired();
+	const bool hasSubst = hasShaderSubstitute();
+	MVKBinaryArchiveLookupSet lookup;
+	if (!hasSubst) {
 		if (!ctx.isTwinCompile && _pipelineCache) {
-			binArchSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
+			lookup.appSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
 		} else if (ctx.isTwinCompile && ctx.livePipelineCache) {
 			std::shared_lock<std::shared_mutex> cacheLock(ctx.livePipelineCache->lock);
 			if (MVKPipelineCache* livePC = ctx.livePipelineCache->cache) {
-				binArchSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, mainOwner);
+				lookup.appSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, mainOwner);
 			}
 		}
+		lookup.devCache = _device->getPersistentBinaryArchiveCache();
+		lookup.domain = MVKPersistDomain::General;
+		lookup.failOnCompileRequired = failOnCompile;
+		lookup.directMSLLibraryWithoutAppCache = (!ctx.isTwinCompile && _pipelineCache == nullptr) && mvkGraphicsCtxHasDirectMSLLibrary(ctx);
 	}
-	const MVKBinaryArchiveSnapshot* pSnap = binArchSnap ? &binArchSnap : nullptr;
+	const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
 
 	// Externally-synchronized caches take the sequential lane order (never touch cache across workers).
 	const bool canParallel = !(!ctx.isTwinCompile && _pipelineCache && _pipelineCache->isExternallySynchronized());
 
 	MVKDeferredCompileDiagnostics mainDiag, retryDiag, f0Diag, f32Diag;
-	bool mainArchiveHit = false, f0ArchiveHit = false, f32ArchiveHit = false;
+	uint32_t mainHitMask = kMVKArchiveHitNone, f0HitMask = kMVKArchiveHitNone, f32HitMask = kMVKArchiveHitNone;
+	uint64_t mainEpoch = 0, f0Epoch = 0, f32Epoch = 0;
 
 	if (canParallel) {
 		MVKRenderPipelineCompiler* mainPLC = new MVKRenderPipelineCompiler(mainOwner);
 		MVKComputePipelineCompiler* f0PLC = new MVKComputePipelineCompiler(f0Sink, vtxCompilerType);
 		MVKComputePipelineCompiler* f32PLC = new MVKComputePipelineCompiler(f32Sink, vtxCompilerType);
 
-		mainPLC->beginAsyncMTLRenderPipelineState(meshPLDesc, pSnap, /*suppressOccupancyObs=*/false);
-		f0PLC->beginAsyncMTLComputePipelineState(feederPLDesc, pSnap);
-		f32PLC->beginAsyncMTLComputePipelineState(vtxPLDesc32, pSnap);
+		mainPLC->beginAsyncMTLRenderPipelineState(meshPLDesc, pLookup, /*suppressOccupancyObs=*/false, &mainEpoch, /*parallelAppProbe=*/true);
+		f0PLC->beginAsyncMTLComputePipelineState(feederPLDesc, pLookup, &f0Epoch, /*parallelAppProbe=*/true);
+		f32PLC->beginAsyncMTLComputePipelineState(vtxPLDesc32, pLookup, &f32Epoch, /*parallelAppProbe=*/true);
 
-		ctx.mainPSO = mainPLC->awaitMTLRenderPipelineState(mainDiag, &mainArchiveHit);				// retained
+		ctx.mainPSO = mainPLC->awaitMTLRenderPipelineState(mainDiag, &mainHitMask, &mainEpoch);				// retained
 		mainPLC->destroy();
-		ctx.tessVertexStageState = f0PLC->awaitMTLComputePipelineState(f0Diag, &f0ArchiveHit);		// retained
+		ctx.tessVertexStageState = f0PLC->awaitMTLComputePipelineState(f0Diag, &f0HitMask, &f0Epoch);		// retained
 		f0PLC->destroy();
-		ctx.tessVertexStageIndex32State = f32PLC->awaitMTLComputePipelineState(f32Diag, &f32ArchiveHit);	// retained
+		ctx.tessVertexStageIndex32State = f32PLC->awaitMTLComputePipelineState(f32Diag, &f32HitMask, &f32Epoch);	// retained
 		f32PLC->destroy();
 	} else {
 		MVKRenderPipelineCompiler* mainPLC = new MVKRenderPipelineCompiler(mainOwner);
-		mainPLC->beginAsyncMTLRenderPipelineState(meshPLDesc, pSnap, /*suppressOccupancyObs=*/false);
-		ctx.mainPSO = mainPLC->awaitMTLRenderPipelineState(mainDiag, &mainArchiveHit);
+		mainPLC->beginAsyncMTLRenderPipelineState(meshPLDesc, pLookup, /*suppressOccupancyObs=*/false, &mainEpoch);
+		ctx.mainPSO = mainPLC->awaitMTLRenderPipelineState(mainDiag, &mainHitMask);
 		mainPLC->destroy();
 
 		MVKComputePipelineCompiler* f0PLC = new MVKComputePipelineCompiler(f0Sink, vtxCompilerType);
-		f0PLC->beginAsyncMTLComputePipelineState(feederPLDesc, pSnap);
-		ctx.tessVertexStageState = f0PLC->awaitMTLComputePipelineState(f0Diag, &f0ArchiveHit);
+		f0PLC->beginAsyncMTLComputePipelineState(feederPLDesc, pLookup, &f0Epoch);
+		ctx.tessVertexStageState = f0PLC->awaitMTLComputePipelineState(f0Diag, &f0HitMask);
 		f0PLC->destroy();
 
 		MVKComputePipelineCompiler* f32PLC = new MVKComputePipelineCompiler(f32Sink, vtxCompilerType);
-		f32PLC->beginAsyncMTLComputePipelineState(vtxPLDesc32, pSnap);
-		ctx.tessVertexStageIndex32State = f32PLC->awaitMTLComputePipelineState(f32Diag, &f32ArchiveHit);
+		f32PLC->beginAsyncMTLComputePipelineState(vtxPLDesc32, pLookup, &f32Epoch);
+		ctx.tessVertexStageIndex32State = f32PLC->awaitMTLComputePipelineState(f32Diag, &f32HitMask);
 		f32PLC->destroy();
 	}
 
@@ -4056,10 +4153,11 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 		meshPLDesc.supportIndirectCommandBuffers = NO;
 		meshPLDesc.binaryArchives = nil;
 		ctx.meshPSOSupportsICB = false;
-		mainArchiveHit = false;
+		mainHitMask = kMVKArchiveHitNone;
+		mainEpoch = 0;
 		MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(mainOwner);
-		plcRetry->beginAsyncMTLRenderPipelineState(meshPLDesc, pSnap, /*suppressOccupancyObs=*/false);
-		ctx.mainPSO = plcRetry->awaitMTLRenderPipelineState(retryDiag, &mainArchiveHit);
+		plcRetry->beginAsyncMTLRenderPipelineState(meshPLDesc, pLookup, /*suppressOccupancyObs=*/false, &mainEpoch);
+		ctx.mainPSO = plcRetry->awaitMTLRenderPipelineState(retryDiag, &mainHitMask);
 		plcRetry->destroy();
 		if (!ctx.isTwinCompile && ctx.mainPSO && preCompileResult == VK_SUCCESS && !false) {
 			clearConfigurationResult();
@@ -4067,15 +4165,15 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 	}
 
 	std::string mainArchWarn, f0ArchWarn, f32ArchWarn;
-	bool needMainArch = (ctx.mainPSO && !mainArchiveHit);
-	bool needF0Arch   = (ctx.tessVertexStageState && !f0ArchiveHit);
-	bool needF32Arch  = (ctx.tessVertexStageIndex32State && !f32ArchiveHit);
+	bool needMainArch = (ctx.mainPSO && (mainHitMask & kMVKArchiveHitApp) == 0 && !failOnCompile);
+	bool needF0Arch   = (ctx.tessVertexStageState && (f0HitMask & kMVKArchiveHitApp) == 0 && !failOnCompile);
+	bool needF32Arch  = (ctx.tessVertexStageIndex32State && (f32HitMask & kMVKArchiveHitApp) == 0 && !failOnCompile);
 	bool ranInlineArch = false;
-	if (binArchSnap && (needMainArch || needF0Arch || needF32Arch)) {
+	if (lookup.appSnap && (needMainArch || needF0Arch || needF32Arch)) {
 		auto tryDispatchAll = [&](MVKPipelineCache* pc) {
-			if (needMainArch && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), meshPLDesc, binArchSnap))   { needMainArch = false; }
-			if (needF0Arch   && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), feederPLDesc, binArchSnap)) { needF0Arch   = false; }
-			if (needF32Arch  && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), vtxPLDesc32, binArchSnap))  { needF32Arch  = false; }
+			if (needMainArch && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), meshPLDesc, lookup.appSnap))   { needMainArch = false; }
+			if (needF0Arch   && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), feederPLDesc, lookup.appSnap)) { needF0Arch   = false; }
+			if (needF32Arch  && pc->tryEnqueueArchiveAddAsync(getMTLDevice(), vtxPLDesc32, lookup.appSnap))  { needF32Arch  = false; }
 		};
 		if (!ctx.isTwinCompile && _pipelineCache) {
 			tryDispatchAll(_pipelineCache);
@@ -4087,9 +4185,21 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 				needMainArch = needF0Arch = needF32Arch = false;
 			}
 		}
-		if (needMainArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), meshPLDesc, binArchSnap, mainArchWarn); ranInlineArch = true; }
-		if (needF0Arch)   { mvkArchiveCompiledComputeDescriptor(getMTLDevice(), feederPLDesc, binArchSnap, f0ArchWarn); ranInlineArch = true; }
-		if (needF32Arch)  { mvkArchiveCompiledComputeDescriptor(getMTLDevice(), vtxPLDesc32, binArchSnap, f32ArchWarn); ranInlineArch = true; }
+		if (needMainArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), meshPLDesc, lookup.appSnap, mainArchWarn); ranInlineArch = true; }
+		if (needF0Arch)   { mvkArchiveCompiledComputeDescriptor(getMTLDevice(), feederPLDesc, lookup.appSnap, f0ArchWarn); ranInlineArch = true; }
+		if (needF32Arch)  { mvkArchiveCompiledComputeDescriptor(getMTLDevice(), vtxPLDesc32, lookup.appSnap, f32ArchWarn); ranInlineArch = true; }
+	}
+
+	if (lookup.devCache && !hasSubst && !failOnCompile && !false) {
+		if (ctx.mainPSO && mainHitMask == kMVKArchiveHitNone) {
+			lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, meshPLDesc, mainEpoch);
+		}
+		if (ctx.tessVertexStageState && f0HitMask == kMVKArchiveHitNone) {
+			lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, feederPLDesc, f0Epoch);
+		}
+		if (ctx.tessVertexStageIndex32State && f32HitMask == kMVKArchiveHitNone) {
+			lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, vtxPLDesc32, f32Epoch);
+		}
 	}
 
 	@synchronized (getMTLDevice()) {
@@ -4114,7 +4224,7 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 	else if (!f0ArchWarn.empty()) { archWarn = std::move(f0ArchWarn); }
 	else if (!f32ArchWarn.empty()) { archWarn = std::move(f32ArchWarn); }
 
-	if (binArchSnap) {
+	if (lookup.appSnap) {
 		if (ranInlineArch || !archWarn.empty()) {
 			if (!ctx.isTwinCompile && _pipelineCache) {
 				if (ranInlineArch) { _pipelineCache->commitMTLBinaryArchiveAdd(); }
@@ -4127,7 +4237,7 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 				}
 			}
 		}
-		binArchSnap.release();
+		lookup.appSnap.release();
 	}
 
 	deferredDiag.appendFrom(mainDiag);
@@ -4292,11 +4402,23 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::compileMeshCompanionPSO(MTLMeshR
 			}
 		}
 		if (outCompiled) { *outCompiled = true; }
+		const bool hasSubst = hasShaderSubstitute();
+		MVKBinaryArchiveLookupSet lookup;
+		if (!hasSubst) {
+			lookup.devCache = _device->getPersistentBinaryArchiveCache();
+			lookup.domain = MVKPersistDomain::General;
+		}
+		const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && lookup.devCache) ? &lookup : nullptr;
+		uint32_t hitMask = kMVKArchiveHitNone;
+		uint64_t devSnapEpoch = 0;
 		MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(owner);
-		plc->beginAsyncMTLRenderPipelineState(targetDesc, nullptr, /*suppressOccupancyObs=*/true);
+		plc->beginAsyncMTLRenderPipelineState(targetDesc, pLookup, /*suppressOccupancyObs=*/true, &devSnapEpoch);
 		MVKDeferredCompileDiagnostics localDiag;
-		compiledPSO = plc->awaitMTLRenderPipelineState(pDeferredDiag ? *pDeferredDiag : localDiag);	// retained
+		compiledPSO = plc->awaitMTLRenderPipelineState(pDeferredDiag ? *pDeferredDiag : localDiag, &hitMask);	// retained
 		plc->destroy();
+		if (compiledPSO && !hasSubst && hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+			lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, targetDesc, devSnapEpoch);
+		}
 		if (!pDeferredDiag) { localDiag.emit(); }
 		localSink->destroy();
 	}
@@ -4533,30 +4655,69 @@ id<MTLComputePipelineState> MVKGraphicsPipeline::compileComputePipeline(MTLCompu
 	MVKVulkanAPIDeviceObject* owner = localSink ? static_cast<MVKVulkanAPIDeviceObject*>(localSink) : static_cast<MVKVulkanAPIDeviceObject*>(this);
 	id<MTLComputePipelineState> plState = nil;
 	if (!ctx.isTwinCompile) {
-		if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
-		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner, compilerType);
-		plState = plc->newMTLComputePipelineState(plDesc);	// retained
-		plc->destroy();
-	} else {
-		// persist lazy graphics compute-stage TwinSlot PSOs into live VkPipelineCache MTLBinaryArchive.
+		const bool failOnCompile = shouldFailOnPipelineCompileRequired();
+		const bool hasSubst = hasShaderSubstitute();
 		MVKDeferredCompileDiagnostics deferredDiag;
-		MVKBinaryArchiveSnapshot binArchSnap = mvkSnapshotLiveBinaryArchive(
-			ctx.livePipelineCache, nullptr, hasShaderSubstitute(), deferredDiag, owner);
-		bool archiveHit = false;
+		MVKBinaryArchiveLookupSet lookup;
+		if (!hasSubst) {
+			if (_pipelineCache) {
+				lookup.appSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
+			}
+			lookup.devCache = _device->getPersistentBinaryArchiveCache();
+			lookup.domain = MVKPersistDomain::General;
+			lookup.failOnCompileRequired = failOnCompile;
+			lookup.directMSLLibraryWithoutAppCache = (_pipelineCache == nullptr) && mvkGraphicsCtxHasDirectMSLLibrary(ctx);
+		}
+		const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+		MVKPipelineCache* coldMissCache = !hasSubst ? _pipelineCache : nullptr;
+		uint32_t hitMask = kMVKArchiveHitNone;
+		uint64_t devSnapEpoch = 0;
+		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner, compilerType);
+		plState = plc->newMTLComputePipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache, false);	// retained
+		plc->destroy();
+		if (plState && !hasSubst && !failOnCompile) {
+			if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
+				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
+			}
+			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+				lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, plDesc, devSnapEpoch);
+			}
+		}
+		lookup.appSnap.release();
+		deferredDiag.emit();
+	} else {
+		// Persist lazy graphics compute-stage TwinSlot PSOs into live VkPipelineCache and persistent archive.
+		const bool hasSubst = hasShaderSubstitute();
+		MVKDeferredCompileDiagnostics deferredDiag;
+		MVKBinaryArchiveLookupSet lookup;
+		if (!hasSubst) {
+			lookup.appSnap = mvkSnapshotLiveBinaryArchive(
+				ctx.livePipelineCache, nullptr, false, deferredDiag, owner);
+			lookup.devCache = _device->getPersistentBinaryArchiveCache();
+			lookup.domain = MVKPersistDomain::General;
+		}
+		const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+		uint32_t hitMask = kMVKArchiveHitNone;
+		uint64_t devSnapEpoch = 0;
 		MVKDeferredCompileDiagnostics plcDiag;
 		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner, compilerType);
-		plc->beginAsyncMTLComputePipelineState(plDesc, binArchSnap ? &binArchSnap : nullptr);
-		plState = plc->awaitMTLComputePipelineState(plcDiag, &archiveHit);	// retained
+		plc->beginAsyncMTLComputePipelineState(plDesc, pLookup, &devSnapEpoch);
+		plState = plc->awaitMTLComputePipelineState(plcDiag, &hitMask);	// retained
 		plc->destroy();
 		deferredDiag.appendFrom(plcDiag);
-		if (plState && binArchSnap && !archiveHit) {
-			mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, binArchSnap, ctx.livePipelineCache, nullptr, deferredDiag, owner);
+		if (plState && !hasSubst) {
+			if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
+				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, ctx.livePipelineCache, nullptr, deferredDiag, owner);
+			}
+			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+				lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, plDesc, devSnapEpoch);
+			}
 		}
-		binArchSnap.release();
+		lookup.appSnap.release();
 		deferredDiag.emit();
 		if (plState) {
 			char obsLine[96];
-			snprintf(obsLine, sizeof(obsLine), "TWINARCH kind=graphics_compute archive_hit=%u", archiveHit ? 1u : 0u);
+			snprintf(obsLine, sizeof(obsLine), "TWINARCH kind=graphics_compute archive_hit=%u", (hitMask != kMVKArchiveHitNone) ? 1u : 0u);
 			mvkRecordSamplerObsLine(obsLine);
 		}
 	}
@@ -9361,51 +9522,38 @@ bool MVKGraphicsPipeline::ensureGSArgBufFallbackCompiled(MVKSamplerLoweringSlot 
 							}
 
 							if (fallbackImplicitValid) {
-								MVKBinaryArchiveSnapshot binArchSnap;
-								if (liveCache && !hasShaderSubstitute()) {
-									std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
-									if (MVKPipelineCache* livePC = liveCache->cache) {
-										binArchSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, sink);
-									}
-								}
-
-								MVKDeferredCompileDiagnostics plcDiag;
-								bool archiveHit = false;
-								MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(sink);
-								plc->beginAsyncMTLRenderPipelineState(localDesc, binArchSnap ? &binArchSnap : nullptr, /*suppressOccupancyObs=*/true);
-								compiledPSO = plc->awaitMTLRenderPipelineState(plcDiag, &archiveHit);	// retained
-								plc->destroy();
-								deferredDiag.appendFrom(plcDiag);
-
-								if (binArchSnap && compiledPSO && !archiveHit) {
-									bool needInline = true;
+								const bool hasSubst = hasShaderSubstitute();
+								MVKBinaryArchiveLookupSet lookup;
+								if (!hasSubst) {
 									if (liveCache) {
 										std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
 										if (MVKPipelineCache* livePC = liveCache->cache) {
-											if (livePC->tryEnqueueArchiveAddAsync(getMTLDevice(), localDesc, binArchSnap)) {
-												needInline = false;
-											}
-										} else {
-											needInline = false;
+											lookup.appSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, sink);
 										}
 									}
-									if (needInline) {
-										std::string archWarn;
-										mvkArchiveCompiledMeshDescriptor(getMTLDevice(), localDesc, binArchSnap, archWarn);
-										if (liveCache) {
-											std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
-											if (MVKPipelineCache* livePC = liveCache->cache) {
-												livePC->commitMTLBinaryArchiveAdd();
-											}
-										}
-										if (!archWarn.empty()) {
-											deferredDiag.recordWarning(sink, std::move(archWarn));
-										}
+									lookup.devCache = _device->getPersistentBinaryArchiveCache();
+									lookup.domain = MVKPersistDomain::General;
+								}
+								const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+
+								MVKDeferredCompileDiagnostics plcDiag;
+								uint32_t hitMask = kMVKArchiveHitNone;
+								uint64_t devSnapEpoch = 0;
+								MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(sink);
+								plc->beginAsyncMTLRenderPipelineState(localDesc, pLookup, /*suppressOccupancyObs=*/true, &devSnapEpoch);
+								compiledPSO = plc->awaitMTLRenderPipelineState(plcDiag, &hitMask);	// retained
+								plc->destroy();
+								deferredDiag.appendFrom(plcDiag);
+
+								if (compiledPSO && !hasSubst) {
+									if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
+										mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), localDesc, lookup.appSnap, liveCache, nullptr, deferredDiag, sink);
+									}
+									if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+										lookup.devCache->enqueueRecordMesh(MVKPersistDomain::General, localDesc, devSnapEpoch);
 									}
 								}
-								if (binArchSnap) {
-									binArchSnap.release();
-								}
+								lookup.appSnap.release();
 							}
 						}
 					}
@@ -9586,10 +9734,36 @@ MVKComputePipeline::MVKComputePipeline(MVKDevice* device,
 		}
 
 		if (_samplerLowering) { _samplerLowering->templatePipelineDesc = [plDesc copy]; }
-		if (_pipelineCache && !hasShaderSubstitute()) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
+		const bool failOnCompile = shouldFailOnPipelineCompileRequired();
+		const bool hasSubst = hasShaderSubstitute();
+		MVKDeferredCompileDiagnostics deferredDiag;
+		MVKBinaryArchiveLookupSet lookup;
+		if (!hasSubst) {
+			if (_pipelineCache) {
+				lookup.appSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
+			}
+			lookup.devCache = _device->getPersistentBinaryArchiveCache();
+			lookup.domain = MVKPersistDomain::General;
+			lookup.failOnCompileRequired = failOnCompile;
+			lookup.directMSLLibraryWithoutAppCache = (_pipelineCache == nullptr) && _module && _module->hasDirectMSLLibrary();
+		}
+		const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+		MVKPipelineCache* coldMissCache = !hasSubst ? _pipelineCache : nullptr;
+		uint32_t hitMask = kMVKArchiveHitNone;
+		uint64_t devSnapEpoch = 0;
 		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this);
-		_mtlPipelineState = plc->newMTLComputePipelineState(plDesc);	// retained
+		_mtlPipelineState = plc->newMTLComputePipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache, false);	// retained
 		plc->destroy();
+		if (_mtlPipelineState && !hasSubst && !failOnCompile) {
+			if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
+				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
+			}
+			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+				lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, plDesc, devSnapEpoch);
+			}
+		}
+		lookup.appSnap.release();
+		deferredDiag.emit();
 		if (_mtlPipelineState &&
 		    !func.shaderConversionResults.samplerRecordFCs.empty() &&
 		    primaryMTLLib &&
@@ -10177,24 +10351,37 @@ MVKSamplerLoweringSlot MVKComputePipeline::resolveSamplerLoweringSlot(const MVKD
 							twinDesc.computeFunction = mtlFunc;
 							twinDesc.binaryArchives = nil;
 							MVKSamplerReductionCompileSink* sink = new MVKSamplerReductionCompileSink(_device);
+							const bool hasSubst = hasShaderSubstitute();
 							MVKDeferredCompileDiagnostics deferredDiag;
-							MVKBinaryArchiveSnapshot binArchSnap = mvkSnapshotLiveBinaryArchive(
-								state->livePipelineCache, nullptr, hasShaderSubstitute(), deferredDiag, sink);
-							bool archiveHit = false;
+							MVKBinaryArchiveLookupSet lookup;
+							if (!hasSubst) {
+								lookup.appSnap = mvkSnapshotLiveBinaryArchive(
+									state->livePipelineCache, nullptr, false, deferredDiag, sink);
+								lookup.devCache = _device->getPersistentBinaryArchiveCache();
+								lookup.domain = MVKPersistDomain::General;
+							}
+							const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
+							uint32_t hitMask = kMVKArchiveHitNone;
+							uint64_t devSnapEpoch = 0;
 							MVKDeferredCompileDiagnostics plcDiag;
 							MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(sink);
-							plc->beginAsyncMTLComputePipelineState(twinDesc, binArchSnap ? &binArchSnap : nullptr);
-							newPSO = plc->awaitMTLComputePipelineState(plcDiag, &archiveHit);
+							plc->beginAsyncMTLComputePipelineState(twinDesc, pLookup, &devSnapEpoch);
+							newPSO = plc->awaitMTLComputePipelineState(plcDiag, &hitMask);
 							plc->destroy();
 							deferredDiag.appendFrom(plcDiag);
-							if (newPSO && binArchSnap && !archiveHit) {
-								mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), twinDesc, binArchSnap, state->livePipelineCache, nullptr, deferredDiag, sink);
+							if (newPSO && !hasSubst) {
+								if (lookup.appSnap && (hitMask & kMVKArchiveHitApp) == 0) {
+									mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), twinDesc, lookup.appSnap, state->livePipelineCache, nullptr, deferredDiag, sink);
+								}
+								if (hitMask == kMVKArchiveHitNone && lookup.devCache && !false) {
+									lookup.devCache->enqueueRecordCompute(MVKPersistDomain::General, twinDesc, devSnapEpoch);
+								}
 							}
-							binArchSnap.release();
+							lookup.appSnap.release();
 							deferredDiag.emit();
 							if (newPSO) {
 								char obsLine[96];
-								snprintf(obsLine, sizeof(obsLine), "TWINARCH kind=compute archive_hit=%u", archiveHit ? 1u : 0u);
+								snprintf(obsLine, sizeof(obsLine), "TWINARCH kind=compute archive_hit=%u", (hitMask != kMVKArchiveHitNone) ? 1u : 0u);
 								mvkRecordSamplerObsLine(obsLine);
 								if (!func.shaderConversionResults.samplerRecordFCs.empty() &&
 								    twinMTLLib &&
@@ -12603,6 +12790,94 @@ static bool mvkBuildHybridRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>&
 	return true;
 }
 
+id<MTLComputePipelineState> MVKRayTracingPipeline::compilePrimaryRTComputePipeline(MTLComputePipelineDescriptor* plDesc,
+																				   bool hasDirectMSLLibrary) {
+	if (hasShaderSubstitute()) {
+		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, "vkCreateRayTracingPipelinesKHR");
+		id<MTLComputePipelineState> pso = plc->newMTLComputePipelineState(plDesc);
+		plc->destroy();
+		return pso;
+	}
+
+	const bool failOnCompile = shouldFailOnPipelineCompileRequired();
+	const bool useShared = false;
+	MVKPersistentBinaryArchiveCache* devCache = _device->getPersistentBinaryArchiveCache();
+	const MVKPersistDomain targetDomain = useShared ? MVKPersistDomain::General : MVKPersistDomain::RT;
+
+	// Step [1] probes the app's populated RT (or shared general) archive via FailOnBinaryArchiveMiss
+	// so multi-pipeline apps passing a VkPipelineCache still fall through to devCache and record every
+	// cold RT pipeline, while warm app RT hits skip devCache hydration and recording completely.
+	MVKDeferredCompileDiagnostics deferredDiag;
+	MVKBinaryArchiveLookupSet lookup;
+	if (_pipelineCache) {
+		if (useShared) {
+			lookup.appSnap = _pipelineCache->snapshotMTLBinaryArchive(deferredDiag);
+		} else if (_pipelineCache->hasRTBinaryArchiveContent()) {
+			lookup.appRTCache = _pipelineCache;
+		}
+	}
+	lookup.devCache = devCache;
+	lookup.domain = targetDomain;
+	lookup.failOnCompileRequired = failOnCompile;
+	lookup.directMSLLibraryWithoutAppCache = (_pipelineCache == nullptr) && hasDirectMSLLibrary;
+
+	const MVKBinaryArchiveLookupSet* pLookup = (lookup.appSnap || lookup.appRTCache || lookup.devCache) ? &lookup : nullptr;
+	uint32_t hitMask = kMVKArchiveHitNone;
+	uint64_t devSnapEpoch = 0;
+	MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, "vkCreateRayTracingPipelinesKHR");
+	id<MTLComputePipelineState> pso = plc->newMTLComputePipelineState(
+		plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, _pipelineCache, /*coldMissUseRTAppArchive=*/!useShared);
+	plc->destroy();
+	plDesc.binaryArchives = nil;
+
+	if (pso && !failOnCompile) {
+		if (hitMask == kMVKArchiveHitDevice && _pipelineCache) {
+			if (useShared) {
+				if (lookup.appSnap) {
+					mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
+				}
+			} else {
+				_pipelineCache->applyMTLBinaryArchiveRT(plDesc);
+				plDesc.binaryArchives = nil;
+			}
+		}
+		if (hitMask == kMVKArchiveHitNone && devCache &&
+			!(targetDomain == MVKPersistDomain::General && false)) {
+			devCache->enqueueRecordCompute(targetDomain, plDesc, devSnapEpoch);
+		}
+	}
+	lookup.appSnap.release();
+	deferredDiag.emit();
+	return pso;
+}
+
+id<MTLComputePipelineState> MVKRayTracingPipeline::compileLazyTwinRTComputePipeline(MVKVulkanAPIDeviceObject* owner,
+																					MTLComputePipelineDescriptor* plDesc) {
+	if (hasShaderSubstitute()) {
+		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner, "vkCmdTraceRaysKHR");
+		id<MTLComputePipelineState> pso = plc->newMTLComputePipelineState(plDesc);
+		plc->destroy();
+		return pso;
+	}
+
+	// Trace-time lazy twins MUST NOT dereference raw _pipelineCache (it may already be destroyed).
+	MVKBinaryArchiveLookupSet lookup;
+	lookup.devCache = _device->getPersistentBinaryArchiveCache();
+	lookup.domain = MVKPersistDomain::RT;
+	const MVKBinaryArchiveLookupSet* pLookup = lookup.devCache ? &lookup : nullptr;
+	uint32_t hitMask = kMVKArchiveHitNone;
+	uint64_t devSnapEpoch = 0;
+	MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner, "vkCmdTraceRaysKHR");
+	id<MTLComputePipelineState> pso = plc->newMTLComputePipelineState(
+		plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, nullptr, false);
+	plc->destroy();
+	plDesc.binaryArchives = nil;
+	if (pso && hitMask == kMVKArchiveHitNone && lookup.devCache) {
+		lookup.devCache->enqueueRecordCompute(MVKPersistDomain::RT, plDesc, devSnapEpoch);
+	}
+	return pso;
+}
+
 // Converts each stage to MSL, compiles the scheduler kernel, links everything into
 // one Metal compute pipeline, and populates the function tables that the shader
 // group handles index into.
@@ -13724,14 +13999,11 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 			}
 			_layout->setMetalObjectDebugLabel(plDesc);
 
-			if (_pipelineCache && !hasShaderSubstitute()) {
-				if (false) { _pipelineCache->applyMTLBinaryArchive(plDesc); }
-				else                              { _pipelineCache->applyMTLBinaryArchiveRT(plDesc); }
+			bool anyDirectMSLLibrary = false;
+			for (MVKShaderModule* sm : stageModules) {
+				if (sm && sm->hasDirectMSLLibrary()) { anyDirectMSLLibrary = true; break; }
 			}
-
-			MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, "vkCreateRayTracingPipelinesKHR");
-			_mtlPipelineState = plc->newMTLComputePipelineState(plDesc);
-			plc->destroy();
+			_mtlPipelineState = compilePrimaryRTComputePipeline(plDesc, anyDirectMSLLibrary);
 			[plDesc release];
 
 			if ( !_mtlPipelineState ) {
@@ -14344,19 +14616,13 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		}
 		_layout->setMetalObjectDebugLabel(plDesc);
 
-		// Route the linked scheduler PSO through the cache's RT Metal binary archive:
-		// warm caches (including ones rehydrated from vkGetPipelineCacheData) skip
-		// the GPU-binary link entirely, which dominates RT pipeline creation time.
-		// The split between general and RT archives is intentional: the RT binaries live in
-		// their own archive and their own type-3 cache entry, so a failed add on the general side
-		if (_pipelineCache && !hasShaderSubstitute()) {
-			if (false) { _pipelineCache->applyMTLBinaryArchive(plDesc); }	// gate-only
-			else                              { _pipelineCache->applyMTLBinaryArchiveRT(plDesc); }
+		// Route the linked scheduler PSO through the cache's RT Metal binary archive and
+		// auxiliary persistent binary archive cache (isolated RT storage domain).
+		bool anyDirectMSLLibrary = false;
+		for (MVKShaderModule* sm : stageModules) {
+			if (sm && sm->hasDirectMSLLibrary()) { anyDirectMSLLibrary = true; break; }
 		}
-
-		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this, "vkCreateRayTracingPipelinesKHR");
-		_mtlPipelineState = plc->newMTLComputePipelineState(plDesc);	// retained
-		plc->destroy();
+		_mtlPipelineState = compilePrimaryRTComputePipeline(plDesc, anyDirectMSLLibrary);	// retained
 		[plDesc release];												// temp release
 
 		if ( !_mtlPipelineState ) {
@@ -14774,9 +15040,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							NSString* layoutName = _layout->copyDebugName();
 							setMetalObjectLabel(plDesc, layoutName);
 							[layoutName release];
-							MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(sink, "vkCmdTraceRaysKHR");
-							newPSO = plc->newMTLComputePipelineState(plDesc);
-							plc->destroy();
+							newPSO = compileLazyTwinRTComputePipeline(sink, plDesc);
 							[plDesc release];
 							if (!newPSO) {
 								compileOk = false;
@@ -15037,9 +15301,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 						[layoutName release];
 
 						MVKSamplerReductionCompileSink* sink = new MVKSamplerReductionCompileSink(_device);
-						MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(sink, "vkCmdTraceRaysKHR");
-						newPSO = plc->newMTLComputePipelineState(plDesc);
-						plc->destroy();
+						newPSO = compileLazyTwinRTComputePipeline(sink, plDesc);
 						sink->destroy();
 						[plDesc release];
 
@@ -15378,7 +15640,6 @@ VkDeviceSize MVKRayTracingPipeline::getShaderGroupStackSize(uint32_t group, VkSh
 // not need to be slow, they need to have already MISSED, and a simultaneous release puts all six
 // initial lookups microseconds apart while the shortest convert+compile is milliseconds. The
 // knob changed nothing measurable, so it is not registered.
-
 
 
 
@@ -16579,6 +16840,40 @@ void MVKPipelineCache::applyMTLBinaryArchiveRT(MTLComputePipelineDescriptor* plD
 	if (!warning.empty()) { reportWarning(VK_SUCCESS, "%s", warning.c_str()); }
 }
 
+bool MVKPipelineCache::hasRTBinaryArchiveContent() {
+	if (_isExternallySynchronized) {
+		return _mtlBinaryArchiveRTHasContent;
+	}
+	lock_guard<mutex> lock(_shaderCacheLock);
+	return _mtlBinaryArchiveRTHasContent;
+}
+
+id<MTLComputePipelineState> MVKPipelineCache::probeMTLBinaryArchiveRTHit(MTLComputePipelineDescriptor* plDesc) {
+	if (!plDesc || getMVKConfig().disableBinaryArchives || [MTLCaptureManager sharedCaptureManager].isCapturing) {
+		return nil;
+	}
+	id<MTLComputePipelineState> hitPS = nil;
+	auto probeLocked = [&]() {
+		if (!_mtlBinaryArchiveRT || !_mtlBinaryArchiveRTHasContent) { return; }
+		@autoreleasepool {
+			plDesc.binaryArchives = @[ _mtlBinaryArchiveRT ];
+			NSError* err = nil;
+			hitPS = [getMTLDevice() newComputePipelineStateWithDescriptor: plDesc
+																  options: MTLPipelineOptionFailOnBinaryArchiveMiss
+															   reflection: nil
+																	error: &err];
+			plDesc.binaryArchives = nil;
+		}
+	};
+	if (_isExternallySynchronized) {
+		probeLocked();
+	} else {
+		lock_guard<mutex> lock(_shaderCacheLock);
+		probeLocked();
+	}
+	return hitPS;
+}
+
 static void mvkCaptureArchiveWarning(std::string& outWarning, const char* prefix, NSError* err) {
 	if (!outWarning.empty()) { return; }
 	@autoreleasepool {
@@ -16594,14 +16889,14 @@ static void mvkArchiveCompiledMeshDescriptor(id<MTLDevice> mtlDev,
 											 std::string& outWarning) {
 	if (!desc || !snap) { return; }
 	@autoreleasepool {
-		std::unique_lock<std::shared_mutex> ioLk(snap.gate->ioLock);
-		if (true) {
+		std::lock_guard<MVKSharedMutex> ioLk(snap.gate->ioLock);
+		if (!false) {
 			// If a concurrent serializeToURL: already consumed Metal's 1-serialize-per-add
 			// budget at addGeneration, verify (~0.05 ms) whether another thread already
 			// archived this exact descriptor so duplicate addMesh* never triggers a
 			// spurious "The file ... doesn't exist" serialize error.
 			uint64_t curGen = snap.gate->addGeneration.load(std::memory_order_acquire);
-			if (curGen > 0 && curGen == snap.gate->serializedGeneration) {
+			if (curGen > 0 && curGen == snap.gate->serializedGeneration.load(std::memory_order_acquire)) {
 				MTLMeshRenderPipelineDescriptor* probeDesc = [desc copy];
 				probeDesc.binaryArchives = @[ snap.archive ];
 				NSError* probeErr = nil;
@@ -16643,10 +16938,10 @@ static void mvkArchiveCompiledComputeDescriptor(id<MTLDevice> mtlDev,
 												std::string& outWarning) {
 	if (!desc || !snap) { return; }
 	@autoreleasepool {
-		std::unique_lock<std::shared_mutex> ioLk(snap.gate->ioLock);
-		if (true) {
+		std::lock_guard<MVKSharedMutex> ioLk(snap.gate->ioLock);
+		if (!false) {
 			uint64_t curGen = snap.gate->addGeneration.load(std::memory_order_acquire);
-			if (curGen > 0 && curGen == snap.gate->serializedGeneration) {
+			if (curGen > 0 && curGen == snap.gate->serializedGeneration.load(std::memory_order_acquire)) {
 				MTLComputePipelineDescriptor* probeDesc = [desc copy];
 				probeDesc.binaryArchives = @[ snap.archive ];
 				NSError* probeErr = nil;
@@ -16688,10 +16983,10 @@ static void mvkArchiveCompiledRenderDescriptor(id<MTLDevice> mtlDev,
 											   std::string& outWarning) {
 	if (!desc || !snap) { return; }
 	@autoreleasepool {
-		std::unique_lock<std::shared_mutex> ioLk(snap.gate->ioLock);
-		if (true) {
+		std::lock_guard<MVKSharedMutex> ioLk(snap.gate->ioLock);
+		if (!false) {
 			uint64_t curGen = snap.gate->addGeneration.load(std::memory_order_acquire);
-			if (curGen > 0 && curGen == snap.gate->serializedGeneration) {
+			if (curGen > 0 && curGen == snap.gate->serializedGeneration.load(std::memory_order_acquire)) {
 				MTLRenderPipelineDescriptor* probeDesc = [desc copy];
 				probeDesc.binaryArchives = @[ snap.archive ];
 				NSError* probeErr = nil;
@@ -16766,8 +17061,9 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* p
 		NSError* err = nil;
 		bool added = false;
 		{
-			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
-			added = [_mtlBinaryArchive addComputePipelineFunctionsWithDescriptor: plDesc error: &err];
+			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
+			added = !false &&
+					[_mtlBinaryArchive addComputePipelineFunctionsWithDescriptor: plDesc error: &err];
 			if (added) {
 				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
 			}
@@ -16789,8 +17085,9 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLRenderPipelineDescriptor* pl
 		NSError* err = nil;
 		bool added = false;
 		{
-			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
-			added = [_mtlBinaryArchive addRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
+			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
+			added = !false &&
+					[_mtlBinaryArchive addRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
 			if (added) {
 				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
 			}
@@ -16812,8 +17109,9 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor
 		NSError* err = nil;
 		bool added = false;
 		{
-			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
-			added = [_mtlBinaryArchive addMeshRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
+			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
+			added = !false &&
+					[_mtlBinaryArchive addMeshRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
 			if (added) {
 				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
 			}
@@ -16868,11 +17166,11 @@ std::string MVKPipelineCache::serializeMTLBinaryArchive(id<MTLBinaryArchive> mtl
 		BOOL ok = NO;
 		uint64_t serializedGen = 0;
 		if (mtlBinArch == _mtlBinaryArchive && _binaryArchiveGate) {
-			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
+			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
 			serializedGen = _binaryArchiveGate->addGeneration.load(std::memory_order_acquire);
 			ok = [mtlBinArch serializeToURL: url error: &err];
 			if (ok) {
-				_binaryArchiveGate->serializedGeneration = serializedGen;
+				_binaryArchiveGate->serializedGeneration.store(serializedGen, std::memory_order_release);
 			}
 		} else {
 			ok = [mtlBinArch serializeToURL: url error: &err];
@@ -17622,27 +17920,95 @@ MVKPipelineCache::~MVKPipelineCache() {
 #pragma mark -
 #pragma mark MVKRenderPipelineCompiler
 
+static inline bool mvkShouldProbeAppArchive(const MVKBinaryArchiveLookupSet* pLookup) {
+	return pLookup && pLookup->appSnap && !false &&
+		   (pLookup->appSnap.hasContent ||
+			pLookup->appSnap.gate->wasRehydrated.load(std::memory_order_acquire));
+}
+
+static inline bool mvkShouldProbeDevArchive(const MVKBinaryArchiveLookupSet* pLookup) {
+	if (!pLookup || !pLookup->devCache) { return false; }
+	if (pLookup->domain == MVKPersistDomain::General && false) {
+		return false;
+	}
+	return true;
+}
+
 id<MTLRenderPipelineState> MVKRenderPipelineCompiler::newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc,
-																					   MVKDeferredCompileDiagnostics* pDeferredDiag) {
+																				MVKDeferredCompileDiagnostics* pDeferredDiag,
+																				const MVKBinaryArchiveLookupSet* pLookup,
+																				uint32_t* pOutHitMask,
+																				uint64_t* pOutDevSnapEpoch,
+																				MVKPipelineCache* pColdMissAppCache) {
+	if (pOutHitMask) { *pOutHitMask = kMVKArchiveHitNone; }
+	if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = 0; }
 	// compile runs entirely under _completionLock, so its Y observation record is
 	// captured here and written after the scope ends.
 	id<MTLDevice> mtlDev = _mtlDevice;
 	MTLRenderPipelineDescriptor* descCopy = [mtlRPLDesc copy];
 	std::string compObs;
 	id<MTLRenderPipelineState> rps = nil;
+
+	bool callerHit = false;
+	uint64_t hitStartTime = 0;
+	uint64_t hitObsStartNs = 0;
+	id<MTLRenderPipelineState> hitPS = nil;
+	if (pLookup) {
+		hitObsStartNs = beginCallerHitTiming(hitStartTime);
+		uint32_t hitMask = kMVKArchiveHitNone;
+		descCopy.binaryArchives = nil;
+		if (mvkShouldProbeAppArchive(pLookup)) {
+			@autoreleasepool {
+				std::shared_lock<MVKSharedMutex> ioLk(pLookup->appSnap.gate->ioLock);
+				MVKSharedLockCapability ioCap(ioLk, pLookup->appSnap.gate->ioLock);
+				descCopy.binaryArchives = @[ pLookup->appSnap.archive ];
+				NSError* hitErr = nil;
+				hitPS = [mtlDev newRenderPipelineStateWithDescriptor: descCopy
+															 options: MTLPipelineOptionFailOnBinaryArchiveMiss
+														  reflection: nil
+															   error: &hitErr];
+				descCopy.binaryArchives = nil;
+			}
+			if (hitPS) {
+				hitMask = kMVKArchiveHitApp;
+				if (pLookup->devCache) { pLookup->devCache->noteAppHit(pLookup->domain); }
+			}
+		}
+		if (!hitPS && mvkShouldProbeDevArchive(pLookup)) {
+			auto devSnap = pLookup->devCache->snapshotForLookup(
+				pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+			if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+			if (devSnap.hasArchives()) {
+				hitPS = MVKPersistentBinaryArchiveCache::probeRenderPipeline(mtlDev, descCopy, devSnap);
+				if (hitPS) { hitMask = kMVKArchiveHitDevice; }
+			}
+			devSnap.release();
+		}
+		if (hitPS) {
+			callerHit = true;
+			if (pOutHitMask) { *pOutHitMask = hitMask; }
+		}
+	}
+	if (!callerHit && pColdMissAppCache) {
+		pColdMissAppCache->applyMTLBinaryArchive(descCopy);
+	}
 	{
 		unique_lock<mutex> lock(_completionLock);
-
-		compile(lock, compObs, ^{
-			@synchronized (mtlDev) {
-				[mtlDev newRenderPipelineStateWithDescriptor: descCopy
-										   completionHandler: ^(id<MTLRenderPipelineState> ps, NSError* error) {
-											   bool isLate = compileComplete(ps, error);
-											   if (isLate) { destroy(); }
-										   }];
-			}
-		}, pDeferredDiag);
-
+		if (callerHit) {
+			_mtlRenderPipelineState = hitPS;
+			hitPS = nil;
+			completeCallerHitLocked(hitStartTime, hitObsStartNs, compObs);
+		} else {
+			compile(lock, compObs, ^{
+				@synchronized (mtlDev) {
+					[mtlDev newRenderPipelineStateWithDescriptor: descCopy
+											   completionHandler: ^(id<MTLRenderPipelineState> ps, NSError* error) {
+												   bool isLate = compileComplete(ps, error);
+												   if (isLate) { destroy(); }
+											   }];
+				}
+			}, pDeferredDiag);
+		}
 		rps = [_mtlRenderPipelineState retain];
 	}
 	[descCopy release];
@@ -17672,54 +18038,112 @@ static void mvkWriteProbeObsLine(const char* path, const std::string& obs) {
 }
 
 id<MTLRenderPipelineState> MVKRenderPipelineCompiler::newMTLRenderPipelineState(MTLMeshRenderPipelineDescriptor* mtlRPLDesc,
-																					   MVKDeferredCompileDiagnostics* pDeferredDiag) {
+																				MVKDeferredCompileDiagnostics* pDeferredDiag,
+																				const MVKBinaryArchiveLookupSet* pLookup,
+																				uint32_t* pOutHitMask,
+																				uint64_t* pOutDevSnapEpoch,
+																				MVKPipelineCache* pColdMissAppCache,
+																				bool suppressOccupancyObs) {
+	if (pOutHitMask) { *pOutHitMask = kMVKArchiveHitNone; }
+	if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = 0; }
 	// as above — Y and occupancy records captured under the lock, written after it.
 	id<MTLDevice> mtlDev = _mtlDevice;
 	MTLMeshRenderPipelineDescriptor* descCopy = [mtlRPLDesc copy];
 	std::string compObs;
 	std::string occObs;
 	id<MTLRenderPipelineState> rps = nil;
-	{	// the lock scope
-	unique_lock<mutex> lock(_completionLock);
 
-	compile(lock, compObs, ^{
-		@synchronized (mtlDev) {
-			[mtlDev newRenderPipelineStateWithMeshDescriptor: descCopy
-													 options: MTLPipelineOptionNone
-										   completionHandler: ^(id<MTLRenderPipelineState> ps, MTLRenderPipelineReflection*, NSError* error) {
-											   bool isLate = compileComplete(ps, error);
-											   if (isLate) { destroy(); }
-										   }];
-		}
-	}, pDeferredDiag);
-
-	if (mvkOccupancyObsFile()) {
-		id<MTLRenderPipelineState> ps = _mtlRenderPipelineState;
-		NSUInteger objTEW = 0, meshTEW = 0, objCap = 0, meshCap = 0;
-		if (ps) {
-			if (@available(macOS 13.0, iOS 16.0, *)) {
-				objTEW = descCopy.objectFunction ? ps.objectThreadExecutionWidth : 0;
-				meshTEW = ps.meshThreadExecutionWidth;
-				objCap = descCopy.objectFunction ? ps.maxTotalThreadsPerObjectThreadgroup : 0;
-				meshCap = ps.maxTotalThreadsPerMeshThreadgroup;
+	bool callerHit = false;
+	uint64_t hitStartTime = 0;
+	uint64_t hitObsStartNs = 0;
+	id<MTLRenderPipelineState> hitPS = nil;
+	if (pLookup) {
+		hitObsStartNs = beginCallerHitTiming(hitStartTime);
+		uint32_t hitMask = kMVKArchiveHitNone;
+		if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+			descCopy.binaryArchives = nil;
+			if (mvkShouldProbeAppArchive(pLookup)) {
+				@autoreleasepool {
+					std::shared_lock<MVKSharedMutex> ioLk(pLookup->appSnap.gate->ioLock);
+					MVKSharedLockCapability ioCap(ioLk, pLookup->appSnap.gate->ioLock);
+					descCopy.binaryArchives = @[ pLookup->appSnap.archive ];
+					NSError* hitErr = nil;
+					hitPS = [mtlDev newRenderPipelineStateWithMeshDescriptor: descCopy
+																	 options: MTLPipelineOptionFailOnBinaryArchiveMiss
+																  reflection: nil
+																	   error: &hitErr];
+					descCopy.binaryArchives = nil;
+				}
+				if (hitPS) {
+					hitMask = kMVKArchiveHitApp;
+					if (pLookup->devCache) { pLookup->devCache->noteAppHit(pLookup->domain); }
+				}
 			}
 		}
-		char line[512];
-		int n = snprintf(line, sizeof(line),
-						 "mesh payload=%lu obj_tg=%lu mesh_tg=%lu obj_mult=%d mesh_mult=%d obj_tew=%lu mesh_tew=%lu obj_cap=%lu mesh_cap=%lu\n",
-						 (unsigned long)descCopy.payloadMemoryLength,
-						 (unsigned long)descCopy.maxTotalThreadsPerObjectThreadgroup,
-						 (unsigned long)descCopy.maxTotalThreadsPerMeshThreadgroup,
-						 descCopy.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
-						 descCopy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
-						 (unsigned long)objTEW,
-						 (unsigned long)meshTEW,
-						 (unsigned long)objCap,
-						 (unsigned long)meshCap);
-		mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+		if (!hitPS && mvkShouldProbeDevArchive(pLookup)) {
+			auto devSnap = pLookup->devCache->snapshotForLookup(
+				pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+			if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+			if (devSnap.hasArchives()) {
+				hitPS = MVKPersistentBinaryArchiveCache::probeMeshPipeline(mtlDev, descCopy, devSnap);
+				if (hitPS) { hitMask = kMVKArchiveHitDevice; }
+			}
+			devSnap.release();
+		}
+		if (hitPS) {
+			callerHit = true;
+			if (pOutHitMask) { *pOutHitMask = hitMask; }
+		}
 	}
+	if (!callerHit && pColdMissAppCache) {
+		pColdMissAppCache->applyMTLBinaryArchive(descCopy);
+	}
+	{	// the lock scope
+		unique_lock<mutex> lock(_completionLock);
+		if (callerHit) {
+			_mtlRenderPipelineState = hitPS;
+			hitPS = nil;
+			completeCallerHitLocked(hitStartTime, hitObsStartNs, compObs);
+		} else {
+			compile(lock, compObs, ^{
+				@synchronized (mtlDev) {
+					[mtlDev newRenderPipelineStateWithMeshDescriptor: descCopy
+															 options: MTLPipelineOptionNone
+												   completionHandler: ^(id<MTLRenderPipelineState> ps, MTLRenderPipelineReflection*, NSError* error) {
+													   bool isLate = compileComplete(ps, error);
+													   if (isLate) { destroy(); }
+												   }];
+				}
+			}, pDeferredDiag);
+		}
 
-	rps = [_mtlRenderPipelineState retain];
+		if (!suppressOccupancyObs && mvkOccupancyObsFile()) {
+			id<MTLRenderPipelineState> ps = _mtlRenderPipelineState;
+			NSUInteger objTEW = 0, meshTEW = 0, objCap = 0, meshCap = 0;
+			if (ps) {
+				if (@available(macOS 13.0, iOS 16.0, *)) {
+					objTEW = descCopy.objectFunction ? ps.objectThreadExecutionWidth : 0;
+					meshTEW = ps.meshThreadExecutionWidth;
+					objCap = descCopy.objectFunction ? ps.maxTotalThreadsPerObjectThreadgroup : 0;
+					meshCap = ps.maxTotalThreadsPerMeshThreadgroup;
+				}
+			}
+			char line[512];
+			int n = snprintf(line, sizeof(line),
+							 "mesh payload=%lu obj_tg=%lu mesh_tg=%lu obj_mult=%d mesh_mult=%d obj_tew=%lu mesh_tew=%lu obj_cap=%lu mesh_cap=%lu\n",
+							 (unsigned long)descCopy.payloadMemoryLength,
+							 (unsigned long)descCopy.maxTotalThreadsPerObjectThreadgroup,
+							 (unsigned long)descCopy.maxTotalThreadsPerMeshThreadgroup,
+							 descCopy.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+							 descCopy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+							 (unsigned long)objTEW,
+							 (unsigned long)meshTEW,
+							 (unsigned long)objCap,
+							 (unsigned long)meshCap);
+			mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+		}
+
+		rps = [_mtlRenderPipelineState retain];
 	}	// _completionLock released here
 	[descCopy release];
 	if (pDeferredDiag) {
@@ -17733,44 +18157,105 @@ id<MTLRenderPipelineState> MVKRenderPipelineCompiler::newMTLRenderPipelineState(
 }
 
 void MVKRenderPipelineCompiler::beginAsyncMTLRenderPipelineState(MTLMeshRenderPipelineDescriptor* mtlRPLDesc,
-																 const MVKBinaryArchiveSnapshot* pBinArchSnap,
-																 bool suppressOccupancyObs) {
+																 const MVKBinaryArchiveLookupSet* pLookup,
+																 bool suppressOccupancyObs,
+																 uint64_t* pOutDevSnapEpoch,
+																 bool parallelAppProbe) {
+	if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = 0; }
 	_asyncMeshDescCopy = [mtlRPLDesc copy];		// retained until ~MVKRenderPipelineCompiler()
 	_asyncSuppressOccupancyObs = suppressOccupancyObs;
-	_asyncBinaryArchiveHit = false;
+	_asyncBinaryArchiveHitMask = kMVKArchiveHitNone;
+	_asyncNeedsDevHydrateRetry = false;
+	_asyncPendingDevCache = nullptr;
+	_asyncPendingDomain = MVKPersistDomain::General;
+	_asyncPendingDirectMSLNoApp = false;
 
-	if (pBinArchSnap && pBinArchSnap->archive && pBinArchSnap->gate) {
-		_asyncBinArch = [pBinArchSnap->archive retain];
-		_asyncBinArchGate = pBinArchSnap->gate;
+	const bool wantAppProbe = mvkShouldProbeAppArchive(pLookup);
+	const bool wantDevProbe = mvkShouldProbeDevArchive(pLookup);
+	std::shared_ptr<MVKBinaryArchiveSnapshot> blockAppSnap;
+	std::shared_ptr<MVKPersistentBinaryArchiveCache::DomainSnapshot> blockDevSnap;
+	bool deferHydrateOnAppMiss = false;
+
+	if (wantAppProbe && parallelAppProbe) {
+		// Multi-lane parallel warm reload (mesh companions / GS overlapped wave): probe appSnap
+		// concurrently across lanes on getMVKCompileInitQueue() under shared_lock(ioLock),
+		// preserving 0 disk hydration on 100%-app-warm while avoiding caller-thread serialization.
+		blockAppSnap = std::make_shared<MVKBinaryArchiveSnapshot>();
+		blockAppSnap->archive = [pLookup->appSnap.archive retain];
+		blockAppSnap->gate = pLookup->appSnap.gate;
+		blockAppSnap->hasContent = pLookup->appSnap.hasContent;
+		if (pLookup->devCache) {
+			_asyncPendingDevCache = pLookup->devCache;
+			_asyncPendingDomain = pLookup->domain;
+			_asyncPendingDirectMSLNoApp = pLookup->directMSLLibraryWithoutAppCache;
+		}
+		if (wantDevProbe) {
+			if (pLookup->devCache->isHydrated()) {
+				auto devSnap = pLookup->devCache->snapshotForLookup(
+					pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+				if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+				if (devSnap.hasArchives()) {
+					blockDevSnap = std::make_shared<MVKPersistentBinaryArchiveCache::DomainSnapshot>(std::move(devSnap));
+				}
+			} else if (!pLookup->failOnCompileRequired) {
+				deferHydrateOnAppMiss = true;
+			}
+		}
+	} else {
+		// Step [1]: Probe populated app VkPipelineCache archive synchronously on the caller thread
+		// before consulting the auxiliary persistent cache so warm app hits pay zero disk hydration.
+		if (wantAppProbe) {
+			uint64_t hitStartTime = 0;
+			uint64_t hitObsStartNs = beginCallerHitTiming(hitStartTime);
+			id<MTLRenderPipelineState> hitPS = nil;
+			if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+				@autoreleasepool {
+					std::shared_lock<MVKSharedMutex> ioLk(pLookup->appSnap.gate->ioLock);
+					MVKSharedLockCapability ioCap(ioLk, pLookup->appSnap.gate->ioLock);
+					_asyncMeshDescCopy.binaryArchives = @[ pLookup->appSnap.archive ];
+					NSError* hitErr = nil;
+					hitPS = [_mtlDevice newRenderPipelineStateWithMeshDescriptor: _asyncMeshDescCopy
+																		 options: MTLPipelineOptionFailOnBinaryArchiveMiss
+																	  reflection: nil
+																		   error: &hitErr];
+					_asyncMeshDescCopy.binaryArchives = nil;
+				}
+			}
+			if (hitPS) {
+				if (pLookup->devCache) { pLookup->devCache->noteAppHit(pLookup->domain); }
+				{
+					lock_guard<mutex> lock(_completionLock);
+					_mtlRenderPipelineState = hitPS;
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitApp;
+					completeAsyncCallerHitLocked(hitStartTime, hitObsStartNs);
+				}
+				return;
+			}
+		}
+
+		// Step [2] snapshot: lazy single-flight disk hydration runs strictly on the API caller thread
+		// before dispatching to getMVKCompileInitQueue(); the block holds zero raw device pointers.
+		if (wantDevProbe) {
+			auto devSnap = pLookup->devCache->snapshotForLookup(
+				pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+			if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+			if (devSnap.hasArchives()) {
+				blockDevSnap = std::make_shared<MVKPersistentBinaryArchiveCache::DomainSnapshot>(std::move(devSnap));
+			}
+		}
 	}
 
-	// Retain ObjC objects independently for the dispatched block so even an immediate-completion
-	// callback racing with an await timeout + destroy cannot deallocate blockDev/blockDesc
-	// before @synchronized(blockDev) exits. Wrap archive+gate in MVKBinaryArchiveSnapshot so
-	// ~MVKBinaryArchiveSnapshot strictly releases archive BEFORE gate.reset (tempURL unlink),
-	// independent of Clang's reverse block-capture destruction order under -fno-objc-arc.
 	id<MTLDevice> blockDev = [_mtlDevice retain];
 	MTLMeshRenderPipelineDescriptor* blockDesc = [_asyncMeshDescCopy retain];
-	std::shared_ptr<MVKBinaryArchiveSnapshot> blockSnap;
-	if (_asyncBinArch && _asyncBinArchGate) {
-		blockSnap = std::make_shared<MVKBinaryArchiveSnapshot>();
-		blockSnap->archive = [_asyncBinArch retain];
-		blockSnap->gate = _asyncBinArchGate;
-		blockSnap->hasContent = pBinArchSnap->hasContent;
-	}
 
 	beginAsyncCompile(^{
 		@autoreleasepool {
-			// Fast-path warm binary archive probe (~0.05 ms on hit): gated strictly on
-			// wasRehydrated so fresh cold caches pay 0 guaranteed-miss probes. Uses
-			// shared_lock(ioLock) without @synchronized(blockDev) so parallel lanes hit
-			// concurrently (verified TSan-clean & 1.94x faster in binarchserial TEST D).
-			if (blockSnap && *blockSnap &&
-				blockSnap->gate->wasRehydrated.load(std::memory_order_acquire)) {
+			if (blockAppSnap && *blockAppSnap) {
 				id<MTLRenderPipelineState> hitPS = nil;
-				{
-					std::shared_lock<std::shared_mutex> ioLk(blockSnap->gate->ioLock);
-					blockDesc.binaryArchives = @[ blockSnap->archive ];
+				if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+					std::shared_lock<MVKSharedMutex> ioLk(blockAppSnap->gate->ioLock);
+					MVKSharedLockCapability ioCap(ioLk, blockAppSnap->gate->ioLock);
+					blockDesc.binaryArchives = @[ blockAppSnap->archive ];
 					NSError* hitErr = nil;
 					hitPS = [blockDev newRenderPipelineStateWithMeshDescriptor: blockDesc
 																	   options: MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -17778,14 +18263,40 @@ void MVKRenderPipelineCompiler::beginAsyncMTLRenderPipelineState(MTLMeshRenderPi
 																		 error: &hitErr];
 					blockDesc.binaryArchives = nil;
 				}
+				blockAppSnap->release();
 				if (hitPS) {
-					_asyncBinaryArchiveHit = true;
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitApp;
+					if (blockDevSnap) { blockDevSnap->release(); }
 					bool isLate = compileComplete(hitPS, nil);
 					@synchronized (blockDev) {
 						[hitPS release];
 					}
-					if (isLate) { destroy(); }
 					[blockDesc release];
+					if (isLate) { destroy(); }
+					[blockDev release];
+					return;
+				}
+				if (deferHydrateOnAppMiss) {
+					_asyncNeedsDevHydrateRetry = true;
+					bool isLate = compileComplete(nil, nil);
+					[blockDesc release];
+					if (isLate) { destroy(); }
+					[blockDev release];
+					return;
+				}
+			}
+			if (blockDevSnap && blockDevSnap->hasArchives()) {
+				id<MTLRenderPipelineState> hitPS =
+					MVKPersistentBinaryArchiveCache::probeMeshPipeline(blockDev, blockDesc, *blockDevSnap);
+				blockDevSnap->release();
+				if (hitPS) {
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitDevice;
+					bool isLate = compileComplete(hitPS, nil);
+					@synchronized (blockDev) {
+						[hitPS release];
+					}
+					[blockDesc release];
+					if (isLate) { destroy(); }
 					[blockDev release];
 					return;
 				}
@@ -17805,35 +18316,96 @@ void MVKRenderPipelineCompiler::beginAsyncMTLRenderPipelineState(MTLMeshRenderPi
 }
 
 void MVKRenderPipelineCompiler::beginAsyncMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc,
-																 const MVKBinaryArchiveSnapshot* pBinArchSnap,
-																 bool suppressOccupancyObs) {
+																 const MVKBinaryArchiveLookupSet* pLookup,
+																 bool suppressOccupancyObs,
+																 uint64_t* pOutDevSnapEpoch,
+																 bool parallelAppProbe) {
+	if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = 0; }
 	_asyncRenderDescCopy = [mtlRPLDesc copy];	// retained until ~MVKRenderPipelineCompiler()
 	_asyncSuppressOccupancyObs = suppressOccupancyObs;
-	_asyncBinaryArchiveHit = false;
+	_asyncBinaryArchiveHitMask = kMVKArchiveHitNone;
+	_asyncNeedsDevHydrateRetry = false;
+	_asyncPendingDevCache = nullptr;
+	_asyncPendingDomain = MVKPersistDomain::General;
+	_asyncPendingDirectMSLNoApp = false;
 
-	if (pBinArchSnap && pBinArchSnap->archive && pBinArchSnap->gate) {
-		_asyncBinArch = [pBinArchSnap->archive retain];
-		_asyncBinArchGate = pBinArchSnap->gate;
+	const bool wantAppProbe = mvkShouldProbeAppArchive(pLookup);
+	const bool wantDevProbe = mvkShouldProbeDevArchive(pLookup);
+	std::shared_ptr<MVKBinaryArchiveSnapshot> blockAppSnap;
+	std::shared_ptr<MVKPersistentBinaryArchiveCache::DomainSnapshot> blockDevSnap;
+	bool deferHydrateOnAppMiss = false;
+
+	if (wantAppProbe && parallelAppProbe) {
+		blockAppSnap = std::make_shared<MVKBinaryArchiveSnapshot>();
+		blockAppSnap->archive = [pLookup->appSnap.archive retain];
+		blockAppSnap->gate = pLookup->appSnap.gate;
+		blockAppSnap->hasContent = pLookup->appSnap.hasContent;
+		if (pLookup->devCache) {
+			_asyncPendingDevCache = pLookup->devCache;
+			_asyncPendingDomain = pLookup->domain;
+			_asyncPendingDirectMSLNoApp = pLookup->directMSLLibraryWithoutAppCache;
+		}
+		if (wantDevProbe) {
+			if (pLookup->devCache->isHydrated()) {
+				auto devSnap = pLookup->devCache->snapshotForLookup(
+					pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+				if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+				if (devSnap.hasArchives()) {
+					blockDevSnap = std::make_shared<MVKPersistentBinaryArchiveCache::DomainSnapshot>(std::move(devSnap));
+				}
+			} else if (!pLookup->failOnCompileRequired) {
+				deferHydrateOnAppMiss = true;
+			}
+		}
+	} else {
+		if (wantAppProbe) {
+			uint64_t hitStartTime = 0;
+			uint64_t hitObsStartNs = beginCallerHitTiming(hitStartTime);
+			id<MTLRenderPipelineState> hitPS = nil;
+			@autoreleasepool {
+				std::shared_lock<MVKSharedMutex> ioLk(pLookup->appSnap.gate->ioLock);
+				MVKSharedLockCapability ioCap(ioLk, pLookup->appSnap.gate->ioLock);
+				_asyncRenderDescCopy.binaryArchives = @[ pLookup->appSnap.archive ];
+				NSError* hitErr = nil;
+				hitPS = [_mtlDevice newRenderPipelineStateWithDescriptor: _asyncRenderDescCopy
+																 options: MTLPipelineOptionFailOnBinaryArchiveMiss
+															  reflection: nil
+																   error: &hitErr];
+				_asyncRenderDescCopy.binaryArchives = nil;
+			}
+			if (hitPS) {
+				if (pLookup->devCache) { pLookup->devCache->noteAppHit(pLookup->domain); }
+				{
+					lock_guard<mutex> lock(_completionLock);
+					_mtlRenderPipelineState = hitPS;
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitApp;
+					completeAsyncCallerHitLocked(hitStartTime, hitObsStartNs);
+				}
+				return;
+			}
+		}
+
+		if (wantDevProbe) {
+			auto devSnap = pLookup->devCache->snapshotForLookup(
+				pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+			if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+			if (devSnap.hasArchives()) {
+				blockDevSnap = std::make_shared<MVKPersistentBinaryArchiveCache::DomainSnapshot>(std::move(devSnap));
+			}
+		}
 	}
 
 	id<MTLDevice> blockDev = [_mtlDevice retain];
 	MTLRenderPipelineDescriptor* blockDesc = [_asyncRenderDescCopy retain];
-	std::shared_ptr<MVKBinaryArchiveSnapshot> blockSnap;
-	if (_asyncBinArch && _asyncBinArchGate) {
-		blockSnap = std::make_shared<MVKBinaryArchiveSnapshot>();
-		blockSnap->archive = [_asyncBinArch retain];
-		blockSnap->gate = _asyncBinArchGate;
-		blockSnap->hasContent = pBinArchSnap->hasContent;
-	}
 
 	beginAsyncCompile(^{
 		@autoreleasepool {
-			if (blockSnap && *blockSnap &&
-				blockSnap->gate->wasRehydrated.load(std::memory_order_acquire)) {
+			if (blockAppSnap && *blockAppSnap) {
 				id<MTLRenderPipelineState> hitPS = nil;
 				{
-					std::shared_lock<std::shared_mutex> ioLk(blockSnap->gate->ioLock);
-					blockDesc.binaryArchives = @[ blockSnap->archive ];
+					std::shared_lock<MVKSharedMutex> ioLk(blockAppSnap->gate->ioLock);
+					MVKSharedLockCapability ioCap(ioLk, blockAppSnap->gate->ioLock);
+					blockDesc.binaryArchives = @[ blockAppSnap->archive ];
 					NSError* hitErr = nil;
 					hitPS = [blockDev newRenderPipelineStateWithDescriptor: blockDesc
 																   options: MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -17841,16 +18413,42 @@ void MVKRenderPipelineCompiler::beginAsyncMTLRenderPipelineState(MTLRenderPipeli
 																	 error: &hitErr];
 					blockDesc.binaryArchives = nil;
 				}
+				blockAppSnap->release();
 				if (hitPS) {
-					_asyncBinaryArchiveHit = true;
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitApp;
+					if (blockDevSnap) { blockDevSnap->release(); }
 					bool isLate = compileComplete(hitPS, nil);
 					@synchronized (blockDev) {
 						[hitPS release];
+						[blockDesc release];
 					}
 					if (isLate) { destroy(); }
+					[blockDev release];
+					return;
+				}
+				if (deferHydrateOnAppMiss) {
+					_asyncNeedsDevHydrateRetry = true;
+					bool isLate = compileComplete(nil, nil);
 					@synchronized (blockDev) {
 						[blockDesc release];
 					}
+					if (isLate) { destroy(); }
+					[blockDev release];
+					return;
+				}
+			}
+			if (blockDevSnap && blockDevSnap->hasArchives()) {
+				id<MTLRenderPipelineState> hitPS =
+					MVKPersistentBinaryArchiveCache::probeRenderPipeline(blockDev, blockDesc, *blockDevSnap);
+				blockDevSnap->release();
+				if (hitPS) {
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitDevice;
+					bool isLate = compileComplete(hitPS, nil);
+					@synchronized (blockDev) {
+						[hitPS release];
+						[blockDesc release];
+					}
+					if (isLate) { destroy(); }
 					[blockDev release];
 					return;
 				}
@@ -17872,11 +18470,14 @@ void MVKRenderPipelineCompiler::beginAsyncMTLRenderPipelineState(MTLRenderPipeli
 }
 
 id<MTLRenderPipelineState> MVKRenderPipelineCompiler::awaitMTLRenderPipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
-																				  bool* pOutBinaryArchiveHit) {
-	if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = false; }
+																				  uint32_t* pOutBinaryArchiveHitMask,
+																				  uint64_t* pOutDevSnapEpoch) {
+	if (pOutBinaryArchiveHitMask) { *pOutBinaryArchiveHitMask = kMVKArchiveHitNone; }
 	std::string compObs;
 	std::string occObs;
 	id<MTLRenderPipelineState> rps = nil;
+	bool needHydrateRetry = false;
+	bool noteParallelAppHit = false;
 	{
 		unique_lock<mutex> lock(_completionLock);
 
@@ -17886,36 +18487,62 @@ id<MTLRenderPipelineState> MVKRenderPipelineCompiler::awaitMTLRenderPipelineStat
 		// via compileComplete -> _completionLock). On timeout (!_isCompileDone) the worker may
 		// still be executing on getMVKCompileInitQueue().
 		if (_isCompileDone) {
-			if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = _asyncBinaryArchiveHit; }
-			if (!_asyncSuppressOccupancyObs && mvkOccupancyObsFile() && _asyncMeshDescCopy) {
-				id<MTLRenderPipelineState> ps = _mtlRenderPipelineState;
-				NSUInteger objTEW = 0, meshTEW = 0, objCap = 0, meshCap = 0;
-				if (ps) {
-					if (@available(macOS 13.0, iOS 16.0, *)) {
-						objTEW = _asyncMeshDescCopy.objectFunction ? ps.objectThreadExecutionWidth : 0;
-						meshTEW = ps.meshThreadExecutionWidth;
-						objCap = _asyncMeshDescCopy.objectFunction ? ps.maxTotalThreadsPerObjectThreadgroup : 0;
-						meshCap = ps.maxTotalThreadsPerMeshThreadgroup;
-					}
+			if (_asyncNeedsDevHydrateRetry && _asyncPendingDevCache) {
+				needHydrateRetry = true;
+			} else {
+				if (pOutBinaryArchiveHitMask) { *pOutBinaryArchiveHitMask = _asyncBinaryArchiveHitMask; }
+				if ((_asyncBinaryArchiveHitMask & kMVKArchiveHitApp) != 0 && _asyncPendingDevCache) {
+					noteParallelAppHit = true;
 				}
-				char line[512];
-				int n = snprintf(line, sizeof(line),
-								 "mesh payload=%lu obj_tg=%lu mesh_tg=%lu obj_mult=%d mesh_mult=%d obj_tew=%lu mesh_tew=%lu obj_cap=%lu mesh_cap=%lu\n",
-								 (unsigned long)_asyncMeshDescCopy.payloadMemoryLength,
-								 (unsigned long)_asyncMeshDescCopy.maxTotalThreadsPerObjectThreadgroup,
-								 (unsigned long)_asyncMeshDescCopy.maxTotalThreadsPerMeshThreadgroup,
-								 _asyncMeshDescCopy.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
-								 _asyncMeshDescCopy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
-								 (unsigned long)objTEW,
-								 (unsigned long)meshTEW,
-								 (unsigned long)objCap,
-								 (unsigned long)meshCap);
-				mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+				if (!_asyncSuppressOccupancyObs && mvkOccupancyObsFile() && _asyncMeshDescCopy) {
+					id<MTLRenderPipelineState> ps = _mtlRenderPipelineState;
+					NSUInteger objTEW = 0, meshTEW = 0, objCap = 0, meshCap = 0;
+					if (ps) {
+						if (@available(macOS 13.0, iOS 16.0, *)) {
+							objTEW = _asyncMeshDescCopy.objectFunction ? ps.objectThreadExecutionWidth : 0;
+							meshTEW = ps.meshThreadExecutionWidth;
+							objCap = _asyncMeshDescCopy.objectFunction ? ps.maxTotalThreadsPerObjectThreadgroup : 0;
+							meshCap = ps.maxTotalThreadsPerMeshThreadgroup;
+						}
+					}
+					char line[512];
+					int n = snprintf(line, sizeof(line),
+									 "mesh payload=%lu obj_tg=%lu mesh_tg=%lu obj_mult=%d mesh_mult=%d obj_tew=%lu mesh_tew=%lu obj_cap=%lu mesh_cap=%lu\n",
+									 (unsigned long)_asyncMeshDescCopy.payloadMemoryLength,
+									 (unsigned long)_asyncMeshDescCopy.maxTotalThreadsPerObjectThreadgroup,
+									 (unsigned long)_asyncMeshDescCopy.maxTotalThreadsPerMeshThreadgroup,
+									 _asyncMeshDescCopy.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+									 _asyncMeshDescCopy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+									 (unsigned long)objTEW,
+									 (unsigned long)meshTEW,
+									 (unsigned long)objCap,
+									 (unsigned long)meshCap);
+					mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+				}
+				rps = [_mtlRenderPipelineState retain];
 			}
 		}
-
-		rps = [_mtlRenderPipelineState retain];
 	}
+	if (needHydrateRetry) {
+		MVKBinaryArchiveLookupSet retryLookup;
+		retryLookup.devCache = _asyncPendingDevCache;
+		retryLookup.domain = _asyncPendingDomain;
+		retryLookup.failOnCompileRequired = false;
+		retryLookup.directMSLLibraryWithoutAppCache = _asyncPendingDirectMSLNoApp;
+		uint32_t retryHitMask = kMVKArchiveHitNone;
+		uint64_t retryEpoch = 0;
+		MVKRenderPipelineCompiler* retryPLC = new MVKRenderPipelineCompiler(_owner);
+		if (_asyncMeshDescCopy) {
+			rps = retryPLC->newMTLRenderPipelineState(_asyncMeshDescCopy, &deferredDiag, &retryLookup, &retryHitMask, &retryEpoch, nullptr, _asyncSuppressOccupancyObs);
+		} else if (_asyncRenderDescCopy) {
+			rps = retryPLC->newMTLRenderPipelineState(_asyncRenderDescCopy, &deferredDiag, &retryLookup, &retryHitMask, &retryEpoch, nullptr);
+		}
+		retryPLC->destroy();
+		if (pOutBinaryArchiveHitMask) { *pOutBinaryArchiveHitMask = retryHitMask; }
+		if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = retryEpoch; }
+		return rps;
+	}
+	if (noteParallelAppHit) { _asyncPendingDevCache->noteAppHit(_asyncPendingDomain); }
 	if (!compObs.empty()) { deferredDiag.compileObs.push_back(std::move(compObs)); }
 	if (!occObs.empty()) { deferredDiag.fileObs.emplace_back(mvkOccupancyObsFile(), std::move(occObs)); }
 	return rps;
@@ -17938,8 +18565,6 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
 		}
 	}
 	[_asyncMeshDescCopy release];
-	[_asyncBinArch release];
-	_asyncBinArchGate.reset();	// MUST run after [_asyncBinArch release] so tempURL outlives archive
 }
 
 
@@ -17947,7 +18572,14 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
 #pragma mark MVKComputePipelineCompiler
 
 id<MTLComputePipelineState> MVKComputePipelineCompiler::newMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc,
-																						 MVKDeferredCompileDiagnostics* pDeferredDiag) {
+																				   MVKDeferredCompileDiagnostics* pDeferredDiag,
+																				   const MVKBinaryArchiveLookupSet* pLookup,
+																				   uint32_t* pOutHitMask,
+																				   uint64_t* pOutDevSnapEpoch,
+																				   MVKPipelineCache* pColdMissAppCache,
+																				   bool coldMissUseRTAppArchive) {
+	if (pOutHitMask) { *pOutHitMask = kMVKArchiveHitNone; }
+	if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = 0; }
 	// compile runs entirely under _completionLock, and so did the width-probe / occupancy
 	// records below — an fopen()/fwrite()/fclose() on the same lock the Metal compile-completion
 	// handler takes. All records are now FORMATTED under the lock and WRITTEN after it.
@@ -17957,19 +18589,75 @@ id<MTLComputePipelineState> MVKComputePipelineCompiler::newMTLComputePipelineSta
 	std::string widthObs;
 	std::string occObs;
 	id<MTLComputePipelineState> cps = nil;
+
+	bool callerHit = false;
+	uint64_t hitStartTime = 0;
+	uint64_t hitObsStartNs = 0;
+	id<MTLComputePipelineState> hitPS = nil;
+	if (pLookup) {
+		hitObsStartNs = beginCallerHitTiming(hitStartTime);
+		uint32_t hitMask = kMVKArchiveHitNone;
+		descCopy.binaryArchives = nil;
+		if (pLookup->appRTCache) {
+			hitPS = pLookup->appRTCache->probeMTLBinaryArchiveRTHit(descCopy);
+			if (hitPS) {
+				hitMask = kMVKArchiveHitApp;
+				if (pLookup->devCache) { pLookup->devCache->noteAppHit(pLookup->domain); }
+			}
+		} else if (mvkShouldProbeAppArchive(pLookup)) {
+			@autoreleasepool {
+				std::shared_lock<MVKSharedMutex> ioLk(pLookup->appSnap.gate->ioLock);
+				MVKSharedLockCapability ioCap(ioLk, pLookup->appSnap.gate->ioLock);
+				descCopy.binaryArchives = @[ pLookup->appSnap.archive ];
+				NSError* hitErr = nil;
+				hitPS = [mtlDev newComputePipelineStateWithDescriptor: descCopy
+															  options: MTLPipelineOptionFailOnBinaryArchiveMiss
+														   reflection: nil
+																error: &hitErr];
+				descCopy.binaryArchives = nil;
+			}
+			if (hitPS) {
+				hitMask = kMVKArchiveHitApp;
+				if (pLookup->devCache) { pLookup->devCache->noteAppHit(pLookup->domain); }
+			}
+		}
+		if (!hitPS && mvkShouldProbeDevArchive(pLookup)) {
+			auto devSnap = pLookup->devCache->snapshotForLookup(
+				pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+			if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+			if (devSnap.hasArchives()) {
+				hitPS = MVKPersistentBinaryArchiveCache::probeComputePipeline(mtlDev, descCopy, devSnap);
+				if (hitPS) { hitMask = kMVKArchiveHitDevice; }
+			}
+			devSnap.release();
+		}
+		if (hitPS) {
+			callerHit = true;
+			if (pOutHitMask) { *pOutHitMask = hitMask; }
+		}
+	}
+	if (!callerHit && pColdMissAppCache) {
+		if (coldMissUseRTAppArchive) { pColdMissAppCache->applyMTLBinaryArchiveRT(descCopy); }
+		else                         { pColdMissAppCache->applyMTLBinaryArchive(descCopy); }
+	}
 	{
 		unique_lock<mutex> lock(_completionLock);
-
-		compile(lock, compObs, ^{
-			@synchronized (mtlDev) {
-				[mtlDev newComputePipelineStateWithDescriptor: descCopy
-													  options: MTLPipelineOptionNone
-											completionHandler: ^(id<MTLComputePipelineState> ps, MTLComputePipelineReflection*, NSError* error) {
-												bool isLate = compileComplete(ps, error);
-												if (isLate) { destroy(); }
-											}];
-			}
-		}, pDeferredDiag);
+		if (callerHit) {
+			_mtlComputePipelineState = hitPS;
+			hitPS = nil;
+			completeCallerHitLocked(hitStartTime, hitObsStartNs, compObs);
+		} else {
+			compile(lock, compObs, ^{
+				@synchronized (mtlDev) {
+					[mtlDev newComputePipelineStateWithDescriptor: descCopy
+														  options: MTLPipelineOptionNone
+												completionHandler: ^(id<MTLComputePipelineState> ps, MTLComputePipelineReflection*, NSError* error) {
+													bool isLate = compileComplete(ps, error);
+													if (isLate) { destroy(); }
+												}];
+				}
+			}, pDeferredDiag);
+		}
 
 		if (mvkWidthProbeFile()) {
 			id<MTLComputePipelineState> ps = _mtlComputePipelineState;	// still under _completionLock
@@ -18012,33 +18700,94 @@ id<MTLComputePipelineState> MVKComputePipelineCompiler::newMTLComputePipelineSta
 }
 
 void MVKComputePipelineCompiler::beginAsyncMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc,
-																   const MVKBinaryArchiveSnapshot* pBinArchSnap) {
+																   const MVKBinaryArchiveLookupSet* pLookup,
+																   uint64_t* pOutDevSnapEpoch,
+																   bool parallelAppProbe) {
+	if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = 0; }
 	_asyncComputeDescCopy = [plDesc copy];		// retained until ~MVKComputePipelineCompiler()
-	_asyncBinaryArchiveHit = false;
+	_asyncBinaryArchiveHitMask = kMVKArchiveHitNone;
+	_asyncNeedsDevHydrateRetry = false;
+	_asyncPendingDevCache = nullptr;
+	_asyncPendingDomain = MVKPersistDomain::General;
+	_asyncPendingDirectMSLNoApp = false;
 
-	if (pBinArchSnap && pBinArchSnap->archive && pBinArchSnap->gate) {
-		_asyncBinArch = [pBinArchSnap->archive retain];
-		_asyncBinArchGate = pBinArchSnap->gate;
+	const bool wantAppProbe = mvkShouldProbeAppArchive(pLookup);
+	const bool wantDevProbe = mvkShouldProbeDevArchive(pLookup);
+	std::shared_ptr<MVKBinaryArchiveSnapshot> blockAppSnap;
+	std::shared_ptr<MVKPersistentBinaryArchiveCache::DomainSnapshot> blockDevSnap;
+	bool deferHydrateOnAppMiss = false;
+
+	if (wantAppProbe && parallelAppProbe) {
+		blockAppSnap = std::make_shared<MVKBinaryArchiveSnapshot>();
+		blockAppSnap->archive = [pLookup->appSnap.archive retain];
+		blockAppSnap->gate = pLookup->appSnap.gate;
+		blockAppSnap->hasContent = pLookup->appSnap.hasContent;
+		if (pLookup->devCache) {
+			_asyncPendingDevCache = pLookup->devCache;
+			_asyncPendingDomain = pLookup->domain;
+			_asyncPendingDirectMSLNoApp = pLookup->directMSLLibraryWithoutAppCache;
+		}
+		if (wantDevProbe) {
+			if (pLookup->devCache->isHydrated()) {
+				auto devSnap = pLookup->devCache->snapshotForLookup(
+					pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+				if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+				if (devSnap.hasArchives()) {
+					blockDevSnap = std::make_shared<MVKPersistentBinaryArchiveCache::DomainSnapshot>(std::move(devSnap));
+				}
+			} else if (!pLookup->failOnCompileRequired) {
+				deferHydrateOnAppMiss = true;
+			}
+		}
+	} else {
+		if (wantAppProbe) {
+			uint64_t hitStartTime = 0;
+			uint64_t hitObsStartNs = beginCallerHitTiming(hitStartTime);
+			id<MTLComputePipelineState> hitPS = nil;
+			@autoreleasepool {
+				std::shared_lock<MVKSharedMutex> ioLk(pLookup->appSnap.gate->ioLock);
+				MVKSharedLockCapability ioCap(ioLk, pLookup->appSnap.gate->ioLock);
+				_asyncComputeDescCopy.binaryArchives = @[ pLookup->appSnap.archive ];
+				NSError* hitErr = nil;
+				hitPS = [_mtlDevice newComputePipelineStateWithDescriptor: _asyncComputeDescCopy
+																  options: MTLPipelineOptionFailOnBinaryArchiveMiss
+															   reflection: nil
+																	error: &hitErr];
+				_asyncComputeDescCopy.binaryArchives = nil;
+			}
+			if (hitPS) {
+				if (pLookup->devCache) { pLookup->devCache->noteAppHit(pLookup->domain); }
+				{
+					lock_guard<mutex> lock(_completionLock);
+					_mtlComputePipelineState = hitPS;
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitApp;
+					completeAsyncCallerHitLocked(hitStartTime, hitObsStartNs);
+				}
+				return;
+			}
+		}
+
+		if (wantDevProbe) {
+			auto devSnap = pLookup->devCache->snapshotForLookup(
+				pLookup->domain, pLookup->failOnCompileRequired, pLookup->directMSLLibraryWithoutAppCache);
+			if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = devSnap.sealEpoch; }
+			if (devSnap.hasArchives()) {
+				blockDevSnap = std::make_shared<MVKPersistentBinaryArchiveCache::DomainSnapshot>(std::move(devSnap));
+			}
+		}
 	}
 
 	id<MTLDevice> blockDev = [_mtlDevice retain];
 	MTLComputePipelineDescriptor* blockDesc = [_asyncComputeDescCopy retain];
-	std::shared_ptr<MVKBinaryArchiveSnapshot> blockSnap;
-	if (_asyncBinArch && _asyncBinArchGate) {
-		blockSnap = std::make_shared<MVKBinaryArchiveSnapshot>();
-		blockSnap->archive = [_asyncBinArch retain];
-		blockSnap->gate = _asyncBinArchGate;
-		blockSnap->hasContent = pBinArchSnap->hasContent;
-	}
 
 	beginAsyncCompile(^{
 		@autoreleasepool {
-			if (blockSnap && *blockSnap &&
-				blockSnap->gate->wasRehydrated.load(std::memory_order_acquire)) {
+			if (blockAppSnap && *blockAppSnap) {
 				id<MTLComputePipelineState> hitPS = nil;
 				{
-					std::shared_lock<std::shared_mutex> ioLk(blockSnap->gate->ioLock);
-					blockDesc.binaryArchives = @[ blockSnap->archive ];
+					std::shared_lock<MVKSharedMutex> ioLk(blockAppSnap->gate->ioLock);
+					MVKSharedLockCapability ioCap(ioLk, blockAppSnap->gate->ioLock);
+					blockDesc.binaryArchives = @[ blockAppSnap->archive ];
 					NSError* hitErr = nil;
 					hitPS = [blockDev newComputePipelineStateWithDescriptor: blockDesc
 																	options: MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -18046,14 +18795,40 @@ void MVKComputePipelineCompiler::beginAsyncMTLComputePipelineState(MTLComputePip
 																	  error: &hitErr];
 					blockDesc.binaryArchives = nil;
 				}
+				blockAppSnap->release();
 				if (hitPS) {
-					_asyncBinaryArchiveHit = true;
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitApp;
+					if (blockDevSnap) { blockDevSnap->release(); }
 					bool isLate = compileComplete(hitPS, nil);
 					@synchronized (blockDev) {
 						[hitPS release];
 					}
-					if (isLate) { destroy(); }
 					[blockDesc release];
+					if (isLate) { destroy(); }
+					[blockDev release];
+					return;
+				}
+				if (deferHydrateOnAppMiss) {
+					_asyncNeedsDevHydrateRetry = true;
+					bool isLate = compileComplete(nil, nil);
+					[blockDesc release];
+					if (isLate) { destroy(); }
+					[blockDev release];
+					return;
+				}
+			}
+			if (blockDevSnap && blockDevSnap->hasArchives()) {
+				id<MTLComputePipelineState> hitPS =
+					MVKPersistentBinaryArchiveCache::probeComputePipeline(blockDev, blockDesc, *blockDevSnap);
+				blockDevSnap->release();
+				if (hitPS) {
+					_asyncBinaryArchiveHitMask = kMVKArchiveHitDevice;
+					bool isLate = compileComplete(hitPS, nil);
+					@synchronized (blockDev) {
+						[hitPS release];
+					}
+					[blockDesc release];
+					if (isLate) { destroy(); }
 					[blockDev release];
 					return;
 				}
@@ -18073,46 +18848,73 @@ void MVKComputePipelineCompiler::beginAsyncMTLComputePipelineState(MTLComputePip
 }
 
 id<MTLComputePipelineState> MVKComputePipelineCompiler::awaitMTLComputePipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
-																					 bool* pOutBinaryArchiveHit) {
-	if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = false; }
+																					 uint32_t* pOutBinaryArchiveHitMask,
+																					 uint64_t* pOutDevSnapEpoch) {
+	if (pOutBinaryArchiveHitMask) { *pOutBinaryArchiveHitMask = kMVKArchiveHitNone; }
 	std::string compObs;
 	std::string widthObs;
 	std::string occObs;
 	id<MTLComputePipelineState> cps = nil;
+	bool needHydrateRetry = false;
+	bool noteParallelAppHit = false;
 	{
 		unique_lock<mutex> lock(_completionLock);
 
 		awaitCompile(lock, compObs, deferredDiag);
 
 		if (_isCompileDone) {
-			if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = _asyncBinaryArchiveHit; }
-			if (mvkWidthProbeFile() && _asyncComputeDescCopy) {
-				id<MTLComputePipelineState> ps = _mtlComputePipelineState;
-				char line[512];
-				int n = snprintf(line, sizeof(line), "tew=%lu tg=%lu cap=%lu fn=%s label=%s\n",
-								 ps ? (unsigned long)ps.threadExecutionWidth : 0ul,
-								 (unsigned long)_asyncComputeDescCopy.maxTotalThreadsPerThreadgroup,
-								 ps ? (unsigned long)ps.maxTotalThreadsPerThreadgroup : 0ul,
-								 _asyncComputeDescCopy.computeFunction.name.UTF8String ?: "?",
-								 _asyncComputeDescCopy.label.UTF8String ?: "-");
-				mvkAppendBoundedObsLine(widthObs, line, n, sizeof(line));
-			}
-			if (mvkOccupancyObsFile() && _asyncComputeDescCopy) {
-				id<MTLComputePipelineState> ps = _mtlComputePipelineState;
-				char line[512];
-				int n = snprintf(line, sizeof(line), "compute tg=%lu cap=%lu tew=%lu stack=%lu tgmult=%d fn=%s\n",
-								 (unsigned long)_asyncComputeDescCopy.maxTotalThreadsPerThreadgroup,
-								 ps ? (unsigned long)ps.maxTotalThreadsPerThreadgroup : 0ul,
-								 ps ? (unsigned long)ps.threadExecutionWidth : 0ul,
-								 (unsigned long)_asyncComputeDescCopy.maxCallStackDepth,
-								 _asyncComputeDescCopy.threadGroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
-								 _asyncComputeDescCopy.computeFunction.name.UTF8String ?: "?");
-				mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+			if (_asyncNeedsDevHydrateRetry && _asyncPendingDevCache) {
+				needHydrateRetry = true;
+			} else {
+				if (pOutBinaryArchiveHitMask) { *pOutBinaryArchiveHitMask = _asyncBinaryArchiveHitMask; }
+				if ((_asyncBinaryArchiveHitMask & kMVKArchiveHitApp) != 0 && _asyncPendingDevCache) {
+					noteParallelAppHit = true;
+				}
+				if (mvkWidthProbeFile() && _asyncComputeDescCopy) {
+					id<MTLComputePipelineState> ps = _mtlComputePipelineState;
+					char line[512];
+					int n = snprintf(line, sizeof(line), "tew=%lu tg=%lu cap=%lu fn=%s label=%s\n",
+									 ps ? (unsigned long)ps.threadExecutionWidth : 0ul,
+									 (unsigned long)_asyncComputeDescCopy.maxTotalThreadsPerThreadgroup,
+									 ps ? (unsigned long)ps.maxTotalThreadsPerThreadgroup : 0ul,
+									 _asyncComputeDescCopy.computeFunction.name.UTF8String ?: "?",
+									 _asyncComputeDescCopy.label.UTF8String ?: "-");
+					mvkAppendBoundedObsLine(widthObs, line, n, sizeof(line));
+				}
+				if (mvkOccupancyObsFile() && _asyncComputeDescCopy) {
+					id<MTLComputePipelineState> ps = _mtlComputePipelineState;
+					char line[512];
+					int n = snprintf(line, sizeof(line), "compute tg=%lu cap=%lu tew=%lu stack=%lu tgmult=%d fn=%s\n",
+									 (unsigned long)_asyncComputeDescCopy.maxTotalThreadsPerThreadgroup,
+									 ps ? (unsigned long)ps.maxTotalThreadsPerThreadgroup : 0ul,
+									 ps ? (unsigned long)ps.threadExecutionWidth : 0ul,
+									 (unsigned long)_asyncComputeDescCopy.maxCallStackDepth,
+									 _asyncComputeDescCopy.threadGroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+									 _asyncComputeDescCopy.computeFunction.name.UTF8String ?: "?");
+					mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+				}
+				cps = [_mtlComputePipelineState retain];
 			}
 		}
-
-		cps = [_mtlComputePipelineState retain];
 	}
+	if (needHydrateRetry) {
+		MVKBinaryArchiveLookupSet retryLookup;
+		retryLookup.devCache = _asyncPendingDevCache;
+		retryLookup.domain = _asyncPendingDomain;
+		retryLookup.failOnCompileRequired = false;
+		retryLookup.directMSLLibraryWithoutAppCache = _asyncPendingDirectMSLNoApp;
+		uint32_t retryHitMask = kMVKArchiveHitNone;
+		uint64_t retryEpoch = 0;
+		MVKComputePipelineCompiler* retryPLC = new MVKComputePipelineCompiler(_owner, _compilerType.c_str());
+		if (_asyncComputeDescCopy) {
+			cps = retryPLC->newMTLComputePipelineState(_asyncComputeDescCopy, &deferredDiag, &retryLookup, &retryHitMask, &retryEpoch, nullptr, false);
+		}
+		retryPLC->destroy();
+		if (pOutBinaryArchiveHitMask) { *pOutBinaryArchiveHitMask = retryHitMask; }
+		if (pOutDevSnapEpoch) { *pOutDevSnapEpoch = retryEpoch; }
+		return cps;
+	}
+	if (noteParallelAppHit) { _asyncPendingDevCache->noteAppHit(_asyncPendingDomain); }
 	if (!compObs.empty()) { deferredDiag.compileObs.push_back(std::move(compObs)); }
 	if (!widthObs.empty()) { deferredDiag.fileObs.emplace_back(mvkWidthProbeFile(), std::move(widthObs)); }
 	if (!occObs.empty()) { deferredDiag.fileObs.emplace_back(mvkOccupancyObsFile(), std::move(occObs)); }
@@ -18135,8 +18937,6 @@ MVKComputePipelineCompiler::~MVKComputePipelineCompiler() {
 		}
 	}
 	[_asyncComputeDescCopy release];
-	[_asyncBinArch release];
-	_asyncBinArchGate.reset();	// MUST run after [_asyncBinArch release] so tempURL outlives archive
 }
 
 

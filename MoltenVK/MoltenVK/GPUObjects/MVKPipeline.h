@@ -43,6 +43,7 @@
 
 class MVKCommandEncoder;
 class MVKPipelineCache;
+class MVKPersistentBinaryArchiveCache;
 struct MVKVulkanGraphicsCommandEncoderState;
 
 struct MVKShaderImplicitRezBinding {
@@ -1864,6 +1865,11 @@ protected:
 					   const MVKSmallVector<uint32_t, 8>& stageTraceCalls,
 					   uint32_t visibleFnCnt);
 
+	id<MTLComputePipelineState> compilePrimaryRTComputePipeline(MTLComputePipelineDescriptor* plDesc,
+																bool hasDirectMSLLibrary);
+	id<MTLComputePipelineState> compileLazyTwinRTComputePipeline(MVKVulkanAPIDeviceObject* owner,
+																 MTLComputePipelineDescriptor* plDesc);
+
 	/**
 	 * A library pipeline's retained copy of one shader stage. The create-info's
 	 * pointer members point into the owning struct's storage, so the containing
@@ -1958,10 +1964,9 @@ protected:
 struct MVKBinaryArchiveGate {
 	// Reader/writer lock synchronizing Metal MTLBinaryArchive accesses strictly outside
 	// MVKPipelineCache::_shaderCacheLock:
-	// shared reader lock for read-only FailOnBinaryArchiveMiss probes (no device-level ObjC monitor;
-	//  verified crash-free, TSan-clean, and 1.94x faster in tests TEST D).
+	// - shared reader lock for read-only FailOnBinaryArchiveMiss probes (no device-level ObjC monitor).
 	// - exclusive writer lock for mutations (add*PipelineFunctionsWithDescriptor: and serializeToURL:).
-	std::shared_mutex ioLock;
+	MVKSharedMutex ioLock;
 	NSURL* tempURL = nil;	// retained; removed and released when the last holder drops
 	// Monotonic generation incremented under exclusive ioLock after every successful
 	// add*PipelineFunctionsWithDescriptor: (and on rehydration) so serializeToURL: under
@@ -1971,10 +1976,23 @@ struct MVKBinaryArchiveGate {
 	// Gates beginAsync* FailOnBinaryArchiveMiss pre-probes so fresh cold caches pay 0
 	// guaranteed-miss probes while rehydrated caches still deliver immediate archive hits.
 	std::atomic<bool> wasRehydrated{false};
-	// Last addGeneration successfully written by serializeToURL: (guarded by ioLock).
-	uint64_t serializedGeneration = 0;
+	// Last addGeneration successfully written by serializeToURL: (updated under exclusive ioLock).
+	std::atomic<uint64_t> serializedGeneration{0};
 
 	~MVKBinaryArchiveGate();
+};
+
+/** Isolated storage domain within the device persistent Metal binary archive cache. */
+enum class MVKPersistDomain : uint8_t {
+	General = 0,
+	RT      = 1,
+};
+
+/** Bitmask identifying which binary archive layer served a pipeline state hit. */
+enum MVKBinaryArchiveHitMask : uint32_t {
+	kMVKArchiveHitNone   = 0,
+	kMVKArchiveHitApp    = 1u << 0,	// Hit in app VkPipelineCache archive
+	kMVKArchiveHitDevice = 1u << 1,	// Hit in device persistent binary archive cache
 };
 
 /**
@@ -2017,6 +2035,19 @@ struct MVKBinaryArchiveSnapshot {
 	}
 
 	explicit operator bool() const { return archive != nil && gate != nullptr; }
+};
+
+/**
+ * Aggregates the optional application VkPipelineCache snapshot and device persistent
+ * binary archive cache participating in a pipeline compilation lookup.
+ */
+struct MVKBinaryArchiveLookupSet {
+	MVKBinaryArchiveSnapshot appSnap;
+	MVKPipelineCache* appRTCache = nullptr;
+	MVKPersistentBinaryArchiveCache* devCache = nullptr;
+	MVKPersistDomain domain = MVKPersistDomain::General;
+	bool failOnCompileRequired = false;
+	bool directMSLLibraryWithoutAppCache = false;
 };
 
 /** Represents a Vulkan pipeline cache. */
@@ -2136,6 +2167,16 @@ public:
 	 * item 12).
 	 */
 	void applyMTLBinaryArchiveRT(MTLComputePipelineDescriptor* plDesc);
+
+	/** Returns whether this cache's RT MTLBinaryArchive already contains rehydrated or added content. */
+	bool hasRTBinaryArchiveContent() MVK_EXCLUDES(_shaderCacheLock);
+
+	/**
+	 * Probes this cache's RT MTLBinaryArchive via MTLPipelineOptionFailOnBinaryArchiveMiss
+	 * when RT content is present, returning a +1 retained MTLComputePipelineState on hit or
+	 * nil on miss, and always resetting `plDesc.binaryArchives = nil`.
+	 */
+	id<MTLComputePipelineState> probeMTLBinaryArchiveRTHit(MTLComputePipelineDescriptor* plDesc) MVK_EXCLUDES(_shaderCacheLock);
 
 	/** Returns the live thread-safe handle to this cache (null if created EXTERNALLY_SYNCHRONIZED). */
 	std::shared_ptr<MVKLivePipelineCacheHandle> getLiveHandle() const { return _liveHandle; }
@@ -2261,41 +2302,55 @@ public:
 	 * nanoseconds, an error will be generated and logged, and nil will be returned.
 	 */
 	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc,
-														 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+														 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr,
+														 const MVKBinaryArchiveLookupSet* pLookup = nullptr,
+														 uint32_t* pOutHitMask = nullptr,
+														 uint64_t* pOutDevSnapEpoch = nullptr,
+														 MVKPipelineCache* pColdMissAppCache = nullptr);
 
 	/**
 	 * As above, but compiled from an object/mesh render pipeline descriptor
 	 * (the GS->mesh geometry-shader emulation path). Same one-shot contract.
 	 */
 	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLMeshRenderPipelineDescriptor* mtlRPLDesc,
-														 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+														 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr,
+														 const MVKBinaryArchiveLookupSet* pLookup = nullptr,
+														 uint32_t* pOutHitMask = nullptr,
+														 uint64_t* pOutDevSnapEpoch = nullptr,
+														 MVKPipelineCache* pColdMissAppCache = nullptr,
+														 bool suppressOccupancyObs = false);
 
 	/**
-	 * Begins an asynchronous mesh render pipeline compilation (and optional unlocked binary archive
-	 * population under `pBinArchSnap->gate->ioLock`) on an overcommit compile-init queue without
-	 * blocking the caller. Must be paired with awaitMTLRenderPipelineState and destroy.
+	 * Begins an asynchronous mesh render pipeline compilation (with optional app and device
+	 * binary archive lookup) on an overcommit compile-init queue without blocking the caller.
+	 * Must be paired with awaitMTLRenderPipelineState() and destroy().
 	 */
 	void beginAsyncMTLRenderPipelineState(MTLMeshRenderPipelineDescriptor* mtlRPLDesc,
-										  const MVKBinaryArchiveSnapshot* pBinArchSnap = nullptr,
-										  bool suppressOccupancyObs = false);
+										  const MVKBinaryArchiveLookupSet* pLookup = nullptr,
+										  bool suppressOccupancyObs = false,
+										  uint64_t* pOutDevSnapEpoch = nullptr,
+										  bool parallelAppProbe = false);
 
 	/**
-	 * Begins an asynchronous plain-raster render pipeline compilation (and optional unlocked binary
-	 * archive probe under `pBinArchSnap->gate->ioLock`) on an overcommit compile-init queue without
-	 * blocking the caller. Must be paired with awaitMTLRenderPipelineState and destroy.
+	 * Begins an asynchronous plain-raster render pipeline compilation (with optional app and
+	 * device binary archive lookup) on an overcommit compile-init queue without blocking the caller.
+	 * Must be paired with awaitMTLRenderPipelineState() and destroy().
 	 */
 	void beginAsyncMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc,
-										  const MVKBinaryArchiveSnapshot* pBinArchSnap = nullptr,
-										  bool suppressOccupancyObs = false);
+										  const MVKBinaryArchiveLookupSet* pLookup = nullptr,
+										  bool suppressOccupancyObs = false,
+										  uint64_t* pOutDevSnapEpoch = nullptr,
+										  bool parallelAppProbe = false);
 
 	/**
-	 * Awaits a mesh render pipeline compilation initiated by beginAsyncMTLRenderPipelineState.
+	 * Awaits a render pipeline compilation initiated by beginAsyncMTLRenderPipelineState().
 	 * Buffers all errors and observation lines into `deferredDiag` strictly without I/O under locks.
-	 * Sets `*pOutBinaryArchiveHit = true` when the PSO was served directly from the binary archive
-	 * via MTLPipelineOptionFailOnBinaryArchiveMiss (skipping redundant post-compile archive add*).
+	 * Sets `*pOutBinaryArchiveHitMask` to the MVKBinaryArchiveHitMask bitmask indicating which
+	 * binary archive layer served the PSO via MTLPipelineOptionFailOnBinaryArchiveMiss.
 	 */
 	id<MTLRenderPipelineState> awaitMTLRenderPipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
-														   bool* pOutBinaryArchiveHit = nullptr);
+														   uint32_t* pOutBinaryArchiveHitMask = nullptr,
+														   uint64_t* pOutDevSnapEpoch = nullptr);
 
 
 #pragma mark Construction
@@ -2313,10 +2368,12 @@ protected:
 	id<MTLRenderPipelineState> _mtlRenderPipelineState = nil;
 	MTLMeshRenderPipelineDescriptor* _asyncMeshDescCopy = nil;	// retained until ~MVKRenderPipelineCompiler()
 	MTLRenderPipelineDescriptor* _asyncRenderDescCopy = nil;	// retained until ~MVKRenderPipelineCompiler()
-	id<MTLBinaryArchive> _asyncBinArch = nil;					// retained until ~MVKRenderPipelineCompiler
-	std::shared_ptr<MVKBinaryArchiveGate> _asyncBinArchGate;
 	bool _asyncSuppressOccupancyObs = false;
-	bool _asyncBinaryArchiveHit = false;
+	uint32_t _asyncBinaryArchiveHitMask = kMVKArchiveHitNone;
+	bool _asyncNeedsDevHydrateRetry = false;
+	MVKPersistentBinaryArchiveCache* _asyncPendingDevCache = nullptr;	// non-owning; API-thread only
+	MVKPersistDomain _asyncPendingDomain = MVKPersistDomain::General;
+	bool _asyncPendingDirectMSLNoApp = false;
 };
 
 
@@ -2339,22 +2396,30 @@ public:
 	 * nanoseconds, an error will be generated and logged, and nil will be returned.
 	 */
 	id<MTLComputePipelineState> newMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc,
-														   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+														   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr,
+														   const MVKBinaryArchiveLookupSet* pLookup = nullptr,
+														   uint32_t* pOutHitMask = nullptr,
+														   uint64_t* pOutDevSnapEpoch = nullptr,
+														   MVKPipelineCache* pColdMissAppCache = nullptr,
+														   bool coldMissUseRTAppArchive = false);
 
 	/**
 	 * Initiates an asynchronous compute pipeline compilation on getMVKCompileInitQueue()
-	 * without blocking the caller, probing `pBinArchSnap` via FailOnBinaryArchiveMiss under
-	 * `gate->ioLock` first when populated. Must be paired with awaitMTLComputePipelineState.
+	 * without blocking the caller, probing optional app and device binary archives via
+	 * FailOnBinaryArchiveMiss first. Must be paired with awaitMTLComputePipelineState().
 	 */
 	void beginAsyncMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc,
-										   const MVKBinaryArchiveSnapshot* pBinArchSnap = nullptr);
+										   const MVKBinaryArchiveLookupSet* pLookup = nullptr,
+										   uint64_t* pOutDevSnapEpoch = nullptr,
+										   bool parallelAppProbe = false);
 
 	/**
 	 * Awaits a compute pipeline compilation initiated by beginAsyncMTLComputePipelineState().
 	 * Buffers compile/width/occupancy observations and errors into `deferredDiag`.
 	 */
 	id<MTLComputePipelineState> awaitMTLComputePipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
-															 bool* pOutBinaryArchiveHit = nullptr);
+															 uint32_t* pOutBinaryArchiveHitMask = nullptr,
+															 uint64_t* pOutDevSnapEpoch = nullptr);
 
 
 #pragma mark Construction
@@ -2371,9 +2436,11 @@ protected:
 
 	id<MTLComputePipelineState> _mtlComputePipelineState = nil;
 	MTLComputePipelineDescriptor* _asyncComputeDescCopy = nil;
-	id<MTLBinaryArchive> _asyncBinArch = nil;
-	std::shared_ptr<MVKBinaryArchiveGate> _asyncBinArchGate;
-	bool _asyncBinaryArchiveHit = false;
+	uint32_t _asyncBinaryArchiveHitMask = kMVKArchiveHitNone;
+	bool _asyncNeedsDevHydrateRetry = false;
+	MVKPersistentBinaryArchiveCache* _asyncPendingDevCache = nullptr;	// non-owning; API-thread only
+	MVKPersistDomain _asyncPendingDomain = MVKPersistDomain::General;
+	bool _asyncPendingDirectMSLNoApp = false;
 };
 
 
@@ -2382,3 +2449,9 @@ protected:
 
 /** Validate the definitions of the Cereal Archives. */
 void mvkValidateCeralArchiveDefinitions();
+
+/** Returns whether integer subgroup add-reduce/exclusive-scan lowers to an explicit active-lane fold. */
+bool mvkGetSafeSubgroupReduce();
+
+/** Returns whether a barrier/fence separator is emitted after mask-reading subgroup operations. */
+bool mvkGetSubgroupOpBarrier();

@@ -24,6 +24,7 @@
 #include "MVKSmallVector.h"
 #include <unordered_map>
 #include <string>
+#include <memory>
 #include <mutex>
 #include <atomic>
 
@@ -65,6 +66,21 @@ typedef struct MVKEntryPoint {
 
 } MVKEntryPoint;
 
+/**
+ * Immutable per-instance application cache identity derived at VkInstance creation
+ * from process executable/launcher metadata and deep-copied VkApplicationInfo strings.
+ */
+struct MVKAppCacheIdentity {
+	std::string bundleId;
+	std::string effectiveExecBase;
+	std::string appName;
+	std::string engineName;
+	std::string appSlug;
+	std::string appHash16;
+	bool hasAppName = false;
+	bool hasEngineName = false;
+};
+
 
 #pragma mark -
 #pragma mark MVKInstance
@@ -88,6 +104,9 @@ public:
 
 	/** Returns the maximum version of Vulkan the application supports. */
 	uint32_t getAPIVersion() { return _appInfo.apiVersion; }
+
+	/** Returns the immutable application cache identity for this VkInstance. */
+	const MVKAppCacheIdentity& getAppCacheIdentity() const { return *_appCacheIdentity; }
 
 	/** Returns a pointer to the layer manager. */
 	MVKLayerManager* getLayerManager() { return MVKLayerManager::globalManager(); }
@@ -222,7 +241,7 @@ protected:
 	std::atomic<bool> _hasDebugReportCallbacks{false};
 	std::atomic<bool> _hasDebugUtilsMessengers{false};
 	bool _useCreationCallbacks;
-	const char* _debugReportCallbackLayerPrefix;
+	std::unique_ptr<const MVKAppCacheIdentity> _appCacheIdentity;
 };
 
 

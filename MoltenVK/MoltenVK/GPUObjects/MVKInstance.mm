@@ -28,7 +28,16 @@
 
 #import "CAMetalLayer+MoltenVK.h"
 
+#include <algorithm>
+#include <CommonCrypto/CommonDigest.h>
+#include <cstring>
+#include <limits.h>
 #include <string_view>
+#include <vector>
+#if MVK_MACOS
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#endif
 
 using namespace std;
 
@@ -216,7 +225,7 @@ void MVKInstance::debugReportMessage(MVKVulkanAPIObject* mvkAPIObj, MVKConfigLog
 		VkDebugReportFlagsEXT flags = getVkDebugReportFlagsFromLogLevel(logLevel);
 		uint64_t object = (uint64_t)(mvkAPIObj ? mvkAPIObj->getVkHandle() : nullptr);
 		VkDebugReportObjectTypeEXT objectType = mvkAPIObj ? mvkAPIObj->getVkDebugReportObjectType() : VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT;
-		debugReportMessage(flags, objectType, object, 0, 0, _debugReportCallbackLayerPrefix, pMessage);
+		debugReportMessage(flags, objectType, object, 0, 0, getDriverLayer()->getName(), pMessage);
 	}
 
 	if (_hasDebugUtilsMessengers.load(std::memory_order_acquire)) {
@@ -280,6 +289,391 @@ VkDebugUtilsMessageTypeFlagsEXT MVKInstance::getVkDebugUtilsMessageTypesFlagBits
 }
 
 
+#pragma mark Application Cache Identity
+
+static constexpr size_t kMVKMaxAppIdentityStringLen = 4096u;
+static constexpr size_t kMVKMaxAppIdentityArgvScan  = 32u;
+
+static bool mvkIsAsciiSpace(unsigned char c) {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static char mvkAsciiLower(char ch) {
+	unsigned char c = static_cast<unsigned char>(ch);
+	if (c >= 'A' && c <= 'Z') { return static_cast<char>(c - 'A' + 'a'); }
+	return ch;
+}
+
+static std::string mvkToAsciiLower(std::string_view sv) {
+	std::string out;
+	out.reserve(sv.size());
+	for (char ch : sv) { out.push_back(mvkAsciiLower(ch)); }
+	return out;
+}
+
+static bool mvkEndsWithExe(std::string_view sv) {
+	if (sv.size() <= 4u) { return false; }
+	size_t n = sv.size();
+	return mvkAsciiLower(sv[n - 4u]) == '.' &&
+		   mvkAsciiLower(sv[n - 3u]) == 'e' &&
+		   mvkAsciiLower(sv[n - 2u]) == 'x' &&
+		   mvkAsciiLower(sv[n - 1u]) == 'e';
+}
+
+static bool mvkIsWineWrapper(std::string_view execBase) {
+	if (execBase.empty()) { return false; }
+	std::string lower = mvkToAsciiLower(execBase);
+	return lower == "wineloader" ||
+		   lower == "wineloader64" ||
+		   lower == "wine" ||
+		   lower == "wine64" ||
+		   lower == "wine-preloader" ||
+		   lower == "wine64-preloader" ||
+		   lower == "winewrapper.exe";
+}
+
+static bool mvkIsKeyValueToken(std::string_view tok) {
+	size_t eq = tok.find('=');
+	if (eq == std::string_view::npos || eq == 0) { return false; }
+	size_t slash = tok.find_first_of("/\\");
+	return (slash == std::string_view::npos) || (eq < slash);
+}
+
+// Windows-aware executable token extractor:
+// - Trims leading/trailing ASCII whitespace and optional surrounding quotes.
+// - Stops at the first case-insensitive ".exe" followed by end-of-string, ASCII whitespace, or '"'
+//   (preserving spaces in Windows paths while discarding trailing command-line arguments).
+// - Extracts the basename after the last '/' or '\\' and ASCII-lowercases ".exe" basenames.
+static std::string mvkExtractExecutableToken(std::string_view raw, size_t* pOutEndOffset = nullptr) {
+	if (pOutEndOffset) { *pOutEndOffset = 0; }
+	size_t start = 0;
+	size_t end = raw.size();
+	while (start < end && mvkIsAsciiSpace(static_cast<unsigned char>(raw[start]))) { ++start; }
+	while (end > start && mvkIsAsciiSpace(static_cast<unsigned char>(raw[end - 1u]))) { --end; }
+	if (start >= end) { return {}; }
+
+	bool hadLeadingQuote = false;
+	if (raw[start] == '"') {
+		hadLeadingQuote = true;
+		++start;
+	}
+	if (start >= end) { return {}; }
+
+	size_t exeEnd = std::string_view::npos;
+	for (size_t i = start; i + 4u <= end; ++i) {
+		if (raw[i] == '.' &&
+			mvkAsciiLower(raw[i + 1u]) == 'e' &&
+			mvkAsciiLower(raw[i + 2u]) == 'x' &&
+			mvkAsciiLower(raw[i + 3u]) == 'e') {
+			size_t after = i + 4u;
+			bool validBoundary = (after == end) ||
+								 mvkIsAsciiSpace(static_cast<unsigned char>(raw[after])) ||
+								 (raw[after] == '"');
+			bool hasStem = (i > start) && raw[i - 1u] != '/' && raw[i - 1u] != '\\' && raw[i - 1u] != '"';
+			if (validBoundary && hasStem) {
+				exeEnd = after;
+				break;
+			}
+		}
+	}
+
+	std::string_view token;
+	if (exeEnd != std::string_view::npos) {
+		token = raw.substr(start, exeEnd - start);
+		size_t consumed = exeEnd;
+		if (consumed < raw.size() && raw[consumed] == '"') { ++consumed; }
+		if (pOutEndOffset) { *pOutEndOffset = consumed; }
+	} else {
+		size_t tokEnd = end;
+		if (hadLeadingQuote) {
+			size_t closeQuote = raw.find('"', start);
+			if (closeQuote != std::string_view::npos && closeQuote < tokEnd) {
+				tokEnd = closeQuote;
+				if (pOutEndOffset) { *pOutEndOffset = closeQuote + 1u; }
+			} else {
+				if (pOutEndOffset) { *pOutEndOffset = tokEnd; }
+			}
+		} else {
+			if (tokEnd > start && raw[tokEnd - 1u] == '"') { --tokEnd; }
+			if (pOutEndOffset) { *pOutEndOffset = end; }
+		}
+		token = raw.substr(start, tokEnd - start);
+	}
+
+	while (!token.empty() && (token.back() == '/' || token.back() == '\\')) {
+		token.remove_suffix(1u);
+	}
+	if (token.empty()) { return {}; }
+
+	size_t sep = token.find_last_of("/\\");
+	std::string_view base = (sep == std::string_view::npos) ? token : token.substr(sep + 1u);
+	while (!base.empty() && base.front() == '"') { base.remove_prefix(1u); }
+	while (!base.empty() && base.back() == '"') { base.remove_suffix(1u); }
+	if (base.empty()) { return {}; }
+
+	if (mvkEndsWithExe(base)) {
+		return mvkToAsciiLower(base);
+	}
+	return std::string(base);
+}
+
+static size_t mvkNextShellTokenEnd(std::string_view sv, size_t pos) {
+	const size_t n = sv.size();
+	if (pos >= n) { return n; }
+	if (sv[pos] == '"') {
+		size_t closeQ = sv.find('"', pos + 1u);
+		return (closeQ != std::string_view::npos) ? (closeQ + 1u) : n;
+	}
+	size_t end = pos;
+	while (end < n && !mvkIsAsciiSpace(static_cast<unsigned char>(sv[end]))) { ++end; }
+	return end;
+}
+
+static std::string mvkScanPackedTailForGuest(std::string_view tail) {
+	size_t pos = 0;
+	const size_t n = tail.size();
+	while (pos < n) {
+		while (pos < n && mvkIsAsciiSpace(static_cast<unsigned char>(tail[pos]))) { ++pos; }
+		if (pos >= n) { break; }
+
+		size_t tokStart = pos;
+		size_t tokEnd = mvkNextShellTokenEnd(tail, tokStart);
+		std::string_view word = tail.substr(tokStart, tokEnd - tokStart);
+
+		if (word == "--") {
+			pos = tokEnd;
+			while (pos < n) {
+				while (pos < n && mvkIsAsciiSpace(static_cast<unsigned char>(tail[pos]))) { ++pos; }
+				if (pos >= n) { return {}; }
+				size_t wEnd = mvkNextShellTokenEnd(tail, pos);
+				std::string_view wTok = tail.substr(pos, wEnd - pos);
+				std::string wExec = mvkExtractExecutableToken(wTok);
+				if (!wExec.empty() && mvkIsWineWrapper(wExec)) {
+					pos = wEnd;
+					continue;
+				}
+				std::string cand = mvkExtractExecutableToken(tail.substr(pos));
+				if (mvkEndsWithExe(cand) && !mvkIsWineWrapper(cand)) {
+					return cand;
+				}
+				if (!wExec.empty() && !mvkIsWineWrapper(wExec)) {
+					return wExec;
+				}
+				return {};
+			}
+			return {};
+		}
+
+		if (word[0] == '-' || word[0] == '+' || mvkIsKeyValueToken(word)) {
+			pos = tokEnd;
+			continue;
+		}
+
+		if (word.find_first_of("/\\\"") != std::string_view::npos || mvkEndsWithExe(word)) {
+			size_t consumed = 0;
+			std::string cand = mvkExtractExecutableToken(tail.substr(tokStart), &consumed);
+			if (mvkEndsWithExe(cand)) {
+				if (!mvkIsWineWrapper(cand)) { return cand; }
+				pos = (consumed > 0) ? (tokStart + consumed) : tokEnd;
+				continue;
+			}
+		}
+
+		pos = tokEnd;
+	}
+	return {};
+}
+
+static std::string mvkResolveEffectiveExecBase(const std::vector<std::string>& argvVec) {
+	if (argvVec.empty() || argvVec[0].empty()) { return {}; }
+
+	std::string_view argv0 = argvVec[0];
+	size_t argv0End = 0;
+	std::string argv0Exec = mvkExtractExecutableToken(argv0, &argv0End);
+
+	if (!mvkIsWineWrapper(argv0Exec)) {
+		size_t start = 0;
+		while (start < argv0.size() && mvkIsAsciiSpace(static_cast<unsigned char>(argv0[start]))) { ++start; }
+		size_t firstEnd = mvkNextShellTokenEnd(argv0, start);
+		std::string firstExec = mvkExtractExecutableToken(argv0.substr(start, firstEnd - start));
+		if (mvkIsWineWrapper(firstExec)) {
+			argv0Exec = std::move(firstExec);
+			argv0End = firstEnd;
+		}
+	}
+
+	if (!mvkIsWineWrapper(argv0Exec)) {
+		return argv0Exec;
+	}
+
+	const size_t limit = std::min(argvVec.size(), kMVKMaxAppIdentityArgvScan);
+	for (size_t i = 1u; i < limit; ++i) {
+		std::string_view rawArg = argvVec[i];
+		size_t s = 0;
+		size_t e = rawArg.size();
+		while (s < e && mvkIsAsciiSpace(static_cast<unsigned char>(rawArg[s]))) { ++s; }
+		while (e > s && mvkIsAsciiSpace(static_cast<unsigned char>(rawArg[e - 1u]))) { --e; }
+		if (s >= e) { continue; }
+		std::string_view arg = rawArg.substr(s, e - s);
+
+		if (arg == "--") {
+			for (size_t j = i + 1u; j < limit; ++j) {
+				std::string cand = mvkExtractExecutableToken(argvVec[j]);
+				if (cand.empty()) { continue; }
+				if (mvkIsWineWrapper(cand)) { continue; }
+				return cand;
+			}
+			break;
+		}
+
+		if (arg[0] == '-' || arg[0] == '+' || mvkIsKeyValueToken(arg)) { continue; }
+
+		std::string cand = mvkExtractExecutableToken(arg);
+		if (mvkEndsWithExe(cand) && !mvkIsWineWrapper(cand)) {
+			return cand;
+		}
+	}
+
+	if (argv0End < argv0.size()) {
+		std::string packedGuest = mvkScanPackedTailForGuest(argv0.substr(argv0End));
+		if (!packedGuest.empty()) {
+			return packedGuest;
+		}
+	}
+
+	return argv0Exec;
+}
+
+static void mvkSha256UpdateU8(CC_SHA256_CTX& ctx, uint8_t v) {
+	CC_SHA256_Update(&ctx, &v, sizeof(v));
+}
+
+static void mvkSha256UpdateLengthPrefixed(CC_SHA256_CTX& ctx, std::string_view sv) {
+	uint64_t len = static_cast<uint64_t>(sv.size());
+	CC_SHA256_Update(&ctx, &len, sizeof(len));
+	if (!sv.empty()) {
+		const char* p = sv.data();
+		size_t rem = sv.size();
+		while (rem > 0) {
+			CC_LONG chunk = static_cast<CC_LONG>(std::min<size_t>(rem, 0x40000000u));
+			CC_SHA256_Update(&ctx, p, chunk);
+			p += chunk;
+			rem -= chunk;
+		}
+	}
+}
+
+static std::unique_ptr<const MVKAppCacheIdentity> mvkCreateAppCacheIdentity(const VkApplicationInfo* pAppInfo) {
+	auto identity = std::make_unique<MVKAppCacheIdentity>();
+
+	if (pAppInfo) {
+		if (pAppInfo->pApplicationName != nullptr) {
+			identity->hasAppName = true;
+			size_t n = strnlen(pAppInfo->pApplicationName, kMVKMaxAppIdentityStringLen);
+			identity->appName.assign(pAppInfo->pApplicationName, n);
+		}
+		if (pAppInfo->pEngineName != nullptr) {
+			identity->hasEngineName = true;
+			size_t n = strnlen(pAppInfo->pEngineName, kMVKMaxAppIdentityStringLen);
+			identity->engineName.assign(pAppInfo->pEngineName, n);
+		}
+	}
+
+	std::vector<std::string> argvVec;
+	@autoreleasepool {
+		NSString* nsBundleId = [[NSBundle mainBundle] bundleIdentifier];
+		if (nsBundleId && nsBundleId.length > 0) {
+			const char* rawBid = nsBundleId.UTF8String;
+			if (rawBid && *rawBid) {
+				identity->bundleId.assign(rawBid, strnlen(rawBid, kMVKMaxAppIdentityStringLen));
+			}
+		}
+
+#if MVK_MACOS
+		int* pArgc = _NSGetArgc();
+		char*** pArgv = _NSGetArgv();
+		if (pArgc && *pArgc > 0 && pArgv && *pArgv && (*pArgv)[0]) {
+			size_t limit = std::min(static_cast<size_t>(*pArgc), kMVKMaxAppIdentityArgvScan);
+			argvVec.reserve(limit);
+			for (size_t i = 0; i < limit; ++i) {
+				const char* arg = (*pArgv)[i];
+				if (arg) {
+					argvVec.emplace_back(arg, strnlen(arg, kMVKMaxAppIdentityStringLen));
+				} else {
+					argvVec.emplace_back();
+				}
+			}
+		}
+		identity->effectiveExecBase = mvkResolveEffectiveExecBase(argvVec);
+		if (identity->effectiveExecBase.empty()) {
+			uint32_t execSize = PATH_MAX;
+			std::string execPath(execSize, '\0');
+			int rc = _NSGetExecutablePath(execPath.data(), &execSize);
+			if (rc == -1 && execSize > 0 && execSize <= 65536u) {
+				execPath.resize(execSize);
+				rc = _NSGetExecutablePath(execPath.data(), &execSize);
+			}
+			if (rc == 0) {
+				execPath.resize(strnlen(execPath.c_str(), execPath.size()));
+				identity->effectiveExecBase = mvkExtractExecutableToken(execPath);
+			}
+		}
+#else
+		NSArray<NSString*>* args = [[NSProcessInfo processInfo] arguments];
+		if (args && args.count > 0) {
+			size_t limit = std::min(static_cast<size_t>(args.count), kMVKMaxAppIdentityArgvScan);
+			argvVec.reserve(limit);
+			for (size_t i = 0; i < limit; ++i) {
+				const char* arg = args[i].UTF8String;
+				if (arg) {
+					argvVec.emplace_back(arg, strnlen(arg, kMVKMaxAppIdentityStringLen));
+				} else {
+					argvVec.emplace_back();
+				}
+			}
+		}
+		identity->effectiveExecBase = mvkResolveEffectiveExecBase(argvVec);
+		if (identity->effectiveExecBase.empty()) {
+			NSString* procName = [[NSProcessInfo processInfo] processName];
+			const char* rawProc = procName ? procName.UTF8String : nullptr;
+			if (rawProc && *rawProc) {
+				identity->effectiveExecBase = mvkExtractExecutableToken(rawProc);
+			}
+		}
+#endif
+	}
+
+	identity->appSlug = mvkSanitizeCachePathComponent(identity->appName, 32u, false);
+	if (identity->appSlug.empty()) {
+		identity->appSlug = mvkSanitizeCachePathComponent(identity->effectiveExecBase, 32u, false);
+	}
+	if (identity->appSlug.empty()) {
+		identity->appSlug = "app";
+	}
+
+	CC_SHA256_CTX shaCtx;
+	CC_SHA256_Init(&shaCtx);
+	mvkSha256UpdateLengthPrefixed(shaCtx, "mvk_app_v1");
+	mvkSha256UpdateLengthPrefixed(shaCtx, identity->bundleId);
+	mvkSha256UpdateLengthPrefixed(shaCtx, identity->effectiveExecBase);
+	mvkSha256UpdateU8(shaCtx, identity->hasAppName ? 1u : 0u);
+	mvkSha256UpdateLengthPrefixed(shaCtx, identity->appName);
+	mvkSha256UpdateU8(shaCtx, identity->hasEngineName ? 1u : 0u);
+	mvkSha256UpdateLengthPrefixed(shaCtx, identity->engineName);
+	uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
+	CC_SHA256_Final(digest, &shaCtx);
+
+	static constexpr char kHexDigits[] = "0123456789abcdef";
+	identity->appHash16.resize(16u);
+	for (size_t i = 0; i < 8u; ++i) {
+		identity->appHash16[i * 2u]      = kHexDigits[(digest[i] >> 4u) & 0x0Fu];
+		identity->appHash16[i * 2u + 1u] = kHexDigits[digest[i] & 0x0Fu];
+	}
+
+	return identity;
+}
+
+
 #pragma mark Object Creation
 
 MVKInstance::MVKInstance(const VkInstanceCreateInfo* pCreateInfo) : _enabledExtensions(this) {
@@ -288,6 +682,10 @@ MVKInstance::MVKInstance(const VkInstanceCreateInfo* pCreateInfo) : _enabledExte
 	initDebugCallbacks(pCreateInfo);	// Do before any creation activities
 
 	mvkSetOrClear(&_appInfo, pCreateInfo->pApplicationInfo);
+	_appCacheIdentity = mvkCreateAppCacheIdentity(pCreateInfo->pApplicationInfo);
+	_appInfo.pNext = nullptr;
+	_appInfo.pApplicationName = nullptr;
+	_appInfo.pEngineName = nullptr;
     if (_appInfo.apiVersion == 0) {
         _appInfo.apiVersion = VK_API_VERSION_1_0;   // Default
     }
@@ -357,7 +755,6 @@ void MVKInstance::initDebugCallbacks(const VkInstanceCreateInfo* pCreateInfo) {
 	_useCreationCallbacks = true;
 	_hasDebugReportCallbacks.store(false, std::memory_order_release);
 	_hasDebugUtilsMessengers.store(false, std::memory_order_release);
-	_debugReportCallbackLayerPrefix = getDriverLayer()->getName();
 
 	for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
 		switch (next->sType) {

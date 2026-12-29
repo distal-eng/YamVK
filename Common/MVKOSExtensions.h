@@ -16,11 +16,13 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommonEnvironment.h"
 #include <dispatch/dispatch.h>
 #include <string>
+#include <string_view>
 #include <limits>
 
 
@@ -156,3 +158,26 @@ uint32_t mvkGetAvaliableCPUCores();
 
 /** Ensures the block is executed on the main thread. */
 void mvkDispatchToMainAndWait(dispatch_block_t block);
+
+
+#pragma mark -
+#pragma mark Cache path utilities
+
+/**
+ * Sanitizes a single filesystem path component for cache directory/file naming.
+ * - When allowDots is true (e.g., reverse-DNS bundle identifiers): preserves [A-Za-z0-9._-],
+ *   maps all other bytes to '_', caps at maxLen, and returns empty for ".", "..", or any
+ *   string containing "..".
+ * - When allowDots is false (e.g., application slugs): maps non-[A-Za-z0-9_-] to '_',
+ *   collapses consecutive '_', strips leading non-[A-Za-z0-9], and caps at maxLen.
+ * Returns empty string if no valid characters remain.
+ */
+std::string mvkSanitizeCachePathComponent(std::string_view sv, size_t maxLen, bool allowDots);
+
+/**
+ * Resolves the default Darwin per-user cache base directory without trailing slashes:
+ * - On macOS: confstr(_CS_DARWIN_USER_CACHE_DIR, ...)
+ * - On iOS/visionOS/tvOS: NSCachesDirectory
+ * Returns empty string if unavailable.
+ */
+std::string mvkResolveDefaultDarwinCacheBaseDir();

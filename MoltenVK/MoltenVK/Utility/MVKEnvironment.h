@@ -931,3 +931,21 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #ifndef MVK_CONFIG_HDR_METADATA_TONEMAPPING
 #   define MVK_CONFIG_HDR_METADATA_TONEMAPPING MVK_CONFIG_HDR_METADATA_TONEMAPPING_SDR_DISPLAY
 #endif
+
+/**
+ * Enable the auxiliary per-application persistent Metal binary archive cache on disk.
+ *
+ * When enabled (default: 1) and MVK_CONFIG_DISABLE_BINARY_ARCHIVES is 0, MoltenVK caches
+ * compiled Metal pipeline binaries in isolated per-application, build/configuration-keyed
+ * content-addressed binary archive shards under the platform user cache directory (or the
+ * directory specified by the MVK_PERSISTENT_PIPELINE_CACHE_DIR environment variable; setting
+ * MVK_PERSISTENT_PIPELINE_CACHE_DIR to empty, "0", "false", or "off" disables persistence).
+ *
+ * Strictly auxiliary to application VkPipelineCache objects: lazy hydration incurs zero disk
+ * I/O on devices that never miss an application pipeline cache, never alters VkPipelineCache
+ * serialization or VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT, and
+ * automatically suspends during Metal frame capture. Set to 0 to disable.
+ */
+#ifndef MVK_CONFIG_PERSISTENT_PIPELINE_CACHE
+#   define MVK_CONFIG_PERSISTENT_PIPELINE_CACHE 1
+#endif

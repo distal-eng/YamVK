@@ -1407,6 +1407,25 @@ void MVKMetalCompiler::awaitCompile(unique_lock<mutex>& lock, std::string& obsOu
 	mvkFormatMetalCompileObs(obsOut, _compilerType, _compObsStartNs, _compileError != nil);
 }
 
+uint64_t MVKMetalCompiler::beginCallerHitTiming(uint64_t& outStartTime) {
+	outStartTime = getPerformanceTimestamp();
+	return mvkJournalObsPath() ? mvkGetRuntimeNanoseconds() : 0;
+}
+
+void MVKMetalCompiler::completeCallerHitLocked(uint64_t startTime, uint64_t compObsStartNs, std::string& obsOut) {
+	_startTime = startTime;
+	_compObsStartNs = compObsStartNs;
+	_isCompileDone = true;
+	addPerformanceInterval(*_pPerformanceTracker, _startTime);
+	mvkFormatMetalCompileObs(obsOut, _compilerType, compObsStartNs, false);
+}
+
+void MVKMetalCompiler::completeAsyncCallerHitLocked(uint64_t startTime, uint64_t compObsStartNs) {
+	_startTime = startTime;
+	_compObsStartNs = compObsStartNs;
+	_isCompileDone = true;
+}
+
 MVKDeferredCompileDiagnostics::~MVKDeferredCompileDiagnostics() {
 	clearEntries();
 }

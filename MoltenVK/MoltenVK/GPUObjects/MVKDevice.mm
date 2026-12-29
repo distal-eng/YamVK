@@ -39,6 +39,7 @@
 #include "MVKAccelerationStructure.h"
 #include "MVKDescriptorSet.h"
 #include "MVKMetalFXManager.h"
+#include "MVKPersistentBinaryArchiveCache.h"
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 
 #import "CAMetalLayer+MoltenVK.h"
@@ -8587,6 +8588,7 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	_isAppleGPU = _physicalDevice->_gpuCapabilities.isAppleGPU;
 	_concurrentAppComputeArmed = getMVKConfig().concurrentComputeDispatch && _isAppleGPU;
 	initPersistentRaygenTelemetry();
+	_persistentBinaryArchiveCache = MVKPersistentBinaryArchiveCache::createIfEnabled(this, _physicalDevice->_properties.pipelineCacheUUID);
 
 	MVKLogInfo("Created VkDevice to run on GPU %s with the following %d Vulkan extensions enabled:%s",
 			   getName(), _enabledExtensions.getEnabledCount(), _enabledExtensions.enabledNamesString("\n\t", true).c_str());
@@ -9061,6 +9063,10 @@ MVKDevice::~MVKDevice() {
 	}
 	drainAllDeferredResidencyAllocations();
 	drainPersistentRaygenTelemetryQueue();
+	if (_persistentBinaryArchiveCache) {
+		_persistentBinaryArchiveCache->shutdownAndDestroy();
+		_persistentBinaryArchiveCache = nullptr;
+	}
 
 	flushGPUQueueIntervals(true);
 	if (const char* obsPath = getenv("MVK_PRESENT_OBS_FILE")) {
@@ -10298,27 +10304,6 @@ void MVKDevice::drainPersistentRaygenTelemetryQueue() {
 	dispatch_sync(mvkGetRTPersistentTelemetryQueue(), ^{});
 }
 
-#if MVK_MACOS
-static std::string mvkSanitizeTelemetryPathComponent(const char* raw, const char* fallback) {
-	std::string out;
-	if (raw && *raw) {
-		for (const char* p = raw; *p && out.size() < 64u; ++p) {
-			unsigned char c = static_cast<unsigned char>(*p);
-			bool isAsciiAlnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-			if (isAsciiAlnum || c == '.' || c == '_' || c == '-') {
-				out.push_back(static_cast<char>(c));
-			} else {
-				out.push_back('_');
-			}
-		}
-	}
-	if (out.empty() || out == "." || out == ".." || out.find("..") != std::string::npos) {
-		return fallback;
-	}
-	return out;
-}
-#endif
-
 static std::string mvkResolveRTPersistentTelemetryPath(bool& outDisabled) {
 	outDisabled = false;
 	const char* envPath = getenv("MVK_RT_TELEMETRY_CACHE_FILE");
@@ -10331,34 +10316,25 @@ static std::string mvkResolveRTPersistentTelemetryPath(bool& outDisabled) {
 	}
 	std::string result;
 	@autoreleasepool {
+		std::string baseDir = mvkResolveDefaultDarwinCacheBaseDir();
+		if (!baseDir.empty()) {
 #if MVK_MACOS
-		char darwinCache[PATH_MAX] = {};
-		size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCache, sizeof(darwinCache));
-		if (n > 1 && n <= sizeof(darwinCache)) {
-			std::string baseDir(darwinCache);
-			while (!baseDir.empty() && baseDir.back() == '/') { baseDir.pop_back(); }
-			if (!baseDir.empty()) {
-				NSString* bundleID = [[NSBundle mainBundle] bundleIdentifier];
-				if (bundleID && bundleID.length > 0) {
-					std::string bid = mvkSanitizeTelemetryPathComponent(bundleID.UTF8String, "app");
-					result = baseDir + "/" + bid + "/com.apple.metal/mvk_rt_raygen_telemetry_v1.bin";
-				} else {
-					std::string prog = mvkSanitizeTelemetryPathComponent(getprogname(), "cli");
-					result = baseDir + "/com.apple.metal/mvk_rt_raygen_telemetry_" + prog + "_v1.bin";
-				}
+			NSString* bundleID = [[NSBundle mainBundle] bundleIdentifier];
+			if (bundleID && bundleID.length > 0) {
+				const char* rawBid = bundleID.UTF8String;
+				std::string bid = mvkSanitizeCachePathComponent(rawBid ? rawBid : "", 64u, true);
+				if (bid.empty()) { bid = "app"; }
+				result = baseDir + "/" + bid + "/com.apple.metal/mvk_rt_raygen_telemetry_v1.bin";
+			} else {
+				const char* rawProg = getprogname();
+				std::string prog = mvkSanitizeCachePathComponent(rawProg ? rawProg : "", 64u, true);
+				if (prog.empty()) { prog = "cli"; }
+				result = baseDir + "/com.apple.metal/mvk_rt_raygen_telemetry_" + prog + "_v1.bin";
 			}
-		}
 #else
-		NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-		const char* rawBase = (dirs && dirs.count > 0) ? dirs.firstObject.UTF8String : nullptr;
-		if (rawBase && *rawBase) {
-			std::string baseDir(rawBase);
-			while (!baseDir.empty() && baseDir.back() == '/') { baseDir.pop_back(); }
-			if (!baseDir.empty()) {
-				result = baseDir + "/com.apple.metal/mvk_rt_raygen_telemetry_v1.bin";
-			}
-		}
+			result = baseDir + "/com.apple.metal/mvk_rt_raygen_telemetry_v1.bin";
 #endif
+		}
 	}
 	if (result.empty()) {
 		outDisabled = true;

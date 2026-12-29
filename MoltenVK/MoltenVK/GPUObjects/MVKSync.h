@@ -853,6 +853,9 @@ protected:
 	void beginAsyncCompile(dispatch_block_t block);
 	void awaitCompile(std::unique_lock<std::mutex>& lock, std::string& obsOut,
 					  MVKDeferredCompileDiagnostics& deferredDiag);
+	uint64_t beginCallerHitTiming(uint64_t& outStartTime);
+	void completeCallerHitLocked(uint64_t startTime, uint64_t compObsStartNs, std::string& obsOut);
+	void completeAsyncCallerHitLocked(uint64_t startTime, uint64_t compObsStartNs);
 	virtual void handleError();
 	virtual void deferError(MVKDeferredCompileDiagnostics& diag);
 	bool endCompile(NSError* compileError);

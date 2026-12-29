@@ -75,6 +75,7 @@ class MVKPipeline;
 class MVKSampler;
 class MVKSamplerYcbcrConversion;
 class MVKMetalFXManager;
+class MVKPersistentBinaryArchiveCache;
 
 /**
  * Packed 8-byte per-sampler emulation record matching generated MSL's `uint2` element in
@@ -3108,6 +3109,9 @@ protected:
 public:
 	bool supportsApple7() const { return _supportsApple7; }
 
+	/** Returns the auxiliary per-device persistent Metal binary archive cache, or nullptr if disabled. */
+	MVKPersistentBinaryArchiveCache* getPersistentBinaryArchiveCache() const { return _persistentBinaryArchiveCache; }
+
 protected:
 	MVKDescriptorBufferDeviceState* _descriptorBufferState = nullptr;
 #define MVK_DEVICE_FEATURE(structName, enumName, flagCount)
@@ -3115,10 +3119,11 @@ protected:
 #define MVK_DEVICE_FEATURE_EXTN_TAIL(structName, enumName, extnSfx, flagCount) \
 	VkPhysicalDevice##structName##Features##extnSfx _enabled##structName##Features;
 #include "MVKDeviceFeatureStructs.def"
+	MVKPersistentBinaryArchiveCache* _persistentBinaryArchiveCache = nullptr;
 
 };
 using MVKSparsePhysTileKey = MVKDevice::MVKSparsePhysTileKey;
-static_assert(sizeof(MVKConfiguration) == 344, "MVKConfiguration ABI size");
+static_assert(sizeof(MVKConfiguration) == 352, "MVKConfiguration ABI size");
 static_assert(offsetof(MVKConfiguration, emulateSamplerLodBias) == 296, "MVKConfiguration emulateSamplerLodBias offset");
 static_assert(offsetof(MVKConfiguration, forceCompactIFB) == 300, "MVKConfiguration forceCompactIFB offset");
 static_assert(offsetof(MVKConfiguration, untrackedVulkanResources) == 304, "MVKConfiguration untrackedVulkanResources offset");
@@ -3131,6 +3136,7 @@ static_assert(offsetof(MVKConfiguration, forcePositionInvariant) == 328, "MVKCon
 static_assert(offsetof(MVKConfiguration, metalFXUpscaleEnabled) == 332, "MVKConfiguration metalFXUpscaleEnabled offset");
 static_assert(offsetof(MVKConfiguration, enableDescriptorBuffer) == 336, "MVKConfiguration enableDescriptorBuffer offset");
 static_assert(offsetof(MVKConfiguration, hdrMetadataToneMapping) == 340, "MVKConfiguration hdrMetadataToneMapping offset");
+static_assert(offsetof(MVKConfiguration, persistentPipelineCache) == 344, "MVKConfiguration persistentPipelineCache offset");
 
 /**
  * MoltenVK: log2 of the emulated-atomic64 lock table's cell count — the SINGLE source of

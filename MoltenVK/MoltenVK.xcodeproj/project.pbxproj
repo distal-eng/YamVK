@@ -446,6 +446,14 @@
 		B7E58000000000000000000D /* MVKMetalFXManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000003 /* MVKMetalFXManager.mm */; };
 		B7E58000000000000000000E /* MVKMetalFXManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000003 /* MVKMetalFXManager.mm */; };
 		B7E58000000000000000000F /* MVKMetalFXManager.mm in Sources */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000003 /* MVKMetalFXManager.mm */; };
+		A8C410000000000000000003 /* MVKPersistentBinaryArchiveCache.h in Headers */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000001 /* MVKPersistentBinaryArchiveCache.h */; };
+		A8C410000000000000000004 /* MVKPersistentBinaryArchiveCache.h in Headers */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000001 /* MVKPersistentBinaryArchiveCache.h */; };
+		A8C410000000000000000005 /* MVKPersistentBinaryArchiveCache.h in Headers */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000001 /* MVKPersistentBinaryArchiveCache.h */; };
+		A8C410000000000000000006 /* MVKPersistentBinaryArchiveCache.h in Headers */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000001 /* MVKPersistentBinaryArchiveCache.h */; };
+		A8C410000000000000000007 /* MVKPersistentBinaryArchiveCache.mm in Sources */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000002 /* MVKPersistentBinaryArchiveCache.mm */; };
+		A8C410000000000000000008 /* MVKPersistentBinaryArchiveCache.mm in Sources */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000002 /* MVKPersistentBinaryArchiveCache.mm */; };
+		A8C410000000000000000009 /* MVKPersistentBinaryArchiveCache.mm in Sources */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000002 /* MVKPersistentBinaryArchiveCache.mm */; };
+		A8C41000000000000000000A /* MVKPersistentBinaryArchiveCache.mm in Sources */ = {isa = PBXBuildFile; fileRef = A8C410000000000000000002 /* MVKPersistentBinaryArchiveCache.mm */; };
 		B7E580000000000000000012 /* MVKCmdMetalFX.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000010 /* MVKCmdMetalFX.h */; };
 		B7E580000000000000000013 /* MVKCmdMetalFX.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000010 /* MVKCmdMetalFX.h */; };
 		B7E580000000000000000014 /* MVKCmdMetalFX.h in Headers */ = {isa = PBXBuildFile; fileRef = B7E580000000000000000010 /* MVKCmdMetalFX.h */; };
@@ -822,6 +830,8 @@
 		B7E580000000000000000001 /* MVKMetalFXWire.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKMetalFXWire.h; sourceTree = "<group>"; };
 		B7E580000000000000000002 /* MVKMetalFXManager.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKMetalFXManager.h; sourceTree = "<group>"; };
 		B7E580000000000000000003 /* MVKMetalFXManager.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKMetalFXManager.mm; sourceTree = "<group>"; };
+		A8C410000000000000000001 /* MVKPersistentBinaryArchiveCache.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKPersistentBinaryArchiveCache.h; sourceTree = "<group>"; };
+		A8C410000000000000000002 /* MVKPersistentBinaryArchiveCache.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKPersistentBinaryArchiveCache.mm; sourceTree = "<group>"; };
 		B7E580000000000000000010 /* MVKCmdMetalFX.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKCmdMetalFX.h; sourceTree = "<group>"; };
 		B7E580000000000000000011 /* MVKCmdMetalFX.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = MVKCmdMetalFX.mm; sourceTree = "<group>"; };
 		ACCE7157000000000000001A /* MVKAddressMap.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = MVKAddressMap.cpp; sourceTree = "<group>"; };
@@ -1003,6 +1013,8 @@
 				A94FB78C1C7DFB4800632CA3 /* MVKInstance.mm */,
 				A94FB78D1C7DFB4800632CA3 /* MVKPipeline.h */,
 				A94FB78E1C7DFB4800632CA3 /* MVKPipeline.mm */,
+				A8C410000000000000000001 /* MVKPersistentBinaryArchiveCache.h */,
+				A8C410000000000000000002 /* MVKPersistentBinaryArchiveCache.mm */,
 				A9653FB724129C84005999D7 /* MVKPixelFormats.h */,
 				A9653FB924129C84005999D7 /* MVKPixelFormats.mm */,
 				A94FB78F1C7DFB4800632CA3 /* MVKQueryPool.h */,
@@ -1254,6 +1266,7 @@
 				ACCE71570000000000000016 /* MVKAddressMap.h in Headers */,
 				B7E580000000000000000004 /* MVKMetalFXWire.h in Headers */,
 				B7E580000000000000000008 /* MVKMetalFXManager.h in Headers */,
+				A8C410000000000000000003 /* MVKPersistentBinaryArchiveCache.h in Headers */,
 				2FEA0A7824902F9F00EEF3AD /* MVKDeviceMemory.h in Headers */,
 				2FEA0A7924902F9F00EEF3AD /* MVKMTLResourceBindings.h in Headers */,
 				2FEA0A7A24902F9F00EEF3AD /* MVKExtensions.def in Headers */,
@@ -1345,6 +1358,7 @@
 				ACCE71570000000000000017 /* MVKAddressMap.h in Headers */,
 				B7E580000000000000000005 /* MVKMetalFXWire.h in Headers */,
 				B7E580000000000000000009 /* MVKMetalFXManager.h in Headers */,
+				A8C410000000000000000004 /* MVKPersistentBinaryArchiveCache.h in Headers */,
 				A94FB7E81C7DFB4800632CA3 /* MVKDeviceMemory.h in Headers */,
 				A9E4B7891E1D8AF10046A4CE /* MVKMTLResourceBindings.h in Headers */,
 				45003E73214AD4E500E989CB /* MVKExtensions.def in Headers */,
@@ -1429,6 +1443,7 @@
 				ACCE71570000000000000018 /* MVKAddressMap.h in Headers */,
 				B7E580000000000000000006 /* MVKMetalFXWire.h in Headers */,
 				B7E58000000000000000000A /* MVKMetalFXManager.h in Headers */,
+				A8C410000000000000000005 /* MVKPersistentBinaryArchiveCache.h in Headers */,
 				A94FB7E91C7DFB4800632CA3 /* MVKDeviceMemory.h in Headers */,
 				A9E4B78A1E1D8AF10046A4CE /* MVKMTLResourceBindings.h in Headers */,
 				45003E74214AD4E600E989CB /* MVKExtensions.def in Headers */,
@@ -1538,6 +1553,7 @@
 				ACCE71570000000000000019 /* MVKAddressMap.h in Headers */,
 				B7E580000000000000000007 /* MVKMetalFXWire.h in Headers */,
 				B7E58000000000000000000B /* MVKMetalFXManager.h in Headers */,
+				A8C410000000000000000006 /* MVKPersistentBinaryArchiveCache.h in Headers */,
 				DCFD7F1C2A45BC6E007BBBF7 /* MVKDeviceMemory.h in Headers */,
 				DCFD7F1D2A45BC6E007BBBF7 /* MVKMTLResourceBindings.h in Headers */,
 				16089AFA2C924621003CF426 /* MVKStateTracking.h in Headers */,
@@ -2227,6 +2243,7 @@
 				2FEA0A9224902F9F00EEF3AD /* MVKDeviceMemory.mm in Sources */,
 				2FEA0A9324902F9F00EEF3AD /* MVKImage.mm in Sources */,
 				B7E58000000000000000000C /* MVKMetalFXManager.mm in Sources */,
+				A8C410000000000000000007 /* MVKPersistentBinaryArchiveCache.mm in Sources */,
 				2FEA0A9424902F9F00EEF3AD /* MVKCommandPool.mm in Sources */,
 				2FEA0A9524902F9F00EEF3AD /* MVKCmdDraw.mm in Sources */,
 				2FEA0A9624902F9F00EEF3AD /* MVKCommandBuffer.mm in Sources */,
@@ -2294,6 +2311,7 @@
 				A94FB7EA1C7DFB4800632CA3 /* MVKDeviceMemory.mm in Sources */,
 				A94FB7F21C7DFB4800632CA3 /* MVKImage.mm in Sources */,
 				B7E58000000000000000000D /* MVKMetalFXManager.mm in Sources */,
+				A8C410000000000000000008 /* MVKPersistentBinaryArchiveCache.mm in Sources */,
 				A94FB7D61C7DFB4800632CA3 /* MVKCommandPool.mm in Sources */,
 				A94FB7CA1C7DFB4800632CA3 /* MVKCmdDraw.mm in Sources */,
 				A94FB7D21C7DFB4800632CA3 /* MVKCommandBuffer.mm in Sources */,
@@ -2354,6 +2372,7 @@
 				A94FB7EB1C7DFB4800632CA3 /* MVKDeviceMemory.mm in Sources */,
 				A94FB7F31C7DFB4800632CA3 /* MVKImage.mm in Sources */,
 				B7E58000000000000000000E /* MVKMetalFXManager.mm in Sources */,
+				A8C410000000000000000009 /* MVKPersistentBinaryArchiveCache.mm in Sources */,
 				A94FB7D71C7DFB4800632CA3 /* MVKCommandPool.mm in Sources */,
 				A94FB7CB1C7DFB4800632CA3 /* MVKCmdDraw.mm in Sources */,
 				A94FB7D31C7DFB4800632CA3 /* MVKCommandBuffer.mm in Sources */,
@@ -2442,6 +2461,7 @@
 				DCFD7F382A45BC6E007BBBF7 /* MVKDeviceMemory.mm in Sources */,
 				DCFD7F392A45BC6E007BBBF7 /* MVKImage.mm in Sources */,
 				B7E58000000000000000000F /* MVKMetalFXManager.mm in Sources */,
+				A8C41000000000000000000A /* MVKPersistentBinaryArchiveCache.mm in Sources */,
 				DCFD7F3A2A45BC6E007BBBF7 /* MVKCommandPool.mm in Sources */,
 				DCFD7F3B2A45BC6E007BBBF7 /* MVKCmdDraw.mm in Sources */,
 				DCFD7F3C2A45BC6E007BBBF7 /* MVKCommandBuffer.mm in Sources */,

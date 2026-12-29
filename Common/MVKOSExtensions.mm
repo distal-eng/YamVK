@@ -17,13 +17,17 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKOSExtensions.h"
 #include "MVKCommonEnvironment.h"
+#include <algorithm>
+#include <limits.h>
 #include <mach/mach_host.h>
 #include <mach/mach_time.h>
 #include <mach/task.h>
 #include <os/proc.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #import <Foundation/Foundation.h>
 
@@ -159,4 +163,67 @@ void mvkDispatchToMainAndWait(dispatch_block_t block) {
 	} else {
 		dispatch_sync(dispatch_get_main_queue(), block);
 	}
+}
+
+
+#pragma mark -
+#pragma mark Cache path utilities
+
+std::string mvkSanitizeCachePathComponent(std::string_view sv, size_t maxLen, bool allowDots) {
+	if (sv.empty() || maxLen == 0) { return {}; }
+	std::string out;
+	out.reserve(std::min(sv.size(), maxLen));
+	if (allowDots) {
+		for (char ch : sv) {
+			if (out.size() >= maxLen) { break; }
+			unsigned char c = static_cast<unsigned char>(ch);
+			bool isAsciiAlnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+			if (isAsciiAlnum || c == '.' || c == '_' || c == '-') {
+				out.push_back(static_cast<char>(c));
+			} else {
+				out.push_back('_');
+			}
+		}
+		if (out.empty() || out == "." || out == ".." || out.find("..") != std::string::npos) {
+			return {};
+		}
+		return out;
+	}
+	for (char ch : sv) {
+		if (out.size() >= maxLen) { break; }
+		unsigned char c = static_cast<unsigned char>(ch);
+		bool isAsciiAlnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+		if (out.empty()) {
+			if (!isAsciiAlnum) { continue; }
+			out.push_back(static_cast<char>(c));
+			continue;
+		}
+		if (isAsciiAlnum || c == '-') {
+			out.push_back(static_cast<char>(c));
+		} else if (out.back() != '_') {
+			out.push_back('_');
+		}
+	}
+	return out;
+}
+
+std::string mvkResolveDefaultDarwinCacheBaseDir() {
+	std::string baseDir;
+	@autoreleasepool {
+#if MVK_MACOS
+		char darwinCache[PATH_MAX] = {};
+		size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCache, sizeof(darwinCache));
+		if (n > 1 && n < sizeof(darwinCache)) {
+			baseDir.assign(darwinCache);
+		}
+#else
+		NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+		const char* rawBase = (dirs && dirs.count > 0) ? dirs.firstObject.UTF8String : nullptr;
+		if (rawBase && *rawBase) {
+			baseDir.assign(rawBase);
+		}
+#endif
+	}
+	while (!baseDir.empty() && baseDir.back() == '/') { baseDir.pop_back(); }
+	return baseDir;
 }
