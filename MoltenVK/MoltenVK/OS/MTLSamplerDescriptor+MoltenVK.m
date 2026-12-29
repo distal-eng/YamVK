@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MTLSamplerDescriptor+MoltenVK.h"
 #include "MVKCommonEnvironment.h"
 
@@ -43,14 +44,35 @@
 
 -(float) lodBiasMVK {
 #if MVK_XCODE_26
-	if ( [self respondsToSelector: @selector(lodBias)] ) { return self.lodBias; }
+	if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+		if ( [self respondsToSelector: @selector(lodBias)] ) { return self.lodBias; }
+	}
 #endif
 	return 0.0f;
 }
 
 -(void) setLodBiasMVK: (float) bias {
 #if MVK_XCODE_26
-	if ( [self respondsToSelector: @selector(setLodBias:)] ) { self.lodBias = bias; }
+	if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+		if ( [self respondsToSelector: @selector(setLodBias:)] ) { self.lodBias = bias; }
+	}
+#endif
+}
+
+-(NSUInteger) reductionModeMVK {
+#if MVK_XCODE_26
+	if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+		if ( [self respondsToSelector: @selector(reductionMode)] ) { return self.reductionMode; }
+	}
+#endif
+	return /*MTLSamplerReductionModeWeightedAverage*/ 0;
+}
+
+-(void) setReductionModeMVK: (NSUInteger) mode {
+#if MVK_XCODE_26
+	if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+		if ( [self respondsToSelector: @selector(setReductionMode:)] ) { self.reductionMode = (MTLSamplerReductionMode) mode; }
+	}
 #endif
 }
 

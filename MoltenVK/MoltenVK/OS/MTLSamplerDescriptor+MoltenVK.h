@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #import <Metal/Metal.h>
@@ -40,6 +41,15 @@
  * does nothing when set.
  */
 @property(nonatomic, readwrite) float lodBiasMVK;
+
+/**
+ * Replacement for the reductionMode property.
+ *
+ * This property allows support under all OS versions. Delegates to the reductionMode
+ * property if it is available; otherwise, returns MTLSamplerReductionModeWeightedAverage
+ * when read and does nothing when set.
+ */
+@property(nonatomic, readwrite) /*MTLSamplerReductionMode*/ NSUInteger reductionModeMVK;
 
 /**
  * Replacement for the forceSeamsOnCubemapFiltering property.

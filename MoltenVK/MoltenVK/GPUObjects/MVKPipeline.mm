@@ -1776,6 +1776,24 @@ static bool mvkShaderOutputsWriteLayer(const Vo& outputs) {
 	return false;
 }
 
+template<class T>
+static inline bool mvkDescriptorSupportsPrivateSampleMask(T* plDesc, bool usePrivateAPI) {
+#if MVK_USE_METAL_PRIVATE_API
+	return usePrivateAPI && plDesc.supportsSampleMaskMVK;
+#else
+	(void)plDesc; (void)usePrivateAPI;
+	return false;
+#endif
+}
+
+static inline uint32_t mvkEffectiveFixedSampleMask(const VkPipelineMultisampleStateCreateInfo* pMS) {
+	if (!pMS || !pMS->pSampleMask) { return 0xFFFFFFFFu; }
+	const uint32_t sc = (uint32_t)mvkSampleCountFromVkSampleCountFlagBits(pMS->rasterizationSamples);
+	const uint32_t fullMask = (sc >= 32u) ? 0xFFFFFFFFu : ((1u << sc) - 1u);
+	const uint32_t effMask = pMS->pSampleMask[0] & fullMask;
+	return (effMask == fullMask) ? 0xFFFFFFFFu : effMask;
+}
+
 bool MVKGraphicsPipeline::addFragmentShaderToPipeline(MTLRenderPipelineDescriptor* plDesc,
 													  const VkGraphicsPipelineCreateInfo* pCreateInfo,
 													  SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -2066,6 +2084,21 @@ void MVKGraphicsPipeline::addTessellationToPipeline(MTLRenderPipelineDescriptor*
 	}
 	plDesc.tessellationPartitionMode = mvkMTLTessellationPartitionModeFromSpvExecutionMode(reflectData.partitionMode);
 }
+#if MVK_USE_METAL_PRIVATE_API
+template<class T>
+static inline void mvkSetLogicOperationMVK(T* plDesc, bool enable, NSUInteger op) {
+	if (plDesc.supportsLogicOperationMVK) {
+		plDesc.logicOperationEnabledMVK = enable;
+		plDesc.logicOperationMVK = op;
+	}
+}
+template<class T>
+static inline void mvkSetSampleMaskMVK(T* plDesc, NSUInteger mask) {
+	if (plDesc.supportsSampleMaskMVK) {
+		plDesc.sampleMaskMVK = mask;
+	}
+}
+#endif
 
 void MVKGraphicsPipeline::addFragmentOutputToPipeline(MTLRenderPipelineDescriptor* plDesc,
 													  const VkGraphicsPipelineCreateInfo* pCreateInfo) {

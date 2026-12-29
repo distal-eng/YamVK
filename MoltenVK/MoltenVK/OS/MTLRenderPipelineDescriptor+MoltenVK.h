@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #import <Metal/Metal.h>
@@ -51,5 +52,31 @@
  * The value is treated as an NSUInteger to support OS versions on which the enum is unavailable.
  */
 @property(nonatomic, readwrite) NSUInteger logicOperationMVK;
+
+/** Returns whether this descriptor supports the private sampleMask property. */
+@property(nonatomic, readonly) BOOL supportsSampleMaskMVK;
+
+/** Returns whether this descriptor supports the private logicOperationEnabled/logicOperation properties. */
+@property(nonatomic, readonly) BOOL supportsLogicOperationMVK;
+
+@end
+
+/** Extensions to MTLMeshRenderPipelineDescriptor to support MoltenVK. */
+@interface MTLMeshRenderPipelineDescriptor (MoltenVK)
+
+/** Replacement for the private sampleMask property on MTLMeshRenderPipelineDescriptor. */
+@property(nonatomic, readwrite) NSUInteger sampleMaskMVK;
+
+/** Replacement for the private logicOperationEnabled property on MTLMeshRenderPipelineDescriptor. */
+@property(nonatomic, readwrite, getter=isLogicOperationEnabledMVK) BOOL logicOperationEnabledMVK;
+
+/** Replacement for the private logicOperation property on MTLMeshRenderPipelineDescriptor. */
+@property(nonatomic, readwrite) NSUInteger logicOperationMVK;
+
+/** Returns whether this descriptor supports the private sampleMask property. */
+@property(nonatomic, readonly) BOOL supportsSampleMaskMVK;
+
+/** Returns whether this descriptor supports the private logicOperationEnabled/logicOperation properties. */
+@property(nonatomic, readonly) BOOL supportsLogicOperationMVK;
 
 @end

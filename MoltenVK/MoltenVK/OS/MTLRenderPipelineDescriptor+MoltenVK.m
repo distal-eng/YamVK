@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MTLRenderPipelineDescriptor+MoltenVK.h"
 #include "MVKCommonEnvironment.h"
 #include "mvk_datatypes.h"
@@ -28,6 +29,17 @@
 
 @property(nonatomic, readwrite) NSUInteger sampleMask;
 @property(nonatomic, readwrite) float sampleCoverage;
+
+- (BOOL)isLogicOperationEnabled;
+- (void)setLogicOperationEnabled: (BOOL)enable;
+- (MTLLogicOperation)logicOperation;
+- (void)setLogicOperation: (MTLLogicOperation)op;
+
+@end
+
+@interface MTLMeshRenderPipelineDescriptor ()
+
+@property(nonatomic, readwrite) NSUInteger sampleMask;
 
 - (BOOL)isLogicOperationEnabled;
 - (void)setLogicOperationEnabled: (BOOL)enable;
@@ -75,7 +87,7 @@
 		return [self logicOperation];
 	}
 #endif
-	return 3 /* MTLLogicOperationCopy */;
+	return 2 /* MTLLogicOperationCopy */;
 }
 
 - (void)setLogicOperationMVK: (NSUInteger)op {
@@ -83,6 +95,91 @@
 	if ([self respondsToSelector:@selector(setLogicOperation:)]) {
 		[self setLogicOperation: (MTLLogicOperation)op];
 	}
+#endif
+}
+
+- (BOOL)supportsSampleMaskMVK {
+#if MVK_USE_METAL_PRIVATE_API
+	return [self respondsToSelector:@selector(setSampleMask:)];
+#else
+	return NO;
+#endif
+}
+
+- (BOOL)supportsLogicOperationMVK {
+#if MVK_USE_METAL_PRIVATE_API
+	return [self respondsToSelector:@selector(setLogicOperationEnabled:)] &&
+		   [self respondsToSelector:@selector(setLogicOperation:)];
+#else
+	return NO;
+#endif
+}
+
+@end
+
+@implementation MTLMeshRenderPipelineDescriptor (MoltenVK)
+
+-(NSUInteger) sampleMaskMVK {
+#if MVK_USE_METAL_PRIVATE_API
+	if ( [self respondsToSelector: @selector(sampleMask)] ) { return self.sampleMask; }
+#endif
+	return 0xFFFFFFFFFFFFFFFFULL;
+}
+
+-(void) setSampleMaskMVK: (NSUInteger) mask {
+#if MVK_USE_METAL_PRIVATE_API
+	if ([self respondsToSelector: @selector(setSampleMask:)]) { self.sampleMask = mask; }
+#endif
+}
+
+- (BOOL)isLogicOperationEnabledMVK {
+#if MVK_USE_METAL_PRIVATE_API
+	if ([self respondsToSelector:@selector(isLogicOperationEnabled)]) {
+		return [self isLogicOperationEnabled];
+	}
+#endif
+	return NO;
+}
+
+- (void)setLogicOperationEnabledMVK: (BOOL)enable {
+#if MVK_USE_METAL_PRIVATE_API
+	if ([self respondsToSelector:@selector(setLogicOperationEnabled:)]) {
+		[self setLogicOperationEnabled: enable];
+	}
+#endif
+}
+
+- (NSUInteger)logicOperationMVK {
+#if MVK_USE_METAL_PRIVATE_API
+	if ([self respondsToSelector:@selector(logicOperation)]) {
+		return [self logicOperation];
+	}
+#endif
+	return 2 /* MTLLogicOperationCopy */;
+}
+
+- (void)setLogicOperationMVK: (NSUInteger)op {
+#if MVK_USE_METAL_PRIVATE_API
+	if ([self respondsToSelector:@selector(setLogicOperation:)]) {
+		[self setLogicOperation: (MTLLogicOperation)op];
+	}
+#endif
+}
+
+- (BOOL)supportsSampleMaskMVK {
+#if MVK_USE_METAL_PRIVATE_API
+	return [self respondsToSelector:@selector(setSampleMask:)];
+#else
+	return NO;
+#endif
+}
+
+- (BOOL)supportsLogicOperationMVK {
+#if MVK_USE_METAL_PRIVATE_API
+	return [self respondsToSelector:@selector(setLogicOperationEnabled:)] &&
+		   [self respondsToSelector:@selector(setLogicOperation:)];
+#else
+	return NO;
 #endif
 }
 
