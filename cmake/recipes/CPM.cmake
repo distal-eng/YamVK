@@ -1,3 +1,4 @@
+# Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 set(CPM_DOWNLOAD_VERSION 0.40.8)
 
 if(CPM_SOURCE_CACHE)
@@ -16,6 +17,8 @@ function(download_cpm)
   file(DOWNLOAD
        https://github.com/cpm-cmake/CPM.cmake/releases/download/v${CPM_DOWNLOAD_VERSION}/CPM.cmake
        ${CPM_DOWNLOAD_LOCATION}
+       EXPECTED_HASH SHA256=78ba32abdf798bc616bab7c73aac32a17bbd7b06ad9e26a6add69de8f3ae4791
+       TLS_VERIFY ON
   )
 endfunction()
 

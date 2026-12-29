@@ -683,10 +683,13 @@
 					"\"$(SRCROOT)\"",
 					"\"$(SRCROOT)/SPIRV-Cross\"",
 					"\"$(SRCROOT)/SPIRV-Tools/include\"",
+					"\"$(SRCROOT)/SPIRV-Tools\"",
+					"\"$(SRCROOT)/SPIRV-Tools/build\"",
+					"\"$(SRCROOT)/SPIRV-Tools/external/spirv-headers/include\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				MACH_O_TYPE = staticlib;
-				MACOSX_DEPLOYMENT_TARGET = 12.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				PRODUCT_NAME = MoltenVKShaderConverter;
 				SKIP_INSTALL = YES;
 				TVOS_DEPLOYMENT_TARGET = 15.0;
@@ -694,6 +697,12 @@
 					"-Wreorder",
 					"-Wheader-hygiene",
 					"-Wunused-but-set-variable",
+					"-ffile-prefix-map=$(SRCROOT:dir)=./",
+					"-fmacro-prefix-map=$(SRCROOT:dir)=./",
+					"-ffile-prefix-map=$(SRCROOT)/..=.",
+					"-fmacro-prefix-map=$(SRCROOT)/..=.",
+					"-ffile-prefix-map=$(BUILT_PRODUCTS_DIR)=.",
+					"-ffile-prefix-map=$(PROJECT_TEMP_DIR)=.",
 				);
 			};
 			name = Debug;
@@ -727,7 +736,9 @@
 				GCC_GENERATE_DEBUGGING_SYMBOLS = NO;
 				GCC_INLINES_ARE_PRIVATE_EXTERN = YES;
 				GCC_NO_COMMON_BLOCKS = YES;
-				GCC_OPTIMIZATION_LEVEL = 2;
+				GCC_OPTIMIZATION_LEVEL = 3;
+				"OTHER_CFLAGS[sdk=macosx*][arch=arm64]" = "-mcpu=apple-m3";
+				"OTHER_CFLAGS[sdk=macosx*][arch=x86_64]" = "-march=x86-64-v2";
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"NDEBUG=1",
 					"SPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross",
@@ -747,10 +758,13 @@
 					"\"$(SRCROOT)\"",
 					"\"$(SRCROOT)/SPIRV-Cross\"",
 					"\"$(SRCROOT)/SPIRV-Tools/include\"",
+					"\"$(SRCROOT)/SPIRV-Tools\"",
+					"\"$(SRCROOT)/SPIRV-Tools/build\"",
+					"\"$(SRCROOT)/SPIRV-Tools/external/spirv-headers/include\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				MACH_O_TYPE = staticlib;
-				MACOSX_DEPLOYMENT_TARGET = 12.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				PRODUCT_NAME = MoltenVKShaderConverter;
 				SKIP_INSTALL = YES;
 				TVOS_DEPLOYMENT_TARGET = 15.0;
@@ -759,6 +773,12 @@
 					"-Wreorder",
 					"-Wheader-hygiene",
 					"-Wunused-but-set-variable",
+					"-ffile-prefix-map=$(SRCROOT:dir)=./",
+					"-fmacro-prefix-map=$(SRCROOT:dir)=./",
+					"-ffile-prefix-map=$(SRCROOT)/..=.",
+					"-fmacro-prefix-map=$(SRCROOT)/..=.",
+					"-ffile-prefix-map=$(BUILT_PRODUCTS_DIR)=.",
+					"-ffile-prefix-map=$(PROJECT_TEMP_DIR)=.",
 				);
 			};
 			name = Release;

@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #
 # Copyright (c) 2016-2026 The Brenwill Workshop Ltd.
 #
@@ -27,7 +28,8 @@ cp -a "${SPV_TLS_BLD_DIR}/"*.h "${SPV_TLS_BLD_DIR}/"*.inc "${TPLT_BLD_DIR}"
 echo Creating pregenerated SPIRV-Tools build.zip package
 cd "${TPLT_DIR}"
 rm -f build.zip
-zip -qr build.zip build
+TZ=UTC find build -exec touch -t 202601010000 {} +
+TZ=UTC zip -X -qr build.zip build
 rm -rf build/
 cd -  > /dev/null
 

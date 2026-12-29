@@ -1,3 +1,4 @@
+# Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 ################################################################################
 # MoltenVKShaderConverter Executable
 ################################################################################
@@ -7,6 +8,8 @@
 file(GLOB_RECURSE SOURCES "*.c" "*.cpp" "*.m" "*.mm")
 
 add_executable(MoltenVKShaderConverter ${SOURCES})
+target_compile_options(MoltenVKShaderConverter PRIVATE ${MVK_THIN_LTO_FLAG})
+target_link_options(MoltenVKShaderConverter PRIVATE ${MVK_THIN_LTO_FLAG})
 
 target_include_directories(MoltenVKShaderConverter PUBLIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/../MoltenVKShaderConverter"

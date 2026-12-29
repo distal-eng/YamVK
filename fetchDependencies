@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #
 # Copyright (c) 2016-2026 The Brenwill Workshop Ltd.
 #
@@ -241,16 +242,17 @@ function update_repo() {
 	echo "$1 repo: $2"
 	echo "$1 revision: $3"
 
-	if [ -d $1 -a -d $1/.git ]; then
-		cd $1
-		git cat-file -e $3 || git fetch --all
-		git checkout --force $3
+	if [ -d "$1" -a -d "$1/.git" ]; then
+		cd "$1"
+		git remote set-url origin "$2"
+		git cat-file -e "$3" || git fetch --all
+		git checkout --force "$3"
 		cd -  > /dev/null
 	else
-		rm -rf $1
-		git clone $2 $1
-		cd $1
-		git checkout $3
+		rm -rf "$1"
+		git clone "$2" "$1"
+		cd "$1"
+		git checkout "$3"
 		cd -  > /dev/null
 	fi
 }
@@ -336,7 +338,7 @@ if [ ! "$SPIRV_CROSS_ROOT" = "" ]; then
 	rm -rf ${REPO_NAME}
 	ln -sfn ${SPIRV_CROSS_ROOT} ${REPO_NAME}
 else
-	REPO_URL="https://github.com/KhronosGroup/${REPO_NAME}.git"
+	REPO_URL="https://github.com/distal-eng/${REPO_NAME}.git"
 	REPO_REV=$(cat "${EXT_REV_DIR}/${REPO_NAME}_repo_revision")
 
 	update_repo ${REPO_NAME} ${REPO_URL} ${REPO_REV}

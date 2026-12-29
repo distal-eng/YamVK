@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #ifdef __cplusplus
@@ -93,11 +94,36 @@ extern "C" {
                                     (__VISION_OS_VERSION_MAX_ALLOWED >= 260000) || \
                                         (__TV_OS_VERSION_MAX_ALLOWED >= 260000))
 #endif
+
+#ifndef MVK_XCODE_26_4
+#   define MVK_XCODE_26_4           ((__MAC_OS_X_VERSION_MAX_ALLOWED >= 260400) || \
+                                    (__IPHONE_OS_VERSION_MAX_ALLOWED >= 260400) || \
+                                    (__VISION_OS_VERSION_MAX_ALLOWED >= 260400) || \
+                                        (__TV_OS_VERSION_MAX_ALLOWED >= 260400))
+#endif
+#ifndef MVK_XCODE_27
+#   define MVK_XCODE_27             ((__MAC_OS_X_VERSION_MAX_ALLOWED >= 270000) || \
+                                    (__IPHONE_OS_VERSION_MAX_ALLOWED >= 270000) || \
+                                    (__VISION_OS_VERSION_MAX_ALLOWED >= 270000) || \
+                                        (__TV_OS_VERSION_MAX_ALLOWED >= 270000))
+#endif
 #ifndef MVK_XCODE_16
 #   define MVK_XCODE_16             ((__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
                                     (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
                                     (__VISION_OS_VERSION_MAX_ALLOWED >= 20000) || \
                                         (__TV_OS_VERSION_MAX_ALLOWED >= 180000))
+#endif
+
+/**
+ * Building exclusively for Apple silicon GPUs (Apple GPU family, unified memory,
+ * Metal 3 argument buffers). When enabled, runtime branches that exist to support
+ * Intel/AMD/NVIDIA GPUs and non-unified memory fold to compile-time constants.
+ * The build must never run on a non-Apple GPU when this is enabled.
+ *
+ * Disabled by default.
+ */
+#ifndef MVK_APPLE_SILICON_ONLY
+#	define MVK_APPLE_SILICON_ONLY	0
 #endif
 
 /**
@@ -112,6 +138,7 @@ extern "C" {
 #ifndef MVK_USE_METAL_PRIVATE_API
 #	define MVK_USE_METAL_PRIVATE_API		0
 #endif
+
 
 /** Directive to identify public symbols. */
 #define MVK_PUBLIC_SYMBOL    __attribute__((visibility("default"))) __attribute__((used))

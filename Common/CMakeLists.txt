@@ -1,3 +1,4 @@
+# Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 ################################################################################
 # MoltenVK::Common Library
 ################################################################################
@@ -46,6 +47,15 @@ set(MOLTEN_VK_WARNING_FLAGS
 include(MoltenVK_Filter_Flags)
 MoltenVK_Filter_Flags(MOLTEN_VK_WARNING_FLAGS)
 target_compile_options(MoltenVK_Common PUBLIC ${MOLTEN_VK_WARNING_FLAGS})
+target_compile_options(MoltenVK_Common
+	PUBLIC
+		$<BUILD_INTERFACE:$<$<CONFIG:Release>:-O3>>
+		$<BUILD_INTERFACE:$<$<CONFIG:Release>:-g0>>
+		$<BUILD_INTERFACE:${MVK_PREFIX_MAP_FLAGS}>
+		$<BUILD_INTERFACE:${MVK_ARCH_TUNE_FLAGS}>
+	PRIVATE
+		${MVK_THIN_LTO_FLAG}
+)
 
 # Convert the log level to a number: off=0, error=1, warning=2, info=3, debug=4
 if(MVK_CONFIG_LOG_LEVEL STREQUAL "off")
@@ -72,4 +82,7 @@ else()
 endif()
 target_compile_definitions(MoltenVK_Common PUBLIC
     MVK_USE_METAL_PRIVATE_API=${MVK_USE_METAL_PRIVATE_API_NUM}
+)
+target_compile_definitions(MoltenVK_Common PUBLIC
+    $<BUILD_INTERFACE:MVK_APPLE_SILICON_ONLY=$<BOOL:${MVK_APPLE_SILICON_ONLY}>>
 )

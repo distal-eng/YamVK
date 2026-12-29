@@ -89,7 +89,7 @@
 		2FEA0A8B24902F9F00EEF3AD /* MVKWatermark.mm in Sources */ = {isa = PBXBuildFile; fileRef = A981494A1FB6A3F7005F00B4 /* MVKWatermark.mm */; };
 		2FEA0A8C24902F9F00EEF3AD /* MVKBaseObject.mm in Sources */ = {isa = PBXBuildFile; fileRef = A98149411FB6A3F7005F00B4 /* MVKBaseObject.mm */; };
 		2FEA0A8D24902F9F00EEF3AD /* NSString+MoltenVK.mm in Sources */ = {isa = PBXBuildFile; fileRef = A9E53DD42100B197002781DD /* NSString+MoltenVK.mm */; };
-		2FEA0A8E24902F9F00EEF3AD /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; };
+		2FEA0A8E24902F9F00EEF3AD /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; settings = {COMPILER_FLAGS = "-fno-lto"; }; };
 		2FEA0A8F24902F9F00EEF3AD /* MVKSurface.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB79A1C7DFB4800632CA3 /* MVKSurface.mm */; };
 		2FEA0A9024902F9F00EEF3AD /* MVKQueryPool.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7901C7DFB4800632CA3 /* MVKQueryPool.mm */; };
 		2FEA0A9124902F9F00EEF3AD /* MVKInstance.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB78C1C7DFB4800632CA3 /* MVKInstance.mm */; };
@@ -259,8 +259,8 @@
 		A94FB82B1C7DFB4800632CA3 /* mvk_datatypes.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7A91C7DFB4800632CA3 /* mvk_datatypes.mm */; };
 		A94FB8301C7DFB4800632CA3 /* mvk_api.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AC1C7DFB4800632CA3 /* mvk_api.mm */; };
 		A94FB8311C7DFB4800632CA3 /* mvk_api.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AC1C7DFB4800632CA3 /* mvk_api.mm */; };
-		A94FB8321C7DFB4800632CA3 /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; };
-		A94FB8331C7DFB4800632CA3 /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; };
+		A94FB8321C7DFB4800632CA3 /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; settings = {COMPILER_FLAGS = "-fno-lto"; }; };
+		A94FB8331C7DFB4800632CA3 /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; settings = {COMPILER_FLAGS = "-fno-lto"; }; };
 		A95870F81C90D29F009EB096 /* MVKCommandResourceFactory.h in Headers */ = {isa = PBXBuildFile; fileRef = A95870F61C90D29F009EB096 /* MVKCommandResourceFactory.h */; };
 		A95870F91C90D29F009EB096 /* MVKCommandResourceFactory.h in Headers */ = {isa = PBXBuildFile; fileRef = A95870F61C90D29F009EB096 /* MVKCommandResourceFactory.h */; };
 		A95870FA1C90D29F009EB096 /* MVKCommandResourceFactory.mm in Sources */ = {isa = PBXBuildFile; fileRef = A95870F71C90D29F009EB096 /* MVKCommandResourceFactory.mm */; };
@@ -482,7 +482,7 @@
 		DCFD7F302A45BC6E007BBBF7 /* MVKWatermark.mm in Sources */ = {isa = PBXBuildFile; fileRef = A981494A1FB6A3F7005F00B4 /* MVKWatermark.mm */; };
 		DCFD7F312A45BC6E007BBBF7 /* MVKBaseObject.mm in Sources */ = {isa = PBXBuildFile; fileRef = A98149411FB6A3F7005F00B4 /* MVKBaseObject.mm */; };
 		DCFD7F322A45BC6E007BBBF7 /* NSString+MoltenVK.mm in Sources */ = {isa = PBXBuildFile; fileRef = A9E53DD42100B197002781DD /* NSString+MoltenVK.mm */; };
-		DCFD7F332A45BC6E007BBBF7 /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; };
+		DCFD7F332A45BC6E007BBBF7 /* vulkan.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7AD1C7DFB4800632CA3 /* vulkan.mm */; settings = {COMPILER_FLAGS = "-fno-lto"; }; };
 		DCFD7F352A45BC6E007BBBF7 /* MVKSurface.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB79A1C7DFB4800632CA3 /* MVKSurface.mm */; };
 		DCFD7F362A45BC6E007BBBF7 /* MVKQueryPool.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB7901C7DFB4800632CA3 /* MVKQueryPool.mm */; };
 		DCFD7F372A45BC6E007BBBF7 /* MVKInstance.mm in Sources */ = {isa = PBXBuildFile; fileRef = A94FB78C1C7DFB4800632CA3 /* MVKInstance.mm */; };
@@ -1478,6 +1478,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = A979A9552B9A215200F69E67 /* Build configuration list for PBXNativeTarget "MoltenVK-macOS-dylib" */;
 			buildPhases = (
+				B0A1C0DE0000000000000001 /* Generate Internal Metallib */,
 				A979A94B2B9A215200F69E67 /* Headers */,
 				A979A94C2B9A215200F69E67 /* Sources */,
 				A979A94D2B9A215200F69E67 /* Frameworks */,
@@ -1840,6 +1841,7 @@
 		};
 		A980A25B24C6283D007A8F6F /* Generate Version Header */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -1859,6 +1861,7 @@
 		};
 		A980A25D24C6288D007A8F6F /* Generate Version Header */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -1878,6 +1881,7 @@
 		};
 		A980A25E24C62895007A8F6F /* Generate Version Header */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -2035,8 +2039,33 @@
 			shellPath = /bin/sh;
 			shellScript = ". \"${SRCROOT}/../Scripts/copy_to_staging.sh\" \"${PRODUCT_NAME}.framework\"\n";
 		};
+		B0A1C0DE0000000000000001 /* Generate Internal Metallib */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h",
+				"$(SRCROOT)/MoltenVK/Utility/MVKDXTnCodec.def",
+				"$(SRCROOT)/MoltenVK/Commands/MVKCommandResourceFactory.mm",
+				"$(SRCROOT)/MoltenVK/GPUObjects/MVKPipeline.mm",
+				"$(SRCROOT)/../Scripts/gen_internal_metallib.sh",
+			);
+			name = "Generate Internal Metallib";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/MVKInternal.metallib",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${SRCROOT}/../Scripts/gen_internal_metallib.sh\" \"${DERIVED_FILE_DIR}/MVKInternal.metallib\"\n";
+		};
 		DCFD7EE22A45BC6E007BBBF7 /* Generate Version Header */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -2405,6 +2434,10 @@
 				OTHER_LDFLAGS = (
 					"-all_load",
 					"-w",
+					"-sectcreate",
+					__TEXT,
+					__mvk_metallib,
+					"$(DERIVED_FILE_DIR)/MVKInternal.metallib",
 				);
 				SDKROOT = macosx;
 			};
@@ -2418,6 +2451,10 @@
 				OTHER_LDFLAGS = (
 					"-all_load",
 					"-w",
+					"-sectcreate",
+					__TEXT,
+					__mvk_metallib,
+					"$(DERIVED_FILE_DIR)/MVKInternal.metallib",
 				);
 				SDKROOT = macosx;
 			};
@@ -2602,6 +2639,7 @@
 					"DEBUG=1",
 					"SPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross",
 					"MVK_FRAMEWORK_VERSION=${CURRENT_PROJECT_VERSION}",
+					"MVK_APPLE_SILICON_ONLY=1",
 				);
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -2624,7 +2662,7 @@
 					"\"${BUILT_PRODUCTS_DIR}\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				MACOSX_DEPLOYMENT_TARGET = 12.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MARKETING_VERSION = "${CURRENT_PROJECT_VERSION}";
 				MTL_ENABLE_DEBUG_INFO = YES;
 				PRELINK_LIBS = "${CONFIGURATION_BUILD_DIR}/libMoltenVKShaderConverter.a";
@@ -2637,6 +2675,12 @@
 					"-Wheader-hygiene",
 					"-Wunused-but-set-variable",
 					"-Wno-vla-cxx-extension",
+					"-ffile-prefix-map=$(SRCROOT:dir)=./",
+					"-fmacro-prefix-map=$(SRCROOT:dir)=./",
+					"-ffile-prefix-map=$(SRCROOT)/..=.",
+					"-fmacro-prefix-map=$(SRCROOT)/..=.",
+					"-ffile-prefix-map=$(BUILT_PRODUCTS_DIR)=.",
+					"-ffile-prefix-map=$(PROJECT_TEMP_DIR)=.",
 				);
 			};
 			name = Debug;
@@ -2675,11 +2719,12 @@
 				GCC_GENERATE_DEBUGGING_SYMBOLS = NO;
 				GCC_INLINES_ARE_PRIVATE_EXTERN = YES;
 				GCC_NO_COMMON_BLOCKS = YES;
-				GCC_OPTIMIZATION_LEVEL = 2;
+				GCC_OPTIMIZATION_LEVEL = 3;
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"NDEBUG=1",
 					"SPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross",
 					"MVK_FRAMEWORK_VERSION=${CURRENT_PROJECT_VERSION}",
+					"MVK_APPLE_SILICON_ONLY=1",
 				);
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -2702,9 +2747,12 @@
 					"\"${BUILT_PRODUCTS_DIR}\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				MACOSX_DEPLOYMENT_TARGET = 12.0;
+				LLVM_LTO = YES_THIN;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MARKETING_VERSION = "${CURRENT_PROJECT_VERSION}";
 				MTL_ENABLE_DEBUG_INFO = NO;
+				"OTHER_CFLAGS[sdk=macosx*][arch=arm64]" = "-mcpu=apple-m3";
+				"OTHER_CFLAGS[sdk=macosx*][arch=x86_64]" = "-march=x86-64-v2";
 				PRELINK_LIBS = "${CONFIGURATION_BUILD_DIR}/libMoltenVKShaderConverter.a";
 				PRODUCT_BUNDLE_IDENTIFIER = com.moltenvk.framework;
 				PRODUCT_NAME = MoltenVK;
@@ -2716,6 +2764,12 @@
 					"-Wheader-hygiene",
 					"-Wunused-but-set-variable",
 					"-Wno-vla-cxx-extension",
+					"-ffile-prefix-map=$(SRCROOT:dir)=./",
+					"-fmacro-prefix-map=$(SRCROOT:dir)=./",
+					"-ffile-prefix-map=$(SRCROOT)/..=.",
+					"-fmacro-prefix-map=$(SRCROOT)/..=.",
+					"-ffile-prefix-map=$(BUILT_PRODUCTS_DIR)=.",
+					"-ffile-prefix-map=$(PROJECT_TEMP_DIR)=.",
 				);
 			};
 			name = Release;
