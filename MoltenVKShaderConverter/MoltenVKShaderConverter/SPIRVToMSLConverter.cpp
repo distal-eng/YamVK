@@ -23,6 +23,7 @@
 #include "MVKStrings.h"
 #include "FileSupport.h"
 #include "SPIRVSupport.h"
+#include "StageControlInlineTransform.h"
 #include "FragmentInterfaceHarmonizeTransform.h"
 #include <fstream>
 
@@ -375,6 +376,35 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 #ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
 	try {
 #endif
+		// a trace/execute-callable/report/ignore/terminate op in a non-inlined
+		// helper cannot be lowered (it needs entry-scope dispatch state, and ignore/terminate
+		// must return from the stage) — inline the module's calls first. Every other RT module
+		// keeps its helpers non-inlined (real DXR modules can be large).
+		if (shaderConfig.options.entryPointStage == ExecutionModelRayGenerationKHR ||
+				 shaderConfig.options.entryPointStage == ExecutionModelIntersectionKHR ||
+				 shaderConfig.options.entryPointStage == ExecutionModelAnyHitKHR ||
+				 shaderConfig.options.entryPointStage == ExecutionModelClosestHitKHR ||
+				 shaderConfig.options.entryPointStage == ExecutionModelMissKHR ||
+				 shaderConfig.options.entryPointStage == ExecutionModelCallableKHR) {
+			if (mvk::hasNonEntryRTStageControlOp(activeSpirv())) {
+				std::string rtErr;
+				if (mvk::inlineRTStageControlHelpers(ensureMutableSpirv(), rtErr) == mvk::InlineRTHelpersResult::Error) {
+					conversionResult.resultLog += "\nRay-tracing helper inlining failed: " + rtErr + "\n";
+					return false;
+				}
+			}
+		}
+		//  : OpEmitMeshTasksEXT in a non-entry helper terminates the entire TaskEXT
+		// invocation in SPIR-V; inline call chains into the entry point before CompilerMSL parses.
+		else if (shaderConfig.options.entryPointStage == ExecutionModelTaskEXT) {
+			if (mvk::hasNonEntryTaskStageControlOp(activeSpirv())) {
+				std::string taskErr;
+				if (mvk::inlineTaskStageControlHelpers(ensureMutableSpirv(), taskErr) == mvk::InlineRTHelpersResult::Error) {
+					conversionResult.resultLog += "\nTask-shader helper inlining failed: " + taskErr + "\n";
+					return false;
+				}
+			}
+		}
 
 		// Fragment-input harmonization: Metal fails the whole
 		// PSO when a fragment [[user(locnN)]] input's type mismatches the vertex output or its
