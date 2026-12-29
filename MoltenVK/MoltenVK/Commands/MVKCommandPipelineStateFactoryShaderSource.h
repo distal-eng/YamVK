@@ -109,6 +109,36 @@ kernel void cmdCopyBufferBytes(device uint8_t* src [[ buffer(0) ]],
 	}
 }
 
+typedef struct {
+	uint32_t srcWordOffset;
+	uint32_t dstWordOffset;
+	uint32_t vec4Count;
+	uint32_t tailWords;
+} MVKInlineCopyBufferInfo;
+
+kernel void cmdCopyBufferWords(const device uint* src [[ buffer(0) ]],
+                               device uint* dst [[ buffer(1) ]],
+                               constant MVKInlineCopyBufferInfo& info [[ buffer(2) ]],
+                               uint tid [[thread_position_in_grid]]) {
+	if (tid < info.vec4Count) {
+		const uint sIdx = info.srcWordOffset + (tid << 2);
+		const uint dIdx = info.dstWordOffset + (tid << 2);
+		if (((info.srcWordOffset | info.dstWordOffset) & 3u) == 0u) {
+			*reinterpret_cast<device uint4*>(dst + dIdx) =
+				*reinterpret_cast<const device uint4*>(src + sIdx);
+		} else {
+			*reinterpret_cast<device packed_uint4*>(dst + dIdx) =
+				*reinterpret_cast<const device packed_uint4*>(src + sIdx);
+		}
+	} else {
+		const uint rem = tid - info.vec4Count;
+		if (rem < info.tailWords) {
+			const uint base = info.vec4Count << 2;
+			dst[info.dstWordOffset + base + rem] = src[info.srcWordOffset + base + rem];
+		}
+	}
+}
+
 kernel void cmdFillBuffer(device uint32_t* dst [[ buffer(0) ]],
                           constant uint32_t& fillValue [[ buffer(1) ]],
                           uint pos [[thread_position_in_grid]]) {

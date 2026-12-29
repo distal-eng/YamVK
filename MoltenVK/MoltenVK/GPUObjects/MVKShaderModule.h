@@ -34,6 +34,13 @@ class MVKShaderCacheIterator;
 class MVKShaderLibraryCache;
 class MVKShaderModule;
 
+/**
+ * Emits one line to MVK_SAMPLER_OBS_LOG (stderr if "1", else atomically appended via O_APPEND
+ * to the cached path) when armed. No-op when unarmed (single relaxed atomic check, zero getenv
+ * and zero lock). Must be called strictly outside driver locks.
+ */
+void mvkRecordSamplerObsLine(const char* line);
+
 #pragma mark -
 #pragma mark MVKShaderLibrary
 
@@ -351,6 +358,8 @@ protected:
 	MVKShaderModuleKey _key;
     std::mutex _accessLock;
 	std::shared_ptr<const std::vector<uint32_t>> _spirvSnapshot MVK_GUARDED_BY(_accessLock);
+	uint32_t _twinResolvesInFlight MVK_GUARDED_BY(_accessLock) = 0;
+	MVKSmallVector<MVKShaderLibrary*, 8> _deferredTwinDestroyLibs MVK_GUARDED_BY(_accessLock);
 	bool _spirvSpecConstantsCached MVK_GUARDED_BY(_accessLock) = false;
 	std::vector<MVKSPIRVSpecConstantDesc> _spirvSpecConstants MVK_GUARDED_BY(_accessLock);
 	mutable std::mutex _compressedSPIRVLock MVK_ACQUIRED_AFTER(_accessLock);

@@ -256,6 +256,10 @@ typedef struct {
 	VkBool32 consolidateXStageBarriers;                                        /**< MVK_CONFIG_CONSOLIDATE_XSTAGE_BARRIERS */
 	VkBool32 concurrentComputeDispatch;                                        /**< MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH */
 	VkBool32 untrackedVulkanResources;                                         /**< MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES */
+	VkBool32 coalesceIndirectPrepCompute;                                      /**< MVK_CONFIG_COALESCE_INDIRECT_PREP_COMPUTE */
+	VkBool32 inlineComputeQueryReset;                                          /**< MVK_CONFIG_INLINE_COMPUTE_QUERY_RESET */
+	VkBool32 inlineComputeCopyBuffer;                                          /**< MVK_CONFIG_INLINE_COMPUTE_COPY_BUFFER */
+	VkBool32 coalesceASConvertCompute;                                         /**< MVK_CONFIG_COALESCE_AS_CONVERT_COMPUTE */
 } MVKConfiguration;
 
 // Legacy support for renamed struct elements.

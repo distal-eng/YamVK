@@ -1050,6 +1050,16 @@ VkResult MVKCmdCopyBuffer<N>::setContent(MVKCommandBuffer* cmdBuff,
     return VK_SUCCESS;
 }
 
+
+typedef struct {
+	uint32_t srcWordOffset;
+	uint32_t dstWordOffset;
+	uint32_t vec4Count;
+	uint32_t tailWords;
+} MVKInlineCopyBufferInfo;
+static_assert(sizeof(MVKInlineCopyBufferInfo) == 16 && alignof(MVKInlineCopyBufferInfo) == 4,
+              "MVKInlineCopyBufferInfo ABI must stay 16 B / 4 B aligned");
+
 template <size_t N>
 void MVKCmdCopyBuffer<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	id<MTLBuffer> srcMTLBuff = _srcBuffer->getMTLBuffer();

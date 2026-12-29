@@ -278,29 +278,51 @@ VkResult MVKCommandBuffer::reset(VkCommandBufferResetFlags flags) {
     flushImmediateCmdEncoder();
 	clearPrefilledMTLCommandBuffer();
 	releaseRecordedCommands();
-	_secondaryInheritanceInfo = {};
-	_hasSecondaryInheritanceInfo = false;
-	_secondaryInheritanceRenderingInfo = {};
-	_hasSecondaryInheritanceRenderingInfo = false;
-	_secondaryInheritanceColorAttachmentFormats.clear();
-	_secondaryInheritanceColorAttachmentLocations.clear();
-	_hasSecondaryInheritanceColorAttachmentLocations = false;
-	_secondaryInheritanceColorAttachmentInputIndices.clear();
-	_hasSecondaryInheritanceColorAttachmentInputIndices = false;
-	_secondaryInheritanceDepthAttachmentInputIndex = 0;
-	_hasSecondaryInheritanceDepthAttachmentInputIndex = false;
-	_secondaryInheritanceStencilAttachmentInputIndex = 0;
-	_hasSecondaryInheritanceStencilAttachmentInputIndex = false;
+	if (_hasSecondaryInheritanceInfo) {
+		_secondaryInheritanceInfo = {};
+		_hasSecondaryInheritanceInfo = false;
+	}
+	if (_hasSecondaryInheritanceRenderingInfo) {
+		_secondaryInheritanceRenderingInfo = {};
+		_hasSecondaryInheritanceRenderingInfo = false;
+		_secondaryInheritanceColorAttachmentFormats.clear();
+	}
+	if (_hasSecondaryInheritanceColorAttachmentLocations) {
+		_secondaryInheritanceColorAttachmentLocations.clear();
+		_hasSecondaryInheritanceColorAttachmentLocations = false;
+	}
+	if (_hasSecondaryInheritanceColorAttachmentInputIndices) {
+		_secondaryInheritanceColorAttachmentInputIndices.clear();
+		_hasSecondaryInheritanceColorAttachmentInputIndices = false;
+	}
+	if (_hasSecondaryInheritanceDepthAttachmentInputIndex) {
+		_secondaryInheritanceDepthAttachmentInputIndex = 0;
+		_hasSecondaryInheritanceDepthAttachmentInputIndex = false;
+	}
+	if (_hasSecondaryInheritanceStencilAttachmentInputIndex) {
+		_secondaryInheritanceStencilAttachmentInputIndex = 0;
+		_hasSecondaryInheritanceStencilAttachmentInputIndex = false;
+	}
 	_doesContinueRenderPass = false;
 	_canAcceptCommands = false;
 	_isReusable = false;
 	_supportsConcurrentExecution = false;
-	_wasExecuted = false;
+	_wasExecuted.store(false, std::memory_order_relaxed);
 	_isExecutingNonConcurrently.clear();
 	_commandCount = 0;
 	_currentSubpassInfo = {};
+	_activeSubpassCmd = nullptr;
+	_activeDynamicRenderingCmd = nullptr;
+	_activeDynamicRenderingStartCmdCount = 0;
+	_lastEndedDynamicRenderingCmd = nullptr;
+	_lastEndedDynamicRenderingEndCmdCount = 0;
 	_needsVisibilityResultMTLBuffer = false;
 	_hasStageCounterTimestampCommand = false;
+	_hasHoistCandidate = false;
+	_hasObjectMeshPipelineBind = false;
+	_hasHoistStopper = false;
+	_hasGSPipelineBind = false;
+	_hasMetalFXUpscaleCommand = false;
 	_lastTessellationPipeline = nullptr;
 	setConfigurationResult(VK_NOT_READY);
 
@@ -438,7 +460,7 @@ bool MVKCommandBuffer::canExecute() {
 		setConfigurationResult(reportError(VK_NOT_READY, "Secondary command buffers may not be submitted directly to a queue."));
 		return false;
 	}
-	if ( !_isReusable && _wasExecuted ) {
+	if ( !_isReusable && _wasExecuted.load(std::memory_order_relaxed) ) {
 		setConfigurationResult(reportError(VK_NOT_READY, "Command buffer does not support execution more that once."));
 		return false;
 	}
@@ -449,8 +471,22 @@ bool MVKCommandBuffer::canExecute() {
 		return false;
 	}
 
-	_wasExecuted = true;
-	return wasConfigurationSuccessful();
+	if ( !_isReusable ) { _wasExecuted.store(true, std::memory_order_relaxed); }
+	if (wasConfigurationSuccessful()) { return true; }
+
+	//  (follow-up): the concurrency test above CLAIMED _isExecutingNonConcurrently, and
+	// submit()'s `if ( !canExecute() ) { return; }` skips the release at the end of submit(). Release
+	// it here, on the ONE false path that claimed it — deliberately not on the other two: the
+	// secondary and execute-once arms return before the flag is touched, and the concurrency arm
+	// fails BECAUSE another submission holds it, so clearing there would break the mutual exclusion
+	// the flag exists for.
+	// Symptom without this: the second vkQueueSubmit of a
+	// buffer whose first was refused reported VK_NOT_READY "Command buffer does not support
+	// concurrent execution." — a threading diagnosis for a memory condition. setConfigurationResult
+	// is first-error-wins, so the RETURNED code stayed VK_ERROR_OUT_OF_DEVICE_MEMORY; only the log
+	// lied, which is the harder failure to notice.
+	if ( !_supportsConcurrentExecution ) { _isExecutingNonConcurrently.clear(); }
+	return false;
 }
 
 // Return the number of bits set in the view mask, with a minimum value of 1.
@@ -1609,6 +1645,7 @@ void MVKCommandEncoder::clearRenderArea(MVKCommandUse cmdUse) {
 }
 
 void MVKCommandEncoder::beginMetalComputeEncoding(MVKCommandUse cmdUse) {
+	_pendingInEncoderCopyBarrierScope = 0;
 	getState().beginComputeEncoding();
 }
 
@@ -1673,6 +1710,70 @@ void MVKCommandEncoder::endCurrentMetalEncoding() {
     _mtlBlitEncoderUse = kMVKCommandUseNone;
 
 	encodeTimestampStageCounterSamples();
+}
+
+
+
+
+
+
+
+bool MVKCommandEncoder::hasPendingStageTimestamps() const {
+	return !_timestampStageCounterQueries.empty() ||
+		   !_pendingStartTimestamps.empty() ||
+		   !_consumedLookAheadTimestamps.empty() ||
+		   (_cmdBuffer->_hasStageCounterTimestampCommand && false);
+}
+
+bool MVKCommandEncoder::canCoalesceIndirectPrepIntoLiveCompute() const {
+	return _mtlComputeEncoder != nil &&
+		   _device->getMVKConfig().coalesceIndirectPrepCompute &&
+		   _device->barriersUseFences() &&
+		   _mtlComputeEncoderUse == kMVKCommandUseDispatch &&
+		   !hasPendingStageTimestamps() &&
+		   _device->getEncoderSerialFence() == nil &&
+		   !false;
+}
+
+bool MVKCommandEncoder::canInlineComputeQueryReset(size_t byteCount) const {
+	return byteCount > 0 &&
+		   byteCount <= 65536 &&
+		   (byteCount & 3u) == 0 &&
+		   _mtlComputeEncoder != nil &&
+		   _pEncodingContext && _pEncodingContext->mvkQueue != nullptr &&
+		   _device->getMVKConfig().inlineComputeQueryReset &&
+		   _device->barriersUseFences() &&
+		   _mtlComputeEncoderUse == kMVKCommandUseDispatch &&
+		   !hasPendingStageTimestamps() &&
+		   _device->getEncoderSerialFence() == nil &&
+		   !false;
+}
+
+bool MVKCommandEncoder::canInlineComputeCopyBuffer() const {
+	return _mtlComputeEncoder != nil &&
+		   _pEncodingContext && _pEncodingContext->mvkQueue != nullptr &&
+		   _device->getMVKConfig().inlineComputeCopyBuffer &&
+		   _device->barriersUseFences() &&
+		   _mtlComputeEncoderUse == kMVKCommandUseDispatch &&
+		   !hasPendingStageTimestamps() &&
+		   _device->getEncoderSerialFence() == nil &&
+		   !false;
+}
+
+bool MVKCommandEncoder::canDeferBlitEncoderBarrier(bool typesEligible, bool hostFree,
+												   uint64_t totalSrcStages, uint64_t totalDstStages,
+												   const uint8_t dstBySrc[kMVKBarrierStageCount]) const {
+	if (!_mtlBlitEncoder || !_pEncodingContext) { return false; }
+	if (!getDevice()->barriersUseFences() || _device->getEncoderSerialFence()) { return false; }
+	if (false) { return false; }
+	if (!hostFree || !typesEligible) { return false; }
+	if (_mtlBlitEncoderStageMask != (1u << kMVKBarrierStageCopy) || false) { return false; }
+	if (hasPendingStageTimestamps()) { return false; }
+	if (!mvkAreAllFlagsEnabled(_pEncodingContext->fenceSlots.updateDirtyBits, 1u << kMVKBarrierStageCopy)) { return false; }
+	if (totalSrcStages == 0ull) { return false; }
+	if ((totalDstStages & (1ull << kMVKBarrierStageCopy)) != 0ull) { return false; }
+	const uint64_t xStageSrc = totalSrcStages & ~(1ull << kMVKBarrierStageCopy);
+	return _pEncodingContext->areProducerStagesSubsumed(kMVKBarrierStageCopy, xStageSrc, dstBySrc);
 }
 
 void MVKCommandEncoder::flushBlitEncoderIfPendingBarriersAndLarge(uint64_t transferBytes) {

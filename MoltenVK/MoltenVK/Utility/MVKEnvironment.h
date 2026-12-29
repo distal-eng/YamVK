@@ -556,3 +556,38 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #   define MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES 1
 #endif
 
+/**
+ * Coalesce hoisted IndirectCountPrep dispatches into a live app compute encoder when legal,
+ * inserting a buffer-scope memory barrier on concurrent compute encoders. Enabled by default (`1`).
+ */
+#ifndef MVK_CONFIG_COALESCE_INDIRECT_PREP_COMPUTE
+#   define MVK_CONFIG_COALESCE_INDIRECT_PREP_COMPUTE 1
+#endif
+
+/**
+ * Inline small (<= 64 KiB, 4B-aligned) vkCmdResetQueryPool buffer zeroing into a live app compute
+ * encoder via a tiny compute fill dispatch instead of splitting onto a blit encoder. Enabled by default (`1`).
+ */
+#ifndef MVK_CONFIG_INLINE_COMPUTE_QUERY_RESET
+#   define MVK_CONFIG_INLINE_COMPUTE_QUERY_RESET 1
+#endif
+
+/**
+ * Inline small (<= 64 KiB, 4B-aligned, <= 16 non-overlapping regions) vkCmdCopyBuffer /
+ * vkCmdCopyBuffer2 transfers into a live app compute encoder via a vectorized compute copy
+ * kernel instead of splitting onto a blit encoder. Enabled by default (`1`).
+ */
+#ifndef MVK_CONFIG_INLINE_COMPUTE_COPY_BUFFER
+#   define MVK_CONFIG_INLINE_COMPUTE_COPY_BUFFER 1
+#endif
+
+/**
+ * Coalesce vkCmdBuildAccelerationStructuresKHR Phase-1 buffer conversion dispatches
+ * (instance/vertex/transform/AABB conditioning) into a live app compute encoder when
+ * dispatch types match, inserting a memory barrier on concurrent encoders or pending
+ * AccelerationStructure targets. Enabled by default (`1`).
+ */
+#ifndef MVK_CONFIG_COALESCE_AS_CONVERT_COMPUTE
+#   define MVK_CONFIG_COALESCE_AS_CONVERT_COMPUTE 1
+#endif
+

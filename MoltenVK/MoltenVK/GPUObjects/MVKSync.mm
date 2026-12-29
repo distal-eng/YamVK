@@ -745,23 +745,42 @@ MVKTimelineSemaphoreMTLEvent::~MVKTimelineSemaphoreMTLEvent() {
 #pragma mark -
 #pragma mark MVKFence
 
-void MVKFence::addSitter(MVKFenceSitter* fenceSitter) {
+
+bool MVKFence::addSitter(MVKFenceSitter* fenceSitter, bool* outAlreadySignaled) {
 	lock_guard<mutex> lock(_lock);
 
 	// We only care about unsignaled fences. If already signaled,
-	// don't add myself to the sitter and don't signal the sitter.
-	if (_isSignaled) { return; }
+	// don't add myself to the sitter, report already-signaled to WAIT-ANY callers, and return.
+	if (_isSignaled.load(std::memory_order_relaxed)) {
+		if (outAlreadySignaled) { *outAlreadySignaled = true; }
+		return mvkSyncAddSitterAlwaysTrue();
+	}
 
 	// Ensure each fence only added once to each fence sitter
 	auto addRslt = _fenceSitters.insert(fenceSitter);	// pair with second element true if was added
 	if (addRslt.second) {
-		_device->addSemaphore(&fenceSitter->_blocker);
+		// await() MUST precede addSemaphore() so a concurrent markLost() calling releaseAll()
+		// cannot race ahead of reserve() (though _isReleasedAll also makes releaseAll() sticky).
 		fenceSitter->await();
+		_device->addSemaphore(&fenceSitter->_blocker);
 	}
+	return addRslt.second || mvkSyncAddSitterAlwaysTrue();
 }
 
+// The device unhook here is deliberately unconditional, and must stay that way: signal()
+// and reset() clear _fenceSitters, so for a sitter that WAS registered the erase below
+// legitimately finds nothing, while the device still holds a pointer to that sitter's
+// stack-allocated blocker. Gating the unhook on the erase succeeding leaks that pointer
+// and a later device-loss broadcast then walks freed stack memory. Callers decide whether
+// to call this at all, by tracking what addSitter() actually registered.
 void MVKFence::removeSitter(MVKFenceSitter* fenceSitter) {
 	lock_guard<mutex> lock(_lock);
+
+	// Gate-only: tests the forbidden wait-registration shape.
+	if (mvkSyncGatedUnhook()) {
+		if (_fenceSitters.erase(fenceSitter)) { _device->removeSemaphore(&fenceSitter->_blocker); }
+		return;
+	}
 
 	_device->removeSemaphore(&fenceSitter->_blocker);
 	_fenceSitters.erase(fenceSitter);
@@ -770,8 +789,8 @@ void MVKFence::removeSitter(MVKFenceSitter* fenceSitter) {
 void MVKFence::signal() {
 	lock_guard<mutex> lock(_lock);
 
-	if (_isSignaled) { return; }	// Only signal once
-	_isSignaled = true;
+	if (_isSignaled.load(std::memory_order_relaxed)) { return; }	// Only signal once
+	_isSignaled.store(true, std::memory_order_release);
 
 	// Notify all the fence sitters, and clear them from this instance.
     for (auto& fs : _fenceSitters) {
@@ -783,14 +802,12 @@ void MVKFence::signal() {
 void MVKFence::reset() {
 	lock_guard<mutex> lock(_lock);
 
-	_isSignaled = false;
+	_isSignaled.store(false, std::memory_order_release);
 	_fenceSitters.clear();
 }
 
 bool MVKFence::getIsSignaled() {
-	lock_guard<mutex> lock(_lock);
-
-	return _isSignaled;
+	return _isSignaled.load(std::memory_order_acquire);
 }
 
 

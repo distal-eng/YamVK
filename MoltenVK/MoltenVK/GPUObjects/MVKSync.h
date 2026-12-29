@@ -542,20 +542,26 @@ public:
 	 *
 	 * Each fence sitter should only listen once for each fence. Adding the same fence sitter
 	 * more than once in between each fence reset and signal results in undefined behaviour.
+	 *
+	 * Returns true if the sitter was actually registered on this fence (the fence was
+	 * unsignaled and this is the sitter's first add), and false if it was not (the fence
+	 * was already signaled, or the sitter was already present). A true return obliges the
+	 * caller to make a matching removeSitter() call; see mvkWaitForFences().
+	 * If outAlreadySignaled is non-null, it is set to true when the fence was already signaled.
 	 */
-	void addSitter(MVKFenceSitter* fenceSitter);
+	bool addSitter(MVKFenceSitter* fenceSitter, bool* outAlreadySignaled = nullptr) MVK_EXCLUDES(_lock);
 
 	/** Removes the specified fence sitter. */
-	void removeSitter(MVKFenceSitter* fenceSitter);
+	void removeSitter(MVKFenceSitter* fenceSitter) MVK_EXCLUDES(_lock);
 
 	/** Signals this fence. Notifies all waiting fence sitters. */
-	void signal();
+	void signal() MVK_EXCLUDES(_lock);
 
 	/** Rremoves all fence sitters and resets this fence back to unsignaled state again. */
-	void reset();
+	void reset() MVK_EXCLUDES(_lock);
 
 	/** Returns whether this fence has been signaled and not reset. */
-	bool getIsSignaled();
+	bool getIsSignaled() MVK_EXCLUDES(_lock);
 
 	
 #pragma mark Construction
@@ -567,9 +573,9 @@ protected:
 	void propagateDebugName() override {}
 	void notifySitters();
 
-	std::mutex _lock;
-	std::unordered_set<MVKFenceSitter*> _fenceSitters;
-	bool _isSignaled;
+	std::mutex _lock MVK_ACQUIRED_BEFORE(MVKDevice::_sem4Lock);
+	std::unordered_set<MVKFenceSitter*> _fenceSitters MVK_GUARDED_BY(_lock);
+	std::atomic<bool> _isSignaled{false};
 };
 
 

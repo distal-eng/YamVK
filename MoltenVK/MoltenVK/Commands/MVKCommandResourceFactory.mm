@@ -704,6 +704,10 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdCopyBufferBytesMTLC
 	return newMTLComputePipelineState("cmdCopyBufferBytes", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdCopyBufferWordsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdCopyBufferWords", owner);
+}
+
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdFillBufferMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	return newMTLComputePipelineState("cmdFillBuffer", owner);
 }

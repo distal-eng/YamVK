@@ -851,11 +851,11 @@ protected:
 	MVKSmallVector<VkFormat, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentFormats;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentLocations;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentInputIndices;
-	MVKCommandPool* _commandPool;
-	VkCommandBufferInheritanceInfo _secondaryInheritanceInfo;
-	VkCommandBufferInheritanceRenderingInfo _secondaryInheritanceRenderingInfo;
-	VkRenderingAttachmentLocationInfo _secondaryInheritanceRenderingAttachmentLocationInfo;
-	VkRenderingInputAttachmentIndexInfo _secondaryInheritanceRenderingInputAttachmentIndexInfo;
+	MVKCommandPool* _commandPool = nullptr;
+	VkCommandBufferInheritanceInfo _secondaryInheritanceInfo = {};
+	VkCommandBufferInheritanceRenderingInfo _secondaryInheritanceRenderingInfo = {};
+	VkRenderingAttachmentLocationInfo _secondaryInheritanceRenderingAttachmentLocationInfo = {};
+	VkRenderingInputAttachmentIndexInfo _secondaryInheritanceRenderingInputAttachmentIndexInfo = {};
 	bool isPrefillingMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff) const {
 		return _prefilledMTLCmdBuffer != nil && mtlCmdBuff == _prefilledMTLCmdBuffer;
 	}
@@ -872,27 +872,28 @@ protected:
     MVKCommandEncoder* _immediateCmdEncoder = nullptr;
 	MVKCommandBufferFaultSummary _prefillFaultSummary;
 	uint32_t _prefillAsyncCompletions = 0;
-	uint32_t _commandCount;
-	uint32_t _secondaryInheritanceDepthAttachmentInputIndex;
-	uint32_t _secondaryInheritanceStencilAttachmentInputIndex;
+	uint32_t _commandCount = 0;
+	uint32_t _secondaryInheritanceDepthAttachmentInputIndex = 0;
+	uint32_t _secondaryInheritanceStencilAttachmentInputIndex = 0;
 	std::atomic_flag _isExecutingNonConcurrently;
-	bool _isSecondary;
-	bool _doesContinueRenderPass;
-	bool _canAcceptCommands;
-	bool _isReusable;
-	bool _supportsConcurrentExecution;
-	bool _wasExecuted;
-	bool _hasStageCounterTimestampCommand;
-	bool _hasSecondaryInheritanceInfo;
-	bool _hasSecondaryInheritanceRenderingInfo;
-	bool _hasSecondaryInheritanceColorAttachmentLocations;
-	bool _hasSecondaryInheritanceColorAttachmentInputIndices;
-	bool _hasSecondaryInheritanceDepthAttachmentInputIndex;
-	bool _hasSecondaryInheritanceStencilAttachmentInputIndex;
+	bool _isSecondary = false;
+	bool _doesContinueRenderPass = false;
+	bool _canAcceptCommands = false;
+	bool _isReusable = false;
+	bool _supportsConcurrentExecution = false;
+	std::atomic<bool> _wasExecuted{false};
+	bool _hasStageCounterTimestampCommand = false;
+	bool _hasSecondaryInheritanceInfo = false;
+	bool _hasSecondaryInheritanceRenderingInfo = false;
+	bool _hasSecondaryInheritanceColorAttachmentLocations = false;
+	bool _hasSecondaryInheritanceColorAttachmentInputIndices = false;
+	bool _hasSecondaryInheritanceDepthAttachmentInputIndex = false;
+	bool _hasSecondaryInheritanceStencilAttachmentInputIndex = false;
 	bool _hasHoistCandidate = false;
 	bool _hasObjectMeshPipelineBind = false;
 	bool _hasHoistStopper = false;
 	bool _hasGSPipelineBind = false;
+	bool _hasMetalFXUpscaleCommand = false;
 };
 
 
@@ -1382,6 +1383,15 @@ public:
 	bool hasLiveComputeEncoder() const { return _mtlComputeEncoder != nil; }
 	bool hasLiveBlitEncoder() const { return _mtlBlitEncoder != nil; }
 	uint32_t getLiveComputeEncoderStageMask() const { return _mtlComputeEncoderStageMask; }
+
+	/**
+	 * Evaluates whether an outside-render-pass barrier can be deferred
+	 * onto an open MTLBlitCommandEncoder (copy-only stage mask, non-Copy dst, subsumed non-Copy
+	 * sources).
+	 */
+	bool canDeferBlitEncoderBarrier(bool typesEligible, bool hostFree,
+									uint64_t totalSrcStages, uint64_t totalDstStages,
+									const uint8_t dstBySrc[kMVKBarrierStageCount]) const;
 
 	/**
 	 * Large-blit overlap guard (>= 2 MiB) — flushes an open blit
@@ -1875,6 +1885,7 @@ protected:
 	void journalEncoderClose();	// rewrites the closing encoder's update slots after the rotation
 
 public:
+	bool hasPendingStageTimestamps() const;
 	void noteClearedDSAspectInPass(bool wroteDepth, bool wroteStencil) {
 		if (wroteDepth)   { _passClearedDSAspectMask |= (1u << 0); }
 		if (wroteStencil) { _passClearedDSAspectMask |= (1u << 1); }
@@ -1895,6 +1906,9 @@ public:
 	void flushDeferredCmdBufDebugOps();
 	void abortCoalescedRenderPassChain(bool rollbackTimestamps);
 	void resetCoalescedRenderPassState();
+	bool canCoalesceIndirectPrepIntoLiveCompute() const;
+	bool canInlineComputeQueryReset(size_t byteCount) const;
+	bool canInlineComputeCopyBuffer() const;
 };
 
 

@@ -393,6 +393,9 @@ public:
     /** Returns a new MTLComputePipelineState for copying between two buffers with byte-aligned copy regions. */
     id<MTLComputePipelineState> newCmdCopyBufferBytesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
+	/** Returns a new MTLComputePipelineState for copying 4-byte-aligned buffer regions inline in a compute encoder. */
+	id<MTLComputePipelineState> newCmdCopyBufferWordsMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
 	/** Returns a new MTLComputePipelineState for filling a buffer. */
 	id<MTLComputePipelineState> newCmdFillBufferMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 

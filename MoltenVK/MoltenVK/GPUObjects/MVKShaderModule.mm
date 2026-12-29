@@ -20,6 +20,7 @@
 #include "MVKShaderModule.h"
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
+#include <atomic>
 #include <sys/stat.h>
 
 using namespace std;
@@ -49,6 +50,19 @@ static const char* mvkShaderSubstDir() {
 	static const std::string* dir = [] { const char* s = getenv("MVK_CONFIG_SHADER_SUBST_DIR"); return (s && *s) ? new std::string(s) : nullptr; }();
 	return dir ? dir->c_str() : nullptr;
 }
+
+
+
+
+
+
+static constexpr size_t kMaxTwinCachedShaderLibraries = 8;
+
+static std::atomic<uint32_t> gTwinLibHits{0};
+static std::atomic<uint32_t> gTwinLibMisses{0};
+static std::atomic<uint32_t> gTwinLibOverflows{0};
+
+static std::atomic<bool> gSamplerObsArmed{false};
 
 MVKMTLFunction::MVKMTLFunction(id<MTLFunction> mtlFunc, const SPIRVToMSLConversionResultInfo scRslts, MTLSize tgSize) {
 	_mtlFunction = [mtlFunc retain];		// retained
