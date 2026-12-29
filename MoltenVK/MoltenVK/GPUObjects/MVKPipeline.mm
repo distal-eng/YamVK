@@ -1028,8 +1028,34 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 		device
 	);
 
+	// GPUScore Option A: a layout with more sets than the converter can lower (SPIRV-Cross
+	// argument-buffer sets are fixed at kMVKMaxDescriptorSetCount) previously emitted silently
+	// invalid MSL — sets >= 8 degraded to direct [[buffer/texture(N)]] args whose set-relative
+	// indices collide and blow Metal's 31-buffer cap (GPUScore Relic of Life binds 12 sets).
+	// Reject at creation, matching the advertised maxBoundDescriptorSets. Option C (set-table
+	// indirection for sets 8..15) lifts this properly; see internal architecture.
+	if (pCreateInfo->setLayoutCount > kMVKMaxDescriptorSetCount) {
+		// The destructor releases every _descriptorSetLayouts entry, and the normal retain loop
+		// below is skipped by this early return — balance it here.
+		for (auto* layout : layouts) { layout->retain(); }
+		ret->setConfigurationResult(ret->reportError(VK_ERROR_INITIALIZATION_FAILED,
+			"vkCreatePipelineLayout(): This device supports a maximum of %u descriptor sets per pipeline layout (setLayoutCount = %u).",
+			kMVKMaxDescriptorSetCount, pCreateInfo->setLayoutCount));
+		return ret;
+	}
+
 	for (const VkPushConstantRange& range : MVKArrayRef(pCreateInfo->pPushConstantRanges, pCreateInfo->pushConstantRangeCount)) {
-		ret->_pushConstantStages |= range.stageFlags;
+		VkShaderStageFlags stageFlags = range.stageFlags;
+		// Mesh shader: the mesh/task stages ride the Geometry/Vertex slots, and
+		// stageUsesPushConstants() keys on the SLOT's VK stage bit. Fold TASK->Vertex and MESH->Geometry
+		// so a push-constant range visible only to a task/mesh shader still registers on its slot (else
+		// the object/mesh function never receives it). Harmless for a layout also used by a real
+		// vertex/geometry pipeline — that shader just won't reference the constants (outIsUsedByShader).
+		if ( !false ) {
+			if (mvkIsAnyFlagEnabled(stageFlags, VK_SHADER_STAGE_TASK_BIT_EXT)) { stageFlags = (stageFlags & ~VK_SHADER_STAGE_TASK_BIT_EXT) | VK_SHADER_STAGE_VERTEX_BIT; }
+			if (mvkIsAnyFlagEnabled(stageFlags, VK_SHADER_STAGE_MESH_BIT_EXT)) { stageFlags = (stageFlags & ~VK_SHADER_STAGE_MESH_BIT_EXT) | VK_SHADER_STAGE_GEOMETRY_BIT; }
+		}
+		ret->_pushConstantStages |= stageFlags;
 		ret->_pushConstantsLength = std::max(ret->_pushConstantsLength, range.offset + range.size);
 	}
 
@@ -1047,7 +1073,7 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 
 	// If we are using Metal argument buffers, consume a fixed number of buffer indices for the Metal argument buffers themselves.
 	for (const MVKDescriptorSetLayout* layout : layouts) {
-		if (layout->argBufMode() != MVKArgumentBufferMode::Off) {
+		if (layout && (layout->argBufMode() != MVKArgumentBufferMode::Off || layout->pushUsesArgumentBuffer())) {
 			ret->_mtlResourceCounts.addArgumentBuffers(kMVKMaxDescriptorSetCount);
 			break;
 		}
@@ -1063,11 +1089,69 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 		layouts[i]->retain();
 		ret->_resourceIndexOffsets[i] = ret->_mtlResourceCounts;
 		MVKShaderResourceBinding count = layouts[i]->totalResourceCount();
-		if (layouts[i]->argBufMode() != MVKArgumentBufferMode::Off)
+		if (layouts[i]->argBufMode() != MVKArgumentBufferMode::Off || layouts[i]->pushUsesArgumentBuffer())
 			count.clearArgumentBufferResources();
 		ret->_mtlResourceCounts += count;
-		if (layouts[i]->isPushDescriptorSetLayout())
+		if (layouts[i]->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+			ret->_layoutFlags |= MVKPipelineLayout::FlagHasArgEncoder;
+		}
+		if (false) {
+			ret->_layoutFlags |= MVKPipelineLayout::FlagHasDescriptorBuffer;
+		}
+		if (layouts[i]->isEmbeddedImmutableSamplers()) {
+			ret->_layoutFlags |= MVKPipelineLayout::FlagHasEmbeddedImmutableSamplers;
+		}
+		if (layouts[i]->isPushDescriptorSetLayout()) {
 			ret->_pushDescriptor = i;
+			if (layouts[i]->pushUsesArgumentBuffer())
+				ret->_layoutFlags |= MVKPipelineLayout::FlagPushUsesArgumentBuffer;
+		}
+	}
+
+	uint32_t rtDynBases[kMVKMaxDescriptorSetCount + 1] = {};
+	uint32_t rtDynOffset = 0;
+	for (size_t i = 0; i < layouts.size() && i < kMVKMaxDescriptorSetCount; i++) {
+		rtDynBases[i] = rtDynOffset;
+		if (layouts[i] && layouts[i]->dynamicOffsetCount(1) > 0) {
+			rtDynOffset += layouts[i]->computeRTDynamicOffsetCount();
+		}
+	}
+	rtDynBases[std::min<size_t>(layouts.size(), kMVKMaxDescriptorSetCount)] = rtDynOffset;
+
+	bool anySamplerLayout = false;
+	if (device->usesSamplerRecords()) {
+		for (size_t i = 0; i < layouts.size(); i++) {
+			const MVKDescriptorSetLayout* eff = ret->getDescriptorSetLayout(i);
+			if (eff && eff->hasSamplerRecordBindings()) {
+				anySamplerLayout = true;
+				break;
+			}
+		}
+	}
+	if (anySamplerLayout || rtDynOffset > 0) {
+		auto sInfo = std::make_unique<MVKPipelineLayoutSamplerInfo>();
+		if (rtDynOffset > 0) {
+			memcpy(sInfo->rtDynamicOffsetBases, rtDynBases, sizeof(sInfo->rtDynamicOffsetBases));
+		}
+		if (anySamplerLayout) {
+			uint32_t runningDynOffset = 0;
+			for (size_t i = 0; i < layouts.size(); i++) {
+				sInfo->setDynamicRecordOffsets[i] = runningDynOffset;
+				if (const MVKDescriptorSetLayout* eff = ret->getDescriptorSetLayout(i)) {
+					if (const auto* dslInfo = eff->samplerInfo()) {
+						runningDynOffset += dslInfo->maxDynamicRecordCount;
+						if (eff->hasNonZeroImmutableSamplerRecord()) {
+							sInfo->hasNonZeroImmutableSamplerRecord = true;
+							sInfo->nonZeroImmutableStageFlags |= dslInfo->nonZeroImmutableStageFlags;
+						}
+					}
+				}
+			}
+			sInfo->totalMaxDynamicRecords = runningDynOffset;
+			sInfo->layoutSamplerID = device->nextPipelineLayoutSamplerID();
+			ret->_layoutFlags |= MVKPipelineLayout::FlagHasSamplerRecordBindings;
+		}
+		ret->_samplerInfo = std::move(sInfo);
 	}
 
 	return ret;

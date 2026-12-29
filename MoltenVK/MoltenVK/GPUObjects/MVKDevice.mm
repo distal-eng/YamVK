@@ -4122,11 +4122,11 @@ size_t MVKPhysicalDevice::getCurrentAllocatedSize() const {
 // When using argument buffers, Metal imposes a hard limit on the number of MTLSamplerState
 // objects that can be created within the app. When not using argument buffers, no such
 // limit is imposed. This has been verified with testing up to 1M MTLSamplerStates.
-uint32_t MVKPhysicalDevice::getMaxSamplerCount() {
+uint32_t MVKPhysicalDevice::getMaxSamplerCount() const {
 	if (_isUsingMetalArgumentBuffers) {
 		return (uint32_t)_mtlDevice.maxArgumentBufferSamplerCount;
 	} else {
-		return 1e6;
+		return 1000000u;
 	}
 }
 
@@ -4666,6 +4666,10 @@ VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
 
 	notifySparseFinishWaiters();
 	return getConfigurationResult();
+}
+
+static inline uint32_t mvkSubClampU32(uint32_t cap, uint64_t used) {
+	return (used >= cap) ? 0u : static_cast<uint32_t>(cap - used);
 }
 
 void MVKDevice::getDescriptorSetLayoutSupport(const VkDescriptorSetLayoutCreateInfo* pCreateInfo,

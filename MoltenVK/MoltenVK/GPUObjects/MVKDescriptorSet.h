@@ -34,6 +34,7 @@
 class MVKDescriptorPool;
 class MVKPipelineLayout;
 class MVKCommandEncoder;
+class MVKMTLBufferAllocation;
 class MVKResourcesCommandEncoderState;
 
 #pragma mark MVKShaderStageResourceBinding
@@ -572,8 +573,17 @@ public:
 	/** Returns whether this layout was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
 	bool isPushDescriptorSetLayout() const { return _flags.has(Flag::IsPushDescriptorSetLayout); }
 
+	/** Returns whether this layout was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`. */
+	bool isDescriptorBuffer() const { return _flags.has(Flag::IsDescriptorBuffer); }
+
 	/** Returns whether this layout was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT`. */
 	bool isEmbeddedImmutableSamplers() const { return _flags.has(Flag::IsEmbeddedImmutableSamplers); }
+
+	/** Returns whether this push descriptor set layout can lazily create a Metal-3 argument-buffer twin (`argBufTwin()`). */
+	bool hasArgBufTwin() const { return _flags.has(Flag::HasArgBufTwin); }
+
+	/** Returns whether non-RT consumers read this push descriptor set layout through `argBufTwin()` because it overflows discrete binding tables. */
+	bool pushUsesArgumentBuffer() const { return _flags.has(Flag::PushUsesArgumentBuffer); }
 
 	/**
 	 * Returns whether any binding of this layout is an acceleration structure.
@@ -797,12 +807,16 @@ public:
 	MVKArgumentBufferMode _argBufMode = MVKArgumentBufferMode::Off;
 	/** Boolean flags. */
 	MVKFlagList<Flag> _flags;
+	/** Lazily created argument-buffer twin of a push descriptor set layout.  Owned.  See `argBufTwin()`. */
+	mutable std::atomic<MVKDescriptorSetLayout*> _argBufTwin{nullptr};
 	/** Cold sampler-record classification (null unless device->usesSamplerRecords() and layout is Metal3 or Off with sampler bindings). */
 	std::unique_ptr<MVKDescriptorSetLayoutSamplerInfo> _samplerInfo;
 	friend class MVKInlineObjectConstructor<MVKDescriptorSetLayout>;
 	MVKDescriptorSetLayout(MVKDevice* device);
 	void propagateDebugName() override {}
 };
+static_assert(std::atomic<MVKDescriptorSetLayout*>::is_always_lock_free,
+              "MVKDescriptorSetLayout::_argBufTwin must be lock-free.");
 
 #pragma mark - MVKDescriptorSet
 
@@ -1059,3 +1073,16 @@ void mvkPushDescriptorSetArgBufTemplate(void* dst, MVKDescriptorSetLayout* twin,
  */
 void mvkFinalizePushDescriptorArgBuf(const MVKDescriptorSetLayout* twin, void* dst,
                                      uint64_t dstGPUAddress, const void* staged, size_t stagedSize);
+
+/**
+ * Allocates a tracked temporary Metal buffer of `twin->gpuSize()` bytes from `cmdEncoder`,
+ * finalizes staged push-descriptor bytes into it via `mvkFinalizePushDescriptorArgBuf`, and
+ * returns the allocation (or nullptr on OOM / empty twin).
+ */
+const MVKMTLBufferAllocation* mvkUploadPushDescriptorArgBuf(
+	MVKCommandEncoder* cmdEncoder,
+	const MVKDescriptorSetLayout* twin,
+	const void* staged,
+	size_t stagedBytes,
+	const char* siteFile = __builtin_FILE(),
+	int siteLine = __builtin_LINE());

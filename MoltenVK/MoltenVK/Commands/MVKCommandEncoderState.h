@@ -48,7 +48,7 @@ enum class MVKMetalGraphicsStage {
 
 /** Provides dynamic dispatch for binding resources to an encoder. */
 struct MVKResourceBinder {
-	typedef void (*UseResource)(id<MTLCommandEncoder> encoder, id<MTLResource> resource, MTLResourceUsage usage, MVKResourceUsageStages stages);
+	typedef void (*UseResource)(id<MTLCommandEncoder> encoder, id<MTLResource> resource, MTLResourceUsage usage, MVKResourceUsageStages stages, bool supportsMeshStages);
 	SEL _setBytes;
 	SEL _setBuffer;
 	SEL _setOffset;
@@ -73,9 +73,14 @@ struct MVKResourceBinder {
 	void setSampler(id<MTLCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index) const {
 		reinterpret_cast<void(*)(id, SEL, id<MTLSamplerState>, NSUInteger)>(objc_msgSend)(encoder, _setSampler, sampler, index);
 	}
+	// inline-header layout: a directly bound acceleration structure is its
+	// storage MTLBuffer at the structure's offset, bound with setBuffer — the
+	// set*AccelerationStructure:atBufferIndex: selectors this binder used to carry are gone.
 	enum class Stage {
 		Vertex   = static_cast<uint32_t>(MVKMetalGraphicsStage::Vertex),
 		Fragment = static_cast<uint32_t>(MVKMetalGraphicsStage::Fragment),
+		Mesh     = static_cast<uint32_t>(MVKMetalGraphicsStage::Mesh),
+		Object   = static_cast<uint32_t>(MVKMetalGraphicsStage::Object),
 		Compute  = static_cast<uint32_t>(MVKMetalGraphicsStage::Count),
 		Count
 	};
@@ -83,6 +88,8 @@ struct MVKResourceBinder {
 	static const MVKResourceBinder& Get(MVKMetalGraphicsStage stage) { return Get(static_cast<Stage>(stage)); }
 	static const MVKResourceBinder& Vertex()   { return Get(Stage::Vertex); }
 	static const MVKResourceBinder& Fragment() { return Get(Stage::Fragment); }
+	static const MVKResourceBinder& Mesh()     { return Get(Stage::Mesh); }
+	static const MVKResourceBinder& Object()   { return Get(Stage::Object); }
 	static const MVKResourceBinder& Compute()  { return Get(Stage::Compute); }
 };
 
@@ -129,9 +136,21 @@ struct MVKVulkanSharedCommandEncoderState {
 
 struct MVKImplicitBufferData {
 	MVKSmallVector<uint32_t, 8> textureSwizzles;
-	MVKSmallVector<uint32_t, 8> bufferSizes;
+	/**
+	 * The per-descriptor metadata records for the argument-buffers-OFF path, one per Metal buffer
+	 * index — the `spvDescMeta` array the converter reads as `constant uint2* spvBufferSizeConstants`.
+	 * ⚠ The element is the 8-byte record, not a bare size; `bindImmediateData` sizes the binding
+	 * from `sizeof(T)`, so the width follows this declaration.
+	 */
+	MVKSmallVector<MVKDescriptorGPUMeta, 8> bufferSizes;
 	MVKSmallVector<uint32_t, 8> dynamicOffsets;
 	uint32_t emulatedReversedDepthViewportMask = 0;
+	void copyFrom(const MVKImplicitBufferData& other) {
+		textureSwizzles.assign(other.textureSwizzles.begin(), other.textureSwizzles.end());
+		bufferSizes.assign(other.bufferSizes.begin(), other.bufferSizes.end());
+		dynamicOffsets.assign(other.dynamicOffsets.begin(), other.dynamicOffsets.end());
+		emulatedReversedDepthViewportMask = other.emulatedReversedDepthViewportMask;
+	}
 };
 
 /** Cold stage-shared dynamic sampler-record gather cache allocated lazily on Vulkan bind-point state. */
@@ -214,15 +233,19 @@ struct MVKUseResourceHelper {
 		bool deferred;
 	};
 	MVKOnePerEnumEntry<Entry, MVKResourceUsageStages> entries;
-	std::unordered_map<id<MTLResource>, ResourceInfo> used;
+	// Generation-reset open addressing replaces unordered_map — the map freed and
+	// re-allocated a node per resource across every Metal-encoder begin (R8 budget: ~3.6% on-CPU).
+	MVKPointerGenTable<id<MTLResource>, ResourceInfo> used;
+	bool hasPending() const { return used.auxFlag(); }
+	void setHasPending(bool v) { used.setAuxFlag(v); }
 	/** Add a resource to the list of resources to use. */
 	void add(id<MTLResource> resource, MVKResourceUsageStages stage, bool write);
 	/**
 	 * Immediately use the given resource.
 	 * (Important if you're holding a live resources lock and need to useResource before releasing the lock.)
 	 */
-	void addImmediate(id<MTLResource> resource, id<MTLCommandEncoder> enc, MVKResourceBinder::UseResource func, MVKResourceUsageStages stage, bool write);
-	void bindAndResetGraphics(id<MTLRenderCommandEncoder> encoder);
+	void addImmediate(id<MTLResource> resource, id<MTLCommandEncoder> enc, MVKResourceBinder::UseResource func, MVKResourceUsageStages stage, bool write, bool supportsMeshStages);
+	void bindAndResetGraphics(id<MTLRenderCommandEncoder> encoder, bool supportsMeshStages);
 	void bindAndResetCompute(id<MTLComputeCommandEncoder> encoder);
 };
 
@@ -255,6 +278,13 @@ struct MVKVulkanCommonEncoderState {
 	static constexpr uint32_t kMVKPushArgBufPendingUpload = ~0u;
 	void ensurePushDescriptorSize(uint32_t size);
 	void ensurePushDescriptorArgBufSize(uint32_t size);
+	void preparePushDescriptorLayout(MVKDescriptorSetLayout* dsl);
+	__attribute__((noinline)) void uploadPushDescriptorArgBufSlow(MVKCommandEncoder& mvkEncoder);
+	void uploadPushDescriptorArgBufIfNeeded(MVKCommandEncoder& mvkEncoder) {
+		if (_pushDescriptor.gpuBufferSize == kMVKPushArgBufPendingUpload) [[unlikely]] {
+			uploadPushDescriptorArgBufSlow(mvkEncoder);
+		}
+	}
 	static MVKDescriptorSetSamplerRecords* allocatePushSamplerRecords(void* ctx, const MVKDescriptorSetLayout* dsl, MVKDescriptorSet* set);
 	void setLayout(MVKPipelineLayout* layout);
 	void copyFrom(const MVKVulkanCommonEncoderState& other);
@@ -338,6 +368,7 @@ struct MVKVulkanGraphicsCommandEncoderState: public MVKVulkanCommonEncoderState 
 	/** Updates `_vertexBuffers` and bumps `_vertexBuffersGeneration` iff any binding's size or stride changed. */
 	void bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers);
 	/** Clones Feeder-VS-visible graphics state (deep-copying push descriptors, fresh sampler-record gather state). */
+	void copyGraphicsStateFrom(const MVKVulkanGraphicsCommandEncoderState& other);
 
 	std::unique_ptr<MVKSamplerRecordGatherState> _samplerRecordGatherState;
 };
@@ -391,6 +422,13 @@ struct MVKMetalSharedCommandEncoderState {
 	void reset() {
 		_gpuAddressableResourceStages = MVKResourceUsageStages::None;
 		_useResource.used.clear();
+		if (__builtin_expect(_useResource.hasPending(), 0)) {
+			for (auto& e : _useResource.entries.elements) {
+				e.read.clear();
+				e.readWrite.clear();
+			}
+			_useResource.setHasPending(false);
+		}
 	}
 };
 
@@ -577,7 +615,7 @@ struct MVKMetalGraphicsCommandEncoderState : public MVKMetalGraphicsCommandEncod
 	template <typename T> void bindVertexStructBytes(id<MTLComputeCommandEncoder> encoder, const T& t, NSUInteger index) { bindVertexBytes(encoder, &t, sizeof(T), index); }
 	void bindStateData(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKRenderStateData& data, MVKRenderStateFlags flags, const VkViewport* viewports, const VkRect2D* scissors);
 	void bindState(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanGraphicsCommandEncoderState& vkState);
-	void prepareDraw(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanGraphicsCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared);
+	void prepareDraw(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, MVKVulkanGraphicsCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared);
 	void prepareHelperDraw(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKHelperDrawState& state);
 
 	/**
@@ -627,8 +665,8 @@ struct MVKMetalComputeCommandEncoderState {
 	void bindTexture(id<MTLComputeCommandEncoder> encoder, id<MTLTexture> texture, NSUInteger index);
 	void bindSampler(id<MTLComputeCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index);
 	template <typename T> void bindStructBytes(id<MTLComputeCommandEncoder> encoder, const T* t, NSUInteger index) { bindBytes(encoder, t, sizeof(T), index); }
-	void prepareComputeDispatch(id<MTLComputeCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanComputeCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared);
-	void prepareRenderDispatch(id<MTLComputeCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanGraphicsCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared, MVKShaderStage stage);
+	void prepareComputeDispatch(id<MTLComputeCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, MVKVulkanComputeCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared);
+	void prepareRenderDispatch(id<MTLComputeCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, MVKVulkanGraphicsCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared, MVKShaderStage stage);
 	/** Invalidates descriptor sets and non-robust implicit buffers while preserving _vertexBoundsKey & VertexRobustness cache across coalesced Feeder VS draws. */
 	void invalidateNonRobustGraphicsResources(uint8_t dirtyMask = 0x3Fu);
 
@@ -723,10 +761,19 @@ public:
 	                        MVKDescriptorSet*const* sets,
 	                        uint32_t dynamicOffsetCount,
 	                        const uint32_t* dynamicOffsets);
+	/** Invalidates Metal-side descriptor-set bindings for the set bits in `affected` on `bindPoint`. */
+	void invalidateDescriptorSetData(VkPipelineBindPoint bindPoint, MVKStaticBitSet<kMVKMaxDescriptorSetCount> affected);
 	/** Applies the given descriptor set writes to the push descriptor set on bindPoint. */
 	void pushDescriptorSet(VkPipelineBindPoint bindPoint, MVKPipelineLayout* layout, uint32_t set, uint32_t writeCount, const VkWriteDescriptorSet* writes);
 	/** Applies the given descriptor update template to the push descriptor to its specified bindPoint. */
 	void pushDescriptorSet(MVKDescriptorUpdateTemplate* updateTemplate, MVKPipelineLayout* layout, uint32_t set, const void* data);
+
+	/**
+	 * republishes the pushed set's per-stage implicit metadata (buffer ranges,
+	 * texel residual offsets, texture swizzles).  A push descriptor set never passes through
+	 * vkCmdBindDescriptorSets, which was the only writer of that data — see the definition.
+	 */
+	void refreshPushDescriptorImplicitData(VkPipelineBindPoint bindPoint, MVKPipelineLayout* layout, uint32_t set);
 	/** Binds the given vertex buffers to the Vulkan state, invalidating any necessary resources. */
 	void bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers);
 	/** Binds the given index buffer to the Vulkan state, invalidating any necessary resources. */

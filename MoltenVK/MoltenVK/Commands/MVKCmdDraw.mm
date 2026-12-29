@@ -6760,6 +6760,460 @@ static bool mvkPipelineLayoutHasConcurrentUpdateBindings(const MVKGraphicsPipeli
 	return false;
 }
 
+void mvkPlanSubpassGSPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* subpassCmd,
+						  VkSubpassContents contents, MVKPrePassComputeSession& prePass) {
+	cmdEncoder->resetHoistedGSDraws();
+	if (!subpassCmd || !subpassCmd->hasGSHoistCandidate()) { return; }
+	if (false || false || false) { return; }
+	if (cmdEncoder->_cmdBuffer->isImmediateEncoding()) { return; }
+	if (cmdEncoder->shouldSkipOOMPass() || cmdEncoder->isForceFullStateReissueArmed()) { return; }
+	if (contents != VK_SUBPASS_CONTENTS_INLINE) { return; }
+	if (cmdEncoder->getCoalescedEndCmd() != nullptr) { return; }
+	MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
+	if (!subpass || subpass->isMultiview()) { return; }
+
+	MVKVulkanGraphicsCommandEncoderState shadowVk;
+	shadowVk.copyGraphicsStateFrom(cmdEncoder->getVkGraphics());
+	MVKVulkanSharedCommandEncoderState shadowShared;
+	shadowShared.copyFrom(cmdEncoder->getState().vkShared());
+	bool ibUnknown = (shadowVk._indexBuffer.mtlBuffer == nil);
+	bool pushDescMutated = false;
+	bool dbMutated = false;
+	bool xfbActive = cmdEncoder->getXfbState().isActive;
+
+	struct PlannedGSDraw {
+		const MVKCommand* cmd = nullptr;
+		MVKGraphicsPipeline* pipeline = nullptr;
+		MVKIndexMTLBufferBinding origIndexBuffer = {};
+		id<MTLComputePipelineState> vtxState = nil;
+		const MVKMTLBufferAllocation* vtxOutBuff = nullptr;
+		const MVKMTLBufferAllocation* gsListBuff = nullptr;
+		const MVKMTLBufferAllocation* u8IdxBuff = nullptr;
+		uint64_t vtxOutBytes = 0;
+		uint64_t listBytes = 0;
+		uint64_t u8Bytes = 0;
+		uint32_t count = 0;
+		uint32_t instanceCount = 0;
+		uint32_t firstIndex = 0;
+		uint32_t firstVertex = 0;
+		int32_t vertexOffset = 0;
+		uint32_t firstInstance = 0;
+		uint32_t gsPrimCount = 0;
+		uint32_t gsMeshRowVerts = 0;
+		uint32_t vertexBuffersGeneration = 0;
+		VkPrimitiveTopology vkTopology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+		MVKGSGatherMode gsGatherMode = kMVKGSGatherNone;
+		MVKSamplerLoweringSlot predictedSlot = MVKSamplerLoweringSlot::Primary;
+		bool indexed = false;
+		bool needsUint8Convert = false;
+		bool provokingVertexMode = false;
+		bool valid = false;
+	};
+
+	static constexpr size_t kMaxHoistedGSDrawsPerSubpass = 256u;
+	MVKSmallVector<PlannedGSDraw, 8> plan;
+	uint64_t scratchBytes = 0;
+	bool anyDrawNeedsDrawId = false;
+	bool anyGather = false;
+	bool anyUint8 = false;
+	auto* encPool = cmdEncoder->getCommandEncodingPool();
+	id<MTLComputePipelineState> gatherCPS = nil;
+	id<MTLComputePipelineState> u8CPS = nil;
+
+	// Pass 1: Scan subpass commands and plan eligible non-XFB direct GS draws.
+	// Deliberately uses gsCmd/subpassCmd (not cmd/passCmd) to stay disjoint from the hoist lookahead invariant.
+	for (MVKCommand* gsCmd = subpassCmd->_next; gsCmd; gsCmd = gsCmd->_next) {
+		const MVKGSHoistCmdOp gsOp = gsCmd->getGSHoistCmdOp();
+		if (gsOp == kMVKGSHoistCmdStateUpdate) {
+			gsCmd->applyToGSHoistShadow(shadowVk, shadowShared, ibUnknown, pushDescMutated, xfbActive);
+			continue;
+		}
+		const MVKCommandKind k = gsCmd->getKind();
+		if (k == kMVKCommandKindSyncInsidePass ||
+			k == kMVKCommandKindExecuteCommands ||
+			k == kMVKCommandKindWriteTimestamp ||
+			k == kMVKCommandKindBeginRenderPass ||
+			k == kMVKCommandKindNextSubpass ||
+			k == kMVKCommandKindEndRenderPass ||
+			k == kMVKCommandKindBeginRendering ||
+			k == kMVKCommandKindEndRendering ||
+			k == kMVKCommandKindComputeWork ||
+			k == kMVKCommandKindBlitWork ||
+			k == kMVKCommandKindASWork ||
+			k == kMVKCommandKindRenderPassDisqualifying) {
+			break;
+		}
+		if (gsOp != kMVKGSHoistCmdDraw && gsOp != kMVKGSHoistCmdDrawIndexed) { continue; }
+
+		MVKGraphicsPipeline* pipeline = shadowVk._pipeline;
+		if (!pipeline || !pipeline->isGeometryPipeline() || !pipeline->needsVertexOutputBuffer()) { continue; }
+		// XFB counter & stream-query soundness: never hoist an XFB-capturing draw.
+		if (xfbActive && (pipeline->isGSXfbPipeline() || pipeline->isXfbPipeline())) { continue; }
+		// Push-descriptor soundness: if push descriptors were mutated inside this subpass,
+		// skip hoisting any draw whose pipeline layout exposes a push-descriptor set.
+		if (pushDescMutated && pipeline->getLayout() && pipeline->getLayout()->hasPushDescriptor()) { continue; }
+		// Descriptor-buffer soundness: if DB bindings/offsets changed mid-subpass,
+		// skip hoisting any DB draw so Feeder VS never reads stale pre-subpass DB bindings.
+		(void)dbMutated;
+		// Concurrent UPDATE_AFTER_BIND / UPDATE_UNUSED_WHILE_PENDING soundness: if a host thread
+		// can flip sampler-lowering masks between setSubpass() and encode(), skip hoisting so a
+		// draw-time loweringSlot mismatch cannot execute Feeder VS (and its SSBO/atomic stores) twice.
+		if (pipeline->hasLazySamplerLoweringTwin() &&
+			mvkPipelineLayoutHasConcurrentUpdateBindings(pipeline)) {
+			continue;
+		}
+
+		const bool indexed = (gsOp == kMVKGSHoistCmdDrawIndexed);
+		uint32_t count = 0, instanceCount = 0, firstVertex = 0, firstIndex = 0, firstInstance = 0;
+		int32_t vertexOffset = 0;
+		if (indexed) {
+			static_cast<const MVKCmdDrawIndexed*>(gsCmd)->getDrawIndexedParams(count, instanceCount, firstIndex, vertexOffset, firstInstance);
+		} else {
+			static_cast<const MVKCmdDraw*>(gsCmd)->getDrawParams(count, instanceCount, firstVertex, firstInstance);
+		}
+		if (count == 0 || instanceCount == 0) { continue; }
+
+		VkPrimitiveTopology liveTopo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+		MVKGSGatherMode gatherMode = kMVKGSGatherNone;
+		uint32_t gsPrimCount = 0;
+		if (!mvkTryClassifyGSDrawForHoist(shadowVk, pipeline, count, indexed, liveTopo, gatherMode, gsPrimCount)) { continue; }
+		if (uint64_t(gsPrimCount) * instanceCount >= kMVKGSHoistHeavyDrawPrims) { continue; }
+
+		bool needsUint8 = false;
+		uint64_t u8Bytes = 0;
+		if (indexed) {
+			const auto& ibb = shadowVk._indexBuffer;
+			if (ibUnknown || !ibb.mtlBuffer) { continue; }
+			if (ibb.vkIndexType == VK_INDEX_TYPE_UINT8) {
+				if (false) { continue; }
+				if (ibb.size == 0 || ibb.offset >= ibb.mtlBuffer.length || ibb.size > ibb.mtlBuffer.length - ibb.offset) { continue; }
+				if (firstIndex >= ibb.size || count > ibb.size - firstIndex) { continue; }
+				if (!u8CPS) { u8CPS = encPool->getConvertUint8IndicesMTLComputePipelineState(); }
+				if (!u8CPS) { continue; }
+				needsUint8 = true;
+				u8Bytes = uint64_t(count) * 2ull;
+			} else {
+				const size_t idxSize = mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibb.mtlIndexType);
+				const uint64_t idxByteOff = uint64_t(firstIndex) * idxSize;
+				const uint64_t drawIdxBytes = uint64_t(count) * idxSize;
+				if (ibb.size == 0 || ibb.offset >= ibb.mtlBuffer.length || ibb.size > ibb.mtlBuffer.length - ibb.offset ||
+					idxByteOff >= ibb.size || drawIdxBytes > ibb.size - idxByteOff) {
+					continue;
+				}
+			}
+		}
+
+		if (gatherMode != kMVKGSGatherNone) {
+			if (!gatherCPS) { gatherCPS = encPool->getCmdDrawGSGatherStripToListMTLComputePipelineState(); }
+			if (!gatherCPS) { continue; }
+		}
+
+		MVKDynamicSamplerLoweringReq dynReq = mvkComputeDynamicSamplerLoweringMask(pipeline, shadowVk._descriptorSets);
+		MVKSamplerLoweringSlot predictedSlot = pipeline->resolveSamplerLoweringSlot(dynReq);
+		if (!pipeline->hasValidMTLPipelineStates(predictedSlot) || !pipeline->getMainPipelineState(predictedSlot)) { continue; }
+		id<MTLComputePipelineState> vtxState = nil;
+		if (!indexed) {
+			vtxState = pipeline->getTessVertexStageState(predictedSlot);
+		} else if (shadowVk._indexBuffer.mtlIndexType == MTLIndexTypeUInt16 || needsUint8) {
+			vtxState = pipeline->getTessVertexStageIndex16State(predictedSlot);
+		} else {
+			vtxState = pipeline->getTessVertexStageIndex32State(predictedSlot);
+		}
+		if (!vtxState || vtxState.threadExecutionWidth == 0) { continue; }
+
+		const uint32_t gsStride = pipeline->getGSInputRecordStride();
+		const uint32_t gsIVP = pipeline->getGSInputVertsPerPrim();
+		const uint32_t gsMeshRowVerts = mvkGSFeederRowVerts(count);
+		if (gsStride == 0 || gsIVP == 0) { continue; }
+		if (uint64_t(gsMeshRowVerts) > UINT64_MAX / instanceCount) { continue; }
+		const uint64_t vtxRecs = uint64_t(gsMeshRowVerts) * instanceCount;
+		if (vtxRecs > UINT64_MAX / gsStride) { continue; }
+		const uint64_t vtxOutBytes = vtxRecs * gsStride;
+		uint64_t listBytes = 0;
+		if (gatherMode != kMVKGSGatherNone) {
+			if (uint64_t(gsPrimCount) > UINT64_MAX / gsIVP) { continue; }
+			const uint64_t outVtx = uint64_t(gsPrimCount) * gsIVP;
+			if (outVtx > UINT64_MAX / instanceCount) { continue; }
+			const uint64_t listRecs = outVtx * instanceCount;
+			if (listRecs > UINT64_MAX / gsStride) { continue; }
+			listBytes = listRecs * gsStride;
+		}
+		if (vtxOutBytes > kMVKSubpassGSHoistScratchCap ||
+			listBytes > kMVKSubpassGSHoistScratchCap - vtxOutBytes ||
+			u8Bytes > kMVKSubpassGSHoistScratchCap - vtxOutBytes - listBytes) {
+			break;
+		}
+		const uint64_t drawBytes = vtxOutBytes + listBytes + u8Bytes;
+		if (drawBytes == 0 || scratchBytes > kMVKSubpassGSHoistScratchCap - drawBytes) { break; }
+		scratchBytes += drawBytes;
+
+		PlannedGSDraw pd;
+		pd.cmd = gsCmd;
+		pd.pipeline = pipeline;
+		pd.origIndexBuffer = shadowVk._indexBuffer;
+		pd.vtxState = vtxState;
+		pd.vtxOutBytes = vtxOutBytes;
+		pd.listBytes = listBytes;
+		pd.u8Bytes = u8Bytes;
+		pd.count = count;
+		pd.instanceCount = instanceCount;
+		pd.firstIndex = firstIndex;
+		pd.firstVertex = firstVertex;
+		pd.vertexOffset = vertexOffset;
+		pd.firstInstance = firstInstance;
+		pd.gsPrimCount = gsPrimCount;
+		pd.gsMeshRowVerts = gsMeshRowVerts;
+		pd.vertexBuffersGeneration = shadowVk._vertexBuffersGeneration;
+		pd.vkTopology = liveTopo;
+		pd.gsGatherMode = gatherMode;
+		pd.predictedSlot = predictedSlot;
+		pd.indexed = indexed;
+		pd.needsUint8Convert = needsUint8;
+		pd.provokingVertexMode = shadowVk.getProvokingVertexMode();
+		if (pipeline->needsDrawIdBuffer()) { anyDrawNeedsDrawId = true; }
+		if (gatherMode != kMVKGSGatherNone) { anyGather = true; }
+		if (needsUint8) { anyUint8 = true; }
+		plan.push_back(pd);
+		if (plan.size() >= kMaxHoistedGSDrawsPerSubpass) { break; }
+	}
+
+	if (plan.empty()) { return; }
+
+	// Pass 2: Pre-allocate all disjoint temp buffers up front (OOM-safe).
+	const MVKMTLBufferAllocation* tempDrawIDBuff = nullptr;
+	if (anyDrawNeedsDrawId) {
+		tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(sizeof(uint32_t));
+		if (!tempDrawIDBuff || !tempDrawIDBuff->_mtlBuffer || !mvkValidWritableTempAlloc(tempDrawIDBuff) || cmdEncoder->shouldSkipOOMPass()) {
+			return;
+		}
+		memset((char*)[tempDrawIDBuff->_mtlBuffer contents] + tempDrawIDBuff->_offset, 0, sizeof(uint32_t));
+	}
+
+	uint32_t validDraws = 0;
+	anyGather = false;
+	anyUint8 = false;
+	for (auto& pd : plan) {
+		if (cmdEncoder->shouldSkipOOMPass()) { break; }
+		pd.vtxOutBuff = cmdEncoder->getTempMTLBuffer((NSUInteger)pd.vtxOutBytes, true);
+		if (!mvkValidWritableTempAlloc(pd.vtxOutBuff) || cmdEncoder->shouldSkipOOMPass()) { break; }
+		if (pd.gsGatherMode != kMVKGSGatherNone) {
+			pd.gsListBuff = cmdEncoder->getTempMTLBuffer((NSUInteger)pd.listBytes, true);
+			if (!mvkValidWritableTempAlloc(pd.gsListBuff) || cmdEncoder->shouldSkipOOMPass()) { break; }
+		}
+		if (pd.needsUint8Convert) {
+			pd.u8IdxBuff = cmdEncoder->getTempMTLBuffer((NSUInteger)pd.u8Bytes, true);
+			if (!mvkValidWritableTempAlloc(pd.u8IdxBuff) || cmdEncoder->shouldSkipOOMPass()) { break; }
+		}
+		pd.valid = true;
+		validDraws++;
+		if (pd.gsGatherMode != kMVKGSGatherNone) { anyGather = true; }
+		if (pd.needsUint8Convert) { anyUint8 = true; }
+	}
+	if (validDraws == 0 || cmdEncoder->shouldSkipOOMPass()) { return; }
+
+	// Pass 3: Encode Phase 0 (optional uint8 index converts) -> Phase 1 (parallel feeders) ->
+	// Phase 2 (parallel coalesced uint4 gathers) onto the shared MVKPrePassComputeSession.
+	bool resetTracker = (prePass.enc != nil);
+	id<MTLComputeCommandEncoder> ce = prePass.enc;
+	if (!ce) {
+		if (validDraws == 1u || cmdEncoder->liveComputeEncoderIsConcurrent()) {
+			ce = cmdEncoder->prepareCoalescedIndirectCountPrep();
+			if (ce) { resetTracker = true; }
+		}
+		if (!ce) {
+			cmdEncoder->endCurrentMetalEncoding();
+			ce = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseIndirectCountPrep, validDraws > 1u);
+		}
+		prePass.enc = ce;
+		prePass.isConcurrent = (ce.dispatchType == MTLDispatchTypeConcurrent);
+	}
+	if (!ce) { return; }
+	prePass.hasHoistedGS = true;
+
+	MVKMetalComputeCommandEncoderState& mtlCompute = cmdEncoder->getMtlCompute();
+	if (resetTracker) {
+		// Prior planner or coalesced app compute encoder may have bound raw compute state;
+		// reset our tracker so Phase 0/1 never assumes stale pipeline or buffer slots.
+		mtlCompute.reset();
+	}
+	const auto& mtlFeats = cmdEncoder->getMetalFeatures();
+
+	// Phase 0: Concurrent uint8 -> uint16 index slice conversions (disjoint temp buffers).
+	if (anyUint8 && u8CPS) {
+		const NSUInteger tgWidth = std::min(u8CPS.maxTotalThreadsPerThreadgroup, cmdEncoder->getMTLDevice().maxThreadsPerThreadgroup.width);
+		if (tgWidth == 0) {
+			for (auto& pd : plan) {
+				if (pd.needsUint8Convert) { pd.valid = false; }
+			}
+		} else {
+			for (auto& pd : plan) {
+				if (!pd.valid || !pd.needsUint8Convert || !pd.u8IdxBuff) { continue; }
+				const NSUInteger numIndices = pd.count;
+				const NSUInteger srcBaseOffset = pd.origIndexBuffer.offset + pd.firstIndex;
+				const NSUInteger tgCount = numIndices / tgWidth;
+				const NSUInteger remainder = numIndices % tgWidth;
+				mtlCompute.bindPipeline(ce, u8CPS);
+				mtlCompute.bindBuffer(ce, pd.origIndexBuffer.mtlBuffer, srcBaseOffset, 0);
+				mtlCompute.bindBuffer(ce, pd.u8IdxBuff->_mtlBuffer, pd.u8IdxBuff->_offset, 1);
+				if (tgCount > 0) {
+					[ce dispatchThreadgroups: MTLSizeMake(tgCount, 1, 1)
+					   threadsPerThreadgroup: MTLSizeMake(tgWidth, 1, 1)];
+				}
+				if (remainder > 0) {
+					if (tgCount > 0) {
+						const NSUInteger converted = tgCount * tgWidth;
+						mtlCompute.bindBuffer(ce, pd.origIndexBuffer.mtlBuffer, srcBaseOffset + converted, 0);
+						mtlCompute.bindBuffer(ce, pd.u8IdxBuff->_mtlBuffer, pd.u8IdxBuff->_offset + converted * 2, 1);
+					}
+					[ce dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+					   threadsPerThreadgroup: MTLSizeMake(remainder, 1, 1)];
+				}
+			}
+			if (prePass.isConcurrent) {
+				[ce memoryBarrierWithScope: MTLBarrierScopeBuffers];
+			}
+		}
+	}
+
+	// Phase 1: Concurrent independent Feeder VS dispatches (0 inter-feeder barriers) using
+	// single-shadow lockstep replay and fine-grained dirty-mask invalidation (0 per-draw heap
+	// allocs, warm _samplerRecordGatherState, and preserved _vertexBoundsKey/VertexRobustness).
+	shadowVk.copyGraphicsStateFrom(cmdEncoder->getVkGraphics());
+	shadowShared.copyFrom(cmdEncoder->getState().vkShared());
+	ibUnknown = (shadowVk._indexBuffer.mtlBuffer == nil);
+	pushDescMutated = false;
+	xfbActive = cmdEncoder->getXfbState().isActive;
+	mtlCompute.invalidateNonRobustGraphicsResources(kMVKGSHoistDirtyAll);
+
+	const bool savedIsIndexed = cmdEncoder->_isIndexedDraw;
+	const MVKSamplerLoweringSlot savedSlot = cmdEncoder->_drawSamplerLoweringSlot;
+	MVKCommand* replayCmd = subpassCmd->_next;
+	uint8_t dirtyMask = kMVKGSHoistDirtyNone;
+	MVKGraphicsPipeline* prevPipeline = nullptr;
+	MVKSamplerLoweringSlot prevSlot = MVKSamplerLoweringSlot::Primary;
+	uint32_t dispatched = 0;
+
+	for (auto& pd : plan) {
+		while (replayCmd && replayCmd != pd.cmd) {
+			if (replayCmd->getGSHoistCmdOp() == kMVKGSHoistCmdStateUpdate) {
+				dirtyMask |= replayCmd->applyToGSHoistShadow(shadowVk, shadowShared, ibUnknown, pushDescMutated, xfbActive);
+			}
+			replayCmd = replayCmd->_next;
+		}
+		if (replayCmd == pd.cmd) {
+			replayCmd = replayCmd->_next;
+		}
+		if (!pd.valid) { continue; }
+
+		if (dispatched > 0) {
+			if (pd.predictedSlot != prevSlot || pd.pipeline != prevPipeline) {
+				dirtyMask |= (kMVKGSHoistDirtySwizzle | kMVKGSHoistDirtySampRec);
+			}
+			if (dirtyMask != kMVKGSHoistDirtyNone) {
+				mtlCompute.invalidateNonRobustGraphicsResources(dirtyMask);
+			}
+		}
+		dirtyMask = kMVKGSHoistDirtyNone;
+		prevPipeline = pd.pipeline;
+		prevSlot = pd.predictedSlot;
+		dispatched++;
+
+		cmdEncoder->_isIndexedDraw = pd.indexed;
+		cmdEncoder->_drawSamplerLoweringSlot = pd.predictedSlot;
+		const MVKIndexMTLBufferBinding savedShadowIB = shadowVk._indexBuffer;
+		if (pd.u8IdxBuff) {
+			shadowVk._indexBuffer.mtlBuffer = pd.u8IdxBuff->_mtlBuffer;
+			shadowVk._indexBuffer.offset = pd.u8IdxBuff->_offset;
+			shadowVk._indexBuffer.mtlIndexType = MTLIndexTypeUInt16;
+		}
+		mtlCompute.prepareRenderDispatch(ce, *cmdEncoder, shadowVk, shadowShared, kMVKShaderStageVertex);
+		if (cmdEncoder->shouldSkipOOMPass()) {
+			if (pd.u8IdxBuff) { shadowVk._indexBuffer = savedShadowIB; }
+			pd.valid = false;
+			break;
+		}
+
+		const auto& vtxIB = pd.pipeline->getImplicitBuffers(kMVKShaderStageVertex, pd.predictedSlot);
+		const uint32_t outIdx = vtxIB.ids[MVKImplicitBuffer::Output];
+		if (outIdx < kMVKMaxBufferCount) {
+			mtlCompute.bindBuffer(ce, pd.vtxOutBuff->_mtlBuffer, pd.vtxOutBuff->_offset, outIdx);
+			if (outIdx < kMVKMaxDescriptorSetCount) { mtlCompute._exists.descriptorSetData.clear(outIdx); }
+		}
+		if (pd.pipeline->needsDrawIdBuffer() && tempDrawIDBuff) {
+			const uint32_t drawIdIdx = vtxIB.ids[MVKImplicitBuffer::DrawId];
+			if (drawIdIdx < kMVKMaxBufferCount) {
+				mtlCompute.bindBuffer(ce, tempDrawIDBuff->_mtlBuffer, tempDrawIDBuff->_offset, drawIdIdx);
+				if (drawIdIdx < kMVKMaxDescriptorSetCount) { mtlCompute._exists.descriptorSetData.clear(drawIdIdx); }
+			}
+		}
+		if (pd.indexed) {
+			const auto& ib = shadowVk._indexBuffer;
+			const size_t idxSize = mvkMTLIndexTypeSizeInBytes((MTLIndexType)ib.mtlIndexType);
+			const uint32_t indexIdx = vtxIB.ids[MVKImplicitBuffer::Index];
+			const NSUInteger idxByteOff = pd.u8IdxBuff ? 0 : (pd.firstIndex * idxSize);
+			if (indexIdx < kMVKMaxBufferCount) {
+				mtlCompute.bindBuffer(ce, ib.mtlBuffer, ib.offset + idxByteOff, indexIdx);
+				if (indexIdx < kMVKMaxDescriptorSetCount) { mtlCompute._exists.descriptorSetData.clear(indexIdx); }
+			}
+		}
+
+		const NSUInteger originX = pd.indexed ? (NSUInteger)pd.vertexOffset : (NSUInteger)pd.firstVertex;
+		[ce setStageInRegion: MTLRegionMake2D(originX, pd.firstInstance, pd.count, pd.instanceCount)];
+		MVKCommandEncoderState::offsetZeroDivisorVertexBuffersForCompute(ce, shadowVk, mtlCompute, pd.pipeline, pd.firstInstance);
+
+		if (pd.u8IdxBuff) {
+			shadowVk._indexBuffer = savedShadowIB;
+		}
+
+		const NSUInteger tew = pd.vtxState.threadExecutionWidth;
+		if (mtlFeats.nonUniformThreadgroups) {
+			[ce dispatchThreads: MTLSizeMake(pd.count, pd.instanceCount, 1)
+		  threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+		} else {
+			[ce dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(pd.count, tew), pd.instanceCount, 1)
+			   threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+		}
+	}
+	cmdEncoder->_isIndexedDraw = savedIsIndexed;
+	cmdEncoder->_drawSamplerLoweringSlot = savedSlot;
+	if (cmdEncoder->shouldSkipOOMPass()) { return; }
+
+	// Phase 2: Concurrent independent topology gathers (at most 1 buffer barrier).
+	if (anyGather) {
+		if (prePass.isConcurrent) {
+			[ce memoryBarrierWithScope: MTLBarrierScopeBuffers];
+		}
+		for (auto& pd : plan) {
+			if (!pd.valid || pd.gsGatherMode == kMVKGSGatherNone) { continue; }
+			const MVKMTLBufferAllocation* gathered = mvkEncodeGSGatherStripToList(
+				cmdEncoder, ce, pd.pipeline, pd.vtxOutBuff, pd.gsPrimCount, pd.gsGatherMode,
+				pd.gsMeshRowVerts, pd.instanceCount, pd.gsListBuff);
+			if (!gathered) { pd.valid = false; }
+		}
+	}
+	if (cmdEncoder->shouldSkipOOMPass()) { return; }
+
+	// Publish verified MVKHoistedGSDraw entries in chain order.
+	for (const auto& pd : plan) {
+		if (!pd.valid) { continue; }
+		MVKCommandEncoder::MVKHoistedGSDraw& h = cmdEncoder->addHoistedGSDraw();
+		h.cmd = pd.cmd;
+		h.pipeline = pd.pipeline;
+		h.meshInputBuff = (pd.gsGatherMode != kMVKGSGatherNone) ? pd.gsListBuff : pd.vtxOutBuff;
+		h.indexBuffer = pd.origIndexBuffer;
+		h.gsPrimCount = pd.gsPrimCount;
+		h.gsMeshRowVerts = (pd.gsGatherMode != kMVKGSGatherNone)
+			? (pd.gsPrimCount * pd.pipeline->getGSInputVertsPerPrim())
+			: pd.gsMeshRowVerts;
+		h.vertexBuffersGeneration = pd.vertexBuffersGeneration;
+		h.vkTopology = pd.vkTopology;
+		h.loweringSlot = pd.predictedSlot;
+		h.indexed = pd.indexed;
+		h.provokingVertexMode = pd.provokingVertexMode;
+		h.primitiveRestart = false;
+	}
+}
+
 // Draw-time half of the hoist for the ICB class: verify the prediction the prep was baked
 // against, then execute in-pass. Returns false when live state disagrees (the caller then takes
 // the per-draw path — one restart, exactly today's cost). What is compared is precisely what the

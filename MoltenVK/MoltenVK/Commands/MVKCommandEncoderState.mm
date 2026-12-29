@@ -81,22 +81,29 @@ static bool mvkEncStateNoBindOpNullGuard() {
 
 #pragma mark - Resource Binder Structs
 
-static MTLRenderStages getMTLStages(MVKResourceUsageStages stages) {
+static MTLRenderStages getMTLStages(MVKResourceUsageStages stages, bool supportsMeshStages) {
 	switch (stages) {
 		case MVKResourceUsageStages::Vertex:   return MTLRenderStageVertex;
 		case MVKResourceUsageStages::Fragment: return MTLRenderStageFragment;
-		case MVKResourceUsageStages::All:      return MTLRenderStageVertex | MTLRenderStageFragment;
+		case MVKResourceUsageStages::Mesh:     return supportsMeshStages ? MTLRenderStageMesh : 0;
+		case MVKResourceUsageStages::Object:   return supportsMeshStages ? MTLRenderStageObject : 0;	// task stage
+		case MVKResourceUsageStages::All:
+			return MTLRenderStageVertex | MTLRenderStageFragment |
+				   (supportsMeshStages ? (MTLRenderStageMesh | MTLRenderStageObject) : 0);
 		case MVKResourceUsageStages::Count:    break;
 	}
 	assert(0);
 	return 0;
 }
 
-static void useResourceGraphics(id<MTLCommandEncoder> encoder, id<MTLResource> resource, MTLResourceUsage usage, MVKResourceUsageStages stages) {
-	[static_cast<id<MTLRenderCommandEncoder>>(encoder) useResource:resource usage:usage stages:getMTLStages(stages)];
+static void useResourceGraphics(id<MTLCommandEncoder> encoder, id<MTLResource> resource, MTLResourceUsage usage, MVKResourceUsageStages stages, bool supportsMeshStages) {
+	MTLRenderStages mtlStages = getMTLStages(stages, supportsMeshStages);
+	if (mtlStages != 0) {
+		[static_cast<id<MTLRenderCommandEncoder>>(encoder) useResource:resource usage:usage stages:mtlStages];
+	}
 }
 
-static void useResourceCompute(id<MTLCommandEncoder> encoder, id<MTLResource> resource, MTLResourceUsage usage, MVKResourceUsageStages stages) {
+static void useResourceCompute(id<MTLCommandEncoder> encoder, id<MTLResource> resource, MTLResourceUsage usage, MVKResourceUsageStages stages, bool /*supportsMeshStages*/) {
 	[static_cast<id<MTLComputeCommandEncoder>>(encoder) useResource:resource usage:usage];
 }
 
@@ -258,6 +265,8 @@ static ResourceBinderTable<MVKResourceBinder> GenResourceBinders() {
 	ResourceBinderTable<MVKResourceBinder> res = {};
 	res[MVKResourceBinder::Stage::Vertex]   = MVKResourceBinder::Create<MVKVertexBinder>();
 	res[MVKResourceBinder::Stage::Fragment] = MVKResourceBinder::Create<MVKFragmentBinder>();
+	res[MVKResourceBinder::Stage::Mesh]     = MVKResourceBinder::Create<MVKMeshBinder>();
+	res[MVKResourceBinder::Stage::Object]   = MVKResourceBinder::Create<MVKObjectBinder>();
 	res[MVKResourceBinder::Stage::Compute]  = MVKResourceBinder::Create<MVKComputeBinder>();
 	return res;
 }
@@ -393,8 +402,27 @@ static bool isImage(VkDescriptorType type) {
 	}
 }
 
+// `BufferSize` fills the per-descriptor metadata array (`spvDescMeta`, an 8-byte
+// record per Metal buffer index); `TextureSwizzle` still fills a plain uint array.  The element
+// type follows the data kind so neither can be written through the other's width.
 template <ImplicitBufferData DataType>
-static void bindImplicitBufferData(uint32_t* target, MVKDescriptorSetLayout* layout, const void* descriptor, VkShaderStageFlags stage, uint32_t variableCount) {
+struct ImplicitBufferElement;
+template <> struct ImplicitBufferElement<ImplicitBufferData::BufferSize>     { using type = MVKDescriptorGPUMeta; };
+template <> struct ImplicitBufferElement<ImplicitBufferData::TextureSwizzle> { using type = uint32_t; };
+
+// texelOffsetAndFlags is a reserved zero again: both the residual and null bit
+// were its two fields and both features are gone.
+// The discriminator toggle substitutes an unbounded range here, so that with argument
+// buffers OFF the same experiment is available as on the argument-buffer path
+// (MVKDescriptorSet.mm). See mvkRobustBufferAccessTestUnboundedSizes() in MVKDevice.h.
+static inline void writeImplicitBufferWord(MVKDescriptorGPUMeta& dst, uint32_t value) {
+	dst = { false ? UINT32_MAX : value, 0 };
+}
+static inline void writeImplicitBufferWord(uint32_t& dst, uint32_t value) { dst = value; }
+
+
+template <ImplicitBufferData DataType>
+static void bindImplicitBufferData(typename ImplicitBufferElement<DataType>::type* target, MVKDescriptorSetLayout* layout, const void* descriptor, VkShaderStageFlags stage, uint32_t variableCount) {
 	for (const auto& binding : layout->bindings()) {
 		uint32_t count = binding.isVariable() ? variableCount : binding.descriptorCount;
 		assert(count <= binding.descriptorCount);
@@ -404,7 +432,7 @@ static void bindImplicitBufferData(uint32_t* target, MVKDescriptorSetLayout* lay
 			continue;
 		if (DataType == ImplicitBufferData::BufferSize && binding.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
 			// Inline uniform blocks are bound as one buffer of size descriptorCount
-			*target++ = count;
+			writeImplicitBufferWord(*target++, count);
 			continue;
 		}
 		uint32_t perDescCount;
@@ -419,7 +447,13 @@ static void bindImplicitBufferData(uint32_t* target, MVKDescriptorSetLayout* lay
 		if (DataType == ImplicitBufferData::TextureSwizzle && isTexelBuffer(binding.descriptorType)) {
 			mvkClear(target, count);
 		} else if (metaOff == 0) {
-			assert(DataType != ImplicitBufferData::BufferSize && "All buffers should have metadata");
+			// an acceleration-structure binding reaches here with count.buffer == 1 and a
+			// OneID layout whose meta offset is 0, so it has no size to publish.  A zero record is
+			// the honest answer (the shader never reads a size for an AS), and the assert that used
+			// to fire on it was wrong about "all buffers".
+			assert((DataType != ImplicitBufferData::BufferSize ||
+			        binding.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) &&
+			       "All buffers should have metadata");
 			mvkClear(target, count);
 		} else {
 			const char* base = static_cast<const char*>(descriptor) + binding.cpuOffset + metaOff;
@@ -428,14 +462,14 @@ static void bindImplicitBufferData(uint32_t* target, MVKDescriptorSetLayout* lay
 					case ImplicitBufferData::BufferSize:
 						// These are all at the same offset so the compiler should turn this into a single load
 						if (isTexelBuffer(binding.descriptorType))
-							target[i] = reinterpret_cast<const MVKDescriptorMetaTexelBuffer*>(base)->size;
+							writeImplicitBufferWord(target[i], reinterpret_cast<const MVKDescriptorMetaTexelBuffer*>(base)->size);
 						else if (isImage(binding.descriptorType))
-							target[i] = reinterpret_cast<const MVKDescriptorMetaImage*>(base)->size;
+							writeImplicitBufferWord(target[i], reinterpret_cast<const MVKDescriptorMetaImage*>(base)->size);
 						else
-							target[i] = reinterpret_cast<const MVKDescriptorMetaBuffer*>(base)->size;
+							writeImplicitBufferWord(target[i], reinterpret_cast<const MVKDescriptorMetaBuffer*>(base)->size);
 						break;
 					case ImplicitBufferData::TextureSwizzle:
-						target[i] = reinterpret_cast<const MVKDescriptorMetaImage*>(base)->swizzle;
+						writeImplicitBufferWord(target[i], reinterpret_cast<const MVKDescriptorMetaImage*>(base)->swizzle);
 						break;
 				}
 			}
@@ -487,10 +521,17 @@ static void bindDescriptorSets(MVKImplicitBufferData& target,
                                uint32_t firstSet, uint32_t setCount, MVKDescriptorSet*const* sets,
                                uint32_t dynamicOffsetCount, const uint32_t* dynamicOffsets) {
 	[[maybe_unused]] const uint32_t* dynamicOffsetsEnd = dynamicOffsets + dynamicOffsetCount;
-	VkShaderStageFlags vkStage = mvkVkShaderStageFlagBitsFromMVKShaderStage(stage);
+	// the MASK form. This one value feeds the dynamic-offset copy filter below AND
+	// bindImplicitBufferData()'s per-binding filter, so a MESH-only binding is invisible to both
+	// under the single-bit form.
+	VkShaderStageFlags vkStage = mvkVkShaderStageFlagsFromMVKShaderStage(stage);
 	for (uint32_t i = 0; i < setCount; i++) {
 		MVKDescriptorSet* set = sets[i];
 		MVKDescriptorSetLayout* setLayout = layout->getDescriptorSetLayout(firstSet + i);
+		if (set == nullptr) [[unlikely]] {
+			dynamicOffsets += setLayout->dynamicOffsetCount(0);
+			continue;
+		}
 		const MVKShaderStageResourceBinding& offsets = layout->getResourceBindingOffsets(firstSet + i).stages[stage];
 		const MVKShaderStageResourceBinding& stride = setLayout->totalResourceCount().stages[stage];
 		uint32_t varCount = set->variableDescriptorCount;
@@ -580,9 +621,14 @@ static void bindImmediateData(id<MTLCommandEncoder> encoder,
 	}
 }
 
+// templated on the element so the `spvDescMeta` array (an 8-byte record per Metal
+// buffer index) and the plain uint swizzle array both bind at their own width — `byteSize()` is
+// what decides how many bytes reach the shader, so the width follows the declared element type
+// and cannot drift from it.
+template <typename T>
 static void bindImmediateData(id<MTLCommandEncoder> encoder,
                               MVKCommandEncoder& mvkEncoder,
-                              MVKArrayRef<const uint32_t> data,
+                              MVKArrayRef<const T> data,
                               uint32_t idx,
                               const MVKResourceBinder& RESTRICT binder) {
 	bindImmediateData(encoder, mvkEncoder, reinterpret_cast<const uint8_t*>(data.data()), data.byteSize(), idx, binder);
@@ -625,6 +671,11 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
 		return;
 	}
 	MVKDevice* dev = mvkEncoder.getDevice();
+	bool supportsMeshStages = false;
+	if constexpr (Op == MVKDescriptorBindOperationCode::UseBufferWithLiveCheck ||
+	              Op == MVKDescriptorBindOperationCode::UseTextureWithLiveCheck) {
+		supportsMeshStages = mvkEncoder.getPhysicalDevice()->supportsMeshShaders();
+	}
 	for (uint32_t i = 0; i < count; i++, src += stride) {
 		id resource = *reinterpret_cast<const id*>(src);
 		switch (Op) {
@@ -694,6 +745,30 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
 				}
 				break;
 
+			case MVKDescriptorBindOperationCode::BindAccelerationStructure: {
+				// inline-header layout: the CPU slot holds
+				// the MVKAccelerationStructure*; bind its storage MTLBuffer at the structure's
+				// offset — through the object's one accessor pair — so the pointer the shader's
+				// `const device ulong* <name>_ptr [[buffer(n)]]` argument receives IS the Vulkan
+				// device address. ⚠ A null descriptor binds the device's NULL RANGE at offset 0,
+				// never nil: the shader loads the structure's header through that
+				// pointer unconditionally, and nil reads as address 0 — a fault where the contract
+				// is a miss. The same substitute covers an unwritten slot (the CPU slot is zeroed
+				// at allocation) and a structure whose storage buffer is not bound yet.
+				// Occupies a Metal buffer slot, so it is tracked in the buffer bindings for
+				// redundant-bind elimination, offset included.
+				auto* as = *reinterpret_cast<MVKAccelerationStructure* const*>(src);
+				id<MTLBuffer> asRange = as ? as->rangeMTLBuffer() : nil;
+				MVKStageResourceBindings::Buffer bound = { asRange ? asRange : dev->getNullAccelerationStructureMTLBuffer(),
+				                                           asRange ? (VkDeviceSize)as->rangeMTLBufferOffset() : 0 };
+				if (!exists.buffers.get(target + i) || bindings.buffers[target + i] != bound) {
+					exists.buffers.set(target + i);
+					bindings.buffers[target + i] = bound;
+					binder.setBuffer(encoder, bound.buffer, bound.offset, target + i);
+				}
+				break;
+			}
+
 			case MVKDescriptorBindOperationCode::UseResource:
 				if (resource)
 					mvkEncoder.getState().mtlShared()._useResource.add(resource, useResourceStage, target);
@@ -704,7 +779,8 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
 				if (resource) {
 					MVKLiveList& list = Op == MVKDescriptorBindOperationCode::UseBufferWithLiveCheck ? dev->getLiveResources().buffers : dev->getLiveResources().textures;
 					if (auto live = list.isLive(resource))
-						mvkEncoder.getState().mtlShared()._useResource.addImmediate(resource, encoder, binder.useResource, useResourceStage, target);
+						mvkEncoder.getState().mtlShared()._useResource.addImmediate(resource, encoder, binder.useResource, useResourceStage, target,
+																					supportsMeshStages);
 				}
 				break;
 		}
@@ -806,6 +882,69 @@ static MVKResourceUsageStages combineStages(MVKResourceUsageStages a, MVKResourc
 	return MVKResourceUsageStages::All;
 }
 
+static VkShaderStageFlags mvkVkStageMaskForUseResourceStage(MVKResourceUsageStages useResourceStage,
+                                                            MVKShaderStage vkStage,
+                                                            const MVKResourceBinder& binder) {
+	if (vkStage == kMVKShaderStageCompute) {
+		return VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	if (&binder == &MVKResourceBinder::Compute()) {
+		return VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+	}
+	switch (useResourceStage) {
+		case MVKResourceUsageStages::Vertex:
+			return VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+		case MVKResourceUsageStages::Fragment:
+			return VK_SHADER_STAGE_FRAGMENT_BIT;
+		case MVKResourceUsageStages::Mesh:
+			return VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_MESH_BIT_EXT;
+		case MVKResourceUsageStages::Object:
+			return VK_SHADER_STAGE_TASK_BIT_EXT;
+		case MVKResourceUsageStages::All:
+			return VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT;
+		case MVKResourceUsageStages::Count:
+			break;
+	}
+	return 0;
+}
+
+__attribute__((noinline))
+static void bindDescriptorSetIOSurfaceResources(id<MTLCommandEncoder> encoder,
+                                                MVKCommandEncoder& mvkEncoder,
+                                                const MVKDescriptorSetSamplerRecords* sr,
+                                                VkShaderStageFlags srMask,
+                                                MVKShaderStage vkStage,
+                                                MVKResourceUsageStages useResourceStage,
+                                                const MVKResourceBinder& binder) {
+	if (!mvkEncoder.getDevice()->hasResidencySet() || false) { return; }
+	const VkShaderStageFlags ioSurfStageMask = mvkVkStageMaskForUseResourceStage(useResourceStage, vkStage, binder);
+	if (!ioSurfStageMask || ((srMask & (ioSurfStageMask | kMVKIOSurfForceReaderLockBit)) == 0)) { return; }
+
+	struct IOSurfSnapshot {
+		id<MTLTexture> tex;
+		bool writable;
+	};
+	MVKSmallVector<IOSurfSnapshot, 8> snapshot;
+	{
+		MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+		mvkRecordIOSurfReaderLockAcquired();
+		for (uint32_t eIdx = 0, eCnt = sr->ioSurfaceCount; eIdx < eCnt; eIdx++) {
+			const auto& e = sr->ioSurfaceEntries[eIdx];
+			if (e.stageFlags & ioSurfStageMask) {
+				snapshot.push_back({ [e.mtlTexture retain], e.isWritable != 0 });
+			}
+		}
+	}
+	if (!snapshot.empty()) {
+		MVKMetalSharedCommandEncoderState& shared = mvkEncoder.getState().mtlShared();
+		const bool supportsMeshStages = mvkEncoder.getPhysicalDevice()->supportsMeshShaders();
+		for (const auto& item : snapshot) {
+			shared._useResource.addImmediate(item.tex, encoder, binder.useResource, useResourceStage, item.writable, supportsMeshStages);
+			mvkEncoder.transferRetainedIOSurfaceTexture(item.tex);
+		}
+	}
+}
+
 static inline void mvkInvalidateOverwrittenDescSetSlot(MVKStageResourceBits& exists, NSUInteger index) {
 	if (__builtin_expect(index < kMVKMaxDescriptorSetCount, 0)) {
 		exists.descriptorSetData.clear(index);
@@ -817,26 +956,54 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
                                const MVKVulkanCommonEncoderState& common,
                                const MVKPipelineStageResourceInfo& resources,
                                const MVKImplicitBufferData& implicitBufferData,
+                               MVKSamplerRecordGatherState* samplerGatherState,
                                const uint8_t* pushConstants,
                                MVKShaderStage vkStage,
                                MVKResourceUsageStages useResourceStage,
                                MVKStageResourceBits& exists,
                                MVKStageResourceBindings& bindings,
                                const MVKResourceBinder& RESTRICT binder) {
-	// Clear descriptor set resource use bitarray for new sets and bind them
+	// Clear descriptor set resource use bitarray for new sets and bind them.
+	// Query hasResidencySet() only inside setsNeeded so steady-state draws/dispatches with
+	// unchanged descriptor sets skip the 3-hop encoder->cmdBuf->pool->device indirection.
 	MVKStaticBitSet<kMVKMaxDescriptorSetCount> setsNeeded = resources.resources.descriptorSetData.clearingAllIn(exists.descriptorSetData);
 	exists.descriptorSetData |= resources.resources.descriptorSetData;
-	for (size_t idx : setsNeeded) {
-		MVKDescriptorSet* set = common._descriptorSets[idx];
-		const MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
-		bindings.descriptorSetResourceUse[idx].resizeAndClear(layout->bindings().size());
-		bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+	if (setsNeeded.areAnyBitsSet()) {
+		const bool needsResourceUseReset = !mvkEncoder.getDevice()->hasResidencySet();
+		for (size_t idx : setsNeeded) {
+			MVKDescriptorSet* set = common._descriptorSets[idx];
+			if (needsResourceUseReset) {
+				const MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
+				bindings.descriptorSetResourceUse[idx].resizeAndClear(layout->bindings().size());
+			}
+			// A pipeline can name a set the app never bound — Vulkan leaves reading it undefined, but
+			// the driver must not fault. Bind nothing rather than dereference an unbound slot.
+			if ( !set ) {
+				bindBuffer(encoder, nil, 0, idx, exists, bindings, binder);
+				continue;
+			}
+			bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+			if (const auto* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+				const VkShaderStageFlags srMask = sr->ioSurfaceStageMask.load(std::memory_order_acquire);
+				if (__builtin_expect(srMask != 0, 0)) {
+					bindDescriptorSetIOSurfaceResources(encoder, mvkEncoder, sr, srMask, vkStage, useResourceStage, binder);
+				}
+			}
+		}
 	}
 
-	executeBindOps(encoder, mvkEncoder, common, implicitBufferData, resources.bindScript.ops.contents(), useResourceStage, exists, bindings, binder);
+	if (__builtin_expect(resources.usesStageDirectBind, 0)) {
+		exists.descriptorSetData.reset();
+	}
+
+	if (!resources.bindScript.ops.empty()) {
+		executeBindOps(encoder, mvkEncoder, common, implicitBufferData, resources.bindScript.ops.contents(), useResourceStage, exists, bindings, binder);
+	}
 
 	MVKMetalSharedCommandEncoderState& mtlShared = mvkEncoder.getState().mtlShared();
-	if (resources.usesPhysicalStorageBufferAddresses && !isCompatible(mtlShared._gpuAddressableResourceStages, useResourceStage)) {
+	if (resources.usesPhysicalStorageBufferAddresses &&
+		(!mvkEncoder.getDevice()->hasResidencySet() || false) &&
+		!isCompatible(mtlShared._gpuAddressableResourceStages, useResourceStage)) {
 		if (mtlShared._gpuAddressableResourceStages == MVKResourceUsageStages::None)
 			mtlShared._gpuAddressableResourceStages = useResourceStage;
 		else
@@ -862,14 +1029,89 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 		bindings.buffers[idx] = MVKStageResourceBindings::ImplicitBuffer(buffer);
 		switch (nvbuffer) {
 			case MVKNonVolatileImplicitBuffer::PushConstant:
+				mvkInvalidateOverwrittenDescSetSlot(exists, idx);
 				bindImmediateData(encoder, mvkEncoder, pushConstants, common._layout->getPushConstantsLength(), idx, binder);
 				break;
 			case MVKNonVolatileImplicitBuffer::Swizzle:
-				bindImmediateData(encoder, mvkEncoder, getImplicitBindingData(implicitBufferData.textureSwizzles, resourceCounts.textureIndex), idx, binder);
+				if (samplerGatherState) {
+					const uint8_t* bytes = reinterpret_cast<const uint8_t*>(samplerGatherState->recordWords.data());
+					const size_t size = samplerGatherState->recordWords.byteSize();
+					if (size < 4096) {
+						binder.setBytes(encoder, bytes, size, idx);
+						mvkEncoder.getSamplerRecordStats().uploads++;
+					} else {
+						if (!samplerGatherState->cachedAlloc) {
+							samplerGatherState->cachedAlloc = mvkEncoder.copyToTempMTLBufferAllocation(bytes, size);
+							mvkEncoder.getSamplerRecordStats().uploads++;
+						}
+						if (samplerGatherState->cachedAlloc) {
+							binder.setBuffer(encoder, samplerGatherState->cachedAlloc->_mtlBuffer, samplerGatherState->cachedAlloc->_offset, idx);
+						}
+					}
+				} else {
+					bindImmediateData(encoder, mvkEncoder, getImplicitBindingData(implicitBufferData.textureSwizzles, resourceCounts.textureIndex), idx, binder);
+				}
 				break;
-			case MVKNonVolatileImplicitBuffer::BufferSize:
-				bindImmediateData(encoder, mvkEncoder, getImplicitBindingData(implicitBufferData.bufferSizes, resourceCounts.bufferIndex), idx, binder);
+			case MVKNonVolatileImplicitBuffer::BufferSize: {
+				if (resources.directBindBufferSizeCount > 0) {
+					const uint32_t slotCnt = std::min<uint32_t>(resources.directBindBufferSizeCount, kMVKMaxBufferCount);
+					MVKDescriptorGPUMeta gsBufSizes[kMVKMaxBufferCount] = {};
+					if (resources.implicitBuffers.needed.has(MVKImplicitBuffer::PushConstant)) {
+						const uint32_t pcSlot = resources.implicitBuffers.ids[MVKImplicitBuffer::PushConstant];
+						if (pcSlot < slotCnt) {
+							writeImplicitBufferWord(gsBufSizes[pcSlot], common._layout->getPushConstantsLength());
+						}
+					}
+					const bool hasPush = common._layout->hasPushDescriptor();
+					const size_t pushSet = hasPush ? common._layout->pushDescriptor() : ~size_t(0);
+					const size_t layoutSetCount = std::min<size_t>(common._layout->getDescriptorSetCount(), kMVKMaxDescriptorSetCount);
+					for (const auto& op : resources.directBufferSizeOps) {
+						if (op.set >= layoutSetCount) { continue; }
+						const MVKDescriptorSet* ds = nullptr;
+						if (hasPush && pushSet == op.set) {
+							ds = &common._pushDescriptor;
+						} else {
+							ds = common._descriptorSets[op.set];
+							if ( !ds ) { continue; }
+						}
+						if ( ds->cpuBuffer == nullptr ) { continue; }
+						const MVKDescriptorSetLayout* dsl = common._layout->getDescriptorSetLayout(op.set);
+						if (!dsl || op.descIdx >= dsl->bindings().size()) { continue; }
+						const MVKDescriptorBinding& bind = dsl->bindings()[op.descIdx];
+						if (bind.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+							if (op.mslBuffer < slotCnt) {
+								writeImplicitBufferWord(gsBufSizes[op.mslBuffer], bind.descriptorCount);
+							}
+							continue;
+						}
+						const size_t metaOff = getCPUMetaOffset(bind.cpuLayout);
+						if (metaOff == 0) { continue; }
+						const size_t stride = descriptorCPUSize(bind.cpuLayout);
+						if (stride == 0 || bind.cpuOffset > ds->cpuBufferSize ||
+						    bind.descriptorCount > (ds->cpuBufferSize - bind.cpuOffset) / stride) {
+							continue;
+						}
+						const char* base = ds->cpuBuffer + bind.cpuOffset + metaOff;
+						for (uint32_t i = 0; i < bind.descriptorCount && (op.mslBuffer + i) < slotCnt; i++, base += stride) {
+							uint32_t sz = isTexelBuffer(bind.descriptorType)
+								? reinterpret_cast<const MVKDescriptorMetaTexelBuffer*>(base)->size
+								: (isImage(bind.descriptorType)
+									? reinterpret_cast<const MVKDescriptorMetaImage*>(base)->size
+									: reinterpret_cast<const MVKDescriptorMetaBuffer*>(base)->size);
+							writeImplicitBufferWord(gsBufSizes[op.mslBuffer + i], sz);
+						}
+					}
+					binder.setBytes(encoder, gsBufSizes, slotCnt * sizeof(MVKDescriptorGPUMeta), idx);
+					break;
+				}
+				// ⚠ : ONE half again. gave this array a second, TEXTURE-indexed half at
+				// kMVKTexelMetaIndexBase for texel-buffer residuals, and put every image's
+				// null bit there too; both features are gone, so the limit is the buffer count alone
+				// as it was before them.
+				size_t sizeLimit = resourceCounts.bufferIndex;
+				bindImmediateData(encoder, mvkEncoder, getImplicitBindingData(implicitBufferData.bufferSizes, sizeLimit), idx, binder);
 				break;
+			}
 			case MVKNonVolatileImplicitBuffer::DynamicOffset:
 				bindImmediateData(encoder, mvkEncoder, getImplicitBindingData(implicitBufferData.dynamicOffsets, resourceCounts.dynamicOffsetBufferIndex), idx, binder);
 				break;
@@ -889,6 +1131,27 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 				                  idx,
 				                  binder);
 				break;
+			case MVKNonVolatileImplicitBuffer::Atomic64LockTable: {
+				// A per-device constant (0 only if a pipeline was somehow built with the
+				// emulation option while the device lacks the table — the lowering has no
+				// zero-guard, but that pairing is impossible: both derive from the knob).
+				MVKDevice* mvkDevice = mvkEncoder.getDevice();
+				uint64_t lockTableAddr = mvkDevice->getAtomic64LockTableAddress();
+				binder.setBytes(encoder, &lockTableAddr, sizeof(lockTableAddr), idx);
+				if (!mvkDevice->hasResidencySet()) {
+					if (id<MTLBuffer> lockBuf = MVKDeviceAtomic64BufferAccess::getLockTableMTLBuffer(mvkDevice)) {
+						if (!false) {
+							mtlShared._useResource.add(lockBuf, useResourceStage, true);
+						}
+					}
+				}
+				break;
+			}
+			case MVKNonVolatileImplicitBuffer::RobustZero: {
+				id<MTLBuffer> zeroBuf = mvkEncoder.getDevice()->getRobustZeroMTLBuffer();
+				binder.setBuffer(encoder, zeroBuf, 0, idx);
+				break;
+			}
 			case MVKNonVolatileImplicitBuffer::Count:
 				assert(0);
 				break;
@@ -897,6 +1160,13 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 	for (MVKImplicitBuffer buffer : resources.implicitBuffers.needed.removingAll(MVKNonVolatileImplicitBuffers)) {
 		// Mark needed volatile implicit buffers used in buffer tracking, they'll get set during the draw
 		size_t idx = resources.implicitBuffers.ids[buffer];
+		// the vertex-input bounds table is volatile by CLASS — nothing in the
+		// non-volatile machinery can invalidate it — but bindVertexInputBounds() caches it, and its
+		// cache reads this slot's record. Overwriting a live marker here is what made the table a
+		// per-draw upload whatever that function did: MEASURED, a first cache that left this loop
+		// alone skipped 0 of 120,000 draws.
+		if (buffer == MVKImplicitBuffer::VertexRobustness && exists.buffers.get(idx) &&
+		    bindings.buffers[idx] == MVKStageResourceBindings::ImplicitBuffer(buffer)) { continue; }
 		exists.buffers.set(idx);
 		bindings.buffers[idx] = MVKStageResourceBindings::InvalidBuffer();
 	}
@@ -1107,17 +1377,29 @@ static bool gatherSamplerRecords(std::unique_ptr<MVKSamplerRecordGatherState>& g
 static void bindVulkanGraphicsToMetalGraphics(
   id<MTLRenderCommandEncoder> encoder,
   MVKCommandEncoder& mvkEncoder,
-  const MVKVulkanGraphicsCommandEncoderState& vkState,
+  MVKVulkanGraphicsCommandEncoderState& vkState,
   const MVKVulkanSharedCommandEncoderState& vkShared,
   MVKMetalGraphicsCommandEncoderState& mtlState,
   MVKGraphicsPipeline* pipeline,
   MVKShaderStage vkStage,
-  MVKMetalGraphicsStage mtlStage) {
+  MVKMetalGraphicsStage mtlStage,
+  bool useGSArgBufFallback = false) {
+	MVKSamplerLoweringSlot slot = mvkEncoder.drawSamplerLoweringSlot();
+	const auto& stageResources = pipeline->getStageResources(vkStage, slot, useGSArgBufFallback);
+	MVKSamplerRecordGatherState* activeGatherState = nullptr;
+	if (pipeline->activeLoweringMask(slot) != 0 &&
+	    stageResources.implicitBuffers.needed.has(MVKImplicitBuffer::SamplerRecords)) {
+		if (gatherSamplerRecords(vkState._samplerRecordGatherState, mvkEncoder, pipeline, vkState._descriptorSets)) {
+			invalidateImplicitBuffer(mtlState, MVKNonVolatileImplicitBuffer::SamplerRecords);
+		}
+		activeGatherState = vkState._samplerRecordGatherState.get();
+	}
 	bindMetalResources(encoder,
 	                   mvkEncoder,
 	                   vkState,
-	                   pipeline->getStageResources(vkStage),
+	                   stageResources,
 	                   vkState._implicitBufferData[vkStage],
+	                   activeGatherState,
 	                   vkShared._pushConstants.data(),
 	                   vkStage,
 	                   getUseResourceStage(mtlStage),
@@ -1134,16 +1416,27 @@ static void bindVulkanGraphicsToMetalGraphics(
 static void bindVulkanGraphicsToMetalCompute(
   id<MTLComputeCommandEncoder> encoder,
   MVKCommandEncoder& mvkEncoder,
-  const MVKVulkanGraphicsCommandEncoderState& vkState,
+  MVKVulkanGraphicsCommandEncoderState& vkState,
   const MVKVulkanSharedCommandEncoderState& vkShared,
   MVKMetalComputeCommandEncoderState& mtlState,
   MVKGraphicsPipeline* pipeline,
   MVKShaderStage vkStage) {
+	MVKSamplerLoweringSlot slot = mvkEncoder.drawSamplerLoweringSlot();
+	const auto& stageResources = pipeline->getStageResources(vkStage, slot);
+	MVKSamplerRecordGatherState* activeGatherState = nullptr;
+	if (pipeline->activeLoweringMask(slot) != 0 &&
+	    stageResources.implicitBuffers.needed.has(MVKImplicitBuffer::SamplerRecords)) {
+		if (gatherSamplerRecords(vkState._samplerRecordGatherState, mvkEncoder, pipeline, vkState._descriptorSets)) {
+			invalidateImplicitBuffer(mtlState, MVKNonVolatileImplicitBuffer::SamplerRecords);
+		}
+		activeGatherState = vkState._samplerRecordGatherState.get();
+	}
 	bindMetalResources(encoder,
 	                   mvkEncoder,
 	                   vkState,
-	                   pipeline->getStageResources(vkStage),
+	                   stageResources,
 	                   vkState._implicitBufferData[vkStage],
+	                   activeGatherState,
 	                   vkShared._pushConstants.data(),
 	                   vkStage,
 	                   MVKResourceUsageStages::Compute,
@@ -1159,12 +1452,14 @@ static void bindVulkanComputeToMetalCompute(
   const MVKVulkanComputeCommandEncoderState& vkState,
   const MVKVulkanSharedCommandEncoderState& vkShared,
   MVKMetalComputeCommandEncoderState& mtlState,
-  MVKComputePipeline* pipeline) {
+  const MVKPipelineStageResourceInfo& stageResources,
+  MVKSamplerRecordGatherState* activeGatherState) {
 	bindMetalResources(encoder,
 	                   mvkEncoder,
 	                   vkState,
-	                   pipeline->getStageResources(),
+	                   stageResources,
 	                   vkState._implicitBufferData,
+	                   activeGatherState,
 	                   vkShared._pushConstants.data(),
 	                   kMVKShaderStageCompute,
 	                   MVKResourceUsageStages::Compute,
@@ -1342,10 +1637,24 @@ static void invalidateImplicitBuffer(MVKMetalComputeCommandEncoderState& state, 
 
 /** Invalidate the implicit buffers that depend on the contents of the bound descriptor sets. */
 template <typename MTLState>
-static void invalidateDescriptorSetImplicitBuffers(MTLState& state) {
-	invalidateImplicitBuffer(state, MVKNonVolatileImplicitBuffer::BufferSize);
-	invalidateImplicitBuffer(state, MVKNonVolatileImplicitBuffer::DynamicOffset);
-	invalidateImplicitBuffer(state, MVKNonVolatileImplicitBuffer::Swizzle);
+static void invalidateDescriptorSetImplicitBuffers(MTLState& state,
+                                                   bool invalidateBufferSize,
+                                                   bool invalidateDynamicOffset,
+                                                   bool invalidateSwizzle) {
+	if (invalidateBufferSize) {
+		invalidateImplicitBuffer(state, MVKNonVolatileImplicitBuffer::BufferSize);
+	}
+	if (invalidateDynamicOffset) {
+		invalidateImplicitBuffer(state, MVKNonVolatileImplicitBuffer::DynamicOffset);
+	}
+	if (invalidateSwizzle) {
+		invalidateImplicitBuffer(state, MVKNonVolatileImplicitBuffer::Swizzle);
+	}
+}
+
+template <typename MTLState>
+static void invalidateDescriptorSetImplicitBuffers(MTLState& state, bool invalidateSwizzle) {
+	invalidateDescriptorSetImplicitBuffers(state, true, true, invalidateSwizzle);
 }
 
 static bool isGraphicsStage(MVKShaderStage stage) {
@@ -1364,23 +1673,24 @@ static bool isCompatible(MVKUseResourceHelper::ResourceInfo current, MVKUseResou
 
 void MVKUseResourceHelper::add(id<MTLResource> resource, MVKResourceUsageStages stage, bool write) {
 	ResourceInfo info { stage, write, true };
-	auto res = used.emplace(resource, info);
-	if (res.second || !isCompatible(res.first->second, info)) {
-		ResourceInfo& stored = res.first->second;
+	auto res = used.lookupOrAdd(resource, info);
+	if (res.second || !isCompatible(*res.first, info)) {
+		ResourceInfo& stored = *res.first;
 		if (!res.second) {
 			stored.deferred = true;
 			stored.write |= info.write;
 			stored.stages = combineStages(stored.stages, info.stages);
 		}
 		entries[stored.stages].get(stored.write).push_back(resource);
+		setHasPending(true);
 	}
 }
 
-void MVKUseResourceHelper::addImmediate(id<MTLResource> resource, id<MTLCommandEncoder> enc, MVKResourceBinder::UseResource func, MVKResourceUsageStages stage, bool write) {
+void MVKUseResourceHelper::addImmediate(id<MTLResource> resource, id<MTLCommandEncoder> enc, MVKResourceBinder::UseResource func, MVKResourceUsageStages stage, bool write, bool supportsMeshStages) {
 	ResourceInfo info { stage, write, false };
-	auto res = used.emplace(resource, info);
-	if (res.second || !isCompatible(res.first->second, info)) {
-		ResourceInfo& stored = res.first->second;
+	auto res = used.lookupOrAdd(resource, info);
+	if (res.second || !isCompatible(*res.first, info)) {
+		ResourceInfo& stored = *res.first;
 		if (!res.second) {
 			stored.write |= info.write;
 			stored.stages = combineStages(stored.stages, info.stages);
@@ -1388,32 +1698,43 @@ void MVKUseResourceHelper::addImmediate(id<MTLResource> resource, id<MTLCommandE
 		// For ordering reasons, if it's deferred, we need to do this write deferred as well.
 		// Otherwise a deferred useResource for a narrower usage could overwrite this one.
 		// Conveniently, if it was deferred once, it must be staying alive, so no problems there.
-		if (stored.deferred)
+		if (stored.deferred) {
 			entries[stored.stages].get(stored.write).push_back(resource);
-		else
-			func(enc, resource, write ? MTLResourceUsageReadWrite : MTLResourceUsageRead, stored.stages);
+			setHasPending(true);
+		} else {
+			func(enc, resource, write ? MTLResourceUsageReadWrite : MTLResourceUsageRead, stored.stages, supportsMeshStages);
+		}
 	}
 }
 
-void MVKUseResourceHelper::bindAndResetGraphics(id<MTLRenderCommandEncoder> encoder) {
+void MVKUseResourceHelper::bindAndResetGraphics(id<MTLRenderCommandEncoder> encoder, bool supportsMeshStages) {
+	if (!hasPending()) { return; }
+	setHasPending(false);
 	// If a resource is used multiple times on different stages, it may appear in multiple lists.
 	// As long as the iteration order hits stages that combine multiple render stages after the stages it combines,
 	// this should be OK, as the last useResource will be the one for the most comprehensive list of stages.
 	for (uint32_t i = 0; i < std::size(entries.elements); i++) {
 		MVKResourceUsageStages stages = static_cast<MVKResourceUsageStages>(i);
-		MTLRenderStages mtlStages = getMTLStages(stages);
 		Entry& entry = entries[stages];
+		if (entry.read.empty() && entry.readWrite.empty()) { continue; }
+		MTLRenderStages mtlStages = getMTLStages(stages, supportsMeshStages);
 		if (!entry.read.empty()) {
-			[encoder useResources:entry.read.data() count:entry.read.size() usage:MTLResourceUsageRead stages:mtlStages];
+			if (mtlStages != 0) {
+				[encoder useResources:entry.read.data() count:entry.read.size() usage:MTLResourceUsageRead stages:mtlStages];
+			}
 			entry.read.clear();
 		}
 		if (!entry.readWrite.empty()) {
-			[encoder useResources:entry.readWrite.data() count:entry.readWrite.size() usage:MTLResourceUsageReadWrite stages:mtlStages];
+			if (mtlStages != 0) {
+				[encoder useResources:entry.readWrite.data() count:entry.readWrite.size() usage:MTLResourceUsageReadWrite stages:mtlStages];
+			}
 			entry.readWrite.clear();
 		}
 	}
 }
 void MVKUseResourceHelper::bindAndResetCompute(id<MTLComputeCommandEncoder> encoder) {
+	if (!hasPending()) { return; }
+	setHasPending(false);
 	Entry& entry = entries[MVKResourceUsageStages::Compute];
 	if (!entry.read.empty()) {
 		[encoder useResources:entry.read.data() count:entry.read.size() usage:MTLResourceUsageRead];
@@ -1522,6 +1843,73 @@ void MVKVulkanCommonEncoderState::ensurePushDescriptorArgBufSize(uint32_t size) 
 	}
 }
 
+static bool arePushLayoutsArgBufCompatible(const MVKDescriptorSetLayout* a,
+                                           const MVKDescriptorSetLayout* b) {
+	if (a == b) { return true; }
+	if (!a || !b) { return false; }
+	if (a->hasArgBufTwin() != b->hasArgBufTwin() ||
+	    a->pushUsesArgumentBuffer() != b->pushUsesArgumentBuffer() ||
+	    a->isDescriptorBuffer() != b->isDescriptorBuffer()) {
+		return false;
+	}
+	const auto ab = a->bindings();
+	const auto bb = b->bindings();
+	if (ab.size() != bb.size()) { return false; }
+	const auto aImm = a->immutableSamplers();
+	const auto bImm = b->immutableSamplers();
+	for (size_t i = 0, n = ab.size(); i < n; i++) {
+		if (ab[i].binding != bb[i].binding ||
+		    ab[i].descriptorType != bb[i].descriptorType ||
+		    ab[i].descriptorCount != bb[i].descriptorCount ||
+		    ab[i].stageFlags != bb[i].stageFlags ||
+		    ab[i].hasImmutableSamplers() != bb[i].hasImmutableSamplers()) {
+			return false;
+		}
+		if (ab[i].hasImmutableSamplers() && ab[i].descriptorCount > 0) {
+			if (ab[i].immSamplerIndex == ~0u || bb[i].immSamplerIndex == ~0u) {
+				if (ab[i].immSamplerIndex != bb[i].immSamplerIndex) { return false; }
+			} else {
+				for (uint32_t k = 0; k < ab[i].descriptorCount; k++) {
+					if (aImm[ab[i].immSamplerIndex + k] != bImm[bb[i].immSamplerIndex + k]) {
+						return false;
+					}
+				}
+			}
+		}
+	}
+	return true;
+}
+
+void MVKVulkanCommonEncoderState::preparePushDescriptorLayout(MVKDescriptorSetLayout* dsl) {
+	if (_pushDescriptor.layout != dsl) {
+		_pushDescriptor.gpuBufferObject = nil;
+		_pushDescriptor.gpuBufferOffset = 0;
+		_pushDescriptor.gpuBufferSize = 0;
+		if (!_pushDescArgBufData.empty() && !arePushLayoutsArgBufCompatible(_pushDescriptor.layout, dsl)) {
+			memset(_pushDescArgBufData.data(), 0, _pushDescArgBufData.size());
+		}
+	}
+	MVKDescriptorSetSamplerRecords* curSR = _pushDescriptor.samplerRecords.load(std::memory_order_acquire);
+	if (!arePushLayoutsColdRecordCompatible(_pushDescriptor.layout, dsl)) {
+		if (curSR) {
+			curSR->releaseIOSurfaceEntries();
+			uint8_t* srPtr = reinterpret_cast<uint8_t*>(curSR);
+			uint8_t* dataBegin = _pushDescData.data();
+			uint8_t* dataEnd = dataBegin + _pushDescData.size();
+			if (srPtr >= dataBegin && srPtr < dataEnd) {
+				memset(srPtr, 0, static_cast<size_t>(dataEnd - srPtr));
+			}
+		}
+		_pushDescriptor.samplerRecords.store(nullptr, std::memory_order_release);
+	} else if (curSR && _pushDescriptor.layout != dsl && dsl) {
+		curSR->recordRevision.store(dsl->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+	}
+	uint32_t size = dsl->cpuSize();
+	_pushDescriptor.layout = dsl;
+	_pushDescriptor.cpuBufferSize = size;
+	ensurePushDescriptorSize(size);
+}
+
 MVKDescriptorSetSamplerRecords* MVKVulkanCommonEncoderState::allocatePushSamplerRecords(
 	void* ctx, const MVKDescriptorSetLayout* dsl, MVKDescriptorSet* set) {
 	if (MVKDescriptorSetSamplerRecords* existing = set->samplerRecords.load(std::memory_order_acquire)) {
@@ -1567,9 +1955,17 @@ void MVKVulkanCommonEncoderState::setLayout(MVKPipelineLayout* layout) {
 		size_t idx = layout->pushDescriptor();
 		_descriptorSets[idx] = &_pushDescriptor;
 		MVKDescriptorSetLayout* dsl = layout->getDescriptorSetLayout(idx);
-		uint32_t size = dsl->cpuSize();
-		_pushDescriptor.cpuBufferSize = size;
-		ensurePushDescriptorSize(size);
+		// The set layout is consumed by anything that walks a bound set's bindings from the
+		// encoder — the ray-tracing TLAS scan in MVKCmdTraceRays does exactly that — so the
+		// push set must carry it like a pool-allocated set does.
+		preparePushDescriptorLayout(dsl);
+		if (layout->pushUsesArgumentBuffer() && !_pushDescriptor.gpuBufferObject) {
+			_pushDescriptor.gpuBufferSize = kMVKPushArgBufPendingUpload;
+		} else if (_pushDescriptor.gpuBufferSize == kMVKPushArgBufPendingUpload) {
+			_pushDescriptor.gpuBufferSize = 0;
+		}
+	} else if (_pushDescriptor.gpuBufferSize == kMVKPushArgBufPendingUpload) {
+		_pushDescriptor.gpuBufferSize = 0;
 	}
 }
 
@@ -1604,7 +2000,8 @@ void MVKVulkanCommonEncoderState::copyFrom(const MVKVulkanCommonEncoderState& ot
 	_pushDescriptor.auxIndices = other._pushDescriptor.auxIndices;
 	_pushDescriptor.gpuBufferObject = nil;
 	_pushDescriptor.gpuBufferOffset = 0;
-	_pushDescriptor.gpuBufferSize = 0u;
+	_pushDescriptor.gpuBufferSize = (_layout && _layout->pushUsesArgumentBuffer())
+		? kMVKPushArgBufPendingUpload : 0u;
 	_pushDescriptor.cpuBufferSize = other._pushDescriptor.cpuBufferSize;
 	_pushDescriptor.variableDescriptorCount = other._pushDescriptor.variableDescriptorCount;
 	_pushDescData.resize(other._pushDescData.size());
@@ -1769,6 +2166,18 @@ void MVKVulkanGraphicsCommandEncoderState::bindVertexBuffers(uint32_t firstBindi
 	}
 	mvkCopy(&_vertexBuffers[firstBinding], buffers.data(), buffers.size());
 	if (boundsInputsMoved) { _vertexBuffersGeneration++; }
+}
+
+void MVKVulkanGraphicsCommandEncoderState::copyGraphicsStateFrom(const MVKVulkanGraphicsCommandEncoderState& other) {
+	copyFrom(other);
+	_pipeline = other._pipeline;
+	_renderState = other._renderState;
+	mvkCopy(_vertexBuffers, other._vertexBuffers, kMVKMaxBufferCount);
+	_vertexBuffersGeneration = other._vertexBuffersGeneration;
+	_indexBuffer = other._indexBuffer;
+	_implicitBufferData[kMVKShaderStageVertex].copyFrom(other._implicitBufferData[kMVKShaderStageVertex]);
+	_dynamicVkPrimitiveTopology = other._dynamicVkPrimitiveTopology;
+	_samplerRecordGatherState.reset();
 }
 
 #pragma mark - MVKVulkanComputeCommandEncoderState
@@ -2301,26 +2710,87 @@ static inline id mvkTryFastHitSamplerRecordSpecMemo(
 void MVKMetalGraphicsCommandEncoderState::prepareDraw(
   id<MTLRenderCommandEncoder> encoder,
   MVKCommandEncoder& mvkEncoder,
-  const MVKVulkanGraphicsCommandEncoderState& vk,
+  MVKVulkanGraphicsCommandEncoderState& vk,
   const MVKVulkanSharedCommandEncoderState& vkShared) {
 	MVKGraphicsPipeline* pipeline = vk._pipeline;
-	if (!pipeline->getMainPipelineState()) // Abort if pipeline could not be created.
+	MVKSamplerLoweringSlot slot = mvkEncoder.drawSamplerLoweringSlot();
+	const bool useGSArgBufFallback =
+		__builtin_expect(pipeline->usesGSDirectBind(), 0) &&
+		mvkEncoder.getDevice()->hasAnyGSCopyTaintedSet() &&
+		pipeline->shouldUseGSArgBufFallback(vk._descriptorSets);
+	id<MTLRenderPipelineState> mainPipeline = pipeline->getMainPipelineState(slot, useGSArgBufFallback);
+	if (!mainPipeline) { // Abort if pipeline could not be created.
+		_flags.remove(MVKMetalRenderEncoderStateFlag::PipelineReady);
 		return;
+	}
+
+	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder);
+
+	if (__builtin_expect(useGSArgBufFallback || _lastGSArgBufFallback, 0)) {
+		if (useGSArgBufFallback != _lastGSArgBufFallback) {
+			_lastGSArgBufFallback = useGSArgBufFallback;
+			_flags.remove(MVKMetalRenderEncoderStateFlag::PipelineReady);
+			_exists.mesh().descriptorSetData.reset();
+			invalidateImplicitBuffer(_bindings.mesh(), MVKNonVolatileImplicitBuffer::BufferSize);
+			invalidateImplicitBuffer(_bindings.mesh(), MVKNonVolatileImplicitBuffer::DynamicOffset);
+		}
+	}
 
 	// Pipeline
-	if (!_flags.has(MVKMetalRenderEncoderStateFlag::PipelineReady)) {
+	MVKSamplerRecordSpecCache* sc =
+		(pipeline->usesSamplerLowering() && !useGSArgBufFallback && !pipeline->isTessellationPipeline())
+		? pipeline->getSamplerRecordSpecCache(slot)
+		: nullptr;
+	bool needPipelineUpdate = !_flags.has(MVKMetalRenderEncoderStateFlag::PipelineReady);
+	if (!needPipelineUpdate) {
+		if (sc) {
+			MVKSamplerRecordGatherState* gs = vk._samplerRecordGatherState.get();
+			id<MTLRenderPipelineState> fastPSO = gs
+				? (id<MTLRenderPipelineState>)mvkTryFastHitSamplerRecordSpecMemo(
+					gs->specMemo, sc, mainPipeline,
+					MVKArrayRef<MVKDescriptorSet* const>(vk._descriptorSets, kMVKMaxDescriptorSetCount))
+				: nil;
+			if (__builtin_expect(fastPSO != nil, 1)) {
+				if (__builtin_expect(fastPSO != _pipeline, 0)) {
+					_pipeline = fastPSO;
+					[encoder setRenderPipelineState:fastPSO];
+				}
+			} else {
+				needPipelineUpdate = true;
+			}
+		} else if (pipeline->hasLazySamplerLoweringTwin() &&
+		           mvkEncoder.getDevice()->hasCreatedNonZeroSamplerRecord()) {
+			needPipelineUpdate = (mainPipeline != _pipeline);
+		}
+	}
+	if (__builtin_expect(needPipelineUpdate, 0)) {
 		_flags.add(MVKMetalRenderEncoderStateFlag::PipelineReady);
 		id<MTLRenderPipelineState> mtlPipeline;
 		const MVKRenderSubpass* subpass = mvkEncoder.getSubpass();
 		if (subpass->isMultiview() && !pipeline->isTessellationPipeline()) {
-			mtlPipeline = pipeline->getMultiviewPipelineState(subpass->getViewCountInMetalPass(mvkEncoder.getMultiviewPassIndex()));
+			mtlPipeline = pipeline->getMultiviewPipelineState(subpass->getViewCountInMetalPass(mvkEncoder.getMultiviewPassIndex()), slot, useGSArgBufFallback);
 		} else {
-			mtlPipeline = pipeline->getMainPipelineState();
+			mtlPipeline = mainPipeline;
+			if (sc) {
+				if (!vk._samplerRecordGatherState) {
+					vk._samplerRecordGatherState = std::make_unique<MVKSamplerRecordGatherState>();
+				}
+				mtlPipeline = sc->resolveRenderMemoized(
+					vk._samplerRecordGatherState->specMemo,
+					mtlPipeline,
+					mvkEncoder,
+					MVKArrayRef<MVKDescriptorSet* const>(vk._descriptorSets, kMVKMaxDescriptorSetCount));
+			}
 		}
 		if (mtlPipeline != _pipeline) {
 			_pipeline = mtlPipeline;
 			[encoder setRenderPipelineState:mtlPipeline];
 		}
+	}
+	if (pipeline->isAnyMeshRasterPipeline()) {
+		mvkEncoder.noteRenderObjectMeshWork();
+	} else {
+		mvkEncoder.noteRenderVertexWork();
 	}
 
 	// State
@@ -2329,12 +2799,35 @@ void MVKMetalGraphicsCommandEncoderState::prepareDraw(
 	// Resources
 	if (pipeline->isTessellationPipeline()) {
 		bindVulkanGraphicsToMetalGraphics(encoder, mvkEncoder, vk, vkShared, *this, pipeline, kMVKShaderStageTessEval, MVKMetalGraphicsStage::Vertex);
+	} else if (pipeline->isAnyMeshRasterPipeline()) {
+		// The emulated GS (feeder consumed its vertex attributes) OR an app VK_EXT_mesh_shader mesh
+		// module (Mesh shader) runs as the Metal mesh stage — both ride the Geometry slot, and
+		// neither binds vertex buffers.
+		bindVulkanGraphicsToMetalGraphics(encoder, mvkEncoder, vk, vkShared, *this, pipeline, kMVKShaderStageGeometry, MVKMetalGraphicsStage::Mesh, useGSArgBufFallback);
+		// Mesh shader: an app task (object) stage rides the Vertex slot and runs as the Metal
+		// object stage. Route its Vulkan Vertex-slot descriptors to the Object binder; it binds no
+		// vertex buffers (a mesh pipeline has no vertex input — the Vertex slot is the task's alias).
+		if (pipeline->hasTaskStage()) {
+			bindVulkanGraphicsToMetalGraphics(encoder, mvkEncoder, vk, vkShared, *this, pipeline, kMVKShaderStageVertex, MVKMetalGraphicsStage::Object);
+		}
 	} else {
 		bindVulkanGraphicsToMetalGraphics(encoder, mvkEncoder, vk, vkShared, *this, pipeline, kMVKShaderStageVertex,   MVKMetalGraphicsStage::Vertex);
 		bindVertexBuffers(encoder, vk, _exists.vertex(), _bindings.vertex(), MVKVertexBufferBinder::Vertex());
+		// the bound the stage-in guard reads, in the units of the element
+		// index the hardware fetched — so the Metal pass's view count goes in with it.
+		{
+			const MVKRenderSubpass* vibSubpass = mvkEncoder.getSubpass();
+			uint32_t vibViews = (vibSubpass->isMultiview() && !pipeline->isTessellationPipeline())
+			                    ? vibSubpass->getViewCountInMetalPass(mvkEncoder.getMultiviewPassIndex()) : 1;
+			bindVertexInputBounds(encoder, vk, pipeline, vibViews, slot, _exists.vertex(), _bindings.vertex(),
+			                      _vertexBoundsKey, MVKResourceBinder::Vertex());
+		}
 	}
 	bindVulkanGraphicsToMetalGraphics(encoder, mvkEncoder, vk, vkShared, *this, pipeline, kMVKShaderStageFragment, MVKMetalGraphicsStage::Fragment);
-	mvkEncoder.getState().mtlShared()._useResource.bindAndResetGraphics(encoder);
+	auto& useRes = mvkEncoder.getState().mtlShared()._useResource;
+	if (__builtin_expect(useRes.hasPending(), 0)) {
+		useRes.bindAndResetGraphics(encoder, mvkEncoder.getPhysicalDevice()->supportsMeshShaders());
+	}
 }
 
 void MVKMetalGraphicsCommandEncoderState::prepareHelperDraw(
@@ -2461,12 +2954,40 @@ void MVKMetalComputeCommandEncoderState::bindSampler(id<MTLComputeCommandEncoder
 void MVKMetalComputeCommandEncoderState::prepareComputeDispatch(
   id<MTLComputeCommandEncoder> encoder,
   MVKCommandEncoder& mvkEncoder,
-  const MVKVulkanComputeCommandEncoderState& vk,
+  MVKVulkanComputeCommandEncoderState& vk,
   const MVKVulkanSharedCommandEncoderState& vkShared) {
 	MVKComputePipeline* pipeline = vk._pipeline;
 	id<MTLComputePipelineState> mtlPipeline = pipeline->getPipelineState();
 	if (!mtlPipeline) // Abort if pipeline could not be created.
 		return;
+
+	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder);
+
+	MVKDynamicSamplerLoweringReq dynReq = mvkComputeDynamicSamplerLoweringMask(pipeline, vk._descriptorSets);
+	const MVKPipelineStageResourceInfo* stageResources = nullptr;
+	MVKSamplerLoweringSlot slot = pipeline->resolveSamplerLoweringSlot(dynReq, &mtlPipeline, &stageResources);
+
+	if (MVKSamplerRecordSpecCache* sc = pipeline->getSamplerRecordSpecCache(slot)) {
+		MVKSamplerRecordGatherState* gs = vk._samplerRecordGatherState.get();
+		id<MTLComputePipelineState> fastPSO = gs
+			? (id<MTLComputePipelineState>)mvkTryFastHitSamplerRecordSpecMemo(
+				gs->specMemo, sc, mtlPipeline,
+				MVKArrayRef<MVKDescriptorSet* const>(vk._descriptorSets, kMVKMaxDescriptorSetCount))
+			: nil;
+		if (__builtin_expect(fastPSO != nil, 1)) {
+			mtlPipeline = fastPSO;
+		} else {
+			if (!gs) {
+				vk._samplerRecordGatherState = std::make_unique<MVKSamplerRecordGatherState>();
+				gs = vk._samplerRecordGatherState.get();
+			}
+			mtlPipeline = sc->resolveComputeMemoized(
+				gs->specMemo,
+				mtlPipeline,
+				mvkEncoder,
+				MVKArrayRef<MVKDescriptorSet* const>(vk._descriptorSets, kMVKMaxDescriptorSetCount));
+		}
+	}
 
 	_vkPipeline = pipeline;
 
@@ -2478,42 +2999,65 @@ void MVKMetalComputeCommandEncoderState::prepareComputeDispatch(
 	if (_vkStage != kMVKShaderStageCompute) {
 		if (_vkStage != kMVKShaderStageCount) {
 			// Switching between graphics and compute, need to invalidate implicit buffers too
-			invalidateDescriptorSetImplicitBuffers(*this);
+			invalidateDescriptorSetImplicitBuffers(*this, !mvkEncoder.getMetalFeatures().nativeTextureSwizzle);
+			invalidateImplicitBuffer(*this, MVKNonVolatileImplicitBuffer::SamplerRecords);
 			_exists.descriptorSetData.reset();
 		}
 		_vkStage = kMVKShaderStageCompute;
 	}
 
-	bindVulkanComputeToMetalCompute(encoder, mvkEncoder, vk, vkShared, *this, pipeline);
+	MVKSamplerRecordGatherState* activeGatherState = nullptr;
+	if (pipeline->activeLoweringMask(slot) != 0 &&
+	    stageResources->implicitBuffers.needed.has(MVKImplicitBuffer::SamplerRecords)) {
+		if (gatherSamplerRecords(vk._samplerRecordGatherState, mvkEncoder, pipeline, vk._descriptorSets)) {
+			invalidateImplicitBuffer(*this, MVKNonVolatileImplicitBuffer::SamplerRecords);
+		}
+		activeGatherState = vk._samplerRecordGatherState.get();
+	}
+
+	bindVulkanComputeToMetalCompute(encoder, mvkEncoder, vk, vkShared, *this, *stageResources, activeGatherState);
 	mvkEncoder.getState().mtlShared()._useResource.bindAndResetCompute(encoder);
 }
 
 void MVKMetalComputeCommandEncoderState::prepareRenderDispatch(
 	id<MTLComputeCommandEncoder> encoder,
 	MVKCommandEncoder& mvkEncoder,
-	const MVKVulkanGraphicsCommandEncoderState& vk,
+	MVKVulkanGraphicsCommandEncoderState& vk,
 	const MVKVulkanSharedCommandEncoderState& vkShared,
 	MVKShaderStage stage)
 {
 	MVKGraphicsPipeline* pipeline = vk._pipeline;
-	if (!pipeline->getMainPipelineState()) // Abort if pipeline could not be created.
+	MVKSamplerLoweringSlot slot = mvkEncoder.drawSamplerLoweringSlot();
+	// A nil render pipeline state stands in for "pipeline could not be created" — except on a
+	// transform-feedback pipeline (Transform feedback), which legitimately has none: its capture pass IS
+	// the whole draw, so no render pipeline is ever built. Aborting for it would leave the capture
+	// dispatch below with no compute pipeline state bound.
+	if (!pipeline->getMainPipelineState(slot) && !pipeline->isXfbPipeline())
 		return;
 
 
 	id<MTLComputePipelineState> mtlPipeline = nil;
 	if (stage == kMVKShaderStageVertex) {
 		if (!mvkEncoder._isIndexedDraw) {
-			mtlPipeline = pipeline->getTessVertexStageState();
+			mtlPipeline = pipeline->getTessVertexStageState(slot);
 		} else if (vk._indexBuffer.mtlIndexType == MTLIndexTypeUInt16) {
-			mtlPipeline = pipeline->getTessVertexStageIndex16State();
+			mtlPipeline = pipeline->getTessVertexStageIndex16State(slot);
 		} else {
-			mtlPipeline = pipeline->getTessVertexStageIndex32State();
+			mtlPipeline = pipeline->getTessVertexStageIndex32State(slot);
 		}
 	} else if (stage == kMVKShaderStageTessCtl) {
-		mtlPipeline = pipeline->getTessControlStageState();
+		mtlPipeline = pipeline->getTessControlStageState(slot);
 	} else {
 		assert(0);
 	}
+	// Abort if this stage's own state could not be created — a pipeline whose creation was refused
+	// still reaches here if the app ignored the VkResult and bound it anyway. Testing the state
+	// actually about to be bound covers that directly, rather than inferring it from the render
+	// pipeline state (which an xfb pipeline is exempt from above, and so cannot stand in for it).
+	if (!mtlPipeline)
+		return;
+
+	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder);
 
 	if (_vkPipeline != pipeline) {
 		_vkPipeline = pipeline;
@@ -2527,15 +3071,21 @@ void MVKMetalComputeCommandEncoderState::prepareRenderDispatch(
 	if (_vkStage != stage) {
 		if (_vkStage == kMVKShaderStageCompute) {
 			// Switching between graphics and compute, need to invalidate implicit buffers too
-			invalidateDescriptorSetImplicitBuffers(*this);
+			invalidateDescriptorSetImplicitBuffers(*this, !mvkEncoder.getMetalFeatures().nativeTextureSwizzle);
+			invalidateImplicitBuffer(*this, MVKNonVolatileImplicitBuffer::SamplerRecords);
 			_exists.descriptorSetData.reset();
 		}
 		_vkStage = stage;
 	}
 
 	bindVulkanGraphicsToMetalCompute(encoder, mvkEncoder, vk, vkShared, *this, pipeline, stage);
-	if (stage == kMVKShaderStageVertex)
+	if (stage == kMVKShaderStageVertex) {
 		bindVertexBuffers(encoder, vk, _exists, _bindings, MVKVertexBufferBinder::Compute());
+		// the same bound on the vertex-as-compute path (tessellation, the
+		// emulated geometry feeder, the transform-feedback capture pass). Multiview is not
+		// supported with tessellation or geometry, so the view count is 1 here by construction.
+		bindVertexInputBounds(encoder, vk, pipeline, 1, slot, _exists, _bindings, _vertexBoundsKey, MVKResourceBinder::Compute());
+	}
 	mvkEncoder.getState().mtlShared()._useResource.bindAndResetCompute(encoder);
 }
 
@@ -2604,6 +3154,17 @@ static void invalidateImplicitBuffer(MVKCommandEncoderState& state, VkPipelineBi
 	state.applyToActiveMTLState(bindPoint, [buffer](auto& mtl){ invalidateImplicitBuffer(mtl, buffer); });
 }
 
+template <typename MTLState>
+static inline void clearDescriptorSetData(MTLState& mtl, MVKStaticBitSet<kMVKMaxDescriptorSetCount> affected) {
+	for (MVKStageResourceBits& exists : mtl.exists()) {
+		exists.descriptorSetData.clearAllIn(affected);
+	}
+}
+
+void MVKCommandEncoderState::invalidateDescriptorSetData(VkPipelineBindPoint bindPoint, MVKStaticBitSet<kMVKMaxDescriptorSetCount> affected) {
+	applyToActiveMTLState(bindPoint, [affected](auto& mtl){ clearDescriptorSetData(mtl, affected); });
+}
+
 void MVKCommandEncoderState::setGraphicsEmulatedReversedDepthViewportMask(uint32_t mask) {
 	bool changed = false;
 	for (auto& stageData : _vkGraphics._implicitBufferData) {
@@ -2659,7 +3220,15 @@ void MVKCommandEncoderState::bindGraphicsPipeline(MVKGraphicsPipeline* pipeline)
 			mvkEnsureSize(_vkShared._pushConstants, layout->getPushConstantsLength());
 			invalidateImplicitBuffer(*this, VK_PIPELINE_BIND_POINT_GRAPHICS, MVKNonVolatileImplicitBuffer::PushConstant);
 		}
+		invalidateImplicitBuffersOnLayoutGrowth(*this, VK_PIPELINE_BIND_POINT_GRAPHICS, _vkGraphics._layout, layout, 0, kMVKShaderStageFragment);
 		_vkGraphics.setLayout(layout);
+		if (layout && layout->hasPushDescriptor()) [[unlikely]] {
+			invalidateSamplerRecordSpecMemo(VK_PIPELINE_BIND_POINT_GRAPHICS);
+		}
+		if (layout && layout->pushUsesArgumentBuffer()) [[unlikely]] {
+			size_t pushSet = layout->pushDescriptor();
+			invalidateDescriptorSetData(VK_PIPELINE_BIND_POINT_GRAPHICS, MVKStaticBitSet<kMVKMaxDescriptorSetCount>::range(pushSet, pushSet + 1));
+		}
 	}
 }
 
@@ -2671,7 +3240,15 @@ void MVKCommandEncoderState::bindComputePipeline(MVKComputePipeline* pipeline) {
 			mvkEnsureSize(_vkShared._pushConstants, layout->getPushConstantsLength());
 			invalidateImplicitBuffer(*this, VK_PIPELINE_BIND_POINT_COMPUTE, MVKNonVolatileImplicitBuffer::PushConstant);
 		}
+		invalidateImplicitBuffersOnLayoutGrowth(*this, VK_PIPELINE_BIND_POINT_COMPUTE, _vkCompute._layout, layout, kMVKShaderStageCompute, kMVKShaderStageCompute);
 		_vkCompute.setLayout(layout);
+		if (layout && layout->hasPushDescriptor()) [[unlikely]] {
+			invalidateSamplerRecordSpecMemo(VK_PIPELINE_BIND_POINT_COMPUTE);
+		}
+		if (layout && layout->pushUsesArgumentBuffer()) [[unlikely]] {
+			size_t pushSet = layout->pushDescriptor();
+			invalidateDescriptorSetData(VK_PIPELINE_BIND_POINT_COMPUTE, MVKStaticBitSet<kMVKMaxDescriptorSetCount>::range(pushSet, pushSet + 1));
+		}
 	}
 }
 
@@ -2701,16 +3278,35 @@ void MVKCommandEncoderState::bindDescriptorSets(
   uint32_t dynamicOffsetCount,
   const uint32_t* dynamicOffsets) {
 	auto affected = MVKStaticBitSet<kMVKMaxDescriptorSetCount>::range(firstSet, firstSet + setCount);
-	applyToActiveMTLState(bindPoint, [affected](auto& mtl){
-		invalidateDescriptorSetImplicitBuffers(mtl);
-		for (MVKStageResourceBits& exists : mtl.exists()) {
-			exists.descriptorSetData.clearAllIn(affected);
-		}
-	});
+	const bool invalidateDynamicOffset = dynamicOffsetCount > 0;
 	if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+		const auto scan = scanDescriptorSetLayouts(layout, firstSet, setCount, true);
+		const bool invalidateBufferSize = scan.hasOffModeSet;
+		const bool invalidateSwizzle = scan.hasOffModeSet && !(layout && layout->getMetalFeatures().nativeTextureSwizzle);
+		const bool hasGSDirectBindSet = scan.hasGSDirectBindSet;
+		applyToActiveMTLState(bindPoint, [affected, invalidateBufferSize, invalidateDynamicOffset, invalidateSwizzle, hasGSDirectBindSet](auto& mtl){
+			invalidateDescriptorSetImplicitBuffers(mtl, invalidateBufferSize, invalidateDynamicOffset, invalidateSwizzle);
+			if constexpr (std::is_same_v<std::decay_t<decltype(mtl)>, MVKMetalGraphicsCommandEncoderState>) {
+				if (__builtin_expect(hasGSDirectBindSet && !invalidateBufferSize, 0)) {
+					invalidateImplicitBuffer(mtl._bindings.mesh(), MVKNonVolatileImplicitBuffer::BufferSize);
+				}
+			}
+			clearDescriptorSetData(mtl, affected);
+		});
 		_vkGraphics.bindDescriptorSets(layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
-	} else if (bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
-		_vkCompute.bindDescriptorSets(layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+	} else {
+		const bool hasOffModeSet = descriptorSetsHaveOffModeSet(layout, firstSet, setCount);
+		const bool invalidateBufferSize = hasOffModeSet;
+		const bool invalidateSwizzle = hasOffModeSet && !(layout && layout->getMetalFeatures().nativeTextureSwizzle);
+		applyToActiveMTLState(bindPoint, [affected, invalidateBufferSize, invalidateDynamicOffset, invalidateSwizzle](auto& mtl){
+			invalidateDescriptorSetImplicitBuffers(mtl, invalidateBufferSize, invalidateDynamicOffset, invalidateSwizzle);
+			clearDescriptorSetData(mtl, affected);
+		});
+		if (bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+			_vkCompute.bindDescriptorSets(layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+		} else if (bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+			_vkRayTracing.bindDescriptorSets(layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+		}
 	}
 }
 
@@ -2731,6 +3327,40 @@ void MVKCommandEncoderState::invalidateSamplerRecordSpecMemo(VkPipelineBindPoint
 	} else if (bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
 		if (_vkRayTracing._samplerRecordGatherState) { _vkRayTracing._samplerRecordGatherState->specMemo.allowFastHit = false; }
 	}
+}
+
+// republish the pushed set's per-stage implicit metadata.
+//
+// ⚠ AN INHERITED GAP, MEASURED, not a new requirement of this item. `_implicitBufferData` was
+// written ONLY by vkCmdBindDescriptorSets, and a push descriptor set never goes through that call —
+// so the `BufferSize` implicit buffer held whatever the last ordinary bind left in it. A push
+// descriptor set layout is forced argument-buffers-OFF even on a Metal 3 device
+// (pickArgumentBufferMode: "Push descriptors are always binding-based"), so that buffer is exactly
+// where a pushed buffer's OpArrayLength length and its robustBufferAccess bound both come from.
+//
+// ⚠ : there used to be a THIRD reader here — a pushed texel buffer's residual texel offset —
+// and the regression push arm that MEASURED it (before that fix every read came back from the
+// texel BELOW the view and textureSize was one too large, on a build whose bound-set arms were
+// green). The residual and that arm are both gone. The two readers named above are live and are
+// covered by robust-buffer-access validation.
+//
+// Re-running the ordinary fill for this one set is the whole fix: it is the same code, over the same
+// CPU descriptor storage, with dynamicOffsetCount 0 — a push descriptor set layout may not declare a
+// dynamic buffer (VUID-VkDescriptorSetLayoutCreateInfo-flags-00280), so there are none to consume.
+void MVKCommandEncoderState::refreshPushDescriptorImplicitData(VkPipelineBindPoint bindPoint, MVKPipelineLayout* layout, uint32_t set) {
+	MVKVulkanCommonEncoderState* state = getVkEncoderState(bindPoint);
+	if (!state) { return; }
+	MVKDescriptorSet* sets[1] = { &state->_pushDescriptor };
+	if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+		_vkGraphics.bindDescriptorSets(layout, set, 1, sets, 0, nullptr);
+	} else if (bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+		_vkCompute.bindDescriptorSets(layout, set, 1, sets, 0, nullptr);
+	} else if (bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+		_vkRayTracing.bindDescriptorSets(layout, set, 1, sets, 0, nullptr);
+	}
+	// The implicit buffers this just refilled have to be re-bound, exactly as an ordinary bind does.
+	const bool invalidateSwizzle = !(layout && layout->getMetalFeatures().nativeTextureSwizzle);
+	applyToActiveMTLState(bindPoint, [invalidateSwizzle](auto& mtl){ invalidateDescriptorSetImplicitBuffers(mtl, invalidateSwizzle); });
 }
 
 void MVKCommandEncoderState::pushDescriptorSet(VkPipelineBindPoint bindPoint, MVKPipelineLayout* layout, uint32_t set, uint32_t writeCount, const VkWriteDescriptorSet* writes) {
@@ -2887,7 +3517,8 @@ void MVKCommandEncoderState::clearSamplerRecordAllocCaches(bool resetRevisionKey
 	auto clearPushAlloc = [](MVKVulkanCommonEncoderState& vk) {
 		vk._pushDescriptor.gpuBufferObject = nil;
 		vk._pushDescriptor.gpuBufferOffset = 0;
-		vk._pushDescriptor.gpuBufferSize = 0u;
+		vk._pushDescriptor.gpuBufferSize = (vk._layout && vk._layout->pushUsesArgumentBuffer())
+			? MVKVulkanCommonEncoderState::kMVKPushArgBufPendingUpload : 0u;
 	};
 	clearOne(_vkGraphics._samplerRecordGatherState);
 	clearOne(_vkCompute._samplerRecordGatherState);

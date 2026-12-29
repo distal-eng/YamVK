@@ -178,6 +178,8 @@ public:
 	bool hasPushDescriptor() const { return _pushDescriptor >= 0; }
 	/** If this pipeline layout has a push descriptor, returns the set ID of that descriptor. */
 	size_t pushDescriptor() const { assert(hasPushDescriptor()); return _pushDescriptor; }
+	/** Does this pipeline layout have an overflowing non-RT push descriptor backed by its Metal 3 argbuf twin? */
+	bool pushUsesArgumentBuffer() const { return (_layoutFlags & FlagPushUsesArgumentBuffer) != 0; }
 	/** Returns whether any descriptor set layout in this pipeline layout uses VK_EXT_descriptor_buffer. */
 	bool hasDescriptorBuffer() const { return (_layoutFlags & FlagHasDescriptorBuffer) != 0; }
 	/** Returns whether any descriptor set layout in this pipeline layout uses Metal 2 ArgEncoder mode. */
