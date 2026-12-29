@@ -582,6 +582,12 @@ public:
 	 */
 	bool isExternallySynchronized() { return _isExternallySynchronized; }
 
+	/**
+	 * Drains all pending asynchronous `_archiveAddQueue` insertions before serialization,
+	 * merge, or teardown. Must be called strictly outside `_shaderCacheLock`.
+	 */
+	void drainArchiveAddQueue() MVK_EXCLUDES(_shaderCacheLock);
+
 	/** Acquires the pipeline cache lock and clears cached serialization size. */
 	void markDirtySynchronized() MVK_EXCLUDES(_shaderCacheLock);
 
@@ -604,6 +610,9 @@ protected:
 										   uint64_t startTime);
 	VkResult writeDataImpl(size_t* pDataSize, void* pData);
 	VkResult mergePipelineCachesImpl(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
+	id<MTLBinaryArchive> getMTLBinaryArchive(std::string& outWarning);
+	void recordAsyncArchiveWarning(std::string&& warning) MVK_EXCLUDES(_archiveWarningLock);
+	std::string takeAsyncArchiveWarning() MVK_EXCLUDES(_archiveWarningLock);
 	void markDirty();
 
 	std::unordered_map<MVKShaderModuleKey, MVKShaderLibraryCache*> _shaderCache;
@@ -612,13 +621,19 @@ protected:
 	std::unordered_map<uint64_t, uint64_t> _pipelineActive2DRaygenMasks;
 	size_t _dataSize = 0;
 	std::mutex _shaderCacheLock;
+	dispatch_queue_t _archiveAddQueue = nil;	// serial overcommit queue for async post-compile add* (null when EXTERNALLY_SYNCHRONIZED)
+	std::mutex _archiveWarningLock MVK_ACQUIRED_AFTER(_shaderCacheLock);
+	std::string _deferredAsyncArchiveWarning MVK_GUARDED_BY(_archiveWarningLock);
 	id<MTLBinaryArchive> _mtlBinaryArchive = nil;		// render/mesh/compute PSOs
 	id<MTLBinaryArchive> _mtlBinaryArchiveRT = nil;		// RT linked scheduler PSOs only
 	NSURL* _mtlBinaryArchiveRTTempURL = nil;			// backing file of a rehydrated RT archive; must outlive it
+	std::string _mtlBinaryArchiveData;			// last GOOD serialization; memoized across markDirty()
+	std::string _mtlBinaryArchiveRTData;		// because Metal serializes an archive once per add
 	bool _mtlBinaryArchiveHasContent = false;	// accepted an add or rehydrated; empty archives
 	bool _mtlBinaryArchiveRTHasContent = false;	// are never serialized (Metal errors on them)
 	bool _mtlBinaryArchiveChanged = false;		// an add/rehydrate landed since the last snapshot,
 	bool _mtlBinaryArchiveRTChanged = false;	// so the next counting pass must re-serialize
+	uint64_t _mtlBinaryArchiveSerializedGen = 0;	// last MVKBinaryArchiveGate::addGeneration serialized into _mtlBinaryArchiveData
 	// serializeMTLBinaryArchive runs three frames below writeData(size_t*, void*)'s
 	// _shaderCacheLock and CANNOT be moved out of it (see the comment on serialization budget in
 	// writeData(ostream&, bool) — the counting pass's snapshot must be installed atomically with

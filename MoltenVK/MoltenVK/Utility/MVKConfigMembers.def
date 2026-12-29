@@ -87,6 +87,7 @@ MVK_CONFIG_MEMBER(useMetalPrivateAPI,                     VkBool32,             
 MVK_CONFIG_MEMBER_STRING(shaderDumpDir,                   char*,                                    SHADER_DUMP_DIR)
 MVK_CONFIG_MEMBER(shaderLogEstimatedGLSL,                 VkBool32,                                 SHADER_LOG_ESTIMATED_GLSL)
 MVK_CONFIG_MEMBER(liveCheckAllResources,                  VkBool32,                                 LIVE_CHECK_ALL_RESOURCES)
+MVK_CONFIG_MEMBER(disableBinaryArchives,                  VkBool32,                                 DISABLE_BINARY_ARCHIVES)
 MVK_CONFIG_MEMBER(cbErrorAttribution,                     VkBool32,                                 CB_ERROR_ATTRIBUTION)
 MVK_CONFIG_MEMBER(presentStrict,                          VkBool32,                                 PRESENT_STRICT)
 MVK_CONFIG_MEMBER(immediateDrawableSlack,                 VkBool32,                                 IMMEDIATE_DRAWABLE_SLACK)
@@ -114,5 +115,5 @@ MVK_CONFIG_MEMBER(coalesceASConvertCompute,               VkBool32,             
  * Once  MVKConfiguration and the list above are in agreement, it may be necessary to modify
  * this value if the internal padding has changed as a result of new MVKConfiguration members.
  */
-#define kMVKConfigurationInternalPaddingByteCount  4	/* sizeof(MVKConfiguration) == 232 - .def sum 228 = 4. */
+#define kMVKConfigurationInternalPaddingByteCount  8	/* sizeof(MVKConfiguration) == 240 - .def sum 232 = 8. */
 

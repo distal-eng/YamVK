@@ -2819,6 +2819,10 @@ VkResult MVKPipelineCache::writeData(size_t* pDataSize, void* pData) {
 	}
 }
 
+#if MVK_USE_CEREAL
+
+#endif
+
 // If pData is not null, serializes at most pDataSize bytes of the contents of the cache into that
 // memory location, and returns the number of bytes serialized in pDataSize. If pData is null,
 // returns the number of bytes required to serialize the contents of this pipeline cache.
@@ -2983,13 +2987,50 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 }
 
 // Mark the cache as dirty, so that existing streaming info is released
+//
+// ⚠ THE ARCHIVE SNAPSHOTS ARE DELIBERATELY *NOT* DROPPED HERE. They are
+// not stale streaming state that a counting pass can rebuild on demand: Metal grants exactly one
+// serializeToURL: per successful add*PipelineFunctions, so dropping a
+// snapshot after, say, a vkMergePipelineCaches — which touches no archive at all — destroyed the
+// only copy of the cache's GPU binaries. `_dataSize = 0` is still the whole dirty signal; the
+// counting pass in writeData(ostream&, bool) decides for itself whether to re-serialize, keyed on
+// _mtlBinaryArchive*Changed. Everything a markDirty() caller actually mutates (the shader
+// libraries) is re-walked by that pass regardless.
 void MVKPipelineCache::markDirty() {
 	_dataSize = 0;
+	_specializedFunctionKeysSnapshot.clear();
+#if MVK_USE_CEREAL
+	if (false) {		// gate-only: restore the legacy drop
+		_mtlBinaryArchiveData.clear();
+		_mtlBinaryArchiveRTData.clear();
+	}
+#endif
 }
 
 void MVKPipelineCache::markDirtySynchronized() {
 	lock_guard<mutex> lock(_shaderCacheLock);
 	markDirty();
+}
+
+void MVKPipelineCache::recordAsyncArchiveWarning(std::string&& warning) {
+	if (warning.empty()) { return; }
+	lock_guard<mutex> lock(_archiveWarningLock);
+	if (_deferredAsyncArchiveWarning.empty()) {
+		_deferredAsyncArchiveWarning = std::move(warning);
+	}
+}
+
+std::string MVKPipelineCache::takeAsyncArchiveWarning() {
+	std::string out;
+	lock_guard<mutex> lock(_archiveWarningLock);
+	out.swap(_deferredAsyncArchiveWarning);
+	return out;
+}
+
+void MVKPipelineCache::drainArchiveAddQueue() {
+	if (_archiveAddQueue) {
+		dispatch_sync(_archiveAddQueue, ^{});
+	}
 }
 
 static void mvkCaptureArchiveWarning(std::string& outWarning, const char* prefix, NSError* err) {
@@ -2999,6 +3040,21 @@ static void mvkCaptureArchiveWarning(std::string& outWarning, const char* prefix
 		NSString* formatted = [NSString stringWithFormat: @"%s: %s", prefix, desc ? desc.UTF8String : "(null)"];
 		if (formatted) { outWarning = formatted.UTF8String; }
 	}
+}
+
+// Lazily creates this cache's Metal binary archive. Returns nil, with a deferred warning, on failure.
+id<MTLBinaryArchive> MVKPipelineCache::getMTLBinaryArchive(std::string& outWarning) {
+	if (getMVKConfig().disableBinaryArchives || [MTLCaptureManager sharedCaptureManager].isCapturing) { return nil; }
+	if ( !_mtlBinaryArchive ) {
+		NSError* err = nil;
+		MTLBinaryArchiveDescriptor* baDesc = [MTLBinaryArchiveDescriptor new];
+		_mtlBinaryArchive = [getMTLDevice() newBinaryArchiveWithDescriptor: baDesc error: &err];	// retained
+		[baDesc release];
+		if ( !_mtlBinaryArchive ) {
+			mvkCaptureArchiveWarning(outWarning, "Could not create pipeline cache MTLBinaryArchive", err);
+		}
+	}
+	return _mtlBinaryArchive;
 }
 
 VkResult MVKPipelineCache::mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches) {

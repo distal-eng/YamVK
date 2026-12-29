@@ -376,6 +376,20 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * Disables the pipeline cache's MTLBinaryArchive use (both the general and the RT
+ * scheduler archive). PSOs then compile without archive attach/serialize.
+ *
+ * This exists for Metal Frame Capture: Apple's capture tooling REFUSES to start a
+ * capture on a mesh-shader workload that uses binary archives ("Capturing Mesh
+ * Shaders with Binary Archives is not supported"), which otherwise makes the GS->mesh
+ * and mesh_shader paths uncapturable. Costs cold-start pipeline compile time, so it
+ * is a diagnostic knob, not a shipping default.
+ */
+#ifndef MVK_CONFIG_DISABLE_BINARY_ARCHIVES
+#   define MVK_CONFIG_DISABLE_BINARY_ARCHIVES 0
+#endif
+
+/**
  * present swapchain drawables via [MTLCommandBuffer presentDrawable:] so
  * the drawable can latch only after its present command buffer (the encoded semaphore
  * waits) completes. The upstream scheduled-handler pattern ([MTLDrawable present] at
