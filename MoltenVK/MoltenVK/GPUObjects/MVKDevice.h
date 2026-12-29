@@ -469,6 +469,9 @@ public:
 	/** Returns whether VK_EXT_sampler_filter_minmax / samplerFilterMinmax is advertised. */
 	bool advertisesSamplerReduction() const { return _gpuCapabilities.supportsSamplerReduction || _emulatesSamplerReduction; }
 
+	/** Returns whether VK_{KHR,NV}_fragment_shader_barycentric (including PerVertexKHR via Metal 4 vertex_value<T>) is supported. */
+	bool supportsFragmentShaderBarycentric() const { return _metalFeatures.shaderBarycentricCoordinates && _gpuCapabilities.supportsVertexValue && (_metalFeatures.mslVersion >= 40000); }
+
 	/** MoltenVK : returns the detected Apple Silicon GPU core count (0 for non-Apple GPUs). */
 	uint32_t getGPUCoreCount() const { return _gpuCoreCount; }
 

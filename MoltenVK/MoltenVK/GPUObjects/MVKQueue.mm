@@ -27,6 +27,7 @@
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKGPUCapture.h"
+#include <chrono>
 #include <cmath>
 #include <pthread.h>
 
