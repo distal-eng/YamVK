@@ -1,4 +1,3 @@
-// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKResource.h
  *
@@ -17,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -44,7 +44,7 @@ public:
 	virtual VkResult bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset);
 
 	/** Returns the device memory underlying this resource. */
-	MVKDeviceMemory* getDeviceMemory() { return _deviceMemory; }
+	MVKDeviceMemory* getDeviceMemory() const { return _deviceMemory; }
 
 	/** Returns whether the memory is accessible from the host. */
 	bool isMemoryHostAccessible() { return _deviceMemory && _deviceMemory->isMemoryHostAccessible(); }

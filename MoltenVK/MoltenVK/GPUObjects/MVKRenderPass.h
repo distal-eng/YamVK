@@ -205,6 +205,12 @@ public:
 										  const uint32_t* pDepthInputAttachmentIndex,
 										  const uint32_t* pStencilInputAttachmentIndex);
 
+	/** Returns the attachment image layout declared for the depth or stencil attachment of this subpass. */
+	VkImageLayout getDepthStencilLayout(bool isStencil) const {
+		const VkAttachmentReference2& ref = isStencil ? _stencilAttachment : _depthAttachment;
+		return (ref.attachment != VK_ATTACHMENT_UNUSED) ? ref.layout : VK_IMAGE_LAYOUT_UNDEFINED;
+	}
+
 	/** Change the input attachment locations. */
 	void updateAttachmentInputIndices(const MVKArrayRef<uint32_t> colorAttIdxs,
 									  const uint32_t* pDepthInputAttachmentIndex,
@@ -249,6 +255,7 @@ protected:
 	VkResolveModeFlagBits _stencilResolveMode = VK_RESOLVE_MODE_NONE;
 	VkSampleCountFlagBits _defaultSampleCount = VK_SAMPLE_COUNT_1_BIT;
 	uint32_t _subpassIndex;
+	uint32_t _dynamicOrigColorAttCount = 0;
 	bool _isDitheringEnabled = false;
 	bool _isInputAttachmentDepthStencilAttachment = false;
 	bool _isDynamicRendering = false;
@@ -452,6 +459,23 @@ protected:
 
 /** Returns whether the view mask uses multiview. */
 static constexpr bool mvkIsMultiview(uint32_t viewMask) { return viewMask != 0; }
+
+/** Returns whether the specified Vulkan image layout is read-only for the given depth/stencil aspect. */
+static inline bool mvkIsReadOnlyAttachmentLayout(VkImageLayout layout, bool isStencil) {
+	switch (layout) {
+		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+		case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+			return true;
+		case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+		case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+			return !isStencil;
+		case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+		case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+			return isStencil;
+		default:
+			return false;
+	}
+}
 
 /** Returns whether the attachment is being used. */
 bool mvkIsColorAttachmentUsed(const VkPipelineRenderingCreateInfo* pRendInfo, uint32_t colorAttIdx);

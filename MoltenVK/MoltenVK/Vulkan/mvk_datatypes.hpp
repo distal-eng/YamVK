@@ -88,6 +88,17 @@ class MVKDevice;
 uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags, const MVKDevice* device, bool* outOmittedObjectMesh = nullptr);
 
 /**
+ * Maps a first-synchronization-scope (srcStageMask) to Metal barrier stages.
+ * Per Vulkan 1.3 §7.4, TOP_OF_PIPE_BIT in the first sync scope specifies no stages
+ * (equivalent to NONE), while BOTTOM_OF_PIPE_BIT still expands to all stages.
+ */
+static inline uint64_t mvkBarrierSrcStagesFromPipelineStageFlags(VkPipelineStageFlags2 vkStages,
+                                                                 const MVKDevice* device) {
+	return mvkBarrierStagesFromPipelineStageFlags(
+		vkStages & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, device);
+}
+
+/**
  * Maps a second-synchronization-scope (dstStageMask) to Metal barrier stages.
  * Per Vulkan 1.3 §7.4, BOTTOM_OF_PIPE_BIT in the second sync scope specifies no stages
  * (equivalent to NONE), while TOP_OF_PIPE_BIT still expands to all stages.

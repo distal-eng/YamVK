@@ -277,6 +277,9 @@ public:
 	/** Returns true if any rasterized stage may write BuiltInLayer (fail-closed default: true). */
 	bool writesLayer() const { return _writesLayer; }
 
+	/** Returns true if this pipeline uses remapped dynamic-rendering attachment locations. */
+	bool hasRemappedAttachmentLocations() const { return _hasRemappedAttachmentLocations; }
+
 	/** Returns the number of output tessellation patch control points. */
 	uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
 

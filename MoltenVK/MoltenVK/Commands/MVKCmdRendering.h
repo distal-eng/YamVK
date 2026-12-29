@@ -165,6 +165,13 @@ enum MVKDynamicPassRecordFlags : uint8_t {
 class MVKCmdBeginRenderingBase : public MVKCommand {
 
 public:
+	const VkRenderingInfo& getRenderingInfo() const { return _renderingInfo; }
+	MVKCommand* getEndRenderingCmd() const { return _endRenderingCmd; }
+	void setEndRenderingCmd(MVKCommand* endCmd) { _endRenderingCmd = endCmd; }
+	uint8_t getPassRecordFlags() const { return _passRecordFlags; }
+	void addPassRecordFlags(uint8_t flags) { _passRecordFlags |= flags; }
+	uint32_t getPassCommandCount() const { return _passCommandCount; }
+	void setPassCommandCount(uint32_t cnt) { _passCommandCount = cnt; }
 	inline void noteDrawVertices(uint32_t vertexCount, uint32_t instanceCount) {
 		if (__builtin_expect(vertexCount == 0u || instanceCount == 0u, 0)) { return; }
 		_passRecordFlags |= kMVKDynamicPassRecHasDraw;
@@ -175,8 +182,19 @@ public:
 		_passRecordFlags |= (kMVKDynamicPassRecHasDraw | kMVKDynamicPassRecHasIndirectGeo);
 	}
 
+	MVKCommandKind getKind() const override { return kMVKCommandKindBeginRendering; }
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::BeginRendering; }
+	bool hasHoistCandidate() const override { return _hasHoistCandidate; }
+	void setHasHoistCandidate(bool has) override { _hasHoistCandidate = has; }
+
 protected:
+	VkRenderingInfo _renderingInfo = {};
+	VkRenderingAttachmentInfo _depthAttachment = {};
+	VkRenderingAttachmentInfo _stencilAttachment = {};
+	MVKCommand* _endRenderingCmd = nullptr;
+	uint32_t _passCommandCount = 0;
 	uint32_t _passVertexEstimate = 0;
+	bool _hasHoistCandidate = false;
 	uint8_t _passRecordFlags = kMVKDynamicPassRecNone;
 };
 
@@ -189,14 +207,13 @@ protected:
  * Template class to balance vector pre-allocations between very common low counts and fewer larger counts.
  */
 template <size_t N>
-class MVKCmdBeginRendering : public MVKCommand {
+class MVKCmdBeginRendering : public MVKCmdBeginRenderingBase {
 
 public:
 	VkResult setContent(MVKCommandBuffer* cmdBuff,
 						const VkRenderingInfo* pRenderingInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
-
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -283,6 +300,7 @@ public:
 						const VkSampleLocationsInfoEXT* pSampleLocationsInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
 	bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
@@ -299,6 +317,7 @@ class MVKCmdSetSampleLocationsEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
 	bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
@@ -323,6 +342,7 @@ public:
 						const VkViewport* pViewports);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -353,6 +373,7 @@ public:
 						const VkRect2D* pScissors);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -373,6 +394,7 @@ class MVKCmdSetDepthBias : public MVKSingleValueCommand<MVKDepthBias> {
 
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -386,6 +408,7 @@ class MVKCmdSetDepthBiasEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -399,6 +422,7 @@ class MVKCmdSetBlendConstants : public MVKSingleValueCommand<MVKColor32> {
 
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -412,6 +436,7 @@ class MVKCmdSetDepthTestEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -425,6 +450,7 @@ class MVKCmdSetDepthWriteEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -438,6 +464,7 @@ class MVKCmdSetDepthClipEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -451,6 +478,7 @@ class MVKCmdSetDepthCompareOp : public MVKSingleValueCommand<VkCompareOp> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -464,6 +492,7 @@ class MVKCmdSetDepthBounds : public MVKSingleValueCommand<MVKDepthBounds> {
 
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
     MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -477,6 +506,7 @@ class MVKCmdSetDepthBoundsTestEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
     MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -490,6 +520,7 @@ class MVKCmdSetStencilTestEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -510,6 +541,7 @@ public:
 						VkCompareOp compareOp);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -533,6 +565,7 @@ public:
 						uint32_t stencilCompareMask);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -553,6 +586,7 @@ public:
 						uint32_t stencilWriteMask);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -573,6 +607,7 @@ public:
 						uint32_t stencilReference);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -589,6 +624,7 @@ class MVKCmdSetCullMode : public MVKSingleValueCommand<VkCullModeFlags> {
 
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
     MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -602,6 +638,7 @@ class MVKCmdSetFrontFace : public MVKSingleValueCommand<VkFrontFace> {
 
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
     MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -615,6 +652,7 @@ class MVKCmdSetPatchControlPoints : public MVKSingleValueCommand<uint32_t> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -628,6 +666,7 @@ class MVKCmdSetPolygonMode : public MVKSingleValueCommand<VkPolygonMode> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -641,6 +680,7 @@ class MVKCmdSetLineRasterizationMode : public MVKSingleValueCommand<VkLineRaster
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
 	bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
@@ -655,6 +695,7 @@ class MVKCmdSetLineWidth : public MVKSingleValueCommand<float> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -668,6 +709,7 @@ class MVKCmdSetPrimitiveTopology : public MVKSingleValueCommand<VkPrimitiveTopol
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -681,6 +723,7 @@ class MVKCmdSetPrimitiveRestartEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -694,6 +737,7 @@ class MVKCmdSetRasterizerDiscardEnable : public MVKSingleValueCommand<VkBool32> 
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -707,6 +751,7 @@ class MVKCmdSetProvokingVertexMode : public MVKSingleValueCommand<VkProvokingVer
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

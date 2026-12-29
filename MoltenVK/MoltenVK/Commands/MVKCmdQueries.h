@@ -54,6 +54,7 @@ public:
 						VkQueryControlFlags flags);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
     bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
@@ -70,6 +71,7 @@ class MVKCmdEndQuery : public MVKCmdQuery {
 
 public:
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -115,6 +117,7 @@ public:
 						uint32_t queryCount);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -139,6 +142,7 @@ public:
 						VkQueryResultFlags flags);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindRenderPassDisqualifying; }
     bool isHostDeferredQueryCopy() const override;
 
 protected:

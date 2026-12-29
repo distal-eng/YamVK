@@ -597,7 +597,9 @@ MVK_PUBLIC_SYMBOL MTLStoreAction mvkMTLStoreActionFromVkAttachmentStoreOp(VkAtta
 // If we need to resolve, but the format doesn't support it, we must store the attachment so we can run a post-renderpass compute shader to perform the resolve.
 MTLStoreAction mvkMTLStoreActionFromVkAttachmentStoreOpInObj(VkAttachmentStoreOp vkStoreOp, bool hasResolveAttachment, bool canResolveFormat, MVKBaseObject* mvkObj) {
 	switch (vkStoreOp) {
-		// Metal does not support VK_ATTACHMENT_STORE_OP_NONE. Next best option is store.
+		// Metal does not have a standalone VK_ATTACHMENT_STORE_OP_NONE action; without TBDR/loadOp/storage
+		// context this public helper stays conservatively Store. Apple Silicon TBDR elision to DontCare
+		// is performed fail-closed in MVKAttachmentDescription::getMTLStoreAction().
 		case VK_ATTACHMENT_STORE_OP_NONE:
 		case VK_ATTACHMENT_STORE_OP_STORE:
 			return hasResolveAttachment && canResolveFormat ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore;

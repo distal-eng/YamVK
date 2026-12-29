@@ -69,9 +69,23 @@ typedef MVKCmdExecuteCommands<16> MVKCmdExecuteCommandsMulti;
 class MVKCmdPipelineBarrierBase : public MVKCommand {
 
 public:
+	virtual MVKArrayRef<const MVKPipelineBarrier> getBarriers() const = 0;
+	VkDependencyFlags getDependencyFlags() const { return _dependencyFlags; }
+	bool hasBarrierLayoutChange(size_t idx) const { return barrierHasLayoutChange(idx); }
+
+	MVKCommandKind getKind() const override { return kMVKCommandKindSyncInsidePass; }
 	bool isPipelineBarrier() const override { return true; }
+	bool allowsEndTimestampLookAhead(VkDeviceSize) const override { return false; }
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Barrier; }
 
 protected:
+	bool barrierHasLayoutChange(size_t idx) const {
+		return (idx < 64u) ? ((_imageLayoutChangeMask & (1ull << idx)) != 0u) : _overflowImageLayoutChange;
+	}
+
+	VkDependencyFlags _dependencyFlags = 0;
+	uint64_t _imageLayoutChangeMask = 0;
+	bool _overflowImageLayoutChange = false;
 };
 
 
@@ -83,7 +97,7 @@ protected:
  * Template class to balance vector pre-allocations between very common low counts and fewer larger counts.
  */
 template <size_t N>
-class MVKCmdPipelineBarrier : public MVKCommand {
+class MVKCmdPipelineBarrier : public MVKCmdPipelineBarrierBase {
 
 public:
 	VkResult setContent(MVKCommandBuffer* cmdBuff,
@@ -101,6 +115,7 @@ public:
 						const VkImageMemoryBarrier* pImageMemoryBarriers);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKArrayRef<const MVKPipelineBarrier> getBarriers() const override { return _barriers.contents(); }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -144,6 +159,7 @@ class MVKCmdBindGraphicsPipeline : public MVKCmdBindPipeline {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::CheckRestart; }
 
 	bool isTessellationPipeline() override;
 
@@ -160,6 +176,7 @@ class MVKCmdBindComputePipeline : public MVKCmdBindPipeline {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -187,6 +204,7 @@ public:
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 	~MVKCmdBindDescriptorSetsStatic() override;
 
@@ -259,6 +277,7 @@ public:
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -289,6 +308,7 @@ public:
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 	~MVKCmdPushDescriptorSet() override;
 
@@ -317,6 +337,7 @@ public:
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 	bool isTimestampPassSafeState() const override { return true; }
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 	~MVKCmdPushDescriptorSetWithTemplate() override;
 

@@ -858,7 +858,7 @@ void MVKImageMemoryBinding::propagateDebugName() {
 
 // Returns whether the specified image memory barrier requires a sync between this
 // texture and host memory for the purpose of the host reading texture memory.
-bool MVKImageMemoryBinding::needsHostReadSync(MVKPipelineBarrier& barrier) {
+bool MVKImageMemoryBinding::needsHostReadSync(const MVKPipelineBarrier& barrier) {
 #if MVK_MACOS
     return ( !isUnifiedMemoryGPU() && (barrier.newLayout == VK_IMAGE_LAYOUT_GENERAL) &&
             mvkIsAnyFlagEnabled(barrier.dstAccessMask, (VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT)) &&
@@ -1672,6 +1672,22 @@ MTLStorageMode MVKImage::getMTLStorageMode() {
     if (_ioSurface && stgMode == MTLStorageModePrivate) { stgMode = MTLStorageModeShared; }
 
     return stgMode;
+}
+
+bool MVKImage::needsHostSyncOrPull(const MVKPipelineBarrier& barrier) {
+	for (auto* memBind : _memoryBindings) {
+		if ( !memBind ) { continue; }
+		if (memBind->needsHostReadSync(barrier)) { return true; }
+		bool maybePull = ((!memBind->_mtlTexelBuffer || memBind->_ownsTexelBuffer) &&
+						  memBind->isMemoryHostCoherent() &&
+						  barrier.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
+						  mvkIsAnyFlagEnabled(barrier.dstAccessMask, (VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT)));
+		if (maybePull) {
+			MVKDeviceMemory* dvcMem = memBind->getDeviceMemory();
+			if (dvcMem && dvcMem->getMappedRange().size > 0) { return true; }
+		}
+	}
+	return false;
 }
 
 MTLCPUCacheMode MVKImage::getMTLCPUCacheMode() {

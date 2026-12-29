@@ -185,7 +185,7 @@ protected:
     friend MVKImage;
 
     void propagateDebugName() override;
-    bool needsHostReadSync(MVKPipelineBarrier& barrier);
+    bool needsHostReadSync(const MVKPipelineBarrier& barrier);
     bool shouldFlushHostMemory();
     VkResult flushToDevice(VkDeviceSize offset, VkDeviceSize size);
     VkResult pullFromDevice(VkDeviceSize offset, VkDeviceSize size);
@@ -432,6 +432,19 @@ public:
 		}
 		return false;
 	}
+
+	/** Returns whether this image or any plane's bound device memory imports an external Metal texture. */
+	bool importsMetalTexture() const {
+		if (_importsMetalTexture) { return true; }
+		for (size_t i = 0; i < _memoryBindings.size(); i++) {
+			const auto* mb = _memoryBindings[i];
+			if (mb && mb->getDeviceMemory() && mb->getDeviceMemory()->_importsMetalTexture) { return true; }
+		}
+		return false;
+	}
+
+	/** Returns whether an image memory barrier requires a host blit sync or completion pull. */
+	bool needsHostSyncOrPull(const MVKPipelineBarrier& barrier);
 
 	/** Returns the Metal resource options for this image. */
     MTLStorageMode getMTLStorageMode();
@@ -810,6 +823,35 @@ public:
 	/** Returns whether the underlying image may be backed by an IOSurface or swapchain drawable. */
 	inline bool mayHaveIOSurface() const { return _image && _image->mayHaveIOSurface(); }
 
+	/**
+	 * Pure-C++ scalar equivalence check for render-pass attachment compatibility
+	 * (same underlying MVKImage, subresource range, texture type, plane formats, swizzle, and minLod).
+	 */
+	bool isAttachmentCompatibleWith(const MVKImageView* other) const {
+		if (this == other) { return true; }
+		if (!other || _image != other->_image || _planes.size() != other->_planes.size() || _planes.empty()) { return false; }
+		if (_mtlTextureType != other->_mtlTextureType ||
+			_subresourceRange.aspectMask != other->_subresourceRange.aspectMask ||
+			_subresourceRange.baseMipLevel != other->_subresourceRange.baseMipLevel ||
+			_subresourceRange.levelCount != other->_subresourceRange.levelCount ||
+			_subresourceRange.baseArrayLayer != other->_subresourceRange.baseArrayLayer ||
+			_subresourceRange.layerCount != other->_subresourceRange.layerCount ||
+			_minLod != other->_minLod) {
+			return false;
+		}
+		for (size_t i = 0; i < _planes.size(); i++) {
+			const auto* p1 = _planes[i];
+			const auto* p2 = other->_planes[i];
+			if (p1->_planeIndex != p2->_planeIndex ||
+				p1->_mtlPixFmt != p2->_mtlPixFmt ||
+				p1->_useNativeSwizzle != p2->_useNativeSwizzle ||
+				!mvkVkComponentMappingsMatch(p1->_componentSwizzle, p2->_componentSwizzle)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 #pragma mark Metal
 
 	/** Returns the Metal texture underlying this image view.  */
@@ -877,6 +919,7 @@ protected:
     VkImageUsageFlags _usage;
 	std::mutex _lock;
 	MTLTextureType _mtlTextureType;
+	float _minLod = 0.0f;
 };
 
 

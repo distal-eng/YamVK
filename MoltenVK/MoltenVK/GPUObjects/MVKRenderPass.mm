@@ -614,17 +614,20 @@ MVKRenderSubpass::MVKRenderSubpass(MVKRenderPass* renderPass, const VkSubpassDes
 	_inputAttachments.reserve(pCreateInfo->inputAttachmentCount);
 	for (uint32_t i = 0; i < pCreateInfo->inputAttachmentCount; i++) {
 		_inputAttachments.push_back(pCreateInfo->pInputAttachments[i]);
+		_inputAttachments.back().pNext = nullptr;
 	}
 
 	_colorAttachments.reserve(pCreateInfo->colorAttachmentCount);
 	for (uint32_t i = 0; i < pCreateInfo->colorAttachmentCount; i++) {
 		_colorAttachments.push_back(pCreateInfo->pColorAttachments[i]);
+		_colorAttachments.back().pNext = nullptr;
 	}
 
 	if (pCreateInfo->pResolveAttachments) {
 		_resolveAttachments.reserve(pCreateInfo->colorAttachmentCount);
 		for (uint32_t i = 0; i < pCreateInfo->colorAttachmentCount; i++) {
 			_resolveAttachments.push_back(pCreateInfo->pResolveAttachments[i]);
+			_resolveAttachments.back().pNext = nullptr;
 		}
 	}
 
@@ -634,12 +637,22 @@ MVKRenderSubpass::MVKRenderSubpass(MVKRenderPass* renderPass, const VkSubpassDes
 	_stencilAttachment = _unusedAttachment;
 	const auto* pDSAtt = pCreateInfo->pDepthStencilAttachment;
 	if (pDSAtt && pDSAtt->attachment != VK_ATTACHMENT_UNUSED) {
+		VkImageLayout stencilLayout = pDSAtt->layout;
+		for (const auto* next = (const VkBaseInStructure*)pDSAtt->pNext; next; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT) {
+				stencilLayout = ((const VkAttachmentReferenceStencilLayout*)next)->stencilLayout;
+				break;
+			}
+		}
 		MTLPixelFormat mtlDSFormat = pixFmts->getMTLPixelFormat(_renderPass->_attachments[pDSAtt->attachment].getFormat());
 		if (pixFmts->isDepthFormat(mtlDSFormat)) {
-			_depthAttachment = *pCreateInfo->pDepthStencilAttachment;
+			_depthAttachment = *pDSAtt;
+			_depthAttachment.pNext = nullptr;
 		}
 		if (pixFmts->isStencilFormat(mtlDSFormat)) {
-			_stencilAttachment = *pCreateInfo->pDepthStencilAttachment;
+			_stencilAttachment = *pDSAtt;
+			_stencilAttachment.pNext = nullptr;
+			_stencilAttachment.layout = stencilLayout;
 		}
 	}
 
@@ -647,13 +660,23 @@ MVKRenderSubpass::MVKRenderSubpass(MVKRenderPass* renderPass, const VkSubpassDes
 	_stencilResolveAttachment = _unusedAttachment;
 	const auto* pDSRslvAtt = pDSResolveInfo ? pDSResolveInfo->pDepthStencilResolveAttachment : nullptr;
 	if (pDSRslvAtt && pDSRslvAtt->attachment != VK_ATTACHMENT_UNUSED) {
+		VkImageLayout stencilRslvLayout = pDSRslvAtt->layout;
+		for (const auto* next = (const VkBaseInStructure*)pDSRslvAtt->pNext; next; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT) {
+				stencilRslvLayout = ((const VkAttachmentReferenceStencilLayout*)next)->stencilLayout;
+				break;
+			}
+		}
 		MTLPixelFormat mtlDSFormat = pixFmts->getMTLPixelFormat(_renderPass->_attachments[pDSRslvAtt->attachment].getFormat());
 		if (pixFmts->isDepthFormat(mtlDSFormat)) {
-			_depthResolveAttachment = *pDSResolveInfo->pDepthStencilResolveAttachment;
+			_depthResolveAttachment = *pDSRslvAtt;
+			_depthResolveAttachment.pNext = nullptr;
 			_depthResolveMode = pDSResolveInfo->depthResolveMode;
 		}
 		if (pixFmts->isStencilFormat(mtlDSFormat)) {
-			_stencilResolveAttachment = *pDSResolveInfo->pDepthStencilResolveAttachment;
+			_stencilResolveAttachment = *pDSRslvAtt;
+			_stencilResolveAttachment.pNext = nullptr;
+			_stencilResolveAttachment.layout = stencilRslvLayout;
 			_stencilResolveMode = pDSResolveInfo->stencilResolveMode;
 		}
 	}
@@ -663,6 +686,7 @@ MVKRenderSubpass::MVKRenderSubpass(MVKRenderPass* renderPass, const VkSubpassDes
 		_preserveAttachments.push_back(pCreateInfo->pPreserveAttachments[i]);
 	}
 
+	_dynamicOrigColorAttCount = uint32_t(_colorAttachments.size());
 	populatePipelineRenderingCreateInfo();
 }
 

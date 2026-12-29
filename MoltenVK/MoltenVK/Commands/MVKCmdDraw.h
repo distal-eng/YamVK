@@ -46,6 +46,7 @@ public:
 						const VkDeviceSize* pStrides);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override { return MVKCoalesceGapRole::Safe; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -79,6 +80,9 @@ public:
 						VkIndexType indexType);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCoalesceGapRole getRenderPassCoalesceGapRole() const override {
+		return (_binding.vkIndexType != VK_INDEX_TYPE_UINT8) ? MVKCoalesceGapRole::Safe : MVKCoalesceGapRole::Stop;
+	}
 	VkIndexType getVkIndexType() const { return _binding.vkIndexType; }
 
 protected:

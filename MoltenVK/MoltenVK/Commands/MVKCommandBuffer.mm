@@ -76,6 +76,28 @@ MVKCommandEncodingContext::~MVKCommandEncodingContext() {
 	setRenderingContext(nullptr, nullptr);
 }
 
+static inline bool mvkTopologyNeedsComputeExpansion(VkPrimitiveTopology t) {
+	switch (t) {
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static inline bool mvkIsLinePrimitiveTopology(VkPrimitiveTopology t) {
+	return t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+		   t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+		   t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+		   t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+}
+
+static constexpr uint32_t kMVKMaxCoalesceGapCommands = 64u;
+
 
 #pragma mark -
 #pragma mark MVKCurrentSubpassInfo
@@ -208,6 +230,11 @@ void MVKCommandBuffer::releaseRecordedCommands() {
     releaseCommands(_head);
 	_head = nullptr;
 	_tail = nullptr;
+	_activeSubpassCmd = nullptr;
+	_activeDynamicRenderingCmd = nullptr;
+	_activeDynamicRenderingStartCmdCount = 0;
+	_lastEndedDynamicRenderingCmd = nullptr;
+	_lastEndedDynamicRenderingEndCmdCount = 0;
 }
 
 void MVKCommandBuffer::flushImmediateCmdEncoder() {
@@ -260,6 +287,10 @@ VkResult MVKCommandBuffer::reset(VkCommandBufferResetFlags flags) {
 
 VkResult MVKCommandBuffer::end() {
 	_canAcceptCommands = false;
+	_activeDynamicRenderingCmd = nullptr;
+	_activeDynamicRenderingStartCmdCount = 0;
+	_lastEndedDynamicRenderingCmd = nullptr;
+	_lastEndedDynamicRenderingEndCmdCount = 0;
     
     flushImmediateCmdEncoder();
 	checkDeferredEncoding();
@@ -1807,6 +1838,36 @@ void MVKCommandEncoder::finishQueries() {
         delete pAQs;
     }];
     _pActivatedQueries = nullptr;
+}
+
+void MVKCommandEncoder::addPendingQueryHostCopy(MVKQueryPool* queryPool,
+												uint32_t firstQuery,
+												uint32_t queryCount,
+												id<MTLBuffer> destMTLBuffer,
+												NSUInteger destOffset,
+												VkDeviceSize stride,
+												VkQueryResultFlags flags) {
+	if ( !_pDeferredEncodeState ) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if ( !_pDeferredEncodeState->queryHostCopies ) { _pDeferredEncodeState->queryHostCopies = new MVKSmallVector<PendingQueryHostCopy, 4>(); }
+	if (queryPool && !false) { queryPool->retain(); }
+	_pDeferredEncodeState->queryHostCopies->push_back({ queryPool, firstQuery, queryCount,
+										  [destMTLBuffer retain], destOffset, stride, flags });
+}
+
+void MVKCommandEncoder::transferRetainedIOSurfaceTexture(id<MTLTexture> retainedTex) {
+	if (!retainedTex) { return; }
+	if (!_mtlCmdBuffer || _mtlCmdBuffer.retainedReferences) {
+		[retainedTex release];
+		return;
+	}
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->retainedIOSurfaceTextures) {
+		_pDeferredEncodeState->retainedIOSurfaceTextures = [[NSMutableArray alloc] initWithCapacity: 8];
+	}
+	if ([_pDeferredEncodeState->retainedIOSurfaceTextures indexOfObjectIdenticalTo: retainedTex] == NSNotFound) {
+		[_pDeferredEncodeState->retainedIOSurfaceTextures addObject: retainedTex];
+	}
+	[retainedTex release];
 }
 
 

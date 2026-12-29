@@ -423,6 +423,9 @@ protected:
 	MVKCommand* _tail = nullptr;
 	MVKCommand* _activeSubpassCmd = nullptr;
 	MVKCmdBeginRenderingBase* _activeDynamicRenderingCmd = nullptr;
+	uint32_t _activeDynamicRenderingStartCmdCount = 0;
+	MVKCmdBeginRenderingBase* _lastEndedDynamicRenderingCmd = nullptr;
+	uint32_t _lastEndedDynamicRenderingEndCmdCount = 0;
 	MVKSmallVector<VkFormat, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentFormats;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentLocations;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _secondaryInheritanceColorAttachmentInputIndices;
@@ -453,7 +456,10 @@ protected:
 	bool _hasSecondaryInheritanceColorAttachmentInputIndices;
 	bool _hasSecondaryInheritanceDepthAttachmentInputIndex;
 	bool _hasSecondaryInheritanceStencilAttachmentInputIndex;
+	bool _hasHoistCandidate = false;
 	bool _hasObjectMeshPipelineBind = false;
+	bool _hasHoistStopper = false;
+	bool _hasGSPipelineBind = false;
 };
 
 
@@ -734,6 +740,20 @@ public:
 		return true;
 	}
 
+	/** Encoder-cached reusable scratch slots for indirect and multi-TG scan GS draws (with optional OOM step-down). */
+	enum MVKGSIndirectScratchSlot : uint32_t {
+		kMVKGSIndirectScratchVtxOut    = 0,
+		kMVKGSIndirectScratchList      = 1,
+		kMVKGSIndirectScratchIdxCopy   = 2,
+		kMVKGSIndirectScratchValid     = 3,
+		kMVKGSIndirectScratchPrimSrc   = 4,
+		kMVKGSIndirectScratchExclMeta  = 5,
+		kMVKGSIndirectScratchLocalWin  = 6,
+		kMVKGSIndirectScratchBlockSums = 7,
+		kMVKGSIndirectScratchBlockWins = 8,
+		kMVKGSIndirectScratchSlotCount = 9,
+	};
+
 	/** Encode waits for a specific stage in given encoder. */
 	void barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages beforeStages);
 	void barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder);
@@ -743,6 +763,26 @@ public:
 	void barrierUpdate(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages afterStages);
 	void barrierUpdate(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder);
 	void barrierUpdate(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder);
+
+	/** : one pre-raster hoisted GS draw (Feeder VS + Gather computed before render pass). */
+	struct MVKHoistedGSDraw {
+		const MVKCommand* cmd = nullptr;
+		MVKGraphicsPipeline* pipeline = nullptr;
+		const MVKMTLBufferAllocation* meshInputBuff = nullptr;
+		MVKIndexMTLBufferBinding indexBuffer = {};
+		uint32_t gsPrimCount = 0;
+		uint32_t gsMeshRowVerts = 0;
+		uint32_t vertexBuffersGeneration = 0;
+		VkPrimitiveTopology vkTopology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+		MVKSamplerLoweringSlot loweringSlot = MVKSamplerLoweringSlot::Primary;
+		bool indexed = false;
+		bool provokingVertexMode = false;
+		bool primitiveRestart = false;
+		bool consumed = false;
+	};
+
+	/** Secondary-CB execution lookahead context (0 B inline bloat via DeferredEncodeState + padding). */
+	MVKCommand* getOuterPrimaryEncodeCmd() const { return _pDeferredEncodeState ? _pDeferredEncodeState->outerPrimaryEncodeCmd : nullptr; }
 
 #pragma mark Queries
 
@@ -764,6 +804,25 @@ public:
 
     /** Reset a range of queries. */
     void resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);
+
+	/**
+	 * Defers a vkCmdCopyQueryPoolResults() destination write to Metal command buffer
+	 * completion, for query data that does not exist any earlier. See PendingQueryHostCopy.
+	 */
+	void addPendingQueryHostCopy(MVKQueryPool* queryPool,
+								 uint32_t firstQuery,
+								 uint32_t queryCount,
+								 id<MTLBuffer> destMTLBuffer,
+								 NSUInteger destOffset,
+								 VkDeviceSize stride,
+								 VkQueryResultFlags flags);
+
+	/**
+	 * Transfers a +1 retained IOSurface-backed MTLTexture to this encoder's unretained
+	 * Metal command buffer so it remains alive until GPU completion (when retainedReferences
+	 * is false) before the caller-side descriptor or image releases it.
+	 */
+	void transferRetainedIOSurfaceTexture(id<MTLTexture> retainedTex);
 	inline void flushRetainedIOSurfaceTextures();
 	enum MVKStageCountersSignaler {
 		kMVKStageCountersSignalerNone,
@@ -951,6 +1010,20 @@ protected:
 	static constexpr uint8_t kMVKSubpassModeElidedRODS       = 1u << 2; // Part 2 elided an RO-D/S LATE_FT barrier in current Metal encoder
 	static constexpr uint8_t kMVKSubpassModePendingRODSChain = 1u << 3; // Chained across fused NextSubpass or elided COLOR_OUT->FRAG barrier
 	uint8_t _subpassModeFlags = 0;		// 1B in remaining padding hole (sizeof == 18024)
+
+protected:
+	struct DeferredEncodeState {
+		MVKSmallVector<PendingQueryHostCopy, 4>* queryHostCopies = nullptr;
+		NSMutableArray<id<MTLTexture>>* retainedIOSurfaceTextures = nil;
+		MVKSmallVector<std::pair<uint64_t, uint64_t>, 4>* deferredInPassBarrierPairs = nullptr;
+		MVKCommand* outerPrimaryEncodeCmd = nullptr;
+		const MVKMTLBufferAllocation* gsIndirectScratchBufs[kMVKGSIndirectScratchSlotCount] = {};
+		id<MTLComputeCommandEncoder> gsIndirectScratchLastEnc[kMVKGSIndirectScratchSlotCount] = {};
+		bool hasGSIndirectScratch = false;
+		MVKSmallVector<MVKHoistedGSDraw, 8>* hoistedGSDraws = nullptr;
+		uint32_t hoistedGSDrawCursor = 0;
+	};
+	DeferredEncodeState* _pDeferredEncodeState = nullptr;
 	MVKSmallVector<VkClearValue, kMVKDefaultAttachmentCount> _clearValues;
 	MVKSmallVector<MVKImageView*, kMVKDefaultAttachmentCount> _attachments;
 	id<MTLComputeCommandEncoder> _mtlComputeEncoder;
@@ -1004,6 +1077,13 @@ protected:
 	uint16_t _rtCompactIFBRingCursor = 0;
 
 public:
+	void noteClearedDSAspectInPass(bool wroteDepth, bool wroteStencil) {
+		if (wroteDepth)   { _passClearedDSAspectMask |= (1u << 0); }
+		if (wroteStencil) { _passClearedDSAspectMask |= (1u << 1); }
+	}
+	bool didClearDSAspectInPass(bool isStencil) const {
+		return (_passClearedDSAspectMask & (isStencil ? (1u << 1) : (1u << 0))) != 0u;
+	}
 	bool isInUnfusedSubpassEncoder() const { return (_subpassModeFlags & kMVKSubpassModeUnfused) != 0u; }
 	void clearRODSPassState() { _subpassModeFlags &= uint8_t(~(kMVKSubpassModeElidedRODS | kMVKSubpassModePendingRODSChain)); }
 };
