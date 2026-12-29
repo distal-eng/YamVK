@@ -3086,9 +3086,13 @@ void MVKPhysicalDevice::initLimits() {
 	_properties.limits.maxSamplerAllocationCount = getMaxSamplerCount();
     _properties.limits.maxBoundDescriptorSets = kMVKMaxDescriptorSetCount;
 
-    _properties.limits.maxComputeWorkGroupCount[0] = kMVKUndefinedLargeUInt32;
-    _properties.limits.maxComputeWorkGroupCount[1] = kMVKUndefinedLargeUInt32;
-    _properties.limits.maxComputeWorkGroupCount[2] = kMVKUndefinedLargeUInt32;
+    // Non-power-of-two (INT32_MAX / 2 = 0x3FFFFFFF, matching maxVertexInputAttributeOffset above) so
+    // 32-bit (maxComputeWorkGroupCount[i] * local_size) never wraps to 0 for power-of-two workgroup
+    // sizes >= 4 while preserving signed int32 addition safety and >= 4,194,304 CTS floor.
+    constexpr uint32_t kMVKMaxComputeWorkGroupCount = kMVKUndefinedLargeUInt32 - 1;
+    _properties.limits.maxComputeWorkGroupCount[0] = kMVKMaxComputeWorkGroupCount;
+    _properties.limits.maxComputeWorkGroupCount[1] = kMVKMaxComputeWorkGroupCount;
+    _properties.limits.maxComputeWorkGroupCount[2] = kMVKMaxComputeWorkGroupCount;
 
     _properties.limits.maxDrawIndexedIndexValue = numeric_limits<uint32_t>::max();
     _properties.limits.maxDrawIndirectCount = kMVKUndefinedLargeUInt32;
