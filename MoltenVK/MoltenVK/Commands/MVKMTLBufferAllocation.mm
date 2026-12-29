@@ -70,9 +70,14 @@ bool MVKMTLBufferAllocationPool::addMTLBuffer() {
 
 MVKMTLBufferAllocation* MVKMTLBufferAllocationPool::acquireAllocationUnlocked() {
     MVKMTLBufferAllocation* ba = acquireObject();
+    if ( !ba ) { return nullptr; }		// addMTLBuffer() refused; nothing was created or counted
+#if !MVK_MACOS
     if (!_mtlBuffers[ba->_poolIndex].allocationCount++) {
         [ba->_mtlBuffer setPurgeableState: MTLPurgeableStateNonVolatile];
     }
+#else
+    _mtlBuffers[ba->_poolIndex].allocationCount++;
+#endif
     return ba;
 }
 
@@ -137,10 +142,23 @@ uint32_t MVKMTLBufferAllocationPool::calcMTLBufferAllocationCount() {
     return 1;
 }
 
+void MVKMTLBufferAllocationPool::trimUnusedUnlocked(MVKSmallVector<id<MTLBuffer>, 8>& outBuffers) {
+    if (_mtlBuffers.empty()) { return; }
+    for (const auto& tracker : _mtlBuffers) {
+        if (tracker.allocationCount != 0) { return; }
+    }
+    while (MVKMTLBufferAllocation* obj = nextObject()) { destroyObject(obj); }
+    outBuffers.reserve(outBuffers.size() + _mtlBuffers.size());
+    for (const auto& tracker : _mtlBuffers) {
+        if (tracker.mtlBuffer) { outBuffers.push_back(tracker.mtlBuffer); }
+    }
+    _mtlBuffers.clear();
+    _nextOffset = _mtlBufferLength;
+}
+
 MVKMTLBufferAllocationPool::~MVKMTLBufferAllocationPool() {
     for (uint32_t bufferIndex = 0; bufferIndex < _mtlBuffers.size(); ++bufferIndex) {
-		getDevice()->removeResidency(_mtlBuffers[bufferIndex].mtlBuffer);
-        [_mtlBuffers[bufferIndex].mtlBuffer release];
+		getDevice()->releaseResidencyAllocation(_mtlBuffers[bufferIndex].mtlBuffer);
     }
     _mtlBuffers.clear();
 }
@@ -231,6 +249,31 @@ static bool mvkEmergencyRegionStatsOn() {
 	return on;
 }
 
+// the two STATE fields, captured by the caller before the region can be torn down.
+//
+// ⚠ THE ASYMMETRY WITH THE COUNTERS ABOVE IS DELIBERATE, AND IT IS THE OPPOSITE ASYMMETRY. The two
+// atomics move whether or not the observation knob is armed, because an accounting channel that
+// exists only while it is watched cannot describe the shipped configuration. These two do NOT:
+// containsAllocation: and setPurgeableState: are SYNCHRONOUS Metal round trips, a different cost
+// class from a relaxed add, and nothing consumes them except the ERSTAT line, which only prints
+// while the knob is armed. Do not "make them consistent" with the counters in either direction --
+// it is the same rule (pay only for what the channel needs) landing on opposite answers because
+// the two costs differ by orders of magnitude.
+//
+// The sentinels below can never appear in output: the note prints only under the same knob that
+// makes this function do any work, so an unarmed run computes 3/0 and prints nothing.
+static void mvkEmergencyRegionState(MVKDevice* device, id<MTLBuffer> mtlBuff,
+									uint32_t* pRes, uint32_t* pPurge) {
+	*pRes = 3; *pPurge = 0;			// "not observed" -- unreachable in any printed line
+	if ( !mvkEmergencyRegionStatsOn() ) { return; }
+	*pRes = device->residencyStateOf(mtlBuff);
+	// MTLResource.h:302-307 -- setPurgeableState: "Synchronously set the purgeability state of a
+	// resource and return what the prior (or current) state is", and MTLPurgeableStateKeepCurrent
+	// "The purgeability state is not changed". So this is a pure query returning the live
+	// state; on a correct build that is MTLPurgeableStateNonVolatile == 2.
+	*pPurge = (uint32_t)[mtlBuff setPurgeableState: MTLPurgeableStateKeepCurrent];
+}
+
 static void mvkEmergencyRegionNote(bool isCreate, uint32_t role, bool ownedByPool, NSUInteger length,
 								   uint32_t res, uint32_t purge) {
 	uint64_t n, b;
@@ -263,6 +306,62 @@ static uint32_t mvkEmergencyRegionRole(bool isDedicated, MTLStorageMode mtlStora
 													 : kMVKEmergencyRegionRoleShared;
 }
 
+// THE ONE ALLOCATION SITE, used by both owners. Keeping it single is not style: it is what makes
+// arm, and what keeps the Metal factory nil-guard invariant looking at one MTLDevice buffer allocation
+// here instead of two. (⚠ That harness's site count is TEXTUAL over the driver trees, so the
+// literal token must never appear in a comment — its own header says so, and this comment is
+// worded around it.)
+static id<MTLBuffer> mvkNewEmergencyRegion(MVKDevice* device, uint32_t role, MTLStorageMode mtlStorageMode,
+										   bool ownedByPool, NSUInteger length) {
+	if (false) { return nil; }
+	MTLResourceOptions embOpts = (mtlStorageMode << MTLResourceStorageModeShift) | MTLResourceCPUCacheModeDefaultCache;
+	id<MTLBuffer> mtlBuff = [device->getPhysicalDevice()->getMTLDevice() newBufferWithLength: length options: embOpts];	// retained
+	if (mtlBuff) {
+		device->makeResident(mtlBuff);
+		// It never flows through acquireAllocationUnlocked()'s first-acquire branch, so it never
+		// gets that branch's setPurgeableState: — do it once, here.
+		[mtlBuff setPurgeableState: MTLPurgeableStateNonVolatile];
+		// read the state AFTER both calls, so the line describes what the region ended up in.
+		uint32_t res, purge;
+		mvkEmergencyRegionState(device, mtlBuff, &res, &purge);
+		mvkEmergencyRegionNote(true, role, ownedByPool, length, res, purge);
+	}
+	return mtlBuff;
+}
+
+static void mvkReleaseEmergencyRegion(MVKDevice* device, id<MTLBuffer> mtlBuff, uint32_t role, bool ownedByPool, NSUInteger length) {
+	if ( !mtlBuff ) { return; }
+	// read the state BEFORE the teardown, so a region that fell OUT of the residency set or
+	// was made volatile during the device's life is visible on its own destroy line. Reading it
+	// after removeResidency would report the teardown's own effect and assert nothing.
+	uint32_t res, purge;
+	mvkEmergencyRegionState(device, mtlBuff, &res, &purge);
+	device->removeResidency(mtlBuff);
+	[mtlBuff release];
+	mvkEmergencyRegionNote(false, role, ownedByPool, length, res, purge);
+}
+
+void mvkCreateDeviceEmergencyRegions(MVKDevice* device, id<MTLBuffer>* pBuffers, NSUInteger* pLength) {
+	*pLength = 0;
+	for (uint32_t role = 0; role < kMVKEmergencyRegionRoleCount; role++) { pBuffers[role] = nil; }
+	// The diagnostic: the device owns nothing and every allocator allocates its own, which is
+	// the shape. Returning length 0 is what makes the allocators take that path.
+	if (false) { return; }
+	NSUInteger length = std::max<NSUInteger>(kMVKEmergencyRegionLength,
+											 device->getPhysicalDevice()->getMetalFeatures()->mtlBufferAlignment);
+	for (uint32_t role = 0; role < kMVKEmergencyRegionRoleCount; role++) {
+		pBuffers[role] = mvkNewEmergencyRegion(device, role, mvkEmergencyRegionStorageMode(role), false, length);
+	}
+	*pLength = length;
+}
+
+void mvkDestroyDeviceEmergencyRegions(MVKDevice* device, id<MTLBuffer>* pBuffers, NSUInteger length) {
+	for (uint32_t role = 0; role < kMVKEmergencyRegionRoleCount; role++) {
+		mvkReleaseEmergencyRegion(device, pBuffers[role], role, false, length);
+		pBuffers[role] = nil;
+	}
+}
+
 MVKMTLBufferAllocator::MVKMTLBufferAllocator(MVKDevice* device, NSUInteger maxRegionLength, bool makeThreadSafe, bool isDedicated, MTLStorageMode mtlStorageMode) : MVKBaseDeviceObject(device) {
 	_maxAllocationLength = std::max<NSUInteger>(maxRegionLength, getMetalFeatures().mtlBufferAlignment);
 	_isThreadSafe = makeThreadSafe;
@@ -277,9 +376,67 @@ MVKMTLBufferAllocator::MVKMTLBufferAllocator(MVKDevice* device, NSUInteger maxRe
         _regionPools.push_back(new MVKMTLBufferAllocationPool(device, allocLen, makeThreadSafe, isDedicated, mtlStorageMode));
         allocLen <<= 1;
     }
+
+    // the emergency region, in the allocator's OWN storage mode so the private/dedicated
+    // allocators get private regions and the shared one gets a region whose getContents() works.
+    // the MTLBuffer is BORROWED from the device, which created one per role at
+    // vkCreateDevice, so N command pools cost one region set instead of N. Nothing else about the
+    // region moves — same length, same storage mode, same residency, same non-volatile marking,
+    // same serve predicate, same report.
+    _emergencyRegionLength = std::max<NSUInteger>(kMVKEmergencyRegionLength, getMetalFeatures().mtlBufferAlignment);
+    uint32_t role = mvkEmergencyRegionRole(isDedicated, mtlStorageMode);
+    _emergencyOwnRole = role;
+    // ⚠ TWO CASES STILL ALLOCATE HERE, and BOTH are deliberate.
+    //      device creates nothing and its getEmergencyRegionLength() is 0.
+    //   2. A storage mode the role table does not carry. Today no such allocator is constructed
+    //      (MVKCommandEncodingPool builds exactly Shared / Private / dedicated-Private), but the
+    //      constructor is public and takes an arbitrary MTLStorageMode: silently handing such an
+    //      allocator a Shared region when it asked for Managed would break "the region is in the
+    //      allocator's OWN storage mode", which the getContents() half of the serve depends on.
+    // reaches every one of them and there is still exactly one MTLDevice buffer allocation site.
+    //
+    // ⚠ A NIL DEVICE REGION IS NOT A REASON TO ALLOCATE ONE HERE. If the device asked for its
+    // three and Metal refused one, the honest answer is the report-then-refuse path, not a
+    // per-pool retry that would quietly restore the very cost removed — under memory pressure,
+    // which is when this matters, that retry is also the least likely to succeed.
+    bool roleMismatch = (mtlStorageMode != mvkEmergencyRegionStorageMode(role));
+    id<MTLBuffer> embMTLBuff = nil;
+    if (roleMismatch || getDevice()->getEmergencyRegionLength() == 0) {
+        _ownedEmergencyMTLBuffer = mvkNewEmergencyRegion(getDevice(), role, mtlStorageMode, true, _emergencyRegionLength);
+        embMTLBuff = _ownedEmergencyMTLBuffer;
+    } else {
+        embMTLBuff = getDevice()->getEmergencyMTLBuffer(role);	// may be nil: Metal or the test knob refused it
+    }
+    if (embMTLBuff) {
+        // ⚠ _pool is a REAL pool, deliberately NOT nullptr. MVKMTLBufferAllocation::
+        // getVulkanAPIObject() dereferences _pool, and MVKBaseObject::reportMessage() calls that
+        // on any object handed to it — so a nullptr sentinel would arm a second null dereference
+        // inside the very reporting path this fix exists to reach. It must be one of THIS
+        // allocator's pools even when the MTLBuffer is the device's, which is why _emergencyAlloc
+        // stays per-allocator while the buffer does not.
+        _emergencyAlloc = new MVKMTLBufferAllocation(_regionPools[0], embMTLBuff, 0,
+                                                    _emergencyRegionLength, UINT64_MAX, true);
+    }
 }
 
 MVKMTLBufferAllocator::~MVKMTLBufferAllocator() {
     mvkDestroyContainerContents(_regionPools);
+    // torn down AFTER the pools. (⚠ THIS ORDER DOES NOT MAKE A LATE COMPLETION HANDLER SAFE,
+    // and an earlier revision of this comment claimed it did. A handler that still named the region
+    // would call returnToPool() -> _pool->returnAllocation(this), and _emergencyAlloc->_pool IS
+    // _regionPools[0] — the pool this order destroys FIRST. So neither order is safe, and the whole
+    // safety argument rests on MVKCommandEncoder::getTempMTLBuffer never registering a handler for
+    // an emergency allocation. Keep the order anyway: it is the one that is right if returnToPool()
+    // ever stops going through the pool.)
+    delete _emergencyAlloc;
+    _emergencyAlloc = nullptr;
+    // ONLY a region this allocator allocated itself. The device's regions outlive every
+    // command pool by construction and are released in ~MVKDevice; releasing one here would leave
+    // the surviving pools holding an MVKMTLBufferAllocation over freed memory — a use-after-free
+    // that the shape made impossible only because no two allocators ever shared a buffer.
+    // The role is recomputed rather than stored: _ownedEmergencyMTLBuffer is non-nil only on the
+    // two paths above, and both know it, but the accounting must name the same role either way.
+    mvkReleaseEmergencyRegion(getDevice(), _ownedEmergencyMTLBuffer, _emergencyOwnRole, true, _emergencyRegionLength);
+    _ownedEmergencyMTLBuffer = nil;
 }
 

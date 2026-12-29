@@ -2005,6 +2005,7 @@ VkResult MVKPhysicalDevice::getToolProperties(uint32_t* pToolCount, VkPhysicalDe
 
 #pragma mark Surfaces
 
+
 VkResult MVKPhysicalDevice::getSurfaceSupport(uint32_t queueFamilyIndex,
 											  MVKSurface* surface,
 											  VkBool32* pSupported) {
@@ -2014,9 +2015,32 @@ VkResult MVKPhysicalDevice::getSurfaceSupport(uint32_t queueFamilyIndex,
     isHeadless = _mtlDevice.isHeadless;
 #endif
 
-	// If this device is headless, the surface must be headless.
-	*pSupported = isHeadless ? surface->isHeadless() : wasConfigurationSuccessful();
-	return *pSupported ? VK_SUCCESS : surface->getConfigurationResult();
+	if (false) {
+		*pSupported = isHeadless ? (surface && surface->isHeadless()) : wasConfigurationSuccessful();
+		return *pSupported ? VK_SUCCESS : (surface ? surface->getConfigurationResult() : getConfigurationResult());
+	}
+
+	// If this device is headless, the surface must be headless, and lost surfaces must report
+	// VK_ERROR_SURFACE_LOST_KHR rather than masking behind physical-device configuration state.
+	bool isSurfaceSupported = surface && wasConfigurationSuccessful() && surface->wasConfigurationSuccessful() && (!isHeadless || surface->isHeadless());
+	if ( !isSurfaceSupported ) {
+		*pSupported = VK_FALSE;
+		return (surface && !surface->wasConfigurationSuccessful()) ? surface->getConfigurationResult() : getConfigurationResult();
+	}
+
+	// Every valid Metal queue family can schedule presentDrawable:, and VK_EXT_metal_surface /
+	// VK_EXT_headless_surface define presentation support as universal across all queue families
+	// (dEQP-VK.wsi.{metal,headless}.surface.query_presentation_support). Reject only out-of-bounds
+	// queueFamilyIndex values with VK_FALSE while keeping valid specialized CT/T queue families
+	// WSI-conformant.
+	auto qFams = getQueueFamilies();
+	if (queueFamilyIndex >= qFams.size()) {
+		*pSupported = VK_FALSE;
+		return VK_SUCCESS;
+	}
+
+	*pSupported = VK_TRUE;
+	return VK_SUCCESS;
 }
 
 VkResult MVKPhysicalDevice::getSurfaceCapabilities(VkSurfaceKHR surface,
@@ -4795,7 +4819,8 @@ MVKBuffer* MVKDevice::addBuffer(MVKBuffer* mvkBuff) {
 
 	lock_guard<mutex> lock(_rezLock);
 	_resources.push_back(mvkBuff);
-	if (mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
+	if ((!hasResidencySet() || false) &&
+		mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
 		_gpuAddressableBuffers.push_back(mvkBuff);
 	}
 	return mvkBuff;
@@ -4806,14 +4831,18 @@ MVKBuffer* MVKDevice::removeBuffer(MVKBuffer* mvkBuff) {
 
 	lock_guard<mutex> lock(_rezLock);
 	mvkRemoveFirstOccurance(_resources, mvkBuff);
-	if (mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
+	if ((!hasResidencySet() || false) &&
+		mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
 		mvkRemoveFirstOccurance(_gpuAddressableBuffers, mvkBuff);
 	}
 	return mvkBuff;
 }
 
 void MVKDevice::encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage) {
+	if (hasResidencySet() && !false) { return; }
+	_bdaUseResourceCalls.fetch_add(1, std::memory_order_relaxed);
 	lock_guard<mutex> lock(_rezLock);
+	_bdaUseResourceBuffers.fetch_add(_gpuAddressableBuffers.size(), std::memory_order_relaxed);
 	for (auto& buff : _gpuAddressableBuffers) {
 		resources.add(buff->getMTLBuffer(), stage, true);
 	}
@@ -5900,4 +5929,153 @@ uint64_t mvkGetLocationID(id<MTLDevice> mtlDevice) {
 #endif
 
 	return hash;
+}
+
+id<MTLIndirectCommandBuffer> MVKDevice::acquirePooledDrawICB(bool isMesh, uint32_t bucket, bool& outContended) {
+	if (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) == 0) {
+		outContended = false;
+		return nil;
+	}
+	if (!_drawICBPoolLock.try_lock()) {
+		outContended = true;
+		_drawICBPoolLock.lock();
+	} else {
+		outContended = false;
+	}
+	auto& pool = isMesh ? _meshDrawsICBs : _plainDrawsICBs;
+	uint8_t& n = pool.counts[bucket];
+	id<MTLIndirectCommandBuffer> hit = nil;
+	if (n > 0) {
+		hit = pool.icbs[bucket][--n];
+		pool.icbs[bucket][n] = nil;
+		uint64_t bytes = MVKDeviceDrawICBPool::bytesForBucket(bucket, isMesh);
+		_retainedDrawICBBytes = (_retainedDrawICBBytes >= bytes) ? (_retainedDrawICBBytes - bytes) : 0;
+	}
+	_drawICBPoolLock.unlock();
+	return hit;
+}
+
+bool MVKDevice::returnPooledDrawICB(bool isMesh, uint32_t bucket, id<MTLIndirectCommandBuffer> icb) {
+	if (!icb) { return false; }
+	uint32_t cap = MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh);
+	if (cap == 0) { return false; }
+	uint64_t bytes = MVKDeviceDrawICBPool::bytesForBucket(bucket, isMesh);
+	std::lock_guard<std::mutex> lock(_drawICBPoolLock);
+	auto& pool = isMesh ? _meshDrawsICBs : _plainDrawsICBs;
+	uint8_t& n = pool.counts[bucket];
+	if (n < cap && (_retainedDrawICBBytes + bytes) <= MVKDeviceDrawICBPool::kMaxRetainedBytes) {
+		pool.icbs[bucket][n++] = icb;
+		_retainedDrawICBBytes += bytes;
+		return true;
+	}
+	return false;
+}
+
+void MVKDevice::releaseFreeDrawICBs() {
+	std::lock_guard<std::mutex> lock(_drawICBPoolLock);
+	for (auto* pool : { &_meshDrawsICBs, &_plainDrawsICBs }) {
+		for (uint32_t b = 0; b < MVKDeviceDrawICBPool::kBucketCount; b++) {
+			for (uint32_t i = 0; i < pool->counts[b]; i++) {
+				[pool->icbs[b][i] release];
+				pool->icbs[b][i] = nil;
+			}
+			pool->counts[b] = 0;
+		}
+	}
+	_retainedDrawICBBytes = 0;
+}
+
+void MVKDevice::recordCommandBufferCompletionPerf(uint64_t startTime, id<MTLCommandBuffer> mtlCB) {
+	if (!_isPerformanceTracking) { return; }
+	updateActivityPerformance(_performanceStats.queue.mtlCommandBufferExecution, mvkGetElapsedMilliseconds(startTime));
+	if (mtlCB) {
+		const double gpuStart = mtlCB.GPUStartTime;
+		const double gpuEnd = mtlCB.GPUEndTime;
+		if (std::isfinite(gpuStart) && std::isfinite(gpuEnd) && gpuStart > 0.0 && gpuEnd > gpuStart && gpuEnd < 1.8e10) {
+			updateActivityPerformance(_performanceStats.device.mtlCommandBufferGPUExecution, (gpuEnd - gpuStart) * 1000.0);
+		}
+	}
+}
+
+void MVKDevice::noteASConditionAllocation(bool pooled) {
+	if (pooled) {
+		_asConditionPooledCount.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		_asConditionUnpooledCount.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+#if MVK_XCODE_16
+void MVKDevice::releaseResidencyAllocation(id<MTLAllocation> allocation) {
+	if (!allocation) { return; }
+	removeResidency(allocation);
+	[allocation release];
+}
+#endif
+
+void MVKDevice::reapDeferredResidencyAllocations() {
+#if MVK_XCODE_16
+	if (_pendingRetainedResidencyCount.load(std::memory_order_seq_cst) == 0) { return; }
+	MVKSmallVector<id<MTLAllocation>, 16> toRelease;
+	{
+		std::lock_guard<std::mutex> lock(_retainedResidencyLock);
+		uint32_t reapedCount = 0;
+		size_t writeIdx = 0;
+		for (size_t i = 0; i < _deferredResidencyBatches.size(); i++) {
+			auto& batch = _deferredResidencyBatches[i];
+			bool ready = true;
+			for (const auto& w : batch.waits) {
+				if (w.queue->getCompletedRetainTicket() < w.targetTicket) {
+					ready = false;
+					break;
+				}
+			}
+			if (ready) {
+				reapedCount += (uint32_t)batch.allocations.size();
+				for (id<MTLAllocation> a : batch.allocations) {
+					toRelease.push_back(a);
+				}
+			} else {
+				if (writeIdx != i) {
+					_deferredResidencyBatches[writeIdx] = std::move(batch);
+				}
+				writeIdx++;
+			}
+		}
+		if (writeIdx < _deferredResidencyBatches.size()) {
+			_deferredResidencyBatches.resize(writeIdx);
+		}
+		if (reapedCount > 0) {
+			_pendingRetainedResidencyCount.fetch_sub(reapedCount, std::memory_order_seq_cst);
+		}
+	}
+	for (id<MTLAllocation> a : toRelease) {
+		removeResidency(a);
+		[a release];
+	}
+#endif
+}
+
+void MVKDevice::drainAllDeferredResidencyAllocations() {
+#if MVK_XCODE_16
+	MVKSmallVector<id<MTLAllocation>, 16> toRelease;
+	{
+		std::lock_guard<std::mutex> lock(_retainedResidencyLock);
+		uint32_t drainedCount = 0;
+		for (auto& batch : _deferredResidencyBatches) {
+			drainedCount += (uint32_t)batch.allocations.size();
+			for (id<MTLAllocation> a : batch.allocations) {
+				toRelease.push_back(a);
+			}
+		}
+		_deferredResidencyBatches.clear();
+		if (drainedCount > 0) {
+			_pendingRetainedResidencyCount.store(0, std::memory_order_seq_cst);
+		}
+	}
+	for (id<MTLAllocation> a : toRelease) {
+		removeResidency(a);
+		[a release];
+	}
+#endif
 }

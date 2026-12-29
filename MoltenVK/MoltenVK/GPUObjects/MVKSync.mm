@@ -229,8 +229,37 @@ MVKSemaphoreSingleQueue::~MVKSemaphoreSingleQueue() = default;
 #pragma mark -
 #pragma mark MVKSemaphoreMTLEvent
 
-void MVKSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
-	if (mtlCmdBuff) { [mtlCmdBuff encodeWaitForEvent: _mtlEvent value: _mtlEventValue++]; }
+
+uint64_t MVKSemaphoreMTLEvent::reserveSignalToken() {
+	if (false) { return 0; }
+	uint64_t cur = _tokenState.load(std::memory_order_relaxed);
+	for (;;) {
+		uint64_t tok = cur >> 1;
+		uint64_t nextTok = (cur & 1ull) ? (tok + 1) : tok;
+		uint64_t next = (nextTok << 1) | 1ull;
+		if (_tokenState.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			return nextTok;
+		}
+	}
+}
+
+uint64_t MVKSemaphoreMTLEvent::reserveWaitToken() {
+	if (false) { return 0; }
+	uint64_t cur = _tokenState.load(std::memory_order_relaxed);
+	for (;;) {
+		uint64_t tok = cur >> 1;
+		uint64_t next = ((tok + 1) << 1) | 0ull;
+		if (_tokenState.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			return tok;
+		}
+	}
+}
+
+void MVKSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
+	if (mtlCmdBuff) {
+		uint64_t tok = value ? value : (false ? _mtlEventValue++ : reserveWaitToken());
+		[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: tok];
+	}
 }
 
 void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
@@ -249,18 +278,21 @@ MVKSemaphoreMTLEvent::MVKSemaphoreMTLEvent(MVKDevice* device,
 										   const VkSemaphoreCreateInfo* pCreateInfo,
 										   const VkExportMetalObjectCreateInfoEXT* pExportInfo,
 										   const VkImportMetalSharedEventInfoEXT* pImportInfo) : MVKSemaphore(device, pCreateInfo) {
+	uint64_t initVal = 1;
 	// In order of preference, import a MTLSharedEvent,
 	// create a MTLSharedEvent, or create a MTLEvent.
 	if (pImportInfo && pImportInfo->mtlSharedEvent) {
 		_mtlEvent = [pImportInfo->mtlSharedEvent retain];		// retained
-		_mtlEventValue = pImportInfo->mtlSharedEvent.signaledValue + 1;
+		initVal = pImportInfo->mtlSharedEvent.signaledValue + 1;
 	} else if (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT) {
 		_mtlEvent = [getMTLDevice() newSharedEvent];	//retained
-		_mtlEventValue = ((id<MTLSharedEvent>)_mtlEvent).signaledValue + 1;
+		initVal = ((id<MTLSharedEvent>)_mtlEvent).signaledValue + 1;
 	} else {
 		_mtlEvent = [getMTLDevice() newEvent];			//retained
-		_mtlEventValue = 1;
+		initVal = 1;
 	}
+	_mtlEventValue = initVal;
+	_tokenState.store(initVal << 1, std::memory_order_release);
 }
 
 MVKSemaphoreMTLEvent::~MVKSemaphoreMTLEvent() {
@@ -324,28 +356,60 @@ void MVKTimelineSemaphoreMTLEvent::signal(const VkSemaphoreSignalInfo* pSignalIn
 }
 
 bool MVKTimelineSemaphoreMTLEvent::registerWait(MVKFenceSitter* sitter, const VkSemaphoreWaitInfo* pWaitInfo, uint32_t index) {
-	if (_mtlEvent.signaledValue >= pWaitInfo->pValues[index]) { return true; }
+	const uint64_t waitVal = pWaitInfo->pValues[index];
+	if (_mtlEvent.signaledValue >= waitVal) { return true; }
 	lock_guard<mutex> lock(_lock);
-	sitter->await();
-	auto addRslt = _sitters.insert(sitter);
-	if (addRslt.second) {
-		retain();
-		_device->addSemaphore(&sitter->_blocker);
-		[_mtlEvent notifyListener: sitter->getMTLSharedEventListener()
-						  atValue: pWaitInfo->pValues[index]
-							block: ^(id<MTLSharedEvent>, uint64_t) {
-			lock_guard<mutex> blockLock(_lock);
-			if (_sitters.count(sitter)) { sitter->signaled(); }
-			release();
-		}];
+	if (_mtlEvent.signaledValue >= waitVal) { return true; }
+	bool firstForSitter = true;
+	for (const auto& entry : _waitEntries) {
+		if (entry.sitter == sitter) {
+			if (entry.waitValue == waitVal) { return false; }
+			firstForSitter = false;
+		}
 	}
+	sitter->await();
+	auto token = std::make_shared<WaitToken>(sitter);
+	_waitEntries.push_back({ sitter, waitVal, token });
+	if (firstForSitter) {
+		_device->addSemaphore(&sitter->_blocker);
+	}
+	[_mtlEvent notifyListener: sitter->getMTLSharedEventListener()
+					  atValue: waitVal
+						block: ^(id<MTLSharedEvent>, uint64_t) {
+		lock_guard<mutex> tokLock(token->lock);
+		if (token->alive && token->sitter) {
+			token->sitter->signaled();
+			token->alive = false;
+		}
+	}];
 	return false;
 }
 
 void MVKTimelineSemaphoreMTLEvent::unregisterWait(MVKFenceSitter* sitter) {
-	lock_guard<mutex> lock(_lock);
-	_device->removeSemaphore(&sitter->_blocker);
-	_sitters.erase(sitter);
+	MVKSmallVector<std::shared_ptr<WaitToken>, 4> cancelled;
+	{
+		lock_guard<mutex> lock(_lock);
+		size_t writeIdx = 0;
+		for (size_t i = 0; i < _waitEntries.size(); i++) {
+			if (_waitEntries[i].sitter == sitter) {
+				cancelled.push_back(std::move(_waitEntries[i].token));
+			} else {
+				if (writeIdx != i) { _waitEntries[writeIdx] = std::move(_waitEntries[i]); }
+				writeIdx++;
+			}
+		}
+		if (writeIdx != _waitEntries.size()) {
+			_waitEntries.resize(writeIdx);
+		}
+		if (!cancelled.empty()) {
+			_device->removeSemaphore(&sitter->_blocker);
+		}
+	}
+	for (auto& token : cancelled) {
+		lock_guard<mutex> tokLock(token->lock);
+		token->alive = false;
+		token->sitter = nullptr;
+	}
 }
 
 MVKTimelineSemaphoreMTLEvent::MVKTimelineSemaphoreMTLEvent(MVKDevice* device,
@@ -365,6 +429,19 @@ MVKTimelineSemaphoreMTLEvent::MVKTimelineSemaphoreMTLEvent(MVKDevice* device,
 }
 
 MVKTimelineSemaphoreMTLEvent::~MVKTimelineSemaphoreMTLEvent() {
+	MVKSmallVector<std::shared_ptr<WaitToken>, 4> leftover;
+	{
+		lock_guard<mutex> lock(_lock);
+		for (auto& entry : _waitEntries) {
+			leftover.push_back(std::move(entry.token));
+		}
+		_waitEntries.clear();
+	}
+	for (auto& token : leftover) {
+		lock_guard<mutex> tokLock(token->lock);
+		token->alive = false;
+		token->sitter = nullptr;
+	}
     [_mtlEvent release];
 }
 

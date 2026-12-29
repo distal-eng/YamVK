@@ -29,9 +29,12 @@
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKCodec.h"
+#include <atomic>
 #include <memory>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <IOKit/IOReturn.h>		// kIOReturnCannotLock — the vend stamp's AvoidSync refusal
+									// (IOSurfaceRef.h alone does not declare it)
 
 #import "MTLSamplerDescriptor+MoltenVK.h"
 #import "CAMetalLayer+MoltenVK.h"
@@ -925,9 +928,9 @@ MVKImageMemoryBinding::MVKImageMemoryBinding(MVKDevice* device, MVKImage* image,
 MVKImageMemoryBinding::~MVKImageMemoryBinding() {
 	if (_deviceMemory) { MVKDeviceMemory::removeImageMemoryBinding(&_deviceMemory, this); }
 	if (_ownsTexelBuffer) {
-		_device->removeResidency(_mtlTexelBuffer);
 		_device->getLiveResources().remove(_mtlTexelBuffer);
-		[_mtlTexelBuffer release];
+		_device->releaseResidencyAllocation(_mtlTexelBuffer);
+		_mtlTexelBuffer = nil;
 	}
 }
 
@@ -2094,6 +2097,23 @@ static void signal(MVKFence* fence) {
 	if (fence) { fence->signal(); }
 }
 
+
+static void retainUnreadyBinarySignal(MVKSwapchainSignaler& signaler) {
+	if ( !false &&
+		 signaler.semaphore &&
+		 signaler.semaphore->getSemaphoreType() == VK_SEMAPHORE_TYPE_BINARY ) {
+		signaler.semaphore->retainUnreadySignal();
+		signaler.hasUnreadySignal = true;
+	}
+}
+
+static void releaseUnreadyBinarySignal(MVKSwapchainSignaler& signaler) {
+	if (signaler.hasUnreadySignal) {
+		if (signaler.semaphore) { signaler.semaphore->releaseUnreadySignal(); }
+		signaler.hasUnreadySignal = false;
+	}
+}
+
 // Signal the semaphore and fence and tell them that they are no longer being tracked for future signaling.
 static void signalAndUntrack(const MVKSwapchainSignaler& signaler) {
 	signal(signaler.semaphore, signaler.semaphoreSignalToken, nil);
@@ -2143,6 +2163,241 @@ VkResult MVKPresentableSwapchainImage::acquireAndSignalWhenAvailable(MVKSemaphor
 	return getConfigurationResult();
 }
 
+static const char* mvkPresentObsPath();		// defined below, beside the P/C/D records
+
+// Diagnostic test knob: force the first
+// N nextDrawable calls in this process to come back nil, so the retry loop below, its
+// 'N' record, and the pool-exhaustion error path are all gateable. Real starvation needs
+// a compositor holding drawables, which a headless gate cannot produce — and starvation
+// is exactly what MVK_CLAMP_MAX_DRAWABLES=2 risks in-game
+// (layer-present contract failure mode), so the path must
+// not be first exercised on live glass. Parsed once; 0 = off = the shipped state.
+
+// Vend stamp (MVK_VEND_STAMP=1, eligibility discriminator — vend-stamp design).
+// profiling proved the band storm's rewind depth is (surfaces in rotation) − 1 and frame-rate
+// invariant: the glass shows the OLDEST surface, fully written but stale, so the defect is
+// SELECTION at the latch, not write visibility. What that leg could not say is WHEN in a
+// surface's life the wrong latch happens — which is the driver in the fix road:
+//
+//   H-postvend  the compositor latches the surface's LIVE memory after we re-vend it
+//               (a checked-out surface is still eligible). Ours to close, at release time.
+//   H-prevend   the compositor re-displays it from its OWN bookkeeping before we touch it
+//               again. Release timing is then irrelevant and the fix space is pacing.
+//
+// The discriminator: an IOSurface is shared memory, so CPU-write a marker into the surface
+// AT VEND, before the game is ever handed the texture. The game overdraws the whole frame
+// every frame, so healthy glass never shows it. A rewind frame CARRYING the marker is the
+// glass reading live post-vend memory (H-postvend); rewind frames never carrying it, with
+// healthy W delivery, put the latch source before the vend (H-prevend). No command buffer,
+// no Metal ordering question, no framebufferOnly interaction — the same property the P
+// record's iosid read already relies on.
+//
+// Armed by the exact string "1" (the MVK_ATOMIC64_LOCK_FREE_UNSAFE parse rule): this
+// writes into the surface the compositor scans, so it must not switch on for a typo.
+// Diagnostic only, never default-on.
+static bool mvkVendStampEnabled() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_VEND_STAMP");
+		return s && s[0] == '1' && s[1] == '\0';
+	}();
+	return on;
+}
+
+// Diagnostic test knob: skip the AvoidSync
+// attempt so the SYNCING fallback below is the path taken. A synthetic CLI layer's
+// drawables always lock clean — measured 6/6 — so the fallback is unreachable in a gate
+// without forcing it, and the fallback is exactly the path the in-game leg runs on.
+
+// 64x16 px of alternating 8-px columns, solid white / solid black. High contrast and high
+// horizontal variance: trivially detectable in gray at any sane threshold by column-phase
+// correlation, and unlike anything the overlay renders. Position is drawable px (2568,272)
+// — inside the profiling windowtap crop (464x300+2560+11 => crop-relative (8,261)), below the
+// overlay's tuple table and clear of its counter line, so the tap needs no changes to see
+// it at native res. application drawable measured native resolution BGRA8Unorm.
+static constexpr uint32_t kMVKVendStampW = 64;
+static constexpr uint32_t kMVKVendStampH = 16;
+static constexpr uint32_t kMVKVendStampCol = 8;		// px per stripe column
+static constexpr uint32_t kMVKVendStampX = 2568;
+static constexpr uint32_t kMVKVendStampY = 272;
+static std::atomic<uint64_t> _mvkVendStampSkips{0};
+
+// One stamp per fresh vend, never per call. Emits a W record per vend when the obs channel
+// is armed — ok=1 delivered, ok=0 skipped with why= and a cumulative skipped= count.
+// ⚠ Every skip is EVIDENCE, not noise: a run of why=lock says the surface had pending GPU
+// work at vend time, which is itself about eligibility. A silent skip would read as
+// "marker absent" and vote H-prevend on an instrument failure.
+static void mvkVendStampDrawable(id<CAMetalDrawable> mtlDrwbl, void* obsSwapchain) {
+	const char* why = nullptr;		// nullptr == the stamp landed
+	const char* via = "avoidsync";	// which lock path carried it — the perturbation meter
+	kern_return_t lockRslt = KERN_SUCCESS;
+	uint64_t lockNs = 0;
+	uint32_t iosid = 0;
+
+	id<MTLTexture> tex = mtlDrwbl.texture;
+	IOSurfaceRef srf = tex.iosurface;
+	MTLPixelFormat fmt = tex ? tex.pixelFormat : MTLPixelFormatInvalid;
+	if ( !srf ) {
+		why = "nosrf";
+	} else {
+		iosid = (uint32_t)IOSurfaceGetID(srf);
+		// The pattern below is 4 bytes per pixel. Writing it into a surface of any other
+		// texel size would corrupt the frame the compositor scans, so gate on both the
+		// Metal format and the surface's own bytes-per-element.
+		if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatBGRA8Unorm_sRGB) {
+			why = "fmt";
+		} else if (IOSurfaceGetBytesPerElement(srf) != 4) {
+			why = "bpe";
+		} else if (IOSurfaceGetWidth(srf) < kMVKVendStampX + kMVKVendStampW ||
+				   IOSurfaceGetHeight(srf) < kMVKVendStampY + kMVKVendStampH) {
+			why = "size";
+		} else {
+			// Write-only: kIOSurfaceLockAvoidSync skips the GPU->CPU readback we do not
+			// want to pay for at vend. ⚠ Such a lock CAN FAIL — IOSurfaceTypes.h says a
+			// lock that would require a readback returns kIOReturnCannotLock — so the
+			// return is checked and a failure is counted, never assumed away.
+			//
+			// ⚠ MEASURED IN-GAME earlier (profiling run 1, aborted): Some applications refuse the
+			// AvoidSync lock on 6,372 of 6,381 vends with exactly that code. The nine that
+			// landed were the FIRST vend of each of the five swapchains — a brand-new
+			// surface is CPU-lockable; once it has been rendered into and displayed, its
+			// authoritative copy is GPU-side and any CPU access needs a readback. That is
+			// a property of real composited drawables, and a synthetic CLI layer does NOT
+			// have it (the gate's locks are clean 6/6), which is why this can only be
+			// discovered in-game.
+			//
+			// So the stamp pays the readback rather than not existing: on
+			// kIOReturnCannotLock, re-lock WITHOUT AvoidSync. The cost is a CPU stall on
+			// the caller's thread, per vend, and it is MEASURED into the W record
+			// (via=/lockus=) instead of assumed — the leg reads that against profiling
+			// achieved rate before any verdict is taken from it. The GPU-blit alternative
+			// is deliberately not taken here: that family froze 2/2 legs
+			// (internal architecture) and is disabled by default.
+			//
+			// The unlock options must MATCH the options the successful lock used, so the
+			// path taken is tracked rather than re-derived.
+			IOSurfaceLockOptions lockOpts = kIOSurfaceLockAvoidSync;
+			uint64_t lockStart = mvkGetRuntimeNanoseconds();
+			lockRslt = false ? kIOReturnCannotLock
+												   : IOSurfaceLock(srf, lockOpts, NULL);
+			if (lockRslt == kIOReturnCannotLock) {
+				lockOpts = 0;
+				via = "sync";
+				lockRslt = IOSurfaceLock(srf, lockOpts, NULL);
+			}
+			lockNs = mvkGetRuntimeNanoseconds() - lockStart;
+			if (lockRslt != KERN_SUCCESS) {
+				why = "lock";
+			} else {
+				uint8_t* base = (uint8_t*)IOSurfaceGetBaseAddress(srf);
+				size_t bpr = IOSurfaceGetBytesPerRow(srf);		// never width*4
+				if (base && bpr >= (size_t)(kMVKVendStampX + kMVKVendStampW) * 4) {
+					// White/black are channel-order invariant, so this is correct for
+					// either 8-bit BGRA/RGBA ordering the surface may carry.
+					for (uint32_t y = 0; y < kMVKVendStampH; y++) {
+						uint32_t* row = (uint32_t*)(base + (size_t)(kMVKVendStampY + y) * bpr);
+						for (uint32_t x = 0; x < kMVKVendStampW; x++) {
+							row[kMVKVendStampX + x] = ((x / kMVKVendStampCol) & 1) ? 0xFF000000u
+																				   : 0xFFFFFFFFu;
+						}
+					}
+				} else {
+					why = "stride";
+				}
+				IOSurfaceUnlock(srf, lockOpts, NULL);		// SAME options as the lock
+			}
+		}
+	}
+
+	bool ok = (why == nullptr);
+	uint64_t skips = ok ? _mvkVendStampSkips.load(std::memory_order_relaxed)
+						: _mvkVendStampSkips.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (const char* obsPath = mvkPresentObsPath()) {
+		// via=/lockus= are the instrument's own cost meter: in-game every stamp rides
+		// the syncing path, so lockus is the per-frame stall the leg is paying and
+		// must be read against profiling achieved rate before any verdict.
+		mvkAppendPresentObsFmt(obsPath,
+							   "W t=%llu sc=%p iosid=%u ok=%d why=%s via=%s lockus=%.1f "
+							   "rslt=0x%x skipped=%llu\n",
+							   (unsigned long long)mvkGetRuntimeNanoseconds(), obsSwapchain, iosid,
+							   ok ? 1 : 0, ok ? "ok" : why, via, (double)lockNs / 1.0e3,
+							   (unsigned)lockRslt, (unsigned long long)skips);
+	}
+}
+
+// R record (present-late ). The mirror image of the stamp above: read the
+// SAME cells back, from the CPU, inside the present CB's completed handler. The game
+// overdraws the whole frame every frame, so at C the marker is gone (marker=0) if the render
+// has landed in the surface, and intact (marker=1) if it has not. Joined to the tap that one
+// bit separates the two mechanisms nothing else can tell apart — "the memory was correct and
+// the compositor showed something else" from "Metal called the present CB complete with
+// the frame's writes not in the surface".
+//
+// ⚠ DELIBERATE DEVIATION FROM THE PRE-REGISTERED TEXT, and the reason is the whole
+// measurement. The design said to mirror the stamp's lock convention — AvoidSync first, plain
+// lock as fallback. That is correct for the stamp, which WRITES and therefore does not want a
+// GPU->CPU readback. It is WRONG here: kIOSurfaceLockAvoidSync means "I will not read the
+// data", so a lock that took it would hand back a CPU-side copy that has not been synchronised
+// with the GPU's writes. The last CPU write to these cells is the stamp itself, so an
+// AvoidSync read would report marker=1 — "render not landed" — on EVERY present regardless of
+// the truth. A false incomplete-write verdict would send the next
+// leg hunting a MoltenVK ordering bug that does not exist. So the read takes
+// kIOSurfaceLockReadOnly alone, which synchronises; ReadOnly is also the flag that promises
+// not to invalidate anyone's cached copy, so this perturbs the compositor strictly less than
+// the stamp already does. via= keeps the W record's vocabulary and can only ever read "sync"
+// (there is no AvoidSync path to take) or "fail".
+static void mvkReadbackMarker(IOSurfaceRef srf, uint64_t serial, void* obsSwapchain) {
+	int marker = -1;					// -1 == could not read: no surface, bounds, or lock refused
+	const char* via = "fail";
+	uint64_t lockNs = 0;
+	uint32_t iosid = 0;
+	kern_return_t lockRslt = KERN_SUCCESS;
+
+	// Same guards as the stamp, and for the same reason: a surface that could not have been
+	// stamped must report "could not read", never "no marker" — the latter is a claim about
+	// the render, and it would be a lie told by the instrument.
+	if (srf) {
+		iosid = (uint32_t)IOSurfaceGetID(srf);
+		if (IOSurfaceGetBytesPerElement(srf) == 4 &&
+			IOSurfaceGetWidth(srf) >= kMVKVendStampX + kMVKVendStampW &&
+			IOSurfaceGetHeight(srf) >= kMVKVendStampY + kMVKVendStampH) {
+
+			IOSurfaceLockOptions lockOpts = kIOSurfaceLockReadOnly;
+			uint64_t lockStart = mvkGetRuntimeNanoseconds();
+			lockRslt = IOSurfaceLock(srf, lockOpts, NULL);
+			lockNs = mvkGetRuntimeNanoseconds() - lockStart;
+			if (lockRslt == KERN_SUCCESS) {
+				via = "sync";
+				uint8_t* base = (uint8_t*)IOSurfaceGetBaseAddress(srf);
+				size_t bpr = IOSurfaceGetBytesPerRow(srf);		// never width*4
+				if (base && bpr >= (size_t)(kMVKVendStampX + kMVKVendStampW) * 4) {
+					// The stamp's own stripe pattern, checked cell for cell. Exact equality
+					// is the right test on both ends because both ends are CPU writes of
+					// constants: anything the GPU rendered over these pixels — including a
+					// partial overdraw — breaks it and reads as landed.
+					marker = 1;
+					for (uint32_t y = 0; y < kMVKVendStampH && marker; y++) {
+						uint32_t* row = (uint32_t*)(base + (size_t)(kMVKVendStampY + y) * bpr);
+						for (uint32_t x = 0; x < kMVKVendStampW; x++) {
+							uint32_t want = ((x / kMVKVendStampCol) & 1) ? 0xFF000000u
+																		: 0xFFFFFFFFu;
+							if (row[kMVKVendStampX + x] != want) { marker = 0; break; }
+						}
+					}
+				}
+				IOSurfaceUnlock(srf, lockOpts, NULL);		// SAME options as the lock
+			}
+		}
+	}
+
+	if (const char* obsPath = mvkPresentObsPath()) {
+		mvkAppendPresentObsFmt(obsPath,
+							   "R %llu t=%llu sc=%p iosid=%u marker=%d lockus=%.1f via=%s rslt=0x%x\n",
+							   (unsigned long long)serial,
+							   (unsigned long long)mvkGetRuntimeNanoseconds(), obsSwapchain, iosid,
+							   marker, (double)lockNs / 1.0e3, via, (unsigned)lockRslt);
+	}
+}
+
 // Calling nextDrawable may result in a nil drawable, or a drawable with no pixel format.
 // Attempt several times to retrieve a good drawable, and set an error to trigger the
 // swapchain to be re-established if one cannot be retrieved.
@@ -2174,6 +2429,38 @@ id<CAMetalDrawable> MVKPresentableSwapchainImage::getCAMetalDrawable() {
 // If not headless, retrieve the MTLTexture directly from the CAMetalDrawable.
 id<MTLTexture> MVKPresentableSwapchainImage::getMTLTexture(uint8_t planeIndex) {
 	return _mtlTextureHeadless ? _mtlTextureHeadless : getCAMetalDrawable().texture;
+}
+
+// Present-order observability (corruption-hunt rewind face): MVK_PRESENT_OBS_FILE=<path>
+// appends one 'P' record per present call (serial, swapchain, drawable identity, present
+// mode, call time, iosid= IOSurface ID of the drawable's texture — the recording-side
+// join key) and one 'D' record when CoreAnimation reports the drawable actually
+// reached the glass (presentedTime; 0 = never displayed). Post-leg: a D presentedTime
+// that DECREASES while P serials increase is a presentation-order inversion — the
+// mechanism class under test for the screen's backward time-steps. The 'V' record (view
+// plane ctor) marks any NON-IDENTITY view of a swapchain image; zero V records in a workload
+// leg explains the profiling swapview-fix null mechanistically. 'L' records (layer-tree
+// snapshots, MVK_PRESENT_OBS_LAYERTREE=1 — the copier discriminator) are emitted from
+// MVKSwapchain.mm at creation and every ~600th present. 'N' records (getCAMetalDrawable
+// above) mark a drawable acquire that had to retry (att>1, blocked=0) — the empty-pool
+// confound meter for a clamped-pool leg — OR, since perf13, one that merely BLOCKED
+// >= MVK_DRAWABLE_VEND_OBS_MS (default 4; blocked=1). The vend is lazy and reached from
+// inside vkCmd*, so before that a blocking nextDrawable appeared in no record at all. 'W' records (MVK_VEND_STAMP=1, profiling) mark each fresh
+// vend and whether its CPU marker was written — the join key between a stamped surface
+// and the frame the windowtap saw it on. 'H' records (MVK_VEND_HOLD=1, profiling,
+// getCAMetalDrawable above) mark each vend whose wait ENGAGED — one per nextDrawable that
+// had to wait for this image's previous present to gain a displayed successor, with how
+// long it waited and why it stopped (confirmed / timeout / dying); a vend that found the
+// predicate already true logs nothing, and a reason=timeout means the wait gave up with the
+// replacement still not on glass, so residual rewinds are cross-checked against those times
+// before being read as fix failure. Appends across
+// launches — repoint the filename per leg, and disarm when the leg ends.
+static const char* mvkPresentObsPath() {
+	static const char* path = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_FILE");
+		return (s && *s) ? s : nullptr;
+	}();
+	return path;
 }
 
 // R record: one line every time an MVKImageViewPlane resolves its Metal texture view against a
@@ -2280,6 +2567,105 @@ static void mvkImagePlaneObsFormatRP(std::string& dst, const char* what, const v
 					   (int)isSwapchain, nRetired, (unsigned)viewPixFmt);
 }
 
+// PT record (present-late ): the wall-clock moment the present was
+// actually ISSUED to CoreAnimation, emitted from BOTH present paths at their own issue point.
+// ⚠ This, not Q's late=, is MVK_CONFIG_PRESENT_LATE's delivery proof: late= says the knob parsed,
+// while pt−P.t says the registration moved — ~0 ms when presentDrawable: is encoded at P, and
+// ~C−P (60-75 ms in real workloads) when [present] is called from the completed handler instead. A leg
+// flown on late= alone could not tell a working knob from a mis-sited edit.
+static void mvkPresentObsLogPT(uint64_t serial, uint64_t ptNs) {
+	if ( !serial ) { return; }
+	if (const char* obsPath = mvkPresentObsPath()) {
+		mvkAppendPresentObsFmt(obsPath, "PT %llu pt=%llu\n", (unsigned long long)serial,
+							   (unsigned long long)ptNs);
+	}
+}
+
+// Present-serial watermark (MVK_PRESENT_STAMP=1, profiling discriminator): stamp each
+// present's serial into the drawable as a machine-readable block, encoded on the PRESENT
+// command buffer — always the drawable's last writer, so the glass shows the stamp of
+// the present that latched it. Layout (native drawable pixels, bottom-right corner):
+// a 288x6 white locator bar over a 288x6 black bar over one 288x12 bit row of 24 12px
+// cells (6 magic bits 101101 + 18-bit serial, MSB first). The stamp ALTERNATES between
+// two vertical slots by serial parity (32 px apart): a frame whose app content landed
+// overdraws the previous cycle's stamp, so ONE valid stamp appears; a pool-ghost frame
+// (drawable latched with its own previous content — the rewind suspect) still carries
+// the OLD stamp in the other-parity slot PLUS the new one on top: TWO valid stamps on
+// one glass frame convict the driver side, monotone single stamps with rewinding content
+// exonerate it. Decoder: tests
+static bool mvkPresentStampEnabled() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_PRESENT_STAMP");
+		return s && strtoul(s, nullptr, 0) != 0;
+	}();
+	return on;
+}
+
+// Strict present (MVK_PRESENT_STRICT=1, profiling mechanism A/B + candidate rewind fix):
+static constexpr uint32_t kMVKStampCells = 24;
+static constexpr uint32_t kMVKStampCell = 12;		// px per bit cell
+static constexpr uint32_t kMVKStampW = kMVKStampCells * kMVKStampCell;
+static constexpr uint32_t kMVKStampBarH = 6;
+static constexpr uint32_t kMVKStampBitH = 12;
+static constexpr uint32_t kMVKStampH = 2 * kMVKStampBarH + kMVKStampBitH;	// 24
+static constexpr uint32_t kMVKStampSlotStride = 32;
+static constexpr uint32_t kMVKStampMargin = 24;
+
+static void mvkEncodePresentStamp(id<MTLCommandBuffer> mtlCmdBuff, id<MTLTexture> tex, uint64_t serial) {
+	// ⚠ The buffer layout below is 4 bytes per pixel. Stamping a swapchain of any other
+	// texel size through copyFromBuffer is undefined GPU behavior (a mismatched-stride
+	// blit into the surface the compositor scans) — gate hard on the 8-bit 4-channel
+	// formats. The S record logs EVERY refusal reason (format or size) before any guard,
+	// so a leg where the stamp never ran says so in the log instead of reading as clean.
+	MTLPixelFormat fmt = tex ? tex.pixelFormat : MTLPixelFormatInvalid;
+	bool stampable = (fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB ||
+					  fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatRGBA8Unorm_sRGB);
+	bool bigEnough = tex && tex.width >= kMVKStampW + 2 * kMVKStampMargin &&
+					 tex.height >= kMVKStampSlotStride + kMVKStampH + 2 * kMVKStampMargin;
+	if (const char* obsPath = mvkPresentObsPath()) {
+		static std::atomic<uint64_t> lastFmtLogged{~0ull};
+		uint64_t key = ((uint64_t)fmt << 2) | (stampable ? 2 : 0) | (bigEnough ? 1 : 0);
+		if (lastFmtLogged.exchange(key, std::memory_order_relaxed) != key) {
+			mvkAppendPresentObsFmt(obsPath, "S fmt=%lu w=%lu h=%lu stampable=%d bigenough=%d\n",
+								   (unsigned long)fmt, (unsigned long)(tex ? tex.width : 0),
+								   (unsigned long)(tex ? tex.height : 0),
+								   stampable ? 1 : 0, bigEnough ? 1 : 0);
+		}
+	}
+	if (!stampable || !bigEnough) { return; }
+
+	// 6 magic bits + 18 serial bits, MSB first.
+	uint32_t word = (0b101101u << 18) | (uint32_t)(serial & 0x3FFFFu);
+	// White/black are channel-order-invariant for the four gated formats.
+	static constexpr uint32_t W = 0xFFFFFFFFu, B = 0xFF000000u;	// BGRA8 white / black
+	uint32_t px[kMVKStampH][kMVKStampW];
+	for (uint32_t x = 0; x < kMVKStampW; x++) {
+		uint32_t bit = (word >> (kMVKStampCells - 1 - x / kMVKStampCell)) & 1u;
+		for (uint32_t y = 0; y < kMVKStampBarH; y++)                       { px[y][x] = W; }
+		for (uint32_t y = kMVKStampBarH; y < 2 * kMVKStampBarH; y++)       { px[y][x] = B; }
+		for (uint32_t y = 2 * kMVKStampBarH; y < kMVKStampH; y++)          { px[y][x] = bit ? W : B; }
+	}
+
+	id<MTLBuffer> buf = [tex.device newBufferWithBytes: px
+												length: sizeof(px)
+											   options: MTLResourceStorageModeShared];	// retained
+	if (!buf) { return; }
+	uint32_t x0 = (uint32_t)tex.width - kMVKStampW - kMVKStampMargin;
+	uint32_t y0 = (uint32_t)tex.height - kMVKStampH - kMVKStampMargin - ((serial & 1) ? kMVKStampSlotStride : 0);
+	id<MTLBlitCommandEncoder> blit = [mtlCmdBuff blitCommandEncoder];
+	[blit copyFromBuffer: buf
+			sourceOffset: 0
+	   sourceBytesPerRow: kMVKStampW * 4
+	 sourceBytesPerImage: sizeof(px)
+			  sourceSize: MTLSizeMake(kMVKStampW, kMVKStampH, 1)
+			   toTexture: tex
+		destinationSlice: 0
+		destinationLevel: 0
+	   destinationOrigin: MTLOriginMake(x0, y0, 0)];
+	[blit endEncoding];
+	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mcb) { [buf release]; }];
+}
+
 // Present the drawable and make myself available only once the command buffer has completed.
 // Pass MVKImagePresentInfo by value because it may not exist when the callback runs.
 VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffer> mtlCmdBuff,
@@ -2373,14 +2759,27 @@ void MVKPresentableSwapchainImage::addPresentedHandler(id<CAMetalDrawable> mtlDr
 // Ensure this image and the swapchain are not destroyed while awaiting presentation
 void MVKPresentableSwapchainImage::beginPresentation(const MVKImagePresentInfo& presentInfo) {
 	retain();
-	_swapchain->beginPresentation(presentInfo);
+	uint64_t perfStart = 0;
+	{
+		lock_guard<mutex> lock(_detachmentLock);
+		if (_swapchain) { _swapchain->beginPresentation(presentInfo); }
+		if (_device) { perfStart = getPerformanceTimestamp(); }
+	}
 	_beginPresentTime = mvkGetRuntimeNanoseconds();
-	_presentationStartTime = getPerformanceTimestamp();
+	_presentationStartTime = perfStart;
 }
 
 void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& presentInfo,
 												   const MVKSwapchainSignaler& signaler,
-												   uint64_t actualPresentTime) {
+												   uint64_t actualPresentTime,
+												   uint64_t holdSeq) {
+
+	// Vend-hold: read DISPLAYED before the substitution below overwrites the evidence. A
+	// zero presentedTime means CoreAnimation never put this drawable on the glass (a
+	// dropped present — the fresh-layer shape on seq 1-4 of every swapchain), and a dropped
+	// s+1 leaves s still displayed, so it must NOT confirm a wait. Gate-only, the synthetic
+	// layer displays nothing at all, so the confirm path would otherwise ship untested.
+	bool displayed = (actualPresentTime != 0) || false;
 
 	// If the presentation time is not available, use the current nanosecond runtime clock,
 	// which should be reasonably accurate (sub-ms) to the presentation time. The presentation
@@ -2394,6 +2793,12 @@ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& pr
 		lock_guard<mutex> lock(_detachmentLock);
 		if (_device) { addPerformanceInterval(getPerformanceStats().queue.presentSwapchains, _presentationStartTime); }
 		if (_swapchain) { _swapchain->endPresentation(presentInfo, _beginPresentTime, actualPresentTime); }
+		// Vend-hold: this present is on glass, so any vend waiting on an EARLIER present of
+		// this swapchain may proceed. Inside the detachment lock deliberately — after
+		// swapchain destruction the confirm is skipped, and destroy()'s retireVendHold()
+		// already woke every waiter. Safe under the lock, unlike profiling's release: this
+		// bumps an atomic and notifies a leaf CV, releasing nothing that can re-enter.
+		if (_swapchain && holdSeq && displayed) { _swapchain->confirmVendHold(holdSeq); }
 	}
 
 	// Makes an image available for acquisition by the app.

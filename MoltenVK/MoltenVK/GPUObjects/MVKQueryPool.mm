@@ -75,6 +75,17 @@ void MVKQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) {
     }
 }
 
+void MVKQueryPool::appendActivatedQueries(uint32_t firstQuery, uint32_t queryCount,
+                                          MVKSmallVector<MVKActivatedQuery, kMVKDefaultQueryCount>& out) {
+    lock_guard<mutex> lock(_availabilityLock);
+    clampQueryRange(firstQuery, queryCount);
+    uint32_t endQuery = firstQuery + queryCount;
+    out.reserve(out.size() + queryCount);
+    for (uint32_t query = firstQuery; query < endQuery; query++) {
+        out.push_back({ query, _queryGenerations[query] });
+    }
+}
+
 // Mark queries as available
 void MVKQueryPool::finishQueries(MVKArrayRef<const uint32_t> queries) {
     lock_guard<mutex> lock(_availabilityLock);

@@ -28,6 +28,7 @@
 #include "MVKOSExtensions.h"
 #include "MVKGPUCapture.h"
 #include <cmath>
+#include <pthread.h>
 
 using namespace std;
 
@@ -450,6 +451,54 @@ void MVKQueue::destroyExecQueue() {
 	}
 }
 
+uint64_t MVKQueue::acquireRetainTicket() {
+	os_unfair_lock_lock(&_retainTicketLock);
+	uint64_t ticket = ++_nextRetainTicket;
+	_liveRetainTickets.push_back({ ticket, 1u });
+	_headRetainTicket.store(ticket, std::memory_order_seq_cst);
+	os_unfair_lock_unlock(&_retainTicketLock);
+	return ticket;
+}
+
+void MVKQueue::retainTicketRef(uint64_t ticket) {
+	if (!ticket) { return; }
+	os_unfair_lock_lock(&_retainTicketLock);
+	for (auto& entry : _liveRetainTickets) {
+		if (entry.first == ticket) {
+			entry.second++;
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&_retainTicketLock);
+}
+
+void MVKQueue::releaseRetainTicket(uint64_t ticket) {
+	if (!ticket) { return; }
+	uint64_t newCompleted = 0;
+	bool completedUpdated = false;
+	os_unfair_lock_lock(&_retainTicketLock);
+	for (auto& entry : _liveRetainTickets) {
+		if (entry.first == ticket) {
+			if (entry.second > 0) { entry.second--; }
+			break;
+		}
+	}
+	size_t popCount = 0;
+	while (popCount < _liveRetainTickets.size() && _liveRetainTickets[popCount].second == 0) {
+		newCompleted = _liveRetainTickets[popCount].first;
+		popCount++;
+	}
+	if (popCount > 0) {
+		_liveRetainTickets.erase(_liveRetainTickets.begin(), _liveRetainTickets.begin() + popCount);
+		_completedRetainTicket.store(newCompleted, std::memory_order_seq_cst);
+		completedUpdated = true;
+	}
+	os_unfair_lock_unlock(&_retainTicketLock);
+	if (completedUpdated && _device && _device->hasPendingRetainedResidency()) {
+		_device->reapDeferredResidencyAllocations();
+	}
+}
+
 
 #pragma mark -
 #pragma mark MVKQueueSubmission
@@ -523,6 +572,9 @@ MVKQueueSubmission::MVKQueueSubmission(MVKQueue* queue,
 	_waitSemaphores.reserve(waitSemaphoreInfoCount);
 	for (uint32_t i = 0; i < waitSemaphoreInfoCount; i++) {
 		_waitSemaphores.emplace_back(pWaitSemaphoreSubmitInfos[i]);
+		if (_waitSemaphores.back().isBinarySemaphore()) {
+			_waitSemaphores.back().value = _waitSemaphores.back().getSemaphore()->reserveWaitToken();
+		}
 	}
 }
 
@@ -539,6 +591,9 @@ MVKQueueSubmission::MVKQueueSubmission(MVKQueue* queue,
 	_waitSemaphores.reserve(waitSemaphoreCount);
 	for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
 		_waitSemaphores.emplace_back(pWaitSemaphores[i], pWaitDstStageMask ? pWaitDstStageMask[i] : 0);
+		if (_waitSemaphores.back().isBinarySemaphore()) {
+			_waitSemaphores.back().value = _waitSemaphores.back().getSemaphore()->reserveWaitToken();
+		}
 	}
 }
 
@@ -752,6 +807,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 	}
 }
 
+
 // On device loss, the fence and signal semaphores may be signalled early, and they might then
 // be destroyed on the waiting thread before this submission is done with them. We therefore
 // retain() each here to ensure they live long enough for this submission to finish using them.
@@ -799,6 +855,14 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 			}
         }
     }
+}
+
+void MVKQueueCommandBufferSubmission::armRetainTicket() {
+	if (_retainTicket == 0 && _queue && _device &&
+		_device->hasResidencySet() && false &&
+		!false) {
+		_retainTicket = _queue->acquireRetainTicket();
+	}
 }
 
 MVKQueueCommandBufferSubmission::~MVKQueueCommandBufferSubmission() {
@@ -901,6 +965,24 @@ VkResult MVKQueuePresentSurfaceSubmission::execute() {
 	return rslt;
 }
 
+MVKQueuePresentSurfaceSubmission::~MVKQueuePresentSurfaceSubmission() {
+	for (auto& p : _presentInfo) {
+		if (p.unreadySignalSemaphore) {
+			p.unreadySignalSemaphore->releaseUnreadySignal();
+			p.unreadySignalSemaphore->release();
+			p.unreadySignalSemaphore = nullptr;
+		}
+		if (p.fence) {
+			p.fence->release();
+			p.fence = nullptr;
+		}
+		if (p.presentableImage) {
+			p.presentableImage->release();
+			p.presentableImage = nullptr;
+		}
+	}
+}
+
 void MVKQueuePresentSurfaceSubmission::finish() {
 
 	// Let Xcode know the current frame is done, then start a new frame,
@@ -979,6 +1061,13 @@ MVKQueuePresentSurfaceSubmission::MVKQueuePresentSurfaceSubmission(MVKQueue* que
 		pPresentIds = pPresentId->pPresentIds;
 	}
 
+	static const bool obsArmed = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_FILE");
+		return s && s[0] != '\0';
+	}();
+	uint64_t callingTid = 0;
+	if (obsArmed) { pthread_threadid_np(nullptr, &callingTid); }
+
 	VkResult* pSCRslts = pPresentInfo->pResults;
 	_presentInfo.reserve(scCnt);
 	for (uint32_t scIdx = 0; scIdx < scCnt; scIdx++) {
@@ -986,8 +1075,11 @@ MVKQueuePresentSurfaceSubmission::MVKQueuePresentSurfaceSubmission(MVKQueue* que
 		MVKImagePresentInfo presentInfo = {};	// Start with everything zeroed
 		presentInfo.queue = _queue;
 		presentInfo.presentableImage = mvkSC->getPresentableImage(pPresentInfo->pImageIndices[scIdx]);
+		if (presentInfo.presentableImage) { presentInfo.presentableImage->retain(); }
 		presentInfo.presentMode = pPresentModes ? pPresentModes[scIdx] : VK_PRESENT_MODE_MAX_ENUM_KHR;
 		presentInfo.fence = pFences ? (MVKFence*)pFences[scIdx] : nullptr;
+		if (presentInfo.fence) { presentInfo.fence->retain(); }
+		presentInfo.callingThreadID = callingTid;
 		presentInfo.presentId = pPresentIds ? pPresentIds[scIdx] : 0;
 		if (pPresentTimes) {
 			presentInfo.presentIDGoogle = pPresentTimes[scIdx].presentID;

@@ -111,6 +111,18 @@ MVKCommandPool::MVKCommandPool(MVKDevice* device,
 #	include "MVKCommandTypePools.def"
 {}
 
+void MVKCommandPool::destroy() {
+	MVKSmallVector<MVKCommandBuffer*, 16> cbs;
+	cbs.assign(_allocatedCommandBuffers.begin(), _allocatedCommandBuffers.end());
+	_allocatedCommandBuffers.clear();
+	for (auto* cb : cbs) {
+		cb->reset(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+		_commandBufferPool.returnObject(cb);
+	}
+	_commandBufferPool.clear();
+	MVKVulkanAPIDeviceObject::destroy();
+}
+
 MVKCommandPool::~MVKCommandPool() {
 	for (auto& mvkCB : _allocatedCommandBuffers) {
 		_commandBufferPool.returnObject(mvkCB);

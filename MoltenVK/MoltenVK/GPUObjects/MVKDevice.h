@@ -721,6 +721,10 @@ enum MVKEmergencyRegionRole {
 class MVK_SCOPED_CAPABILITY MVKUniqueLock {
 public:
 	explicit MVKUniqueLock(std::mutex& m) MVK_ACQUIRE(m) : _lk(m) {}
+	~MVKUniqueLock() MVK_RELEASE() = default;
+	MVKUniqueLock(const MVKUniqueLock&) = delete;
+	MVKUniqueLock& operator=(const MVKUniqueLock&) = delete;
+	std::unique_lock<std::mutex>& raw() { return _lk; }
 private:
 	std::unique_lock<std::mutex> _lk;
 };
@@ -734,6 +738,51 @@ struct MVK_SCOPED_CAPABILITY MVKUniqueLockCapability {
 	MVKUniqueLockCapability(const MVKUniqueLockCapability&) = delete;
 	MVKUniqueLockCapability& operator=(const MVKUniqueLockCapability&) = delete;
 };
+
+/**
+ * MoltenVK : Device-level shared free-pool for large and multi-worker draw ICBs (L2).
+ * L1 (MVKPooledDrawICBs) remains per-VkCommandPool and handles small buckets b0..b9 (0 L2 cost)
+ * plus first-level caching for b10..b12. Buckets b13..b16 (5.4..43.3 MiB, including Wave E
+ * 65536-slot chunks) bypass L1 directly to this device-level pool so multi-worker engines avoid
+ * N_pools * 90 MiB per-pool pinning and share ICBs across worker VkCommandPools within a bounded
+ * 1280 MiB ceiling. Buckets b10..b12 spill L1 misses and overflow returns here.
+ */
+struct MVKDeviceDrawICBPool {
+	static constexpr uint32_t kBucketCount = 32;
+	static constexpr uint32_t kPlainICBBytesPerCommand = 692;
+	static constexpr uint32_t kMeshICBBytesPerCommand = 1280;	// Measured 1,310,720 B @ N=1024
+	static constexpr uint32_t kICBBytesPerCommand = kPlainICBBytesPerCommand;
+	static constexpr uint32_t kMinSharedBucket = 10;
+	static constexpr uint32_t kDirectMinBucket = 13;
+	static constexpr uint32_t kMaxSharedBucket = 16;
+#if MVK_MACOS
+	static constexpr uint32_t kMaxSlotsPerBucket = 24;
+	static constexpr uint64_t kMaxRetainedBytes = 1280ull * 1024 * 1024;
+#else
+	static constexpr uint32_t kMaxSlotsPerBucket = 6;
+	static constexpr uint64_t kMaxRetainedBytes = 256ull * 1024 * 1024;
+#endif
+
+	static constexpr uint64_t bytesForBucket(uint32_t bucket, bool isMesh = false) {
+		return (uint64_t)(isMesh ? kMeshICBBytesPerCommand : kPlainICBBytesPerCommand) << bucket;
+	}
+	static constexpr uint32_t slotCapForBucket(uint32_t bucket, bool isMesh = false) {
+		if (bucket < kMinSharedBucket || bucket > kMaxSharedBucket) { return 0; }
+		uint64_t byBudget = kMaxRetainedBytes / bytesForBucket(bucket, isMesh);
+		return byBudget > kMaxSlotsPerBucket ? kMaxSlotsPerBucket : (uint32_t)byBudget;
+	}
+	static constexpr bool usesDirectDevicePool(uint32_t bucket) {
+		return bucket >= kDirectMinBucket && bucket <= kMaxSharedBucket;
+	}
+
+	struct BucketArray {
+		id<MTLIndirectCommandBuffer> icbs[kBucketCount][kMaxSlotsPerBucket] = {};
+		uint8_t counts[kBucketCount] = {};
+	};
+};
+
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(9, false) == 0, "b0..b9 plain stay strictly L1-only");
+static_assert(MVKDeviceDrawICBPool::kMaxSlotsPerBucket <= UINT8_MAX, "counts[] is uint8");
 
 /** Represents a Vulkan logical GPU device, associated with a physical device. */
 class MVKDevice : public MVKDispatchableVulkanAPIObject {
@@ -964,6 +1013,8 @@ public:
 
 	/** Tell the GPU to be ready to use any of the GPU-addressable buffers. */
 	void encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage);
+
+	void noteASConditionAllocation(bool pooled);
 	void endAsyncCompletion() MVK_EXCLUDES(_asyncCompletionMutex) {
 		uint64_t expected = _asyncCompletionState.load(std::memory_order_acquire);
 		for (;;) {
@@ -996,6 +1047,7 @@ public:
 			}
 		}
 	}
+	void recordCommandBufferCompletionPerf(uint64_t startTime, id<MTLCommandBuffer> mtlCB);
 
 	/** Adds the specified host semaphore to be woken upon device loss. */
 	void addSemaphore(MVKSemaphoreImpl* sem4);
@@ -1122,27 +1174,94 @@ public:
 	/** MoltenVK : max(kMVKEmergencyRegionLength, mtlBufferAlignment), or 0 if none was created. */
 	NSUInteger getEmergencyRegionLength() { return _emergencyRegionLength; }
 
+
+	/**
+	 * Forces flushResidencySet() to commit on EVERY command-buffer retrieval, ignoring the dirty
+	 * flag — the diagnostic for the half of the batching that is observable at runtime.
+	 */
+
+	/**
+	 * Makes MVKDevice::initQueues() skip creating `_residencySet` while leaving Metal argument
+	 * buffers ON, so `hasResidencySet()` answers false and MVKPipelineLayout::populateBindOperations
+	 * emits its `useResource` ops instead.
+	 */
+
+	/**
+	 * Reserves the next RSTAT sequence number, or 0 when the record is not wanted. Called with
+	 * the residency lock HELD, so the numbering follows commit order even though the record is
+	 * printed after the unlock.
+	 */
+
+	/**
+	 * Emits one RSTAT record, numbered by mvkResidencyTestObsSeq().
+	 *
+	 * ⚠ CALL THIS WITH THE RESIDENCY LOCK RELEASED. It writes to stderr, which blocks for as long
+	 * as the reader takes; os_unfair_lock is NOT reentrant and has no timeout, so holding it
+	 * across the write parks every makeResident/removeResidency caller behind a pipe — and risks
+	 * priority inversion even when the pipe drains. The two sibling emitters added alongside this
+	 * one (SITTERS in MVKSync.mm, PCSTAT in MVKPipeline.mm) already emit outside any lock.
+	 * Keep this separation intact.
+	 */
+
 #if !MVK_XCODE_16
-	void makeResident(id allocation) {}
+	void makeResident(id allocation) MVK_EXCLUDES(_residencyCap) {}
 #else
-	void makeResident(id<MTLAllocation> allocation) {
-		@synchronized(_residencySet) {
-			[_residencySet addAllocation: allocation];
-			[_residencySet commit];
-		}
+	void makeResident(id<MTLAllocation> allocation) MVK_EXCLUDES(_residencyCap) {
+		os_unfair_lock_lock(&_residencyLock);
+		_residencyCap.acquire();
+		[_residencySet addAllocation: allocation];
+		_residencyDirty.store(true, std::memory_order_release);
+		_residencyCap.release();
+		os_unfair_lock_unlock(&_residencyLock);
 	}
 #endif
 
 #if !MVK_XCODE_16
-	void removeResidency(id allocation) {}
+	void removeResidency(id allocation) MVK_EXCLUDES(_residencyCap) {}
+	void releaseResidencyAllocation(id allocation) { [allocation release]; }
 #else
-	void removeResidency(id<MTLAllocation> allocation) {
-		@synchronized(_residencySet) {
-			[_residencySet removeAllocation:allocation];
-			[_residencySet commit];
-		}
+	void removeResidency(id<MTLAllocation> allocation) MVK_EXCLUDES(_residencyCap) {
+		os_unfair_lock_lock(&_residencyLock);
+		_residencyCap.acquire();
+		[_residencySet removeAllocation: allocation];
+		_residencyDirty.store(true, std::memory_order_release);
+		_residencyCap.release();
+		os_unfair_lock_unlock(&_residencyLock);
 	}
+	void releaseResidencyAllocation(id<MTLAllocation> allocation) MVK_EXCLUDES(_retainedResidencyLock);
 #endif
+	void reapDeferredResidencyAllocations() MVK_EXCLUDES(_retainedResidencyLock);
+	void drainAllDeferredResidencyAllocations() MVK_EXCLUDES(_retainedResidencyLock);
+	inline bool hasPendingRetainedResidency() const { return _pendingRetainedResidencyCount.load(std::memory_order_seq_cst) != 0; }
+
+	/**
+	 * Commits pending residency set mutations, if any. Additions and removals are
+	 * batched, and committed once per Metal command buffer retrieval (and on host
+	 * signal wakeups in MVKSync.mm), because each commit is expensive, and resources
+	 * only need to be resident by the time a command buffer that references them
+	 * indirectly executes on the GPU.
+	 */
+	void flushResidencySet() MVK_EXCLUDES(_residencyCap) {
+#if MVK_XCODE_16
+		if ( !_residencySet ) { return; }
+		if ( __builtin_expect(!_residencyDirty.load(std::memory_order_acquire) && !isResidencyForceSlowFlush(), 1) ) {
+			return;
+		}
+		os_unfair_lock_lock(&_residencyLock);
+		_residencyCap.acquire();
+		bool wasDirty = _residencyDirty.load(std::memory_order_relaxed);
+		bool willCommit = wasDirty || false;
+		if (willCommit) {
+			[_residencySet commit];
+			_residencyDirty.store(false, std::memory_order_release);
+		}
+		_residencyCap.release();
+		os_unfair_lock_unlock(&_residencyLock);
+
+		// ⚠ OUTSIDE THE LOCK, ON PURPOSE. The record's stderr write can block on its
+		// reader; the sequence number above was taken under the lock so the ordering survives.
+#endif
+	}
 
 	void addResidencySet(id<MTLCommandQueue> queue) {
 #if MVK_XCODE_16
@@ -1190,6 +1309,42 @@ public:
 
 	/** Returns true when internal DEVICE_LOCAL Metal resources use MTLHazardTrackingModeUntracked. */
 	bool shouldUseUntrackedMetalResources() const { return _useUntrackedMetalResources; }
+
+	/**
+	 * OBSERVATION ONLY -- it mutates nothing and is never on a submission path. Answers
+	 * whether `allocation` is currently in this device's residency set:
+	 *   2  this device has NO residency set at all -- the honest "not applicable". Four things
+	 *      must hold for one to exist (MVK_XCODE_16, Apple6, macOS 15, and EITHER Metal argument
+	 *  buffers OR an enabled VK_KHR_acceleration_structure -- dropped the argument-buffer
+	 *      conjunct, see barriersUseFences() above; this list said "Metal argument buffers" flatly
+	 *  previously and was stale from the moment that landed),
+	 *      and when _residencySet is nil every addAllocation: above is a silent no-op.
+	 *   1  the set exists and contains it.
+	 *   0  the set exists and does NOT contain it.
+	 * THREE values, because two would conflate "not applicable" with "lost" -- and "lost" is the
+	 * one an assertion must be able to say. MTLResidencySet.h:111-129 documents
+	 * containsAllocation: as including NON-COMMITTED allocations, which is what makes it usable
+	 * here at all: this driver BATCHES commits (flushResidencySet above), so nothing is committed
+	 * yet when the emergency regions are created inside vkCreateDevice.
+	 *
+	 * ⚠ It takes _residencyLock, so never call it from a path that already holds it. It is not
+	 * called from one today; the two callers are mvkNewEmergencyRegion()/mvkReleaseEmergencyRegion()
+	 * in MVKMTLBufferAllocation.mm, and both call it only while MVK_DEBUG_EMERGENCY_REGION_STATS
+	 * is armed -- see the asymmetry note there, which is deliberate and explained.
+	 */
+	uint32_t residencyStateOf(id allocation) MVK_EXCLUDES(_residencyCap) {
+#if MVK_XCODE_16
+		if ( !_residencySet ) { return 2; }
+		os_unfair_lock_lock(&_residencyLock);
+		_residencyCap.acquire();
+		bool has = [_residencySet containsAllocation: (id<MTLAllocation>)allocation];
+		_residencyCap.release();
+		os_unfair_lock_unlock(&_residencyLock);
+		return has ? 1 : 0;
+#else
+		return 2;
+#endif
+	}
 
 	/** Returns the 64-bit-atomics emulation lock-table MTLBuffer (nil when unemulated). */
 	id<MTLBuffer> getAtomic64LockTableMTLBuffer() const { return _atomic64LockTableBuffer; }
@@ -1249,6 +1404,15 @@ public:
 		return _usesSamplerRecords ||
 		       (_physicalDevice->isUsingMetalArgumentBuffers() && (hasResidencySet() || _enabledFeatures.geometryShader));
 	}
+
+	/** Acquires a recycled draw ICB from the bounded device-level shared pool (L2), or nil on miss. */
+	id<MTLIndirectCommandBuffer> acquirePooledDrawICB(bool isMesh, uint32_t bucket, bool& outContended) MVK_EXCLUDES(_drawICBPoolLock);
+
+	/** Returns a draw ICB to the device-level shared pool (L2). Caller must release on false return. */
+	bool returnPooledDrawICB(bool isMesh, uint32_t bucket, id<MTLIndirectCommandBuffer> icb) MVK_EXCLUDES(_drawICBPoolLock);
+
+	/** Releases all unused draw ICBs held in the device-level shared pool (L2). */
+	void releaseFreeDrawICBs() MVK_EXCLUDES(_drawICBPoolLock);
 
 	struct MVKGPUCBInterval {
 		uint64_t gpuStartNs = 0;
@@ -1349,6 +1513,8 @@ protected:
 	mutable MVKResidencyLockCap _residencyCap;
 #if MVK_XCODE_16
 	id<MTLResidencySet> _residencySet = nil;
+	os_unfair_lock _residencyLock = OS_UNFAIR_LOCK_INIT;
+	std::atomic<bool> _residencyDirty{false};
 #endif
 	std::mutex _sparseFinishMutex;
 	uint32_t _visibilityBufferCount = 0;
@@ -1360,6 +1526,21 @@ protected:
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
 	std::atomic<bool> _warnedLargeTBDRRenderPass{false};
+	std::mutex _drawICBPoolLock;
+	MVKDeviceDrawICBPool::BucketArray _meshDrawsICBs MVK_GUARDED_BY(_drawICBPoolLock);
+	MVKDeviceDrawICBPool::BucketArray _plainDrawsICBs MVK_GUARDED_BY(_drawICBPoolLock);
+	uint64_t _retainedDrawICBBytes MVK_GUARDED_BY(_drawICBPoolLock) = 0;
+	struct MVKDeferredResidencyBatch {
+		struct QueueWait {
+			MVKQueue* queue;
+			uint64_t targetTicket;
+		};
+		MVKSmallVector<QueueWait, 4> waits;
+		MVKSmallVector<id<MTLAllocation>, 16> allocations;
+	};
+	std::mutex _retainedResidencyLock;
+	std::atomic<uint32_t> _pendingRetainedResidencyCount{0};
+	MVKSmallVector<MVKDeferredResidencyBatch, 4> _deferredResidencyBatches MVK_GUARDED_BY(_retainedResidencyLock);
 	static constexpr uint64_t kAsyncDrainWaitingBit  = 1ull << 63;
 	static constexpr uint32_t kAsyncDrainGenShift    = 48u;
 	static constexpr uint32_t kAsyncDrainGenMask     = 0x7FFFu;
@@ -1372,6 +1553,10 @@ protected:
 	bool _asyncCompletionsDrained MVK_GUARDED_BY(_asyncCompletionMutex) = false;
 	uint64_t _asyncDrainTargetEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	uint64_t _asyncDrainedEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
+	std::atomic<uint64_t> _bdaUseResourceCalls{0};
+	std::atomic<uint64_t> _bdaUseResourceBuffers{0};
+	std::atomic<uint64_t> _asConditionPooledCount{0};
+	std::atomic<uint64_t> _asConditionUnpooledCount{0};
 	std::atomic<uint64_t> _nextSparseMemoryID{1};
 	std::atomic<uint32_t> _sparseAliasedDescriptorSetCount{0};
 

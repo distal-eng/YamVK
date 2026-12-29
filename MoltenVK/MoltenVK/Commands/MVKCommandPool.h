@@ -98,6 +98,8 @@ public:
 				   const VkCommandPoolCreateInfo* pCreateInfo,
 				   bool usePooling);
 
+	void destroy() override;
+
 	~MVKCommandPool() override;
 
 protected:

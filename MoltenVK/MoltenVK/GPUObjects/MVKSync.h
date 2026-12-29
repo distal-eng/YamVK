@@ -23,6 +23,7 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <memory>
 #include <os/lock.h>
 #include <unordered_set>
 
@@ -266,6 +267,14 @@ public:
 	 */
 	virtual void encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) = 0;
 
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	/** Encodes a wait for this semaphore onto a Metal 4 command queue. */
+	virtual void encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {}
+
+	/** Encodes a signal for this semaphore onto a Metal 4 command queue. */
+	virtual void encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue, uint64_t value) {}
+#endif
+
 	/**
 	 * Signals this semaphore.
 	 *
@@ -308,11 +317,25 @@ public:
 	/** Returns whether this semaphore uses command encoding. */
 	virtual bool isUsingCommandEncoding() = 0;
 
+	/** Reserves a synchronous host-order signal token for binary semaphores (0 if deferred to encode time). */
+	virtual uint64_t reserveSignalToken() { return 0; }
+
+	/** Reserves a synchronous host-order wait token for binary semaphores (0 if deferred to encode time). */
+	virtual uint64_t reserveWaitToken() { return 0; }
+
 	/**
 	 * Returns the MTLSharedEvent underlying this Vulkan semaphore,
 	 * or nil if this semaphore is not underpinned by a MTLSharedEvent.
 	 */
 	virtual id<MTLSharedEvent> getMTLSharedEvent() { return nil; };
+
+	void retainUnreadySignal() { _unreadySignalCount.fetch_add(1, std::memory_order_acq_rel); }
+	void releaseUnreadySignal() {
+		uint32_t prev = _unreadySignalCount.fetch_sub(1, std::memory_order_acq_rel);
+		MVKAssert(prev > 0, "MVKSemaphore::_unreadySignalCount underflow.");
+		(void)prev;
+	}
+	bool hasUnreadySignal() const { return _unreadySignalCount.load(std::memory_order_acquire) > 0; }
 
 
 #pragma mark Construction
@@ -321,6 +344,9 @@ public:
 
 protected:
 	void propagateDebugName() override {}
+
+	std::atomic<uint32_t> _unreadySignalCount{0};
+
 };
 
 
@@ -363,6 +389,8 @@ public:
 	uint64_t deferSignal() override;
 	void encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t deferToken) override;
 	bool isUsingCommandEncoding() override { return true; }
+	uint64_t reserveSignalToken() override;
+	uint64_t reserveWaitToken() override;
 
 	MVKSemaphoreMTLEvent(MVKDevice* device,
 						 const VkSemaphoreCreateInfo* pCreateInfo,
@@ -374,6 +402,7 @@ public:
 protected:
 	id<MTLEvent> _mtlEvent;
 	std::atomic<uint64_t> _mtlEventValue;
+	std::atomic<uint64_t> _tokenState{0};
 };
 
 
@@ -450,8 +479,8 @@ public:
 
 	uint64_t getCounterValue() override { return _mtlEvent.signaledValue; }
 	void signal(const VkSemaphoreSignalInfo* pSignalInfo) override;
-	bool registerWait(MVKFenceSitter* sitter, const VkSemaphoreWaitInfo* pWaitInfo, uint32_t index) override;
-	void unregisterWait(MVKFenceSitter* sitter) override;
+	bool registerWait(MVKFenceSitter* sitter, const VkSemaphoreWaitInfo* pWaitInfo, uint32_t index) override MVK_EXCLUDES(_lock);
+	void unregisterWait(MVKFenceSitter* sitter) override MVK_EXCLUDES(_lock);
 
 	MVKTimelineSemaphoreMTLEvent(MVKDevice* device,
 								 const VkSemaphoreCreateInfo* pCreateInfo,
@@ -462,9 +491,21 @@ public:
 	~MVKTimelineSemaphoreMTLEvent() override;
 
 protected:
+	struct WaitToken {
+		std::mutex lock;
+		MVKFenceSitter* sitter MVK_GUARDED_BY(lock) = nullptr;
+		bool alive MVK_GUARDED_BY(lock) = true;
+		explicit WaitToken(MVKFenceSitter* s) : sitter(s), alive(true) {}
+	};
+	struct WaitEntry {
+		MVKFenceSitter* sitter = nullptr;
+		uint64_t waitValue = 0;
+		std::shared_ptr<WaitToken> token;
+	};
+
 	id<MTLSharedEvent> _mtlEvent = nil;
-	std::mutex _lock;
-	std::unordered_set<MVKFenceSitter*> _sitters;
+	std::mutex _lock MVK_ACQUIRED_BEFORE(MVKDevice::_sem4Lock);
+	MVKSmallVector<WaitEntry, 4> _waitEntries MVK_GUARDED_BY(_lock);
 };
 
 
@@ -659,6 +700,17 @@ protected:
 
 /** Resets the specified fences. */
 VkResult mvkResetFences(uint32_t fenceCount, const VkFence* pFences);
+
+/**
+ * Triage causal lever (MVK_DELAY_SIGNAL_MS / MVK_DELAY_SIGNAL_SCOPE /
+ * MVK_DELAY_SIGNAL_AFTER_PRESENTS): sleep on the success path of a host-visible
+ * completion wait. Scope bits: 1 = fences, 2 = timeline semaphores, 4 = present-wait.
+ * Armed only after AFTER_PRESENTS frames were presented. No-op unless MS is set.
+ */
+void mvkDelaySignalVisibility(uint32_t scopeBit);
+
+/** Advances the presented-frame count that arms the delay lever. */
+void mvkNoteDelayLeverPresent();
 
 /** 
  * Blocks the current thread until any or all of the specified 

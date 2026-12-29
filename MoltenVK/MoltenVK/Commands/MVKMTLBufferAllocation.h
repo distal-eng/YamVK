@@ -149,6 +149,7 @@ protected:
 	MVKMTLBufferAllocation* newObject() override;
     void returnAllocationUnlocked(MVKMTLBufferAllocation* ba);
     void returnAllocation(MVKMTLBufferAllocation* ba);
+	void trimUnusedUnlocked(MVKSmallVector<id<MTLBuffer>, 8>& outBuffers);
 	uint32_t calcMTLBufferAllocationCount();
     bool addMTLBuffer();	// false = Metal refused the allocation; the pool is left untouched
 

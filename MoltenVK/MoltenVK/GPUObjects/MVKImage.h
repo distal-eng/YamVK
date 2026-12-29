@@ -244,6 +244,16 @@ public:
 	/** Returns whether this image uses a direct Metal 4 placement-sparse MTLTexture. */
 	bool useDirectPlacementSparseTexture() const { return _isDirectPlacementSparse; }
 
+	/**
+	 * Returns whether this image is a swapchain image, whose underlying Metal texture can
+	 * ROTATE to a different CAMetalDrawable at every acquire. Any cached derivative of
+	 * getMTLTexture() (texture views, baked attachment refs) taken from such an image must
+	 * be re-validated against the current texture before reuse — a derivative of a prior
+	 * drawable generation aims GPU writes at a surface that is meanwhile on screen or owned
+	 * by another swapchain image (corruption-hunt profiling's frame-constant rewind fingerprint).
+	 */
+	bool getIsSwapchainImage() { return _isSwapchainImage; }
+
 	/**  Returns the 3D extent of this image at the specified mipmap level. */
 	VkExtent3D getExtent3D(uint8_t planeIndex = 0, uint32_t mipLevel = 0);
 
@@ -409,6 +419,14 @@ public:
 	/** Returns whether the texture has the PixelFormatView usage flag, allowing it to be reinterpreted. */
 	inline bool hasPixelFormatView(uint32_t planeIndex) { return mvkIsAnyFlagEnabled(getMTLTexture(planeIndex).usage, MTLTextureUsagePixelFormatView); }
 
+	/** Returns whether any plane memory binding holds a Metal texel buffer. */
+	bool hasTexelBuffer() {
+		for (auto* mb : _memoryBindings) {
+			if (mb && mb->_mtlTexelBuffer) { return true; }
+		}
+		return false;
+	}
+
 	/** Returns the Metal resource options for this image. */
     MTLStorageMode getMTLStorageMode();
 
@@ -542,6 +560,8 @@ typedef struct  {
 	uint64_t desiredPresentTime;	// VK_GOOGLE_display_timing desired presentation time in nanoseconds
 	uint32_t presentIDGoogle;	// VK_GOOGLE_display_timing presentID
 	VkPresentModeKHR presentMode;	// VK_EXT_swapchain_maintenance1 present mode specialization
+	uint64_t callingThreadID;		// Calling app thread ID for obs P records under SYNCHRONOUS_QUEUE_SUBMITS=0
+	MVKSemaphore* unreadySignalSemaphore;
 } MVKImagePresentInfo;
 
 /** Tracks a semaphore and fence for later signaling. */
@@ -549,6 +569,17 @@ struct MVKSwapchainSignaler {
 	MVKFence* fence;
 	MVKSemaphore* semaphore;
 	uint64_t semaphoreSignalToken;
+	bool hasUnreadySignal = false;
+};
+
+
+/** Result of an unlocked CAMetalDrawable vend attempt. */
+struct MVKVendDrawableResult {
+	id<CAMetalDrawable> drawable = nil;	// +1 retained on success
+	uint32_t attempts = 0u;
+	uint64_t perfStartTime = 0u;
+	bool invalidFormat = false;
+	bool poolExhausted = false;
 };
 
 
@@ -570,7 +601,8 @@ public:
 	/** Called via callback when the presentation completes. */
 	void endPresentation(const MVKImagePresentInfo& presentInfo,
 						 const MVKSwapchainSignaler& signaler,
-						 uint64_t actualPresentTime = 0);
+						 uint64_t actualPresentTime = 0,
+						 uint64_t holdSeq = 0);
 
 #pragma mark Construction
 
@@ -599,8 +631,10 @@ protected:
 	MVKSmallVector<MVKSwapchainSignaler, 1> _availabilitySignalers;
 	MVKSwapchainSignaler _preSignaler = {};
 	std::mutex _availabilityLock;
+	std::mutex _drawableLock MVK_ACQUIRED_AFTER(_availabilityLock);
 	uint64_t _beginPresentTime = 0;
 	uint64_t _presentationStartTime = 0;
+	std::atomic<uint64_t> _vendHoldSeq{0};	// seq of this image's last present (0 = never / knob off)
 };
 
 
@@ -922,6 +956,7 @@ protected:
 	void detachMemory();
 
 	id<MTLSamplerState> _mtlSamplerState;
+	MTLResourceID _gpuResourceID = {0};
 	SPIRV_CROSS_NAMESPACE::MSLConstexprSampler _constExprSampler;
 	MVKSamplerYcbcrConversion* _ycbcrConversion;
 	bool _requiresConstExprSampler;

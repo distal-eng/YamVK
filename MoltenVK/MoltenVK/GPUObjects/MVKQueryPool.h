@@ -36,6 +36,12 @@ class MVKCommandEncoder;
 #pragma mark -
 #pragma mark MVKQueryPool
 
+/** Identifies an activated query and its per-query reset generation at activation time. */
+struct MVKActivatedQuery {
+	uint32_t query = 0;
+	uint32_t generation = 0;
+};
+
 /** 
  * Abstract class representing a Vulkan query pool.
  * Subclasses are specialized for specific query types.
@@ -55,6 +61,10 @@ public:
 
     /** Ends the specified query. */
     virtual void endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder);
+
+    /** Appends activated queries paired with their current per-query reset generations. */
+    void appendActivatedQueries(uint32_t firstQuery, uint32_t queryCount,
+                                MVKSmallVector<MVKActivatedQuery, kMVKDefaultQueryCount>& out);
 
     /** Finishes the specified queries and marks them as available. */
     virtual void finishQueries(MVKArrayRef<const uint32_t> queries);
@@ -113,6 +123,7 @@ public:
 				 const VkQueryPoolCreateInfo* pCreateInfo,
 				 const uint32_t queryElementCount) : MVKVulkanAPIDeviceObject(device),
                     _availability(pCreateInfo->queryCount, Initial),
+                    _queryGenerations(pCreateInfo->queryCount, 0),
                     _queryElementCount(queryElementCount) {}
 
 protected:

@@ -32,6 +32,286 @@
 
 #import "CAMetalLayer+MoltenVK.h"
 #import "MVKBlockObserver.h"
+#import <objc/runtime.h>
+#include <atomic>
+#include <chrono>
+#include <dlfcn.h>
+#include <libgen.h>
+#include <os/lock.h>
+#include <pthread.h>
+
+
+#pragma mark -
+#pragma mark Present-obs layer-tree snapshots
+
+// L records (MVK_PRESENT_OBS_LAYERTREE=1, active only alongside MVK_PRESENT_OBS_FILE;
+// swapchain diagnostic snapshot): one snapshot = a header line plus one line
+// per layer visible walking UP from the swapchain's CAMetalLayer — the root, then each
+// ancestor level's direct sublayers (order index = sibling z-tiebreak), chain members
+// flagged ours=1. The copier hypothesis predicts a second contents-bearing,
+// IOSurface-backed layer ordered over ours during gameplay and absent during logos;
+// iosid= here and on P records is the join key to the recording. CALayer is not
+// thread-safe and wine's window layers belong to the main thread, so the walk runs on
+// the MAIN queue only; one snapshot may be in flight at a time — if main is wedged new
+// samples are DROPPED and counted (dropped= in the next header), never queued behind
+// the wedge, and the present path never blocks.
+static std::atomic<uint32_t> _mvkLTSnapSerial{0};
+static std::atomic<bool> _mvkLTSnapInFlight{false};
+static std::atomic<uint32_t> _mvkLTSnapDropped{0};
+
+bool mvkPresentObsLayerTreeEnabled() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_LAYERTREE");
+		return s && strtoul(s, nullptr, 0) != 0;
+	}();
+	return on;
+}
+
+static void mvkLTEmitLayer(std::string& outBuf, uint32_t snap, int lvl, int idx, int total,
+						   CALayer* l, CALayer* const* chain, int chainLen) {
+	id contents = l.contents;
+	uint32_t iosid = 0;
+	if (contents && CFGetTypeID((CFTypeRef)contents) == IOSurfaceGetTypeID()) {
+		iosid = (uint32_t)IOSurfaceGetID((IOSurfaceRef)contents);
+	}
+	bool ours = false;
+	for (int i = 0; i < chainLen; i++) { if (chain[i] == l) { ours = true; break; } }
+	CGRect b = l.bounds;
+	CGPoint p = l.position;
+	mvkAppendStringFmt(outBuf, "L snap=%u lvl=%d idx=%d/%d ptr=%p cls=%s z=%.1f sz=%.0fx%.0f pos=%.0f,%.0f"
+					   " contents=%d ccls=%s iosid=%u hid=%d op=%.2f ours=%d\n",
+					   snap, lvl, idx, total, (void*)l, object_getClassName(l),
+					   (double)l.zPosition, (double)b.size.width, (double)b.size.height,
+					   (double)p.x, (double)p.y,
+					   contents ? 1 : 0, contents ? object_getClassName(contents) : "-",
+					   iosid, l.isHidden ? 1 : 0, (double)l.opacity, ours ? 1 : 0);
+}
+
+void mvkPresentObsLayerTreeSnapshot(CALayer* layer, const void* sc, const char* obsPath) {
+	if ( !layer || !obsPath || !mvkPresentObsLayerTreeEnabled() ) { return; }
+	bool expected = false;
+	if ( !_mvkLTSnapInFlight.compare_exchange_strong(expected, true) ) {
+		_mvkLTSnapDropped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	uint32_t snap = _mvkLTSnapSerial.fetch_add(1, std::memory_order_relaxed) + 1;
+	uint64_t tNow = mvkGetRuntimeNanoseconds();	// same timebase as P.t (mach ns)
+	uint32_t dropped = _mvkLTSnapDropped.exchange(0, std::memory_order_relaxed);
+	[layer retain];		// keep valid across swapchain teardown while queued
+	dispatch_async(dispatch_get_main_queue(), ^{
+		enum { kMaxLvls = 16, kMaxSibs = 32 };
+		CALayer* chain[kMaxLvls];
+		int chainLen = 0;
+		for (CALayer* n = layer; n && chainLen < kMaxLvls; n = n.superlayer) {
+			chain[chainLen++] = n;
+		}
+		std::string outBuf;
+		outBuf.reserve(1024u);
+		mvkAppendStringFmt(outBuf, "L snap=%u t=%llu sc=%p levels=%d ours=%p dropped=%u\n",
+						   snap, (unsigned long long)tNow, sc, chainLen, (void*)layer, dropped);
+		// The root itself (no enumerating parent): lvl=chainLen.
+		mvkLTEmitLayer(outBuf, snap, chainLen, 0, 1, chain[chainLen - 1], chain, chainLen);
+		// Each ancestor's direct children, root-side first down to our siblings;
+		// lvl = the parent's distance from our layer.
+		for (int lvl = chainLen - 1; lvl >= 1; lvl--) {
+			NSArray<CALayer*>* subs = chain[lvl].sublayers;
+			int total = (int)subs.count;
+			int emit = total < kMaxSibs ? total : kMaxSibs;
+			for (int i = 0; i < emit; i++) {
+				mvkLTEmitLayer(outBuf, snap, lvl, i, total, subs[i], chain, chainLen);
+			}
+		}
+		mvkAppendPresentObsBlock(obsPath, outBuf.data(), outBuf.size());
+		[layer release];
+		_mvkLTSnapInFlight.store(false);
+	});
+}
+
+
+#pragma mark Present-obs contents-set (transaction) probe
+
+// T records (MVK_PRESENT_OBS_TRANSACTIONS=1, active only alongside MVK_PRESENT_OBS_FILE;
+// the profiling band-storm probe, present pacing analysis): profiling proved the
+// rewind storm is manufactured downstream of our present calls, and the surviving
+// in-process mechanism is somebody re-committing our window layers' contents (wine's
+// window machinery racing the drawable fast path). This probe swizzles setContents: on
+// the layer classes and logs every call that targets a WATCHED layer — the swapchain's
+// CAMetalLayer and its superlayer chain:
+//   T armed t=<ns>                      swizzle installed (the gate's INCONCLUSIVE
+//                                       discriminator: armed-line + no set-lines on an
+//                                       explicit set = broken wiring, not an old dylib)
+//   T reg layer=<p> cls=<s>             layer added to the watch set
+//   T set t=<ns> layer=<p> cls=<s> c=<p> seen=<n> ago_ms=<f> ser=<n> thr=<s> caller=<s>
+//     c=0x0 = contents CLEARED (a black-frame candidate). seen=0 = object never seen
+//     on this layer; seen=k>0 = the SAME contents object was current k sets ago
+//     (ago_ms since) — a stale re-commit, the smoking-gun shape. ser= = latest P
+//     serial (join key to present records). caller= = dladdr of the return address
+//     (which library re-set it). Only calls that actually route through setContents:
+//     are visible — CA-internal drawable flips may bypass it; a NULL during a storm
+//     is itself a verdict (explicit-set class dead ⇒ compositor latch lag leads).
+// Unarmed, the swizzle is never installed and nothing in this block runs.
+static MVKUnfairLock _mvkTLock;
+enum { kMVKTMaxWatch = 16, kMVKTRingDepth = 8, kMVKTMaxCls = 4 };
+struct MVKTRing { void* c[kMVKTRingDepth]; uint64_t idx[kMVKTRingDepth]; uint64_t tns[kMVKTRingDepth]; uint64_t n; };
+static std::atomic<CALayer*> _mvkTWatch[kMVKTMaxWatch];
+static MVKTRing _mvkTRings[kMVKTMaxWatch] MVK_GUARDED_BY(_mvkTLock);
+static IMP _mvkTOrig[kMVKTMaxCls];
+static Class _mvkTCls[kMVKTMaxCls] MVK_GUARDED_BY(_mvkTLock);
+static int _mvkTClsCount MVK_GUARDED_BY(_mvkTLock) = 0;
+static const char* _mvkTObsPath = nullptr;
+
+bool mvkPresentObsTransactionsEnabled() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_TRANSACTIONS");
+		return s && strtoul(s, nullptr, 0) != 0;
+	}();
+	return on;
+}
+
+static int mvkTWatchIndex(id layer) {
+	for (int i = 0; i < kMVKTMaxWatch; i++) {
+		if (_mvkTWatch[i].load(std::memory_order_acquire) == (CALayer*)layer) { return i; }
+	}
+	return -1;
+}
+
+static void mvkTOnSetContents(id lyr, int slot, id contents, void* caller) {
+	uint64_t tNow = mvkGetRuntimeNanoseconds();
+	uint64_t seen = 0;
+	double agoMs = 0.0;
+	if (contents) {
+		std::lock_guard<MVKUnfairLock> guard(_mvkTLock);
+		MVKTRing& r = _mvkTRings[slot];
+		int found = -1;
+		for (int i = 0; i < kMVKTRingDepth; i++) {
+			if (r.c[i] == (void*)contents) { found = i; break; }
+		}
+		if (found >= 0) {
+			seen = r.n - r.idx[found];
+			agoMs = (tNow - r.tns[found]) / 1e6;
+			r.idx[found] = r.n;
+			r.tns[found] = tNow;
+		} else {
+			int at = (int)(r.n % kMVKTRingDepth);
+			r.c[at] = (void*)contents;
+			r.idx[at] = r.n;
+			r.tns[at] = tNow;
+		}
+		r.n++;
+	}
+	char callerBuf[256] = "?";
+	Dl_info di;
+	if (caller && dladdr(caller, &di) && di.dli_fname) {
+		const char* base = strrchr(di.dli_fname, '/');
+		base = base ? base + 1 : di.dli_fname;
+		if (di.dli_sname) {
+			snprintf(callerBuf, sizeof(callerBuf), "%s`%s+0x%lx", base, di.dli_sname,
+					 (unsigned long)((uintptr_t)caller - (uintptr_t)di.dli_saddr));
+		} else {
+			snprintf(callerBuf, sizeof(callerBuf), "%s`%p", base, caller);
+		}
+	}
+	char thrBuf[24];
+	if (pthread_main_np()) {
+		snprintf(thrBuf, sizeof(thrBuf), "main");
+	} else {
+		uint64_t tid = 0;
+		pthread_threadid_np(NULL, &tid);
+		snprintf(thrBuf, sizeof(thrBuf), "0x%llx", (unsigned long long)tid);
+	}
+	mvkAppendPresentObsFmt(_mvkTObsPath,
+						   "T set t=%llu layer=%p cls=%s c=%p seen=%llu ago_ms=%.1f ser=%llu thr=%s caller=%s\n",
+						   (unsigned long long)tNow, (void*)lyr, object_getClassName(lyr), (void*)contents,
+						   (unsigned long long)seen, agoMs,
+						   (unsigned long long)mvkPresentObsCurrentSerial(), thrBuf, callerBuf);
+}
+
+#define MVK_T_TRAMP(N)															\
+	static void mvkTTramp##N(id self, SEL _cmd, id contents) {					\
+		int slot = mvkTWatchIndex(self);										\
+		if (slot >= 0) {														\
+			mvkTOnSetContents(self, slot, contents, __builtin_return_address(0)); \
+		}																		\
+		((void (*)(id, SEL, id))_mvkTOrig[N])(self, _cmd, contents);			\
+	}
+MVK_T_TRAMP(0)
+MVK_T_TRAMP(1)
+MVK_T_TRAMP(2)
+MVK_T_TRAMP(3)
+static const IMP _mvkTTramps[kMVKTMaxCls] = { (IMP)mvkTTramp0, (IMP)mvkTTramp1,
+											  (IMP)mvkTTramp2, (IMP)mvkTTramp3 };
+
+// Swizzle cls's setContents: unless the IMP that would run is already one of ours
+// (inherited-from-swizzled or previously done). Caller holds _mvkTLock.
+static void mvkTSwizzleClassLocked(Class cls) MVK_REQUIRES(_mvkTLock) {
+	if (!cls || _mvkTClsCount >= kMVKTMaxCls) { return; }
+	Method m = class_getInstanceMethod(cls, @selector(setContents:));
+	if (!m) { return; }
+	IMP cur = method_getImplementation(m);
+	for (int i = 0; i < _mvkTClsCount; i++) {
+		if (cur == _mvkTTramps[i] || _mvkTCls[i] == cls) { return; }
+	}
+	_mvkTCls[_mvkTClsCount] = cls;
+	_mvkTOrig[_mvkTClsCount] = cur;
+	// class_getInstanceMethod may have resolved an inherited method; add an override
+	// on THIS class so the original chain stays intact for other classes.
+	if (!class_addMethod(cls, @selector(setContents:), _mvkTTramps[_mvkTClsCount],
+						 method_getTypeEncoding(m))) {
+		method_setImplementation(m, _mvkTTramps[_mvkTClsCount]);
+	}
+	_mvkTClsCount++;
+}
+
+static void mvkTRegisterLocked(CALayer* layer, std::string& pendingObs) MVK_REQUIRES(_mvkTLock) {
+	if (mvkTWatchIndex(layer) >= 0) { return; }
+	for (int i = 0; i < kMVKTMaxWatch; i++) {
+		CALayer* expect = nil;
+		if (_mvkTWatch[i].compare_exchange_strong(expect, layer)) {
+			mvkTSwizzleClassLocked(object_getClass(layer));
+			mvkAppendStringFmt(pendingObs, "T reg layer=%p cls=%s\n", (void*)layer, object_getClassName(layer));
+			return;
+		}
+	}
+}
+
+void mvkPresentObsTransactionsWatch(CALayer* layer, const char* obsPath) {
+	if ( !layer || !obsPath || !mvkPresentObsTransactionsEnabled() ) { return; }
+	// Revision 1: both arming and registration records are DECIDED and formatted under
+	// _mvkTLock (guarded via RAII std::lock_guard<MVKUnfairLock>) and WRITTEN via atomic O_APPEND
+	// after the unlock. _mvkTLock is a non-reentrant os_unfair_lock taken by the setContents:
+	// swizzle on the compositor's own path, so keeping all filesystem I/O outside the lock avoids
+	// parking swizzled setContents: callers.
+	std::string pendingObs;
+	{
+		std::lock_guard<MVKUnfairLock> guard(_mvkTLock);
+		if (!_mvkTObsPath) {
+			_mvkTObsPath = obsPath;		// getenv storage, stable for process lifetime
+			mvkTSwizzleClassLocked([CALayer class]);
+			mvkTSwizzleClassLocked(NSClassFromString(@"CAMetalLayer"));
+			mvkAppendStringFmt(pendingObs, "T armed t=%llu\n", (unsigned long long)mvkGetRuntimeNanoseconds());
+		}
+		mvkTRegisterLocked(layer, pendingObs);
+	}
+	if (!pendingObs.empty()) {
+		mvkAppendPresentObsBytes(obsPath, pendingObs.data(), pendingObs.size());
+	}
+	// The superlayer chain belongs to the main thread — register ancestors there.
+	[layer retain];
+	dispatch_async(dispatch_get_main_queue(), ^{
+		std::string ancestorObs;
+		{
+			std::lock_guard<MVKUnfairLock> guard(_mvkTLock);
+			int depth = 0;
+			for (CALayer* n = layer.superlayer; n && depth < 12; n = n.superlayer, depth++) {
+				mvkTRegisterLocked(n, ancestorObs);
+			}
+		}
+		if (!ancestorObs.empty()) {
+			mvkAppendPresentObsBytes(obsPath, ancestorObs.data(), ancestorObs.size());
+		}
+		[layer release];
+	});
+}
 
 
 using namespace std;
@@ -129,14 +409,21 @@ VkResult MVKSwapchain::getSurfaceStatus() {
 }
 
 // This swapchain is optimally sized for the surface if the app has specified deliberate
-// swapchain scaling, or if the surface is headless, or if the surface extent has not changed 
-// since the swapchain was created, and the surface will not need to be scaled when composited.
+// swapchain scaling, or if the surface is headless, or if the surface extent has not changed
+// since the swapchain was created, and the layer's natural size has not changed either.
+// The natural size is compared against its value at swapchain creation, NOT against the
+// swapchain extent: a from-birth scale-only mismatch (wine virtual display modes put a
+// 1920x1200 swapchain on a Retina-scaled fullscreen layer) is a deliberate, stable
+// configuration the app can never "fix" by recreating, so reporting VK_SUBOPTIMAL_KHR for
+// it forever only provokes futile swapchain-recreation churn (observed: id Tech 8's
+// resizeSwapChain loop). A layer resize during the swapchain's life still changes the
+// natural extent away from the snapshot and still reports suboptimal.
 bool MVKSwapchain::hasOptimalSurface() {
 	if (_isDeliberatelyScaled || isHeadless()) { return true; }
 
 	VkExtent2D surfExtent = _surface->getExtent();
 	return (mvkVkExtent2DsAreEqual(surfExtent, _imageExtent) &&
-			mvkVkExtent2DsAreEqual(surfExtent, _surface->getNaturalExtent()));
+			mvkVkExtent2DsAreEqual(_surface->getNaturalExtent(), _createdNaturalExtent));
 }
 
 
@@ -480,6 +767,130 @@ static CALayerContentsGravity getCALayerContentsGravity(VkSwapchainPresentScalin
 	}
 }
 
+// Previous-tenancy drawable-present diagnostic knob (layer-present contract,
+// discriminator): clamp the CAMetalLayer drawable pool to 2. The band-storm's measured
+// depth is med 3.000 game frames against a 3-drawable pool; if the glass is showing a
+// surface's PREVIOUS TENANCY, that depth must follow the pool down to ~2, and if it does
+// not the tenancy model dies. CAMetalLayer accepts only 2 or 3, so the shift is 3->2.
+//
+// Armed by the exact string "2" — the MVK_ATOMIC64_LOCK_FREE_UNSAFE parse rule. A pool
+// clamp is a real behavior change (it starves acquire; see the retry loop in
+// MVKImage.mm getCAMetalDrawable), so it must not switch on for a typo, and in
+// particular must not switch on for "1" or "3": presence-parsing is the exact bug the
+// malformed FIFO clamp values must be handled cleanly. Parsed once per process.
+static bool mvkClampMaxDrawables() {
+	static const bool clamp = [] {
+		const char* s = getenv("MVK_CLAMP_MAX_DRAWABLES");
+		return s && s[0] == '2' && s[1] == '\0';
+	}();
+	return clamp;
+}
+
+#pragma mark -
+#pragma mark Vend-hold
+
+// Profiling isolated the eligibility window
+// between "nextDrawable hands the surface back" and "the compositor stops displaying it":
+// a CPU marker written AT VEND appeared on 495 of 497 flagged rewind frames, so the glass
+// was showing memory the game had already been handed. profiling then proved the surface
+// cannot be pinned from this side — an object retain and an IOSurface use count are both
+// ignored by the CAMetalLayer pool — so the one vend-side lever left is choosing WHEN to
+// ask: the render thread waits, before nextDrawable, until this image's previous present
+// has a DISPLAYED successor. Same exact-"1" parse rule as MVK_CLAMP_MAX_DRAWABLES: a
+// behavior change must not arm on a typo.
+bool mvkVendHoldEnabled() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_VEND_HOLD");
+		return s && s[0] == '1' && s[1] == '\0';
+	}();
+	return on;
+}
+
+uint64_t mvkVendHoldTimeoutNs() {
+	static const uint64_t ns = [] {
+		const char* s = getenv("MVK_VEND_HOLD_TIMEOUT_MS");
+		if ( !s || !*s ) { return 250ull * 1000000ull; }
+		char* end = nullptr;
+		unsigned long long ms = strtoull(s, &end, 10);
+		// Digits-only or the default: junk must not arm a 0 ms timeout, which would
+		// silently degrade the hold to today's ask-immediately behavior.
+		return (end && *end == '\0' && ms > 0) ? ms * 1000000ull : 250ull * 1000000ull;
+	}();
+	return ns;
+}
+
+// Gate-only. On a synthetic layer every present reports presentedTime 0, so under the
+// "only a displayed present confirms" rule nothing ever confirms headless and the confirm
+// path — the only path that ends a wait early — would ship ungated (the vend-stamp sync
+// lesson). CONFIRM_UNDISPLAYED lets the synthetic callbacks count; DELAY_CONFIRM_MS makes
+// them late enough that the wait actually engages.
+
+
+#pragma mark Present-late / readback
+
+// present-late is no longer read here. profiling confirmed present timing and the knob was
+// promoted to MVK_CONFIG_PRESENT_LATE (default ON), so it is read as getMVKConfig().presentLate
+// exactly like presentStrict — one live read per present, hoisted to a local. See the comment
+// block on MVK_CONFIG_PRESENT_LATE in MVKEnvironment.h for the mechanism and the numbers.
+
+// The other half of the leg: read the vend stamp's marker cells back from the CPU inside the
+// present CB's completed handler. If the render has landed, the app's writes have overdrawn
+// the marker (marker=0); if it has not, the stripes are still there (marker=1). That single
+// bit separates "the memory was correct and the compositor showed something else" from
+// "Metal called the CB complete with the frame's writes not in the surface".
+bool mvkPresentObsReadbackEnabled() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_READBACK");
+		return s && s[0] == '1' && s[1] == '\0';
+	}();
+	return on;
+}
+
+// Called from the presented handler, under the image's _detachmentLock. That is SAFE here —
+// this bumps an atomic and notifies a leaf CV; it releases nothing and calls nothing that
+// can re-enter. The profiling wedge was a drawable RELEASE under that lock, whose own dropped
+// present handler fired synchronously and re-locked it; nothing here releases a drawable.
+void MVKSwapchain::confirmVendHold(uint64_t seq) {
+	auto bump = [this, seq] {
+		uint64_t prev = _vendHoldDisplayedSeq.load(std::memory_order_relaxed);
+		while (seq > prev &&
+			   !_vendHoldDisplayedSeq.compare_exchange_weak(prev, seq,
+															std::memory_order_relaxed)) {}
+		{ std::lock_guard<std::mutex> lock(_vendHoldLock); }	// pair the notify with the CV's mutex
+		_vendHoldCV.notify_all();
+	};
+	if (uint64_t d = 0ull) {
+		// Gate-only: deliver the confirm late, OFF this thread — never sleep the CA callback.
+		retain();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)d),
+					   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+					   ^{ bump(); release(); });
+		return;
+	}
+	bump();
+}
+
+// Render-thread wait, before the first nextDrawable attempt, holding no MVK lock. Bounded
+// by MVK_VEND_HOLD_TIMEOUT_MS and by the dying flag: a stalled compositor or a destroyed
+// swapchain must never wedge the render thread.
+int MVKSwapchain::waitVendHold(uint64_t seq, uint64_t* waitedNs) {
+	*waitedNs = 0;
+	if (_vendHoldDisplayedSeq.load(std::memory_order_relaxed) > seq) { return 0; }	// fast path
+	uint64_t t0 = mvkGetRuntimeNanoseconds();
+	std::unique_lock<std::mutex> lock(_vendHoldLock);
+	bool ok = _vendHoldCV.wait_for(lock, std::chrono::nanoseconds(mvkVendHoldTimeoutNs()), [&] {
+		return _vendHoldDying || _vendHoldDisplayedSeq.load(std::memory_order_relaxed) > seq;
+	});
+	*waitedNs = mvkGetRuntimeNanoseconds() - t0;
+	if (_vendHoldDying) { return 3; }
+	return ok ? 1 : 2;
+}
+
+void MVKSwapchain::retireVendHold() {
+	{ std::lock_guard<std::mutex> lock(_vendHoldLock); _vendHoldDying = true; }
+	_vendHoldCV.notify_all();
+}
+
 // Initializes the CAMetalLayer underlying the surface of this swapchain.
 void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 									VkSwapchainPresentScalingCreateInfoKHR* pScalingInfo,
@@ -504,8 +915,55 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 	mtlLayer.drawableSize = mvkCGSizeFromVkExtent2D(_imageExtent);
 	mtlLayer.device = getMTLDevice();
 	mtlLayer.pixelFormat = getPixelFormats()->getMTLPixelFormat(pCreateInfo->imageFormat);
-	mtlLayer.maximumDrawableCount = imgCnt;
+	// A 2-image swapchain that can present IMMEDIATE gets a third layer drawable —
+	// with a 2-deep pool, strict present's latch-at-completion blocks nextDrawable
+	// on the previous frame's replacement on glass and the frame loop serializes
+	// (high-load VSYNC-off at 10-12 fps, profiling). VkImage count is unchanged; FIFO-only
+	// swapchains keep pool == imageCount (acquire throttling there is app-visible
+	// pacing). Rationale + measurements: MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK.
+	bool immediateReachable = (pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+	for (auto pm : _compatiblePresentModes) {
+		if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) { immediateReachable = true; }
+	}
+	bool drawableSlack = (getMVKConfig().immediateDrawableSlack && imgCnt == 2 && immediateReachable);
+	NSUInteger maxDrwCnt = drawableSlack ? 3 : imgCnt;
+	// Applied AFTER the slack promotion, deliberately: an armed leg caps a slack-promoted
+	// pool too, so the arm is "pool depth 2" and not "pool depth 2 unless something else
+	// raised it". clamp= reports the KNOB's state, not whether this chain moved — a chain
+	// that was already 2 deep reads clamp=1 maxdrw=2, which is what makes the record a
+	// delivery proof rather than an inference from the depth.
+	bool poolClampArmed = mvkClampMaxDrawables();
+	if (poolClampArmed && maxDrwCnt > 2) { maxDrwCnt = 2; }
+	mtlLayer.maximumDrawableCount = maxDrwCnt;
 	mtlLayer.displaySyncEnabledMVK = (pCreateInfo->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
+
+	// Q record: swapchain-creation provenance on the presentation diagnostic log.
+	// Records pool configuration fields for display diagnostics
+	// archaeology to recover the same facts.
+	if (const char* obsPath = getenv("MVK_PRESENT_OBS_FILE"); obsPath && *obsPath) {
+		// hold= is vend-hold's entire delivery proof: it reports the KNOB's armed
+		// state, so a diagnostic run whose Q says hold=0 is invalid rather than null. Appended
+		// after clamp= so existing parsers keep working (parsers read
+		// Q fields by name; the strict-present test sscanfs a prefix then strstr's the rest).
+		// The field keeps its name across profiling; the profiling dylib is superseded.
+		// late= (profiling) follows the same rule and is appended last for the same
+		// reason. ⚠ It proves only that the KNOB is armed — the registration actually
+		// having MOVED is proven by PT's pt−P.t, not by this field. It reports the
+		// RAW config value, not the effective one: late requires strict, so under
+		// MVK_CONFIG_PRESENT_STRICT=0 this still reads 1 while the legacy path runs
+		// and emits no PT at all.
+		mvkAppendPresentObsFmt(obsPath,
+							   "Q sc=%p mode=%d imgs=%u maxdrw=%lu slack=%d clamp=%d hold=%d late=%d\n",
+							   (void*)this, (int)pCreateInfo->presentMode, imgCnt,
+							   (unsigned long)maxDrwCnt, drawableSlack ? 1 : 0,
+							   poolClampArmed ? 1 : 0, mvkVendHoldEnabled() ? 1 : 0,
+							   getMVKConfig().presentLate ? 1 : 0);
+		// L snapshot beside every Q: the layer tree as it stands at swapchain
+		// creation (no-op unless MVK_PRESENT_OBS_LAYERTREE=1).
+		mvkPresentObsLayerTreeSnapshot(mtlLayer, this, obsPath);
+		// T watch on the layer + its chain (no-op unless MVK_PRESENT_OBS_TRANSACTIONS=1).
+		mvkPresentObsTransactionsWatch(mtlLayer, obsPath);
+	}
 	mtlLayer.minificationFilter = minMagFilter;
 	mtlLayer.magnificationFilter = minMagFilter;
 	mtlLayer.contentsGravity = getCALayerContentsGravity(pScalingInfo);
@@ -576,6 +1034,11 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 	// TODO: set additional CAMetalLayer properties before extracting drawables:
 	//	- presentsWithTransaction
 	//	- drawsAsynchronously
+
+	// Snapshot the layer's natural size this swapchain was born with; hasOptimalSurface()
+	// reports suboptimal only when the natural size MOVES off this snapshot (see the doc
+	// there). Taken last so it reflects the fully configured layer.
+	_createdNaturalExtent = _surface->getNaturalExtent();
 }
 
 // Initializes the array of images used for the surface of this swapchain.

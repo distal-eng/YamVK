@@ -376,6 +376,72 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * present swapchain drawables via [MTLCommandBuffer presentDrawable:] so
+ * the drawable can latch only after its present command buffer (the encoded semaphore
+ * waits) completes. The upstream scheduled-handler pattern ([MTLDrawable present] at
+ * schedule time, Apple's performance recommendation) lets the glass latch an
+ * UNFINISHED drawable under load — measured live in heavy workloads: 8/5,755 displayed
+ * presents latched before their content was done, worst -853 ms
+ * (measured live); strict measured 0/6,663
+ * with a +15.4 ms floor and no observed glass-delay cost. Presents carrying a
+ * VK_GOOGLE_display_timing desired time still use the handler path (presentAtTime
+ * requires it). Enabled by default in this driver; MVK_CONFIG_PRESENT_STRICT=0 restores
+ * the upstream pattern.
+ */
+#ifndef MVK_CONFIG_PRESENT_STRICT
+#   define MVK_CONFIG_PRESENT_STRICT 1
+#endif
+
+/**
+ * under strict present, register the drawable with CoreAnimation from the
+ * present command buffer's COMPLETED handler ([MTLDrawable present]) instead of encoding
+ * [MTLCommandBuffer presentDrawable:]. Both of the older paths hand the drawable to CA
+ * when the present CB is SCHEDULED — measured at ~74 ms before the fence the flip is
+ * (correctly, under MVK_CONFIG_PRESENT_STRICT) deferred to. During that window the
+ * compositor may composite the window from the surface's pre-render memory and flip that
+ * sample on time: the right surface at the right time carrying the PREVIOUS tenancy's
+ * content, which presents to the player as the frame jumping backwards. CA cannot snapshot
+ * a surface it has not been told about, so registering after completion closes the window.
+ * Measured live in heavy workloads over four 180 s windows, two per arm
+ * the storm-class band fell from 8.6 % / 13.1 %
+ * of content transitions to 0.0 % / 0.0 %, and the scene-independent stale-memory marker
+ * rate from 0.0432 to 0.0003 per frame (144x). A CPU readback of the drawable's own memory
+ * in that same handler showed the render HAD landed on 196/196 and 308/309 of the control
+ * arm's stale presents, so this is a compositor sampling window and not a missing fence.
+ * Cost: present-CB-completion to glass grows ~5 ms (15.7 -> 20.5 ms median), no systematic
+ * frame-rate loss, and the worst inter-flip hitch improved (1300 -> 100/525 ms); the
+ * [present] call itself blocks ~8 ms when made from a Metal completion thread, and the
+ * fence signal is behind it.
+ *
+ * REQUIRES MVK_CONFIG_PRESENT_STRICT: the legacy path presents from the scheduled handler
+ * and ignores this knob entirely, so with MVK_CONFIG_PRESENT_STRICT=0 this is a no-op by
+ * construction. Enabled by default in this driver; MVK_CONFIG_PRESENT_LATE=0 restores the
+ * strict-only path (encoded presentDrawable:, the profiling flip fence without the profiling
+ * registration fix) and is the control arm for present-path A/Bs.
+ */
+#ifndef MVK_CONFIG_PRESENT_LATE
+#   define MVK_CONFIG_PRESENT_LATE 1
+#endif
+
+/**
+ * give a 2-image swapchain that can present IMMEDIATE a third
+ * CAMetalLayer drawable (maximumDrawableCount 3 instead of imageCount). Under
+ * strict present the drawable latches only at present-CB completion, so with a
+ * 2-deep layer pool the next nextDrawable blocks until the PREVIOUS frame is
+ * replaced on glass — the frame loop serializes against compositor pickup.
+ * Measured live in heavy workloads (profiling video, earlier): VSYNC "off" = IMMEDIATE
+ * + minImageCount 2, static settings menu at 10-12 fps / 74-85 ms while triple
+ * buffering runs ~35 fps. The spare drawable restores pipelining; VkImage count
+ * (the app-visible surface) is unchanged. FIFO-only swapchains keep pool ==
+ * imageCount: FIFO acquire-throttling is app-visible pacing behavior and profiling/
+ * T5 parity was measured on it. MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK=0 restores
+ * pool == imageCount everywhere (the in-game A/B control).
+ */
+#ifndef MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK
+#   define MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK 1
+#endif
+
+/**
  * attach MTLCommandBufferErrorOptionEncoderExecutionStatus to every
  * MTLCommandBuffer so a GPU execution fault reports which encoder faulted (the
  * existing per-encoder walk in MVKQueue::handleMTLCommandBufferError). The same

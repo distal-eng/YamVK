@@ -249,6 +249,9 @@ typedef struct {
 	VkBool32 shaderLogEstimatedGLSL;                                           /**< MVK_CONFIG_SHADER_LOG_ESTIMATED_GLSL */
 	VkBool32 liveCheckAllResources;                                            /**< MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES */
 	VkBool32 cbErrorAttribution;                                               /**< MVK_CONFIG_CB_ERROR_ATTRIBUTION */
+	VkBool32 presentStrict;                                                    /**< MVK_CONFIG_PRESENT_STRICT */
+	VkBool32 immediateDrawableSlack;                                           /**< MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK */
+	VkBool32 presentLate;                                                      /**< MVK_CONFIG_PRESENT_LATE */
 } MVKConfiguration;
 
 // Legacy support for renamed struct elements.

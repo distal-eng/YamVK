@@ -349,10 +349,11 @@ void MVKBufferView::destroy() {
 
 // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
 void MVKBufferView::detachMemory() {
+	_mtlResourceID.store(0, std::memory_order_release);
+	_mtlBufferGPUAddress.store(0, std::memory_order_release);
 	if (id<MTLTexture> tex = _mtlTexture) {
-		_device->getLiveResources().remove(tex);
-		_device->removeResidency(tex);
-		[tex release];
 		_mtlTexture = nil;
+		_device->getLiveResources().remove(tex);
+		_device->releaseResidencyAllocation(tex);
 	}
 }

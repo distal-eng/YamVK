@@ -115,8 +115,12 @@ public:
 	/** Returns a Metal command buffer from the Metal queue. */
 	id<MTLCommandBuffer> getMTLCommandBuffer(MVKCommandUse cmdUse, bool retainRefs = false);
 
-#pragma mark Construction
-	
+	uint64_t acquireRetainTicket();
+	void retainTicketRef(uint64_t ticket);
+	void releaseRetainTicket(uint64_t ticket);
+	uint64_t getHeadRetainTicket() const { return _headRetainTicket.load(std::memory_order_seq_cst); }
+	uint64_t getCompletedRetainTicket() const { return _completedRetainTicket.load(std::memory_order_seq_cst); }
+
 	/** Constructs an instance for the device and queue family. */
 	MVKQueue(MVKDevice* device, MVKQueueFamily* queueFamily, uint32_t index, float priority, VkQueueGlobalPriority globalPriority);
 
@@ -156,6 +160,11 @@ protected:
 	std::mutex _execQueueMutex;
 	std::condition_variable _execQueueConditionVariable;
 	uint32_t _execQueueJobCount = 0;
+	os_unfair_lock _retainTicketLock = OS_UNFAIR_LOCK_INIT;
+	uint64_t _nextRetainTicket = 0;
+	MVKSmallVector<std::pair<uint64_t, uint32_t>, 16> _liveRetainTickets;
+	std::atomic<uint64_t> _headRetainTicket{0};
+	std::atomic<uint64_t> _completedRetainTicket{0};
 	id<MTLCommandQueue> _mtlQueue = nil;
 	NSString* _mtlCmdBuffLabelBeginCommandBuffer = nil;
 	NSString* _mtlCmdBuffLabelQueueSubmit = nil;
@@ -185,6 +194,39 @@ public:
 
 	void encodeWait(id<MTLCommandBuffer> mtlCmdBuff);
 	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff);
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	void encodeMTL4Wait(id<MTL4CommandQueue> mtl4Queue);
+	void encodeMTL4Signal(id<MTL4CommandQueue> mtl4Queue);
+#endif
+	MVKSemaphore* getSemaphore() const { return _semaphore; }
+	bool isBinarySemaphore() const {
+		return _semaphore && _semaphore->getSemaphoreType() == VK_SEMAPHORE_TYPE_BINARY;
+	}
+	bool isTimelineSemaphore() const {
+		return _semaphore && _semaphore->getSemaphoreType() == VK_SEMAPHORE_TYPE_TIMELINE;
+	}
+	void retainUnreadyBinarySignal() const {
+		if (isBinarySemaphore()) { _semaphore->retainUnreadySignal(); }
+	}
+	void releaseUnreadyBinarySignal() const {
+		if (isBinarySemaphore()) { _semaphore->releaseUnreadySignal(); }
+	}
+	bool hasUnsatisfiedTimelineWait() const {
+		if (!_semaphore) { return false; }
+		if (_semaphore->getSemaphoreType() == VK_SEMAPHORE_TYPE_TIMELINE) {
+			id<MTLSharedEvent> shEv = _semaphore->getMTLSharedEvent();
+			return !shEv || shEv.signaledValue < value;
+		}
+		return _semaphore->hasUnreadySignal();
+	}
+
+	/**
+	 * Long-CB attribution: appends this semaphore's wait to the command buffer's journal, at
+	 * position `afterEncoder` in its encoder stream. Must be called BEFORE encodeWait(), which
+	 * consumes the value a binary MTLEvent semaphore waits on.
+	 */
+	void journalWait(MVKEncoderJournal* journal, uint32_t afterEncoder);
+
 	MVKSemaphoreSubmitInfo(const VkSemaphoreSubmitInfo& semaphoreSubmitInfo);
 	MVKSemaphoreSubmitInfo(const VkSemaphore semaphore, VkPipelineStageFlags stageMask);
 	MVKSemaphoreSubmitInfo(const MVKSemaphoreSubmitInfo& other);
@@ -208,6 +250,9 @@ public:
 	 */
 	virtual VkResult execute() = 0;
 
+	/** Synchronously reserves a queue residency retain ticket before _execQueue dispatch. */
+	virtual void armRetainTicket() {}
+
 	MVKQueueSubmission(MVKQueue* queue,
 					   uint32_t waitSemaphoreInfoCount,
 					   const VkSemaphoreSubmitInfo* pWaitSemaphoreSubmitInfos);
@@ -224,6 +269,13 @@ protected:
 
 	virtual void finish() = 0;
 	MVKDevice* getDevice() { return _queue->getDevice(); }
+	bool hasAnyUnsatisfiedWait() const {
+		if (false && !_waitSemaphores.empty()) { return true; }
+		for (const auto& ws : _waitSemaphores) {
+			if (ws.hasUnsatisfiedTimelineWait()) { return true; }
+		}
+		return false;
+	}
 
 	MVKQueue* _queue;
 	MVKSmallVector<MVKSemaphoreSubmitInfo> _waitSemaphores;
@@ -264,6 +316,8 @@ public:
 
 	~MVKQueueCommandBufferSubmission() override;
 
+	void armRetainTicket() override;
+
 protected:
 	friend MVKCommandBuffer;
 
@@ -281,6 +335,9 @@ protected:
 	MVKCommandUse _commandUse = kMVKCommandUseNone;
 	bool _emulatedWaitDone = false;		//Used to track if we've already waited for emulated semaphores.
 	bool _activeCBIsPrefilled = false;
+	bool _hasUnreadyWait = false;
+	bool _asyncExecHeldUnreadySignals = false;
+	uint64_t _retainTicket = 0;
 };
 
 
@@ -320,6 +377,8 @@ public:
 
 	MVKQueuePresentSurfaceSubmission(MVKQueue* queue,
 									 const VkPresentInfoKHR* pPresentInfo);
+
+	~MVKQueuePresentSurfaceSubmission() override;
 
 protected:
 	void finish() override;

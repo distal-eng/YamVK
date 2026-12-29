@@ -1,4 +1,3 @@
-// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKBuffer.h
  *
@@ -17,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKResource.h"
@@ -153,6 +153,8 @@ protected:
 	NSUInteger _offset;
 	VkBufferUsageFlags2 _usage;
 	id<MTLTexture> _mtlTexture;
+	std::atomic<uint64_t> _mtlResourceID{0};
+	std::atomic<uint64_t> _mtlBufferGPUAddress{0};
 	MTLPixelFormat _mtlPixelFormat;
 	NSUInteger _mtlBytesPerRow;
 	VkExtent2D _textureSize;

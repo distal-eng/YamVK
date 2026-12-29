@@ -1,4 +1,3 @@
-// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKSwapchain.h
  *
@@ -17,16 +16,34 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
 #include "MVKImage.h"
 #include "MVKSmallVector.h"
+#include <condition_variable>
 #include <mutex>
 
 #import <Metal/Metal.h>
 
 class MVKWatermark;
+
+@class CALayer;
+
+#pragma mark -
+#pragma mark Present-obs layer-tree snapshots
+
+/** True when MVK_PRESENT_OBS_LAYERTREE=1 (read once; corruption-hunt copier discriminator). */
+bool mvkPresentObsLayerTreeEnabled();
+
+/**
+ * Schedule one L-record layer-tree snapshot onto the main queue. Never blocks the
+ * caller and never queues behind a wedged main thread — a pending snapshot makes new
+ * requests drop (counted, reported in the next header). No-op unless
+ * MVK_PRESENT_OBS_LAYERTREE=1 and obsPath is armed.
+ */
+void mvkPresentObsLayerTreeSnapshot(CALayer* layer, const void* sc, const char* obsPath);
 
 /** True when MVK_PRESENT_OBS_TRANSACTIONS=1 (read once; the profiling band-storm probe). */
 bool mvkPresentObsTransactionsEnabled();
@@ -40,6 +57,49 @@ void mvkPresentObsTransactionsWatch(CALayer* layer, const char* obsPath);
 
 /** Most recent P-record serial (0 before any present). Stamped into T records. */
 uint64_t mvkPresentObsCurrentSerial();
+
+
+#pragma mark -
+#pragma mark Vend-hold
+
+// Vend-hold (MVK_VEND_HOLD): the render thread does not ask
+// CAMetalLayer for a drawable until this image's previous present has a DISPLAYED successor
+// (a later present's presented callback with a nonzero presentedTime), or a bounded timeout
+// expires. profiling proved an object retain cannot keep a surface out of the pool; choosing
+// when to call nextDrawable is the vend-side lever that remains.
+// Declared here rather than static in the .mm because MVKImage.mm drives the vend side.
+
+/** True when MVK_VEND_HOLD=1 (exact "1"; read once). */
+bool mvkVendHoldEnabled();
+
+/** Max wait per vend: MVK_VEND_HOLD_TIMEOUT_MS, digits-only, default 250 ms (read once). */
+uint64_t mvkVendHoldTimeoutNs();
+
+/** Gate-only: deliver confirms this many ns late, off-thread, so the wait engages. */
+/** Gate-only: let a presented=0 callback confirm — a synthetic layer displays nothing. */
+#pragma mark -
+#pragma mark Present-late / readback (profiling)
+
+// present-late design. measurements proved the rewind is the CORRECT surface at the
+// CORRECT time carrying its PREVIOUS tenancy's content, and killed the whole hold family
+// (retain: ignored by the pool; ask-later: delivery-proven and null). What no leg had
+// measured is (a) what the surface's memory actually holds at the moment we present it, and
+// (b) what happens if CoreAnimation is told about the drawable only AFTER the render
+// completes — both older present paths register it at CB SCHEDULE time, ~74 ms before the
+// fence. (b) answered the storm and SHIPPED as MVK_CONFIG_PRESENT_LATE; (a) was the
+// instrument that killed the rival mechanism (the render HAD landed at completion) and
+// stays getenv-gated and default-off as a diagnostic.
+// Declared here rather than static in the .mm because MVKImage.mm drives the present side.
+
+// Present-late shipped: profiling confirmed present timing, so the knob is MVK_CONFIG_PRESENT_LATE
+// (default ON, requires MVK_CONFIG_PRESENT_STRICT) and is read as getMVKConfig().presentLate
+// at its use sites, exactly like presentStrict — there is no free-function reader to declare
+// here. Mechanism, measurements and cost: MVK_CONFIG_PRESENT_LATE in MVKEnvironment.h.
+
+/** True when MVK_PRESENT_OBS_READBACK=1 (exact "1"; read once): in the completed handler,
+ *  CPU-read the vend-stamp marker cells and emit an R record. Needs MVK_VEND_STAMP=1 — with
+ *  no stamp written there is nothing to read and the run is VOID for R. */
+bool mvkPresentObsReadbackEnabled();
 
 
 #pragma mark -
@@ -140,8 +200,33 @@ protected:
 	void notifyPresentComplete(const MVKImagePresentInfo& presentInfo);
 	void forceUnpresentedImageCompletion();
 
+	// Vend-hold, the present-side half (see the free functions above). Protected rather
+	// than public: every caller outside this class is MVKPresentableSwapchainImage, which
+	// is already a friend.
+
+	/** Vend-hold: seq for the present being encoded (0 = knob off). */
+	uint64_t nextVendHoldSeq() { return ++_vendHoldSeqCtr; }
+
+	/** Presented-callback confirm: a present with this seq was DISPLAYED. Wakes waiters. */
+	void confirmVendHold(uint64_t seq);
+
+	/** Render-thread wait until a present later than seq is displayed, the timeout
+	    expires, or the swapchain is dying. Returns 0 = no wait was needed,
+	    1 = confirmed, 2 = timeout, 3 = dying. waitedNs receives the time spent. */
+	int waitVendHold(uint64_t seq, uint64_t* waitedNs);
+
+	/** destroy(): wake every waiter and refuse further waits. */
+	void retireVendHold();
+
+	std::mutex _vendHoldLock;			// LEAF: guards the CV only; never call out under it
+	std::condition_variable _vendHoldCV;
+	std::atomic<uint64_t> _vendHoldSeqCtr = 0;
+	std::atomic<uint64_t> _vendHoldDisplayedSeq = 0;
+	bool _vendHoldDying = false;
+
 	MVKSurface* _surface = nullptr;
     MVKWatermark* _licenseWatermark = nullptr;
+	std::mutex _presentableImagesLock;
 	MVKSmallVector<MVKPresentableSwapchainImage*, kMVKMaxSwapchainImageCount> _presentableImages;
 	MVKSmallVector<VkPresentModeKHR, 2> _compatiblePresentModes;
 	static const int kMaxPresentationHistory = 60;
@@ -153,6 +238,16 @@ protected:
 	uint64_t _currentPresentId = 0;
 	uint64_t _lastFrameTime = 0;
 	VkExtent2D _imageExtent = {0, 0};
+	// Under high load, the layer's natural extent
+	// (bounds x contentsScale) at swapchain creation. hasOptimalSurface() compares the
+	// CURRENT natural extent against this snapshot instead of against _imageExtent, so a
+	// from-birth scale mismatch (a wine virtual display mode: 1920x1200 swapchain on a
+	// Retina-scaled fullscreen layer) is not reported as VK_SUBOPTIMAL_KHR forever - the
+	// app's only remedy, recreating at its display size, can never converge on the layer's
+	// pixel size, and id Tech 8 responds to the report with a futile resizeSwapChain every
+	// time. A real mid-life layer resize still changes the natural extent and still trips
+	// the report.
+	VkExtent2D _createdNaturalExtent = {0, 0};
 	std::atomic<uint32_t> _unpresentedImageCount = 0;
 	uint32_t _currentPerfLogFrameCount = 0;
 	uint32_t _presentHistoryCount = 0;
