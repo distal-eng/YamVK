@@ -1109,8 +1109,15 @@ void MVKPipeline::configureAppleSiliconMSLOptions(SPIRV_CROSS_NAMESPACE::Compile
 
 	// Apple Silicon GPUs (Apple9/10/11) have a fixed 512 B (256 x u16) uniform register file.
 	// Supply Apple Silicon policy floors for non-RT stages; SPIRV-Cross defaults all 4 to 0.
+	constexpr uint32_t kMVKAppleLargeUBODeviceDemoteBytes          = 576u;
+	constexpr uint16_t kMVKAppleLargeUBODeviceDemoteMinDescriptors = 40u;
+	constexpr uint16_t kMVKAppleLargeUBODeviceDemoteMinLoads       = 280u;
 	constexpr uint8_t  kMVKAppleLargeUBODeviceDemoteMinUBOs        = 2u;
-	(void)isRayTracing;
+	const bool demoteLargeUBO = isAppleGPU && !isRayTracing && !false;
+	mslOpts.constant_buffer_device_demote_bytes           = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteBytes : 0u;
+	mslOpts.constant_buffer_device_demote_min_descriptors = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteMinDescriptors : 0u;
+	mslOpts.constant_buffer_device_demote_min_loads       = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteMinLoads : 0u;
+	mslOpts.constant_buffer_device_demote_min_ubos        = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteMinUBOs : 0u;
 	if (isRayTracing) {
 	}
 }
@@ -14061,7 +14068,11 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.rt_has_closest_hit_stage,
 				opt.rt_needs_world_space_data,
 				opt.rt_monolithic_stage,
-				opt.force_position_invariant);
+				opt.force_position_invariant,
+				opt.constant_buffer_device_demote_bytes,
+				opt.constant_buffer_device_demote_min_descriptors,
+				opt.constant_buffer_device_demote_min_loads,
+				opt.constant_buffer_device_demote_min_ubos);
 	}
 
 	template<class Archive>
@@ -14938,13 +14949,13 @@ static int64_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 // is the overwhelmingly likely shape, since nearly every new option is a bool.
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(14);		// sizeof 244, archive 230, pad 14
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(17);		// sizeof 256, archive 239, pad 17
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(74);		// sizeof 368, archive 294, pad 74 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(73);		// sizeof 376, archive 303, pad 73 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
@@ -14953,7 +14964,7 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(234);		// sizeof 632, archive 398, pad 234 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(233);		// sizeof 640, archive 407, pad 233 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(60);		// sizeof 232, archive 172, pad 60 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
