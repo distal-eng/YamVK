@@ -73,6 +73,7 @@ class MVKCommandPool;
 class MVKCommandEncoder;
 class MVKCommandResourceFactory;
 class MVKPrivateDataSlot;
+class MVKVulkanAPIDeviceObject;
 struct MVKUseResourceHelper;
 enum class MVKResourceUsageStages : uint8_t;
 
@@ -1250,6 +1251,9 @@ protected:
 	std::string _effectiveCaptureOutputPath;	/**< MoltenVK: auto-GPU-capture output path, getenv-first (mvkAutoGPUCaptureConfig, MVKDevice.mm). */
 	id<MTLSamplerState> _defaultMTLSamplerState = nil;
 	id<MTLBuffer> _dummyBlitMTLBuffer = nil;
+	id<MTLComputePipelineState> _traceRaysConvertMTLComputePipelineState = nil;
+	id<MTLComputePipelineState> _accStructConvertMTLComputePipelineState = nil;
+	os_unfair_lock _convertPSOLock = OS_UNFAIR_LOCK_INIT;
 	id<MTLBuffer> _atomic64LockTableBuffer = nil;	/**< MoltenVK: 64-bit-atomics emulation lock table (MVK_CONFIG_EMULATE_INT64_ATOMICS). Created only under MVK_XCODE_16 — its raw-GPU-address delivery requires the residency set. */
 	id<MTLBuffer> _robustZeroMTLBuffer = nil;		/**< MoltenVK : 128B read-only zero buffer for branchless device SSBO robustBufferAccess loads. */
 	std::atomic<bool> _atomic64EmulationWarned = false;

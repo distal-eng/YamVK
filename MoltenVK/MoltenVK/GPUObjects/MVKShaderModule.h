@@ -237,6 +237,19 @@ namespace std {
 	};
 }
 
+/**
+ * Disposable error/configuration sink for dispatch- or draw-time lazy sampler-reduction
+ * shader-library and PSO compilation. Absorbs setConfigurationResult() from MVKShaderLibrary
+ * and MVKMetalCompiler while forwarding reportError() to the parent VkInstance/VkDevice, so
+ * a lazy-twin compilation failure never mutates a live MVKShaderModule or MVKPipeline.
+ */
+class MVKSamplerReductionCompileSink : public MVKVulkanAPIDeviceObject {
+
+public:
+
+protected:
+};
+
 /** Represents a Vulkan shader module. */
 class MVKShaderModule : public MVKVulkanAPIDeviceObject {
 

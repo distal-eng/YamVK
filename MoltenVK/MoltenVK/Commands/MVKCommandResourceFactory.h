@@ -23,7 +23,9 @@
 #include "MVKFoundation.h"
 #include "MVKStateTracking.h"
 #include "mvk_datatypes.hpp"
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #import <Metal/Metal.h>
 
@@ -408,6 +410,12 @@ protected:
 														   MVKVulkanAPIDeviceObject* owner);
 
 	id<MTLLibrary> _mtlLibrary;
+	std::mutex _noOpFragmentLock;
+	id<MTLFunction> _noOpFragmentMTLFunction MVK_GUARDED_BY(_noOpFragmentLock) = nil;
+	std::unordered_map<uint32_t, id<MTLFunction>> _noOpFragmentSampleMaskCache MVK_GUARDED_BY(_noOpFragmentLock);
+	std::mutex _meshStubLock;
+	id<MTLFunction> _meshSlabObjectStubMTLFunction MVK_GUARDED_BY(_meshStubLock) = nil;
+	id<MTLFunction> _meshICBObjectStubMTLFunction MVK_GUARDED_BY(_meshStubLock) = nil;
 	MVKDeviceMemory* _transferImageMemory;
 	bool _mtlLibraryIsEmbedded = false;
 };

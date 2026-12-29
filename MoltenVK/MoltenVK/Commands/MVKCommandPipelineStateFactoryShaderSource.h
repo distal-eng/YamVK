@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKDevice.h"
 
 #import <Foundation/Foundation.h>
@@ -501,4 +502,22 @@ kernel void convertUint8IndicesRaw(device uint8_t* src [[ buffer(0) ]],
 	uint8_t idx = src[pos];
 	dst[pos] = idx;
 }
+
+// Precompiled no-op fragment shaders for rasterized fragmentless mesh/GS pipelines.
+// kMVKNoOpFragSampleMask is specialized via MTLFunctionConstantValues only when the pipeline's
+// effective fixed sampleMask != 0xFFFFFFFFu and private sampleMask is unavailable.
+constant uint kMVKNoOpFragSampleMask [[function_constant(0)]];
+
+struct MVKNoOpFragSampleMaskOut {
+	uint sampleMask [[sample_mask]];
+};
+
+fragment void mvkNoOpFragment() {}
+
+fragment MVKNoOpFragSampleMaskOut mvkNoOpFragmentSampleMask() {
+	MVKNoOpFragSampleMaskOut out;
+	out.sampleMask = kMVKNoOpFragSampleMask;
+	return out;
+}
+
 )";
