@@ -686,7 +686,7 @@ static void mvkEncodeXfbCaptureBindings(MVKCommandEncoder* cmdEncoder,
 										MVKGraphicsPipeline* pipeline,
 										uint32_t vertexCount, uint32_t instanceCount) {
 	auto& xfbState = cmdEncoder->getXfbState();
-	const auto& implicit = pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids;
+	const auto& implicit = pipeline->getImplicitBuffers(kMVKShaderStageVertex, cmdEncoder->drawSamplerLoweringSlot()).ids;
 	MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
 
 	for (uint32_t xfbBuff = 0; xfbBuff < kMVKMaxTransformFeedbackBuffers; xfbBuff++) {
@@ -1784,7 +1784,7 @@ static const MVKMTLBufferAllocation* mvkEncodeXfbRestartExpandIndices(
 		if ( !strides[xfbBuff] ) { continue; }
 		budgetRecs = uint32_t(std::min<VkDeviceSize>(budgetRecs, mvkXfbCapacity(xfbState.buffers[xfbBuff], strides[xfbBuff]) / strides[xfbBuff]));
 	}
-	id<MTLComputePipelineState> xfbVtxState = pipeline->getTessVertexStageIndex32State();
+	id<MTLComputePipelineState> xfbVtxState = pipeline->getTessVertexStageIndex32State(cmdEncoder->drawSamplerLoweringSlot());
 	if (!xfbVtxState || xfbVtxState.threadExecutionWidth == 0) {
 		cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex capture compute pipeline for a restart transform-feedback draw.");
 		return nullptr;
@@ -1816,9 +1816,9 @@ static void mvkEncodeGSMeshDispatch(MVKCommandEncoder* cmdEncoder,
 	auto* mvkDev = cmdEncoder->getDevice();
 	id<MTLRenderCommandEncoder> mtlRendEnc = cmdEncoder->_mtlRenderEncoder;
 	MVKMetalGraphicsCommandEncoderState& gfxState = cmdEncoder->getMtlGraphics();
-	int useLowered = 0;
-	if (pipeline->needsMeshDrawIdBuffer()) {
-		auto& meshIB = pipeline->getImplicitBuffers(kMVKShaderStageGeometry);
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->drawSamplerLoweringSlot();
+	if (pipeline->needsMeshDrawIdBuffer(useLowered)) {
+		auto& meshIB = pipeline->getImplicitBuffers(kMVKShaderStageGeometry, useLowered);
 		gfxState.bindMeshBytes(mtlRendEnc, &drawIdx, sizeof(drawIdx), meshIB.ids[MVKImplicitBuffer::DrawId]);
 	}
 	gfxState.bindMeshBuffer(mtlRendEnc, vtxOutBuff->_mtlBuffer, vtxOutBuff->_offset,
@@ -2278,7 +2278,7 @@ static void mvkEncodeGSIndirectConvert(MVKCommandEncoder* cmdEncoder,
 static void mvkEncodeGSIndirectFeederDispatch(MVKCommandEncoder* cmdEncoder,
 											  id<MTLComputeCommandEncoder> mtlComputeEnc,
 											  MVKGraphicsPipeline* pipeline,
-											  int useLowered,
+											  MVKSamplerLoweringSlot useLowered,
 											  const MVKMTLBufferAllocation* vtxOutBuff,
 											  const MVKMTLBufferAllocation* idxBuff,
 											  const MVKMTLBufferAllocation* tempIndirectBuff,
@@ -2287,11 +2287,11 @@ static void mvkEncodeGSIndirectFeederDispatch(MVKCommandEncoder* cmdEncoder,
 											  NSUInteger feederTEW) {
 	if (vtxOutBuff && pipeline->needsVertexOutputBuffer()) {
 		cmdEncoder->getMtlCompute().bindBuffer(mtlComputeEnc, vtxOutBuff->_mtlBuffer, vtxOutBuff->_offset,
-											   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]);
+											   pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Output]);
 	}
 	if (idxBuff) {
 		cmdEncoder->getMtlCompute().bindBuffer(mtlComputeEnc, idxBuff->_mtlBuffer, idxBuff->_offset,
-											   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]);
+											   pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Index]);
 	}
 	[mtlComputeEnc setStageInRegion: MTLRegionMake2D(0, 0, gsCapRecords, gsCapRecords)];
 	[mtlComputeEnc setStageInRegionWithIndirectBuffer: tempIndirectBuff->_mtlBuffer
@@ -2405,7 +2405,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
 
 	if (_vertexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
 
-	const int useLowered = 0; (void)useLowered;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->prepareSamplerLoweringPipeline();
 
 	cmdEncoder->restartMetalRenderPassIfNeeded();
 	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
@@ -2470,7 +2470,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
 							   !gsRestart &&
 							   !xfbGSCaptureActive &&
 							   hoisted->pipeline == pipeline &&
-							   0 == useLowered &&
+							   hoisted->loweringSlot == useLowered &&
 							   hoisted->vkTopology == vkTopology &&
 							   hoisted->provokingVertexMode == vkGfx.getProvokingVertexMode() &&
 							   hoisted->primitiveRestart == false &&
@@ -2480,7 +2480,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
 			if (match) {
 				cmdEncoder->_isIndexedDraw = false;
 				cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
-				if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+				if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
 				if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
 				mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline, hoisted->meshInputBuff,
 											 hoisted->gsPrimCount, xfbAccountRecs, _instanceCount,
@@ -2546,7 +2546,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
         }
         cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
-		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+		if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }	// Abort if this pipeline stage could not be compiled.
 
 		id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
 
@@ -2562,18 +2562,18 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
                     }
                     [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                           offset: vtxOutBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Output]];
                 }
                 if (pipeline->needsDrawIdBuffer()) {
                     [mtlTessCtlEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
                                           offset: tempDrawIDBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                 }
                 if (pipeline->isXfbPipeline()) {
                     mvkEncodeXfbCaptureBindings(cmdEncoder, mtlTessCtlEncoder, pipeline, xfbCaptureVerts, _instanceCount);
                 }
-				id<MTLComputePipelineState> vtxState = xfbIdxBuff ? pipeline->getTessVertexStageIndex32State()
-																  : pipeline->getTessVertexStageState();
+				id<MTLComputePipelineState> vtxState = xfbIdxBuff ? pipeline->getTessVertexStageIndex32State(useLowered)
+																  : pipeline->getTessVertexStageState(useLowered);
 				if (!vtxState || vtxState.threadExecutionWidth == 0) {
 					cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex compute pipeline for a draw.");
 					if (pipeline->isGeometryPipeline() || pipeline->isXfbPipeline()) { cmdEncoder->restartInternalMetalRenderPass(); }
@@ -2588,7 +2588,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
                     // later draw's tracked bind of the same index be skipped.
                     cmdEncoder->getMtlCompute().bindPipeline(mtlTessCtlEncoder, vtxState);
                     cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder, xfbIdxBuff->_mtlBuffer, xfbIdxBuff->_offset,
-                                                           pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]);
+                                                           pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Index]);
                 }
 				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_firstVertex, _firstInstance, xfbCaptureVerts, _instanceCount)];
 				// If there are vertex bindings with a zero vertex divisor, I need to offset them by
@@ -2629,29 +2629,29 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
                     tcOutBuff = cmdEncoder->getTempMTLBuffer(outControlPointCount * tessParams.patchCount * 4 * dvcLimits.maxTessellationControlPerVertexOutputComponents, true);
                     [mtlTessCtlEncoder setBuffer: tcOutBuff->_mtlBuffer
                                           offset: tcOutBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::Output]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::Output]];
                 }
                 if (pipeline->needsTessCtlPatchOutputBuffer()) {
                     tcPatchOutBuff = cmdEncoder->getTempMTLBuffer(tessParams.patchCount * 4 * dvcLimits.maxTessellationControlPerPatchOutputComponents, true);
                     [mtlTessCtlEncoder setBuffer: tcPatchOutBuff->_mtlBuffer
                                           offset: tcPatchOutBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::PatchOutput]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::PatchOutput]];
                 }
                 tcLevelBuff = cmdEncoder->getTempMTLBuffer(tessParams.patchCount * sizeof(MTLQuadTessellationFactorsHalf), true);
                 [mtlTessCtlEncoder setBuffer: tcLevelBuff->_mtlBuffer
                                       offset: tcLevelBuff->_offset
-                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::TessLevel]];
+                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::TessLevel]];
                 cmdEncoder->setComputeBytes(mtlTessCtlEncoder,
                                             &tessParams,
                                             sizeof(tessParams),
-                                            pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::IndirectParams]);
+                                            pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::IndirectParams]);
                 if (pipeline->needsVertexOutputBuffer()) {
                     [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                           offset: vtxOutBuff->_offset
                                          atIndex: cmdEncoder->getDevice()->getMetalBufferIndexForVertexAttributeBinding(kMVKTessCtlInputBufferBinding)];
                 }
 
-				NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
+				NSUInteger sgSize = pipeline->getTessControlStageState(useLowered).threadExecutionWidth;
 				NSUInteger wgSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
 				while (wgSize > dvcLimits.maxComputeWorkGroupSize[0]) {
 					sgSize >>= 1;
@@ -2705,7 +2705,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
                     if (pipeline->needsDrawIdBuffer()) {
                         [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
                                                                 offset: tempDrawIDBuff->_offset
-                                                               atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                                               atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                     }
                     if (mtlFeats.baseVertexInstanceDrawing) {
                         [cmdEncoder->_mtlRenderEncoder drawPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
@@ -2837,7 +2837,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 
 	if (_indexCount == 0 || _instanceCount == 0) { return; }	// Nothing to do.
 
-	const int useLowered = 0; (void)useLowered;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->prepareSamplerLoweringPipeline();
 
 	cmdEncoder->restartMetalRenderPassIfNeeded();
 	if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
@@ -2909,7 +2909,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 							   !gsRestart &&
 							   !xfbGSCaptureActive &&
 							   hoisted->pipeline == pipeline &&
-							   0 == useLowered &&
+							   hoisted->loweringSlot == useLowered &&
 							   hoisted->vkTopology == vkTopology &&
 							   hoisted->provokingVertexMode == vkGfx.getProvokingVertexMode() &&
 							   hoisted->primitiveRestart == vkGfx.isPrimitiveRestartEnabled() &&
@@ -2923,7 +2923,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 			if (match) {
 				cmdEncoder->_isIndexedDraw = true;
 				cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
-				if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+				if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
 				if (cmdEncoder->shouldSkipOOMPass() || !cmdEncoder->_mtlRenderEncoder) { return; }
 				mvkEncodeGSMeshRasterWithXfb(cmdEncoder, pipeline, hoisted->meshInputBuff,
 											 hoisted->gsPrimCount, xfbAccountRecs, _instanceCount,
@@ -3056,7 +3056,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
         }
         cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
-		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+		if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }	// Abort if this pipeline stage could not be compiled.
 
         switch (stage) {
             case kMVKGraphicsStageVertex: {
@@ -3070,12 +3070,12 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
                     }
                     [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                           offset: vtxOutBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Output]];
                 }
                 if (pipeline->needsDrawIdBuffer()) {
                     [mtlTessCtlEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
                                           offset: tempDrawIDBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                 }
 				// Restart-enabled geometry draws feed on the sanitized index copy (offset 0); a
 				// strip/fan xfb draw feeds on the synthesized primitive-order uint32 stream. The
@@ -3086,12 +3086,12 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 				cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
 													   xfbIdxBuff ? xfbIdxBuff->_mtlBuffer : (gsSanIdxBuff ? gsSanIdxBuff->_mtlBuffer : ibb.mtlBuffer),
 													   xfbIdxBuff ? xfbIdxBuff->_offset : (gsSanIdxBuff ? gsSanIdxBuff->_offset : idxBuffOffset),
-													   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]);
+													   pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Index]);
                 if (pipeline->isXfbPipeline()) {
                     mvkEncodeXfbCaptureBindings(cmdEncoder, mtlTessCtlEncoder, pipeline, xfbCaptureVerts, _instanceCount);
                 }
-				id<MTLComputePipelineState> vtxState = xfbIdxBuff ? pipeline->getTessVertexStageIndex32State()
-					: (ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State());
+				id<MTLComputePipelineState> vtxState = xfbIdxBuff ? pipeline->getTessVertexStageIndex32State(useLowered)
+					: (ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State(useLowered) : pipeline->getTessVertexStageIndex32State(useLowered));
 				if (!vtxState || vtxState.threadExecutionWidth == 0) {
 					cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the indexed vertex compute pipeline for a draw.");
 					if (pipeline->isGeometryPipeline() || pipeline->isXfbPipeline()) { cmdEncoder->restartInternalMetalRenderPass(); }
@@ -3170,22 +3170,22 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
                     tcOutBuff = cmdEncoder->getTempMTLBuffer(outControlPointCount * tessParams.patchCount * 4 * dvcLimits.maxTessellationControlPerVertexOutputComponents, true);
                     [mtlTessCtlEncoder setBuffer: tcOutBuff->_mtlBuffer
                                           offset: tcOutBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::Output]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::Output]];
                 }
                 if (pipeline->needsTessCtlPatchOutputBuffer()) {
                     tcPatchOutBuff = cmdEncoder->getTempMTLBuffer(tessParams.patchCount * 4 * dvcLimits.maxTessellationControlPerPatchOutputComponents, true);
                     [mtlTessCtlEncoder setBuffer: tcPatchOutBuff->_mtlBuffer
                                           offset: tcPatchOutBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::PatchOutput]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::PatchOutput]];
                 }
                 tcLevelBuff = cmdEncoder->getTempMTLBuffer(tessParams.patchCount * sizeof(MTLQuadTessellationFactorsHalf), true);
                 [mtlTessCtlEncoder setBuffer: tcLevelBuff->_mtlBuffer
                                       offset: tcLevelBuff->_offset
-                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::TessLevel]];
+                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::TessLevel]];
                 cmdEncoder->setComputeBytes(mtlTessCtlEncoder,
                                             &tessParams,
                                             sizeof(tessParams),
-                                            pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::IndirectParams]);
+                                            pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::IndirectParams]);
                 if (pipeline->needsVertexOutputBuffer()) {
                     [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                           offset: vtxOutBuff->_offset
@@ -3193,7 +3193,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
                 }
 				// The vertex shader produced output in the correct order, so there's no need to use
 				// an index buffer here.
-				NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
+				NSUInteger sgSize = pipeline->getTessControlStageState(useLowered).threadExecutionWidth;
 				NSUInteger wgSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
 				while (wgSize > dvcLimits.maxComputeWorkGroupSize[0]) {
 					sgSize >>= 1;
@@ -3253,7 +3253,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
                     if (pipeline->needsDrawIdBuffer()) {
                         [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
                                                                 offset: tempDrawIDBuff->_offset
-                                                               atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                                               atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                     }
                     if (mtlFeats.baseVertexInstanceDrawing) {
                         [cmdEncoder->_mtlRenderEncoder drawIndexedPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
@@ -3449,7 +3449,7 @@ void MVKCmdDrawIndirect::encodeIndexedIndirect(MVKCommandEncoder* cmdEncoder) {
 
 void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
 
-	int useLowered = 0;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->drawSamplerLoweringSlot();
 
 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
 	if ( !pipeline ) { return; }
@@ -3561,13 +3561,13 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
         }
         tcLevelBuff = cmdEncoder->getTempMTLBuffer(patchCount * sizeof(MTLQuadTessellationFactorsHalf), true);
 
-        id<MTLComputePipelineState> tessVtxState = pipeline->getTessVertexStageState();
+        id<MTLComputePipelineState> tessVtxState = pipeline->getTessVertexStageState(useLowered);
         if (!tessVtxState || tessVtxState.threadExecutionWidth == 0) {
             cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the tessellation vertex compute pipeline for an indirect draw.");
             return;
         }
         vtxThreadExecWidth = tessVtxState.threadExecutionWidth;
-        NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
+        NSUInteger sgSize = pipeline->getTessControlStageState(useLowered).threadExecutionWidth;
         tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
         while (tcWorkgroupSize > dvcLimits.maxComputeWorkGroupSize[0]) {
             sgSize >>= 1;
@@ -3708,7 +3708,7 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
     const bool hoistFinalizeState = isPlainSingleStageRaster && !false;
     if (hoistFinalizeState) {
         cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
-        if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+        if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
         if (cmdEncoder->shouldSkipOOMPass() || cmdEncoder->_mtlRenderEncoder == nil) { return; }
     }
 
@@ -3730,7 +3730,7 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
                     cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the capture dispatch arguments for a transform-feedback indirect draw.");
                     return;
                 }
-                id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState();
+                id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState(useLowered);
                 if (!vtxState || vtxState.threadExecutionWidth == 0) {
                     cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex capture compute pipeline for a transform-feedback indirect draw.");
                     return;
@@ -3743,17 +3743,17 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
                                                                capArgsBuff) ) { return; }
 
                 cmdEncoder->finalizeDrawState(stage);
-                if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+                if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
                 id<MTLComputeCommandEncoder> mtlCapEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
                 if (pipeline->needsVertexOutputBuffer()) {
                     [mtlCapEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                       offset: vtxOutBuff->_offset
-                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Output]];
                 }
                 if (pipeline->needsDrawIdBuffer()) {
                     [mtlCapEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
                                       offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
-                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                     atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                 }
                 mvkEncodeXfbCaptureBindings(cmdEncoder, mtlCapEncoder, pipeline, 0, 0);
                 // The belt-and-braces max region, then the GPU-side one (the tess indirect pattern).
@@ -3798,7 +3798,7 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
 					cmdEncoder->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create the indirect-draw convert compute pipeline for an emulated geometry-shader draw.");
 					return;
 				}
-				id<MTLComputePipelineState> gsVtxState = pipeline->getTessVertexStageState();
+				id<MTLComputePipelineState> gsVtxState = pipeline->getTessVertexStageState(useLowered);
 				if ( !gsVtxState || gsVtxState.threadExecutionWidth == 0 ) {
 					cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader draw.");
 					cmdEncoder->restartInternalMetalRenderPass();
@@ -3881,7 +3881,7 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
             if ( !hoistFinalizeState ) {
                 cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
-                if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+                if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }	// Abort if this pipeline stage could not be compiled.
             }
 
             switch (stage) {
@@ -3890,20 +3890,20 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
                     if (pipeline->needsVertexOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                               offset: vtxOutBuff->_offset
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Output]];
                     }
                     if (pipeline->needsDrawIdBuffer()) {
                         cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
                                                                tempDrawIDBuff->_mtlBuffer,
                                                                tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t),
-                                                               pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]);
+                                                               pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]);
                     }
                     if (pipeline->isGeometryPipeline()) {
 						// The GS feeder's dispatch args + stage-in region come from the per-draw
 						// GSIndirectArgs block the convert kernel wrote; the strip/fan gather
 						// (dispatched from the same block) expands the capture to list order.
 						NSUInteger gsArgsBase = tempIndirectBuff->_offset + drawIdx * sizeof(MVKGSIndirectArgs);
-						id<MTLComputePipelineState> gsVtxState = pipeline->getTessVertexStageState();
+						id<MTLComputePipelineState> gsVtxState = pipeline->getTessVertexStageState(useLowered);
 						if ( !gsVtxState || gsVtxState.threadExecutionWidth == 0 ) {
 							cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader draw.");
 							cmdEncoder->restartInternalMetalRenderPass();
@@ -3949,19 +3949,19 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
                     if (pipeline->needsTessCtlOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: tcOutBuff->_mtlBuffer
                                               offset: tcOutBuff->_offset
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::Output]];
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::Output]];
                     }
                     if (pipeline->needsTessCtlPatchOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: tcPatchOutBuff->_mtlBuffer
                                               offset: tcPatchOutBuff->_offset
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::PatchOutput]];
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::PatchOutput]];
                     }
                     [mtlTessCtlEncoder setBuffer: tcLevelBuff->_mtlBuffer
                                           offset: tcLevelBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::TessLevel]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::TessLevel]];
 					[mtlTessCtlEncoder setBuffer: tcParamsBuff->_mtlBuffer
 										  offset: mtlParmBuffOfst
-										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::IndirectParams]];
+										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::IndirectParams]];
 					mtlParmBuffOfst += paramsIncr;
                     if (pipeline->needsVertexOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
@@ -4030,7 +4030,7 @@ void MVKCmdDrawIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder) {
                         if (pipeline->needsDrawIdBuffer()) {
                             [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
                                                                     offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
-                                                                   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                                                   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                         }
                         [cmdEncoder->_mtlRenderEncoder drawPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
                                                        indirectBuffer: mtlIndBuff
@@ -4121,7 +4121,7 @@ VkResult MVKCmdDrawIndexedIndirect::setContent(MVKCommandBuffer* cmdBuff,
 void MVKCmdDrawIndexedIndirect::encodeGeometry(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibb) {
 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
-	int useLowered = 0;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->drawSamplerLoweringSlot();
 
 	// Class validation only — the counts (and the derived primCount) are GPU-side. gsRestart is
 	// CPU-known (per-pipeline) and selects the GPU sanitize/scan chain below.
@@ -4137,8 +4137,8 @@ void MVKCmdDrawIndexedIndirect::encodeGeometry(MVKCommandEncoder* cmdEncoder, co
 	cmdEncoder->_isIndexedDraw = true;
 
 	uint32_t stride = pipeline->getGSInputRecordStride();
-	id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State()
-																				  : pipeline->getTessVertexStageIndex32State();
+	id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State(useLowered)
+																				  : pipeline->getTessVertexStageIndex32State(useLowered);
 	if ( !vtxState || vtxState.threadExecutionWidth == 0 ) {
 		cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader indexed indirect draw.");
 		return;
@@ -4260,7 +4260,7 @@ void MVKCmdDrawIndexedIndirect::encodeGeometry(MVKCommandEncoder* cmdEncoder, co
 
 			cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
-			if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+			if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }	// Abort if this pipeline stage could not be compiled.
 
 			switch (stage) {
 				case kMVKGraphicsStageVertex: {
@@ -4269,7 +4269,7 @@ void MVKCmdDrawIndexedIndirect::encodeGeometry(MVKCommandEncoder* cmdEncoder, co
 						cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
 															   tempDrawIDBuff->_mtlBuffer,
 															   tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t),
-															   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]);
+															   pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]);
 					}
 					mvkBindGSZeroDivisorGatherSlice(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState, drawIdx);
 					// The feeder reads the index-copied buffer from position 0; its stage-in ORIGIN
@@ -4331,14 +4331,14 @@ void MVKCmdDrawIndexedIndirect::encodeGeometryRestart(MVKCommandEncoder* cmdEnco
 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
 	auto* pool = cmdEncoder->getCommandEncodingPool();
-	int useLowered = 0;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->drawSamplerLoweringSlot();
 	// encodeGeometry already validated mvkValidateGSXfbIndirectDraw and promoted counters to GPU.
 	const bool xfbGSCaptureActive = pipeline->isGSXfbPipeline() && cmdEncoder->getXfbState().isActive;
 
 	uint32_t stride = pipeline->getGSInputRecordStride();
 	uint32_t ivp = pipeline->getGSInputVertsPerPrim();
-	id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State()
-																				  : pipeline->getTessVertexStageIndex32State();
+	id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State(useLowered)
+																				  : pipeline->getTessVertexStageIndex32State(useLowered);
 	if ( !vtxState || vtxState.threadExecutionWidth == 0 ) {
 		cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the feeder compute pipeline for an emulated geometry-shader indexed indirect restart draw.");
 		return;
@@ -4465,7 +4465,7 @@ void MVKCmdDrawIndexedIndirect::encodeGeometryRestart(MVKCommandEncoder* cmdEnco
 			}
 
 			cmdEncoder->finalizeDrawState(stage);
-			if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+			if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
 
 			switch (stage) {
 				case kMVKGraphicsStageVertex: {
@@ -4475,7 +4475,7 @@ void MVKCmdDrawIndexedIndirect::encodeGeometryRestart(MVKCommandEncoder* cmdEnco
 						cmdEncoder->getMtlCompute().bindBuffer(mtlTessCtlEncoder,
 															   tempDrawIDBuff->_mtlBuffer,
 															   tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t),
-															   pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]);
+															   pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]);
 					}
 					mvkBindGSZeroDivisorGatherSlice(cmdEncoder, mtlTessCtlEncoder, gsZeroDivState, drawIdx);
 					// Feeder consumes the sanitized index copy from position 0; stage-in origin
@@ -4602,12 +4602,13 @@ void MVKCmdDrawIndexedIndirect::encodeGeometryRestart(MVKCommandEncoder* cmdEnco
 }
 
 void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig) {
+	cmdEncoder->prepareSamplerLoweringPipeline();
 	encodeLoop(cmdEncoder, ibbOrig);
 }
 
 void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig) {
 
-	int useLowered = 0;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->drawSamplerLoweringSlot();
 
     cmdEncoder->_isIndexedDraw = true;
 
@@ -4714,14 +4715,14 @@ void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const 
         vtxIndexBuff = cmdEncoder->getTempMTLBuffer(ibb.size, true);
 
         id<MTLComputePipelineState> vtxState;
-        vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State();
+        vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State(useLowered) : pipeline->getTessVertexStageIndex32State(useLowered);
         if (!vtxState || vtxState.threadExecutionWidth == 0) {
             cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the tessellation indexed vertex compute pipeline for an indirect draw.");
             return;
         }
         vtxThreadExecWidth = vtxState.threadExecutionWidth;
 
-        NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
+        NSUInteger sgSize = pipeline->getTessControlStageState(useLowered).threadExecutionWidth;
         tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
         while (tcWorkgroupSize > dvcLimits.maxComputeWorkGroupSize[0]) {
             sgSize >>= 1;
@@ -4791,7 +4792,7 @@ void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const 
     const bool hoistFinalizeState = isPlainSingleStageRaster && !false;
     if (hoistFinalizeState) {
         cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
-        if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+        if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
         if (cmdEncoder->shouldSkipOOMPass() || cmdEncoder->_mtlRenderEncoder == nil) { return; }
     }
 
@@ -4838,7 +4839,7 @@ void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const 
             if ( !hoistFinalizeState ) {
                 cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
 
-                if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+                if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }	// Abort if this pipeline stage could not be compiled.
             }
 
             switch (stage) {
@@ -4847,16 +4848,16 @@ void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const 
                     if (pipeline->needsVertexOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
                                              offset: vtxOutBuff->_offset
-                                            atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                                            atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Output]];
                     }
                     if (pipeline->needsDrawIdBuffer()) {
                         [mtlTessCtlEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
                                               offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                     }
 					[mtlTessCtlEncoder setBuffer: vtxIndexBuff->_mtlBuffer
 										  offset: vtxIndexBuff->_offset
-										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]];
+										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Index]];
 					[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(0, 0, vertexCount, vertexCount)];
 					[mtlTessCtlEncoder setStageInRegionWithIndirectBuffer: mtlIndBuff
 						                             indirectBufferOffset: mtlTempIndBuffOfst];
@@ -4874,19 +4875,19 @@ void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const 
                     if (pipeline->needsTessCtlOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: tcOutBuff->_mtlBuffer
                                               offset: tcOutBuff->_offset
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::Output]];
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::Output]];
                     }
                     if (pipeline->needsTessCtlPatchOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: tcPatchOutBuff->_mtlBuffer
                                               offset: tcPatchOutBuff->_offset
-                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::PatchOutput]];
+                                             atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::PatchOutput]];
                     }
                     [mtlTessCtlEncoder setBuffer: tcLevelBuff->_mtlBuffer
                                           offset: tcLevelBuff->_offset
-                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::TessLevel]];
+                                         atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::TessLevel]];
 					[mtlTessCtlEncoder setBuffer: tcParamsBuff->_mtlBuffer
 										  offset: mtlParmBuffOfst
-										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl).ids[MVKImplicitBuffer::IndirectParams]];
+										 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessCtl, useLowered).ids[MVKImplicitBuffer::IndirectParams]];
 					mtlParmBuffOfst += paramsIncr;
                     if (pipeline->needsVertexOutputBuffer()) {
                         [mtlTessCtlEncoder setBuffer: vtxOutBuff->_mtlBuffer
@@ -4943,7 +4944,7 @@ void MVKCmdDrawIndexedIndirect::encodeLoop(MVKCommandEncoder* cmdEncoder, const 
                         if (pipeline->needsDrawIdBuffer()) {
                             [cmdEncoder->_mtlRenderEncoder setVertexBuffer: tempDrawIDBuff->_mtlBuffer
                                                                     offset: tempDrawIDBuff->_offset + drawIdx * sizeof(uint32_t)
-                                                                   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+                                                                   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
                         }
                         [cmdEncoder->_mtlRenderEncoder drawIndexedPrimitives: cmdEncoder->getMtlGraphics().getPrimitiveType()
                                                                    indexType: (MTLIndexType)ibb.mtlIndexType
@@ -5108,7 +5109,7 @@ void MVKCmdDrawIndirectByteCount::encode(MVKCommandEncoder* cmdEncoder) {
 		return;
 	}
 
-	const int useLowered = 0; (void)useLowered;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->prepareSamplerLoweringPipeline();
 
 	// Transform feedback: a ByteCount draw inside an active capture window (the dEQP backward_dependency
 	// shape — D3D DrawAuto while streaming out) must CAPTURE as well as draw. The plain-path
@@ -5184,7 +5185,7 @@ void MVKCmdDrawIndirectByteCount::encode(MVKCommandEncoder* cmdEncoder) {
 		}
 		bool queryActive = (xfbState.queryResultsBuffer != nil);
 		uint32_t queryVertsPerPrim = queryActive ? mvkXfbVertsPerPrimitive(cmdEncoder->getVkGraphics().getVkPrimitiveTopology()) : 0;
-		id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState();
+		id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState(useLowered);
 		if (!vtxState || vtxState.threadExecutionWidth == 0) {
 			cmdEncoder->reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not resolve the vertex capture compute pipeline for a transform-feedback byte-count draw.");
 			return;
@@ -5202,7 +5203,7 @@ void MVKCmdDrawIndirectByteCount::encode(MVKCommandEncoder* cmdEncoder) {
 		// threadgroup counts read from the args the build dispatch just wrote.
 		cmdEncoder->_isIndexedDraw = false;
 		cmdEncoder->finalizeDrawState(kMVKGraphicsStageVertex);
-		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }
+		if ( !pipeline->hasValidMTLPipelineStates(useLowered) ) { return; }
 		id<MTLComputeCommandEncoder> mtlCapEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
 		if (pipeline->needsVertexOutputBuffer()) {
 			auto* vtxOutBuff = cmdEncoder->getTempMTLBuffer(size_t(budgetVerts) * std::max(_instanceCount, 1u) * vtxOutRecordBytes, true);
@@ -5212,14 +5213,14 @@ void MVKCmdDrawIndirectByteCount::encode(MVKCommandEncoder* cmdEncoder) {
 			}
 			[mtlCapEncoder setBuffer: vtxOutBuff->_mtlBuffer
 							  offset: vtxOutBuff->_offset
-							 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+							 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::Output]];
 		}
 		if (pipeline->needsDrawIdBuffer()) {
 			auto* tempDrawIDBuff = cmdEncoder->getTempMTLBuffer(sizeof(uint32_t));
 			memset([tempDrawIDBuff->_mtlBuffer contents], 0, sizeof(uint32_t));
 			[mtlCapEncoder setBuffer: tempDrawIDBuff->_mtlBuffer
 							  offset: tempDrawIDBuff->_offset
-							 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId]];
+							 atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex, useLowered).ids[MVKImplicitBuffer::DrawId]];
 		}
 		mvkEncodeXfbCaptureBindings(cmdEncoder, mtlCapEncoder, pipeline, 0, _instanceCount);
 		// The belt-and-braces max region, then the GPU-side one (the tess indirect pattern).
@@ -5302,7 +5303,7 @@ struct MVKCountDrawState {
 	MVKIndexMTLBufferBinding ib = {};	// mtlBuffer nil = nothing bound
 	MVKRenderStateData dyn = {};		// the DYNAMIC render-state values (the encoder's _renderState)
 	bool ibUnknown = false;				// look-ahead saw a null-VkBuffer bind: encode substitutes an unpredictable placeholder
-	int loweringSlot = 0;
+	MVKSamplerLoweringSlot loweringSlot = MVKSamplerLoweringSlot::Primary;
 	VkPrimitiveTopology dynamicVkPrimitiveTopology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 
 	// pickRenderState() equivalents: the dynamic value when the pipeline marks the state dynamic, else the pipeline's static value.
@@ -5323,6 +5324,7 @@ static MVKCountDrawState mvkCaptureCountDrawState(MVKCommandEncoder* cmdEncoder)
 	st.pipeline = vk._pipeline;
 	st.ib = vk._indexBuffer;
 	st.dyn = vk._renderState;
+	st.loweringSlot = cmdEncoder->drawSamplerLoweringSlot();
 	st.dynamicVkPrimitiveTopology = vk._dynamicVkPrimitiveTopology;
 	return st;
 }
@@ -5356,7 +5358,7 @@ static bool mvkCanUseICBForPlainCountDraw(const MVKCountDrawState& st, bool isMu
 	if (disableIndirectCountICB && !false) { return false; }
 	if ( !mvkICBCountInRange(maxDrawCount) && !false ) { return false; }
 	auto* pipeline = st.pipeline;
-	if ( !pipeline || (!pipeline->plainPSOSupportsICB() && !false) ) { return false; }
+	if ( !pipeline || (!pipeline->plainPSOSupportsICB(st.loweringSlot) && !false) ) { return false; }
 	if ( !pipeline->takesPlainIndirectDrawPath() && !false ) { return false; }
 	VkPrimitiveTopology effVkTopo = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::PrimitiveTopology)
 		? st.dynamicVkPrimitiveTopology : pipeline->getVkPrimitiveTopology();
@@ -5586,8 +5588,8 @@ static bool mvkExecuteDrawsICBChunks(MVKCommandEncoder* cmdEncoder, MVKGraphicsP
 	if (cmdEncoder->shouldSkipOOMPass() || cmdEncoder->_mtlRenderEncoder == nil) { return true; }	// handled: no pass to draw into
 	// Loop-path parity (review fix): an invalid pipeline must abort the draw cleanly, not
 	// execute the ICB against whatever PSO is stale on the restarted encoder.
-	int liveSlot = 0;
-	if ( !pipeline->hasValidMTLPipelineStates() ) { return true; }
+	MVKSamplerLoweringSlot liveSlot = cmdEncoder->drawSamplerLoweringSlot();
+	if ( !pipeline->hasValidMTLPipelineStates(liveSlot) ) { return true; }
 	if (pIBB) {
 		// ICB commands read the index buffer through a baked GPU address, not an encoder bind.
 		[cmdEncoder->_mtlRenderEncoder useResource: pIBB->mtlBuffer
@@ -5597,8 +5599,8 @@ static bool mvkExecuteDrawsICBChunks(MVKCommandEncoder* cmdEncoder, MVKGraphicsP
 	if (isDualRange && overridePSO != nil) {
 		MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
 		id<MTLRenderPipelineState> slotMainPSO = (subpass && subpass->isMultiview())
-			? pipeline->getMultiviewPipelineState(subpass->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex()))
-			: pipeline->getMainPipelineState();
+			? pipeline->getMultiviewPipelineState(subpass->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex()), liveSlot)
+			: pipeline->getMainPipelineState(liveSlot);
 		for (uint32_t c = 0; c < chunkCount; c++) {
 			NSUInteger baseOfst = rangeBuff->_offset + (NSUInteger)(rangeSlotBase + c) * slotStride;
 			[cmdEncoder->_mtlRenderEncoder useResource: icbs[c] usage: MTLResourceUsageRead stages: icbStages];
@@ -5764,28 +5766,28 @@ struct MVKMeshICBBuild {
 };
 // True when any mesh-pipeline stage needs the per-draw gl_DrawID: those draws cannot ride an
 // ICB (inherited encoder state is one value for EVERY command in the ICB, not per-draw).
-static bool mvkMeshNeedsPerDrawId(MVKGraphicsPipeline* pipeline, int loweringSlot) {
-	return pipeline->getImplicitBuffers(kMVKShaderStageGeometry).needed.has(MVKImplicitBuffer::DrawId) ||
+static bool mvkMeshNeedsPerDrawId(MVKGraphicsPipeline* pipeline, MVKSamplerLoweringSlot loweringSlot) {
+	return pipeline->getImplicitBuffers(kMVKShaderStageGeometry, loweringSlot).needed.has(MVKImplicitBuffer::DrawId) ||
 		   (pipeline->hasTaskStage() &&
-			pipeline->getImplicitBuffers(kMVKShaderStageVertex).needed.has(MVKImplicitBuffer::DrawId));
+			pipeline->getImplicitBuffers(kMVKShaderStageVertex, loweringSlot).needed.has(MVKImplicitBuffer::DrawId));
 }
 
 static bool mvkCanUseICBForMeshCountDraw(MVKGraphicsPipeline* pipeline,
-										 int loweringSlot,
+										 MVKSamplerLoweringSlot loweringSlot,
 										 bool disableIndirectCountICB,
 										 uint32_t maxDrawCount,
 										 uint32_t srcStride) {
 	if (disableIndirectCountICB && !false) { return false; }
 	if ( !mvkICBCountInRange(maxDrawCount) && !false ) { return false; }
 	if ( !pipeline || !pipeline->isMeshShaderPipeline() ) { return false; }
-	if ( !pipeline->meshPSOSupportsICB() && !false ) { return false; }
+	if ( !pipeline->meshPSOSupportsICB(loweringSlot) && !false ) { return false; }
 	if (mvkMeshNeedsPerDrawId(pipeline, loweringSlot)) { return false; }
 	if (maxDrawCount > 1 && (srcStride & 3u) != 0 && !false) { return false; }
 	if (pipeline->usesRayQuery() && !mvkICBPoolSupportsRayTracing(pipeline) && !false) { return false; }
 	if ( !pipeline->hasTaskStage() && !false ) {
 		// pure side-effect-free eligibility check — never eagerly compiles Primary
 		// or unhydrated twin companion PSOs during mvkPlanIndirectCountPrep().
-		if ( !pipeline->isMeshICBEligible() ) { return false; }
+		if ( !pipeline->isMeshICBEligible(loweringSlot) ) { return false; }
 	}
 	return true;
 }
@@ -5948,6 +5950,7 @@ void MVKHoistDrawStatScope::mvkHoistStatPrint(uint64_t n) {
 static MVKCountDrawState mvkFreshSecondaryCountDrawState(MVKCommandEncoder* cmdEncoder) {
 	MVKCountDrawState st = mvkCaptureCountDrawState(cmdEncoder);
 	st.pipeline = nullptr;
+	st.loweringSlot = MVKSamplerLoweringSlot::Primary;
 	st.ib = {};
 	st.ibUnknown = true;
 	return st;
@@ -5973,6 +5976,7 @@ uint32_t mvkTrimCoalescedChainForIndirectCountPrep(MVKCommandEncoder* cmdEncoder
 		switch (cmd->getKind()) {
 			case kMVKCommandKindBindGraphicsPipeline:
 				st.pipeline = static_cast<MVKGraphicsPipeline*>(static_cast<const MVKCmdBindGraphicsPipeline*>(cmd)->getPipeline());
+				st.loweringSlot = MVKSamplerLoweringSlot::Primary;
 				break;
 			case kMVKCommandKindBindIndexBuffer: {
 				const MVKIndexMTLBufferBinding& b = static_cast<const MVKCmdBindIndexBuffer*>(cmd)->getBinding();
@@ -6077,7 +6081,7 @@ uint32_t mvkTrimCoalescedChainForIndirectCountPrep(MVKCommandEncoder* cmdEncoder
 							return (m >= 1u) ? m : 1u;
 						}
 					}
-					const bool viaICB = mvkCanUseICBForMeshCountDraw(st.pipeline, 0, disableICB,
+					const bool viaICB = mvkCanUseICBForMeshCountDraw(st.pipeline, st.loweringSlot, disableICB,
 																	 p.maxDrawCount, p.appIndirectStride);
 					bool needsNonCountMeshClamp = false;
 					if ( !hasCount && !viaICB ) {
@@ -6085,7 +6089,7 @@ uint32_t mvkTrimCoalescedChainForIndirectCountPrep(MVKCommandEncoder* cmdEncoder
 							if (st.pipeline->hasTaskStage()) {
 								needsNonCountMeshClamp = true;
 							} else if ( !false &&
-										st.pipeline->emitsMeshSlabDispatch() &&
+										st.pipeline->emitsMeshSlabDispatch(st.loweringSlot) &&
 										p.maxDrawCount <= 4096u ) {
 								needsNonCountMeshClamp = true;
 							}
@@ -6175,6 +6179,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 			switch (cmd->getKind()) {
 			case kMVKCommandKindBindGraphicsPipeline:
 				st.pipeline = static_cast<MVKGraphicsPipeline*>(static_cast<MVKCmdBindGraphicsPipeline*>(cmd)->getPipeline());
+				st.loweringSlot = MVKSamplerLoweringSlot::Primary;
 				break;
 			case kMVKCommandKindBindIndexBuffer: {
 				const MVKIndexMTLBufferBinding& b = static_cast<MVKCmdBindIndexBuffer*>(cmd)->getBinding();
@@ -6270,7 +6275,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 						break;
 					}
 				}
-				bool viaICB = mvkCanUseICBForMeshCountDraw(st.pipeline, 0,
+				bool viaICB = mvkCanUseICBForMeshCountDraw(st.pipeline, st.loweringSlot,
 														   cmdEncoder->getDevice()->disableIndirectCountICB(),
 														   p.maxDrawCount, p.appIndirectStride);
 				bool needsNonCountMeshClamp = false;
@@ -6282,7 +6287,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 						if (st.pipeline->hasTaskStage()) {
 							needsNonCountMeshClamp = true;
 						} else if ( !false &&
-									st.pipeline->emitsMeshSlabDispatch() &&
+									st.pipeline->emitsMeshSlabDispatch(st.loweringSlot) &&
 									p.maxDrawCount <= 4096u ) {
 							needsNonCountMeshClamp = true;
 						}
@@ -6414,7 +6419,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 			const MVKIndexMTLBufferBinding* pIBB = (!pl.isMesh && pl.indexed) ? &pl.st.ib : nullptr;
 			const bool adaptiveDual = pl.isMesh && !pl.st.pipeline->hasTaskStage() &&
 									  !false &&
-									  pl.st.pipeline->emitsMeshSlabDispatch();
+									  pl.st.pipeline->emitsMeshSlabDispatch(pl.st.loweringSlot);
 			bool buildOK = pl.isMesh
 				? mvkPrepareMeshICBBuild(cmdEncoder, pl.st.pipeline, pr.meshBuild, pl.p.appIndirectStride,
 										 pl.p.maxDrawCount, hasCountBuf, adaptiveDual)
@@ -6438,7 +6443,7 @@ void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd
 				const bool unclamped = false;
 				const bool useDualGrid = !pl.st.pipeline->hasTaskStage() && !unclamped &&
 										 !false &&
-										 pl.st.pipeline->emitsMeshSlabDispatch() &&
+										 pl.st.pipeline->emitsMeshSlabDispatch(pl.st.loweringSlot) &&
 										 pl.p.maxDrawCount <= 4096u;
 				pr.argWords = 3u;
 				pr.outWords = useDualGrid ? 12u : 3u;
@@ -6802,7 +6807,7 @@ static bool mvkTakeHoistedClamp(MVKCommandEncoder* cmdEncoder, MVKCommandEncoder
 // and mvkCanUseICBForMeshCountDraw + mvkExecuteDrawsICBChunks verify and bind liveSlot.
 static bool mvkExecuteHoistedMeshDrawsICB(MVKCommandEncoder* cmdEncoder, MVKCommandEncoder::MVKHoistedCountDraw* h, uint32_t srcStride) {
 	MVKGraphicsPipeline* livePipe = cmdEncoder->getGraphicsPipeline();
-	int liveSlot = 0;
+	MVKSamplerLoweringSlot liveSlot = cmdEncoder->drawSamplerLoweringSlot();
 	if ( !mvkCanUseICBForMeshCountDraw(livePipe, liveSlot, cmdEncoder->getDevice()->disableIndirectCountICB(),
 										h->maxDrawCount, srcStride) ) { return false; }
 	if (livePipe != h->pipeline) { return false; }
@@ -6833,7 +6838,7 @@ static bool mvkExecuteHoistedMeshDrawsICB(MVKCommandEncoder* cmdEncoder, MVKComm
 
 static bool mvkTakeHoistedMeshClamp(MVKCommandEncoder* cmdEncoder, MVKCommandEncoder::MVKHoistedCountDraw* h, uint32_t srcStride) {
 	MVKGraphicsPipeline* livePipe = cmdEncoder->getGraphicsPipeline();
-	int liveSlot = 0;
+	MVKSamplerLoweringSlot liveSlot = cmdEncoder->drawSamplerLoweringSlot();
 	if (h->isDualMeshGrid) {
 		if (!livePipe || !livePipe->isMeshShaderPipeline() || livePipe->hasTaskStage() ||
 			false || ((id<MTLRenderPipelineState>)nil) == nil) {
@@ -6851,6 +6856,7 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
 	if (_drawCount == 0) { return; }
 	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
 
+	cmdEncoder->prepareSamplerLoweringPipeline();
 
 	MVKCommandEncoder::MVKHoistedCountDraw* h = cmdEncoder->takeHoistedCountDraw(this);
 	const bool trackHoist = h || mvkICBCountInRange(_drawCount);
@@ -6877,6 +6883,7 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder) {
 	if (_drawCount == 0) { return; }
 	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
 
+	cmdEncoder->prepareSamplerLoweringPipeline();
 
 	MVKCommandEncoder::MVKHoistedCountDraw* h = cmdEncoder->takeHoistedCountDraw(this);
 	const bool trackHoist = h || mvkICBCountInRange(_drawCount);
@@ -6911,6 +6918,7 @@ void MVKCmdDrawIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 	}
 	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
 
+	cmdEncoder->prepareSamplerLoweringPipeline();
 
 	bool forceMax = mvkShouldForceMaxIndirectDrawCount(getMVKConfig(), _maxDrawCount);
 	mvkNoteIndirectCountDraw(_maxDrawCount, forceMax);
@@ -7016,6 +7024,7 @@ void MVKCmdDrawIndexedIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 	}
 	if (_hasSparseAliasedBuffer) { cmdEncoder->noteSparseAliasResourceTouched(); }
 
+	cmdEncoder->prepareSamplerLoweringPipeline();
 
 	bool forceMax = mvkShouldForceMaxIndirectDrawCount(getMVKConfig(), _maxDrawCount);
 	mvkNoteIndirectCountDraw(_maxDrawCount, forceMax);
@@ -7087,14 +7096,14 @@ void MVKCmdDrawIndexedIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 // (not the pipeline-wide flag): an implicit DrawId index is only reserved out of the user
 // binding space when that stage's reflection marked it needed — binding into an unreserved
 // slot could clobber a user resource binding.
-static void mvkBindMeshDrawId(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline, uint32_t drawIdx, int loweringSlot) {
-	auto& meshIB = pipeline->getImplicitBuffers(kMVKShaderStageGeometry);	// app mesh rides the Geometry slot
+static void mvkBindMeshDrawId(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline, uint32_t drawIdx, MVKSamplerLoweringSlot loweringSlot) {
+	auto& meshIB = pipeline->getImplicitBuffers(kMVKShaderStageGeometry, loweringSlot);	// app mesh rides the Geometry slot
 	if (meshIB.needed.has(MVKImplicitBuffer::DrawId)) {
 		cmdEncoder->getMtlGraphics().bindMeshBytes(cmdEncoder->_mtlRenderEncoder, &drawIdx, sizeof(drawIdx),
 												   meshIB.ids[MVKImplicitBuffer::DrawId]);
 	}
 	if (pipeline->hasTaskStage()) {
-		auto& taskIB = pipeline->getImplicitBuffers(kMVKShaderStageVertex);	// task rides the Vertex slot
+		auto& taskIB = pipeline->getImplicitBuffers(kMVKShaderStageVertex, loweringSlot);	// task rides the Vertex slot
 		if (taskIB.needed.has(MVKImplicitBuffer::DrawId)) {
 			cmdEncoder->getMtlGraphics().bindObjectBytes(cmdEncoder->_mtlRenderEncoder, &drawIdx, sizeof(drawIdx),
 														 taskIB.ids[MVKImplicitBuffer::DrawId]);
@@ -7141,7 +7150,7 @@ void MVKCmdDrawMeshTasks::encode(MVKCommandEncoder* cmdEncoder) {
 		return;
 	}
 
-	const int useLowered = 0; (void)useLowered;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->prepareSamplerLoweringPipeline();
 
 	cmdEncoder->restartMetalRenderPassIfNeeded();
 	cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);	// submit all state to Metal
@@ -7223,7 +7232,7 @@ VkResult MVKCmdDrawMeshTasksIndirect::setContent(MVKCommandBuffer* cmdBuff,
 }
 
 static void mvkEncodeMeshIndirectCountDrawFromTemp(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
-												   int useLowered, const MVKMTLBufferAllocation* tempBuff,
+												   MVKSamplerLoweringSlot useLowered, const MVKMTLBufferAllocation* tempBuff,
 												   uint32_t tempStride, uint32_t maxDrawCount,
 												   bool isDualMeshGrid = false);
 
@@ -7232,7 +7241,7 @@ static void mvkEncodeMeshIndirectCountDrawFromTemp(MVKCommandEncoder* cmdEncoder
 // (zero MVKCmd member mutation on SIMULTANEOUS_USE_BIT command buffers, zero double HSTAT).
 static void mvkEncodeMeshTasksIndirectDraws(MVKCommandEncoder* cmdEncoder,
 											MVKGraphicsPipeline* pipeline,
-											int useLowered,
+											MVKSamplerLoweringSlot useLowered,
 											id<MTLBuffer> mtlIndirectBuffer,
 											VkDeviceSize mtlIndirectBufferOffset,
 											uint32_t mtlIndirectBufferStride,
@@ -7351,7 +7360,7 @@ void MVKCmdDrawMeshTasksIndirect::encode(MVKCommandEncoder* cmdEncoder) {
 		return;
 	}
 
-	const int useLowered = 0; (void)useLowered;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->prepareSamplerLoweringPipeline();
 	MVKCommandEncoder::MVKHoistedCountDraw* h = cmdEncoder->takeHoistedCountDraw(this);
 	const bool trackHoist = (h ? h->trackHoist : false) || mvkICBCountInRange(_drawCount);
 	MVKHoistDrawStatScope hoistStatScope(trackHoist);
@@ -7394,7 +7403,7 @@ VkResult MVKCmdDrawMeshTasksIndirectCount::setContent(MVKCommandBuffer* cmdBuff,
 }
 
 static void mvkEncodeMeshIndirectCountDrawFromTemp(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline,
-												   int useLowered, const MVKMTLBufferAllocation* tempBuff,
+												   MVKSamplerLoweringSlot useLowered, const MVKMTLBufferAllocation* tempBuff,
 												   uint32_t tempStride, uint32_t maxDrawCount,
 												   bool isDualMeshGrid) {
 	cmdEncoder->restartMetalRenderPassIfNeeded();
@@ -7412,8 +7421,8 @@ static void mvkEncodeMeshIndirectCountDrawFromTemp(MVKCommandEncoder* cmdEncoder
 	if (isDualMeshGrid && !pipeline->hasTaskStage()) {
 		MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
 		id<MTLRenderPipelineState> slotMainPSO = (subpass && subpass->isMultiview())
-			? pipeline->getMultiviewPipelineState(subpass->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex()))
-			: pipeline->getMainPipelineState();
+			? pipeline->getMultiviewPipelineState(subpass->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex()), useLowered)
+			: pipeline->getMainPipelineState(useLowered);
 		id<MTLRenderPipelineState> companion = ((id<MTLRenderPipelineState>)nil);
 		for (uint32_t i = 0; i < maxDrawCount; i++) {
 			mvkBindMeshDrawId(cmdEncoder, pipeline, i, useLowered);
@@ -7486,7 +7495,7 @@ void MVKCmdDrawMeshTasksIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 		return;
 	}
 
-	const int useLowered = 0; (void)useLowered;
+	MVKSamplerLoweringSlot useLowered = cmdEncoder->prepareSamplerLoweringPipeline();
 	mvkNoteIndirectCountDraw(_maxDrawCount, forceMax);
 	MVKHoistDrawStatScope hoistStatScope;
 	if (forceMax) {
@@ -7527,7 +7536,7 @@ void MVKCmdDrawMeshTasksIndirectCount::encode(MVKCommandEncoder* cmdEncoder) {
 	const bool unclamped = false;
 	const bool useDualGrid = !pipeline->hasTaskStage() && !unclamped &&
 							 !false &&
-							 pipeline->emitsMeshSlabDispatch() &&
+							 pipeline->emitsMeshSlabDispatch(useLowered) &&
 							 ((id<MTLRenderPipelineState>)nil) != nil &&
 							 _maxDrawCount <= 4096u;
 	const uint32_t outWords = useDualGrid ? 12u : 3u;

@@ -358,6 +358,36 @@ struct MVKDescriptorBinding {
 		       descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 	}
 };
+static_assert(sizeof(MVKDescriptorBinding) == 36, "MVKDescriptorBinding is pinned to 36 bytes.");
+
+#pragma mark - Sampler-Record Cold Bookkeeping
+
+/** Cold per-binding sampler-record classification on an MVKDescriptorSetLayout. */
+struct MVKDescriptorSetLayoutSamplerBindingInfo {
+	uint32_t binding = 0;               /**< Vulkan binding number. */
+	VkShaderStageFlags stageFlags = 0;  /**< Stages declaring this binding. */
+	uint32_t descriptorCount = 0;       /**< Max descriptor count in layout. */
+	uint32_t localRecordOffset = ~0u;   /**< Starting index in set's dynamic MVKSamplerRecord array (~0u if constant). */
+	uint32_t dynamicOrdinal = ~0u;      /**< Dynamic sampler binding ordinal within set (~0u if constant). */
+	MVKSamplerRecord constantRecord;    /**< Populated when isConstant == true. */
+	uint8_t immutableLoweringMask = 0;  /**< MVKSamplerLoweringBits active across immutable sampler(s). */
+	bool isConstant = false;            /**< Count-1 immutable sampler. */
+	bool isImmutableArray = false;      /**< Count > 1 immutable sampler array. */
+	bool isVariable = false;            /**< VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT. */
+};
+
+/** Cold sampler-record metadata allocated on MVKDescriptorSetLayout only when device->usesSamplerRecords() and the layout has sampler bindings. */
+struct MVKDescriptorSetLayoutSamplerInfo {
+	std::vector<MVKDescriptorSetLayoutSamplerBindingInfo> bindings;
+	std::vector<uint32_t> bindingIndexToSamplerInfo; /**< Maps _bindings index -> index in `bindings` (~0u if none). */
+	uint32_t dynamicBindingCount = 0;
+	uint32_t fixedDynamicRecordCount = 0; /**< Sum of descriptorCount over non-variable dynamic sampler bindings. */
+	uint32_t maxDynamicRecordCount = 0;   /**< fixedDynamicRecordCount + variable dynamic binding max count (if any). */
+	bool hasVariableDynamicSampler = false;
+	bool hasNonZeroImmutableArray = false;
+	VkShaderStageFlags nonZeroImmutableStageFlags = 0;
+	uint64_t samplerLayoutHash = 0;
+};
 
 /**
  * Cold sparse entry for an IOSurface-backed MTLTexture written into a Metal 3 argument-buffer
@@ -394,6 +424,103 @@ void mvkRecordIOSurfWriterLockAcquired();
 static constexpr VkShaderStageFlags kMVKIOSurfForceReaderLockBit = 0x80000000u;
 static_assert((VK_SHADER_STAGE_ALL & kMVKIOSurfForceReaderLockBit) == 0u,
               "kMVKIOSurfForceReaderLockBit must remain disjoint from real VkShaderStageFlagBits.");
+
+/**
+ * Cold per-set side allocation holding dynamic MVKSamplerRecord values and sparse IOSurface entries.
+ * Allocated lazily from MVKDescriptorPool's cold arena on the first write of a non-zero record
+ * (or at set initialization for an immutable sampler array containing a non-zero record) or on the
+ * first IOSurface-backed texture written into a Metal 3 argument-buffer set on a residency-set device.
+ */
+struct MVKDescriptorSetSamplerRecords {
+	std::atomic<uint64_t> reductionBindingMask{0}; /**< Bits 0..62 for dynamicOrdinal < 63; bit 63 summary for >= 63. */
+	std::atomic<uint64_t> lodBiasBindingMask{0};   /**< Bits 0..62 for dynamicOrdinal < 63; bit 63 summary for >= 63. */
+	std::atomic<uint64_t> recordRevision{0};       /**< Monotonic generation stamped on every mutation, allocation, or recycle. */
+	uint32_t overflowReductionBindings = 0;        /**< Count of dynamic bindings with dynamicOrdinal >= 63 having > 0 reduction elements. */
+	uint32_t overflowLodBiasBindings = 0;          /**< Count of dynamic bindings with dynamicOrdinal >= 63 having > 0 lod-bias elements. */
+	uint32_t dynamicBindingCount = 0;
+	uint32_t recordCount = 0;                      /**< Allocated dynamic record count (uses set's variableDescriptorCount). */
+	std::atomic<uint32_t> maxNonZeroRecordEnd{0};  /**< Monotonic high-water end index (recIdx + 1) of non-zero records since reset. */
+	std::atomic<VkShaderStageFlags> ioSurfaceStageMask{0};
+	uint32_t* nonZeroElementCounts = nullptr;      /**< [0..dyn-1] reduction counts, [dyn..2*dyn-1] lod-bias counts. */
+	std::atomic<uint64_t>* records = nullptr;
+	MVKDescriptorSetIOSurfaceEntry* ioSurfaceEntries MVK_GUARDED_BY(ioSurfaceLock) = nullptr;
+	uint32_t ioSurfaceCount MVK_GUARDED_BY(ioSurfaceLock) = 0;
+	uint32_t ioSurfaceCapacity MVK_GUARDED_BY(ioSurfaceLock) = 0;
+	mutable MVKUnfairLock ioSurfaceLock;
+	std::atomic<uint32_t> ioSurfaceCountHint{0};
+	std::atomic<uint8_t> gsCopyTainted{0};         /**< : set when cross-stage copy (!GS -> GS) left cpuBuffer stale; cleared only in reset. */
+	uint8_t _gsPad[7] = {};
+
+	static inline uint64_t packSamplerRecord(MVKSamplerRecord rec) {
+		return static_cast<uint64_t>(rec.x) | (static_cast<uint64_t>(rec.y) << 32);
+	}
+	static inline MVKSamplerRecord unpackSamplerRecord(uint64_t raw) {
+		return MVKSamplerRecord{ static_cast<uint32_t>(raw & 0xFFFFFFFFu), static_cast<uint32_t>(raw >> 32) };
+	}
+	inline MVKSamplerRecord loadRecord(uint32_t idx, std::memory_order order = std::memory_order_acquire) const {
+		return unpackSamplerRecord(records[idx].load(order));
+	}
+	inline void storeRecord(uint32_t idx, MVKSamplerRecord rec, std::memory_order order = std::memory_order_release) {
+		records[idx].store(packSamplerRecord(rec), order);
+	}
+
+	/** Combined mask of dynamic bindings currently holding at least one reduction or lod-bias lowered sampler. */
+	uint64_t nonZeroBindingMask() const {
+		return reductionBindingMask.load(std::memory_order_acquire) |
+		       lodBiasBindingMask.load(std::memory_order_acquire);
+	}
+
+	void releaseIOSurfaceEntries() MVK_EXCLUDES(ioSurfaceLock) {
+		MVKDescriptorSetIOSurfaceEntry* entries = nullptr;
+		uint32_t count = 0;
+		const VkShaderStageFlags clearedMask = false ? kMVKIOSurfForceReaderLockBit : 0u;
+		{
+			MVKUnfairLockGuard lock(ioSurfaceLock);
+			entries = ioSurfaceEntries;
+			count = ioSurfaceCount;
+			ioSurfaceEntries = nullptr;
+			ioSurfaceCount = 0;
+			ioSurfaceCapacity = 0;
+			ioSurfaceCountHint.store(0, std::memory_order_release);
+			ioSurfaceStageMask.store(clearedMask, std::memory_order_release);
+		}
+		if (entries) {
+			for (uint32_t i = 0; i < count; i++) {
+				[entries[i].mtlTexture release];
+			}
+			std::free(entries);
+		}
+	}
+
+	void reset(uint64_t newRevision = 0) MVK_EXCLUDES(ioSurfaceLock) {
+		reductionBindingMask.store(0, std::memory_order_relaxed);
+		lodBiasBindingMask.store(0, std::memory_order_relaxed);
+		overflowReductionBindings = 0;
+		overflowLodBiasBindings = 0;
+		maxNonZeroRecordEnd.store(0, std::memory_order_relaxed);
+		if (nonZeroElementCounts && dynamicBindingCount) {
+			memset(nonZeroElementCounts, 0, static_cast<size_t>(dynamicBindingCount) * 2u * sizeof(uint32_t));
+		}
+		if (records && recordCount) {
+			for (uint32_t i = 0; i < recordCount; i++) {
+				records[i].store(0, std::memory_order_relaxed);
+			}
+		}
+		releaseIOSurfaceEntries();
+		gsCopyTainted.store(0, std::memory_order_release);
+		recordRevision.store(newRevision, std::memory_order_release);
+	}
+};
+static_assert(sizeof(MVKDescriptorSetSamplerRecords) == 96, "MVKDescriptorSetSamplerRecords is 96 bytes.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, reductionBindingMask) == 0, "MVKDescriptorSetSamplerRecords::reductionBindingMask offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, lodBiasBindingMask) == 8, "MVKDescriptorSetSamplerRecords::lodBiasBindingMask offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, recordRevision) == 16, "MVKDescriptorSetSamplerRecords::recordRevision offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, maxNonZeroRecordEnd) == 40, "MVKDescriptorSetSamplerRecords::maxNonZeroRecordEnd offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceStageMask) == 44, "MVKDescriptorSetSamplerRecords::ioSurfaceStageMask offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceCapacity) == 76, "MVKDescriptorSetSamplerRecords::ioSurfaceCapacity offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceLock) == 80, "MVKDescriptorSetSamplerRecords::ioSurfaceLock offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceCountHint) == 84, "MVKDescriptorSetSamplerRecords::ioSurfaceCountHint offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, gsCopyTainted) == 88, "MVKDescriptorSetSamplerRecords::gsCopyTainted offset pinned.");
 
 #pragma mark - MVKDescriptorSetLayout
 
@@ -444,6 +571,9 @@ public:
 
 	/** Returns whether this layout was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
 	bool isPushDescriptorSetLayout() const { return _flags.has(Flag::IsPushDescriptorSetLayout); }
+
+	/** Returns whether this layout was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT`. */
+	bool isEmbeddedImmutableSamplers() const { return _flags.has(Flag::IsEmbeddedImmutableSamplers); }
 
 	/**
 	 * Returns whether any binding of this layout is an acceleration structure.
@@ -570,6 +700,9 @@ public:
 		return *_mtlArgumentEncoder;
 	}
 
+	/** Returns whether this layout has sampler bindings tracked for shader sampler emulation. */
+	bool hasSamplerRecordBindings() const { return _flags.has(Flag::HasSamplerRecordBindings); }
+
 	/** Returns whether this layout has any immutable sampler (count-1 or array) with a non-zero emulation record. */
 	bool hasNonZeroImmutableSamplerRecord() const { return _flags.has(Flag::HasNonZeroImmutableSamplerRecord); }
 
@@ -584,6 +717,19 @@ public:
 
 	/** MoltenVK (MetalFX): returns whether this layout matches the 3-binding NGX->MoltenVK interop signature. */
 	bool isMetalFXInteropLayout() const { return _flags.has(Flag::IsMetalFXInteropLayout); }
+
+	/** Returns cold sampler-record metadata for this layout, or nullptr if none. */
+	const MVKDescriptorSetLayoutSamplerInfo* samplerInfo() const { return _samplerInfo.get(); }
+
+	/** Returns the deterministic FNV-1a hash of this layout's sampler-record schema, or 0 if it has no sampler bindings. */
+	uint64_t samplerLayoutHash() const { return _samplerInfo ? _samplerInfo->samplerLayoutHash : 0ull; }
+
+	/** Returns the number of dynamic MVKSamplerRecord entries needed by a set of this layout. */
+	uint32_t dynamicSamplerRecordCount(uint32_t variableCount) const {
+		const auto* info = _samplerInfo.get();
+		if (!info) { return 0; }
+		return info->fixedDynamicRecordCount + (info->hasVariableDynamicSampler ? variableCount : 0);
+	}
 
 	enum class Flag {
 		IsPushDescriptorSetLayout,         /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
@@ -651,6 +797,8 @@ public:
 	MVKArgumentBufferMode _argBufMode = MVKArgumentBufferMode::Off;
 	/** Boolean flags. */
 	MVKFlagList<Flag> _flags;
+	/** Cold sampler-record classification (null unless device->usesSamplerRecords() and layout is Metal3 or Off with sampler bindings). */
+	std::unique_ptr<MVKDescriptorSetLayoutSamplerInfo> _samplerInfo;
 	friend class MVKInlineObjectConstructor<MVKDescriptorSetLayout>;
 	MVKDescriptorSetLayout(MVKDevice* device);
 	void propagateDebugName() override {}
@@ -661,25 +809,31 @@ public:
 /** Represents a Vulkan descriptor set. */
 struct MVKDescriptorSet {
 	/** The layout this descriptor set uses. */
-	const MVKDescriptorSetLayout* layout;
-	/** The argument encoder, if needed. */
-	MVKMTLArgumentEncoder* argEnc;
+	const MVKDescriptorSetLayout* layout = nullptr;
+	union {
+		/** The argument encoder, if needed (MVKArgumentBufferMode::ArgEncoder only). */
+		MVKMTLArgumentEncoder* argEnc = nullptr;
+		/** Cold side allocation for emulated sampler records (Metal3 and Off modes only; nullptr when non-user). */
+		std::atomic<MVKDescriptorSetSamplerRecords*> samplerRecords;
+	};
 	/** The host-side descriptor buffer. */
-	char* cpuBuffer;
+	char* cpuBuffer = nullptr;
 	/** Host pointer to the device-side argument buffer. */
-	char* gpuBuffer;
+	char* gpuBuffer = nullptr;
 	/** An array of offsets in the auxiliary buffer for buffers that need it. */
-	const uint32_t* auxIndices;
+	const uint32_t* auxIndices = nullptr;
 	/** The Metal device-side argument buffer object. */
-	id<MTLBuffer> gpuBufferObject;
+	id<MTLBuffer> gpuBufferObject = nil;
 	/** The offset into the GPU buffer object used by this descriptor set. */
-	uint32_t gpuBufferOffset;
+	uint32_t gpuBufferOffset = 0;
 	/** The size of the GPU buffer. */
-	uint32_t gpuBufferSize;
+	uint32_t gpuBufferSize = 0;
 	/** The size of the CPU buffer. */
-	uint32_t cpuBufferSize;
+	uint32_t cpuBufferSize = 0;
 	/** The number of variable descriptors. */
-	uint32_t variableDescriptorCount;
+	uint32_t variableDescriptorCount = 0;
+
+	MVKDescriptorSet() noexcept = default;
 
 	void setGPUBuffer(id<MTLBuffer> buffer, void* contents, size_t offset, size_t size) {
 		gpuBufferObject = buffer;
@@ -859,6 +1013,31 @@ void mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout,
 /** Updates the resource bindings in the given descriptor set with the given template. */
 void mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout,
                                   MVKDescriptorUpdateTemplate* updateTemplate, const void* pData);
+
+/** Callback invoked on the first non-zero push-descriptor sampler record to lazily allocate `set->samplerRecords`. */
+using MVKPushSamplerRecordsAllocFn = MVKDescriptorSetSamplerRecords* (*)(void* ctx,
+                                                                         const MVKDescriptorSetLayout* layout,
+                                                                         MVKDescriptorSet* set);
+
+/** Updates push descriptor sampler-emulation records for the given writes, lazily allocating storage via `allocFn` on the first non-zero record. */
+void mvkPushDescriptorSetSamplerRecords(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                        uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites,
+                                        MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx);
+
+/** Template form of `mvkPushDescriptorSetSamplerRecords`. */
+void mvkPushDescriptorSetTemplateSamplerRecords(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                                MVKDescriptorUpdateTemplate* updateTemplate, const void* pData,
+                                                MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx);
+
+/** Updates RT push-descriptor cold IOSurface-backed texture entries from `set->cpuBuffer` for the given writes. */
+void mvkPushDescriptorSetIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                          uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites,
+                                          MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx);
+
+/** Template form of `mvkPushDescriptorSetIOSurfaceEntries`. */
+void mvkPushDescriptorSetTemplateIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
+                                                  MVKDescriptorUpdateTemplate* updateTemplate, const void* pData,
+                                                  MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx);
 
 /**
  * Encodes the given push descriptor writes into `dst` as a Metal 3 argument buffer laid out by

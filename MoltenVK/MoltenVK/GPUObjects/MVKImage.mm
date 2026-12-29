@@ -30,6 +30,7 @@
 #include "MVKOSExtensions.h"
 #include "MVKCodec.h"
 #include <atomic>
+#include <cstdio>
 #include <memory>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -5428,6 +5429,7 @@ MTLSamplerAddressMode MVKSampler::getMTLSamplerAddressMode(VkSamplerAddressMode 
 
 // Returns an Metal sampler descriptor constructed from the properties of this image.
 // It is the caller's responsibility to release the returned descriptor object.
+
 MTLSamplerDescriptor* MVKSampler::newMTLSamplerDescriptor(const VkSamplerCreateInfo* pCreateInfo) {
 
 	MTLSamplerDescriptor* mtlSampDesc = [MTLSamplerDescriptor new];		// retained
@@ -5443,12 +5445,13 @@ MTLSamplerDescriptor* MVKSampler::newMTLSamplerDescriptor(const VkSamplerCreateI
     mtlSampDesc.mipFilter = (pCreateInfo->unnormalizedCoordinates
                              ? MTLSamplerMipFilterNotMipmapped
                              : mvkMTLSamplerMipFilterFromVkSamplerMipmapMode(pCreateInfo->mipmapMode));
-	if (getMetalFeatures().samplerMipLodBias) {
+	if (!_record.isNonZero() && getMetalFeatures().samplerMipLodBias) {
 		mtlSampDesc.lodBiasMVK = pCreateInfo->mipLodBias;
 	}
 	mtlSampDesc.lodMinClamp = pCreateInfo->minLod;
 	mtlSampDesc.lodMaxClamp = pCreateInfo->maxLod;
-	mtlSampDesc.maxAnisotropy = (pCreateInfo->anisotropyEnable
+	const bool neutralizeAniso = !false && ((_record.y & 3u) != 0u) && pCreateInfo->anisotropyEnable;
+	mtlSampDesc.maxAnisotropy = (pCreateInfo->anisotropyEnable && !neutralizeAniso
 								 ? mvkClamp(pCreateInfo->maxAnisotropy, 1.0f, getDeviceProperties().limits.maxSamplerAnisotropy)
 								 : 1);
 	mtlSampDesc.normalizedCoordinates = !pCreateInfo->unnormalizedCoordinates;
@@ -5462,14 +5465,14 @@ MTLSamplerDescriptor* MVKSampler::newMTLSamplerDescriptor(const VkSamplerCreateI
 		mtlSampDesc.compareFunction = mvkMTLCompareFunctionFromVkCompareOp(pCreateInfo->compareOp);
 	}
 
-#if MVK_XCODE_26 && !MVK_TVOS && !MVK_VISIONOS
-	if (@available(macOS 26.0, iOS 26.0, *)) {
-		if (getPhysicalDevice()->getMTLDeviceCapabilities().supportsSamplerReduction) {
+#if MVK_XCODE_26
+	if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+		if (!_record.isNonZero() && getPhysicalDevice()->getMTLDeviceCapabilities().supportsSamplerReduction) {
 			for (const auto* next = (const VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
 				if (next->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) {
 					const auto* reductionInfo =
 						(const VkSamplerReductionModeCreateInfo*)next;
-					mtlSampDesc.reductionMode =
+					mtlSampDesc.reductionModeMVK =
 						mvkMTLSamplerReductionModeFromVkSamplerReductionMode(reductionInfo->reductionMode);
 					break;
 				}
@@ -5487,8 +5490,115 @@ MTLSamplerDescriptor* MVKSampler::newMTLSamplerDescriptor(const VkSamplerCreateI
 	return mtlSampDesc;
 }
 
+static constexpr uint32_t mvkPackSamplerLodField(float v) {
+	if (!(v > 0.0f)) { return 0u; }
+	if (v >= 256.0f) { return 4u * 16383u; }
+	const uint32_t u = static_cast<uint32_t>(64.0f * v);
+	const uint32_t steps = (u < 16383u) ? u : 16383u;
+	return 4u * steps;
+}
+
+static constexpr MVKSamplerRecord mvkPackSamplerRecord(bool usesSamplerRecords,
+													   bool emulatesLodBias,
+													   VkSamplerReductionMode vkRedMode,
+													   bool hasYcbcrConversion,
+													   VkBool32 compareEnable,
+													   VkFilter magFilter,
+													   VkFilter minFilter,
+													   VkSamplerMipmapMode mipmapMode,
+													   VkBool32 unnormalizedCoordinates,
+													   VkSamplerAddressMode addressModeU,
+													   VkSamplerAddressMode addressModeV,
+													   VkSamplerAddressMode addressModeW,
+													   float minLod,
+													   float maxLod,
+													   float mipLodBias) {
+	const bool hasLinearFilter = (magFilter == VK_FILTER_LINEAR) ||
+								 (minFilter == VK_FILTER_LINEAR) ||
+								 (mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
+	uint32_t mode = 0u;
+	if (usesSamplerRecords && !compareEnable && !hasYcbcrConversion && hasLinearFilter) {
+		if (vkRedMode == VK_SAMPLER_REDUCTION_MODE_MIN) {
+			mode = 1u;
+		} else if (vkRedMode == VK_SAMPLER_REDUCTION_MODE_MAX) {
+			mode = 2u;
+		}
+	}
+
+	const float clampedBias = !(mipLodBias == mipLodBias)
+		? 0.0f
+		: (mipLodBias < -15.999f ? -15.999f : (mipLodBias > 15.999f ? 15.999f : mipLodBias));
+	const int16_t rawBiasField = static_cast<int16_t>(4 * static_cast<int32_t>(64.0f * clampedBias));
+	const int16_t biasField = ((mode != 0u || emulatesLodBias) && !compareEnable && !hasYcbcrConversion && rawBiasField != 0)
+		? rawBiasField
+		: 0;
+
+	if (mode == 0u && biasField == 0) {
+		return {0u, 0u};
+	}
+
+	const uint32_t minField = mvkPackSamplerLodField(minLod);
+	const uint32_t maxField = (mvkPackSamplerLodField(maxLod) > minField) ? mvkPackSamplerLodField(maxLod) : minField;
+	MVKSamplerRecord rec;
+	rec.x = minField | (maxField << 16);
+	rec.y = mode
+		  | ((magFilter == VK_FILTER_LINEAR ? 1u : 0u) << 2)
+		  | ((minFilter == VK_FILTER_LINEAR ? 1u : 0u) << 3)
+		  | ((mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? 1u : 0u) << 4)
+		  | ((unnormalizedCoordinates ? 1u : 0u) << 5)
+		  | ((static_cast<uint32_t>(addressModeU) & 7u) << 6)
+		  | ((static_cast<uint32_t>(addressModeV) & 7u) << 9)
+		  | ((static_cast<uint32_t>(addressModeW) & 7u) << 12)
+		  | (static_cast<uint32_t>(static_cast<uint16_t>(biasField)) << 16);
+	return rec;
+}
+
+static_assert(mvkPackSamplerRecord(true, false, VK_SAMPLER_REDUCTION_MODE_MAX, false, VK_FALSE,
+								   VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_FALSE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   0.0f, 13.0f, 0.0f) == MVKSamplerRecord{0x0D000000u, 0x0000248Eu},
+			  "MVKSamplerRecord worked example mismatch");
+static_assert((mvkPackSamplerRecord(true, false, VK_SAMPLER_REDUCTION_MODE_MIN, false, VK_FALSE,
+									VK_FILTER_LINEAR, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_FALSE,
+									VK_SAMPLER_ADDRESS_MODE_REPEAT,
+									VK_SAMPLER_ADDRESS_MODE_REPEAT,
+									VK_SAMPLER_ADDRESS_MODE_REPEAT,
+									0.0f, VK_LOD_CLAMP_NONE, -1.5f).x & 0xFFFF0000u) == 0xFFFC0000u,
+			  "MVKSamplerRecord VK_LOD_CLAMP_NONE packing mismatch");
+static_assert((mvkPackSamplerRecord(true, false, VK_SAMPLER_REDUCTION_MODE_MIN, false, VK_FALSE,
+									VK_FILTER_LINEAR, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_FALSE,
+									VK_SAMPLER_ADDRESS_MODE_REPEAT,
+									VK_SAMPLER_ADDRESS_MODE_REPEAT,
+									VK_SAMPLER_ADDRESS_MODE_REPEAT,
+									0.0f, VK_LOD_CLAMP_NONE, -1.5f).y >> 16) == 0xFE80u,
+			  "MVKSamplerRecord negative mipLodBias packing mismatch");
+static_assert(!mvkPackSamplerRecord(true, false, VK_SAMPLER_REDUCTION_MODE_MAX, false, VK_FALSE,
+									VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_FALSE,
+									VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+									VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+									VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+									0.0f, 13.0f, 0.0f).isNonZero(),
+			  "All-NEAREST MIN/MAX sampler must produce a zero record");
+static_assert(mvkPackSamplerRecord(true, false, VK_SAMPLER_REDUCTION_MODE_MAX, false, VK_FALSE,
+								   VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_FALSE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   0.0f, 13.0f, 0.0f).loweringMask(false, true) == kMVKSamplerLowerReduction,
+			  "MIN/MAX loweringMask(false, true) must select reduction only");
+static_assert(mvkPackSamplerRecord(true, true, VK_SAMPLER_REDUCTION_MODE_MAX, false, VK_FALSE,
+								   VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_FALSE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+								   0.0f, 13.0f, 1.0f).loweringMask(true, true) == kMVKSamplerLowerBoth,
+			  "Combined MIN/MAX + mipLodBias loweringMask(true, true) must select both");
+
 MVKSampler::MVKSampler(MVKDevice* device, const VkSamplerCreateInfo* pCreateInfo) : MVKVulkanAPIDeviceObject(device) {
     _ycbcrConversion = NULL;
+	VkSamplerReductionMode vkReductionMode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
     for (const auto* next = (const VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
 		switch (next->sType) {
 			case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO_KHR: {
@@ -5497,6 +5607,14 @@ MVKSampler::MVKSampler(MVKDevice* device, const VkSamplerCreateInfo* pCreateInfo
 				break;
 			}
 			case VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO: {
+				// On Apple10+ with macOS/iOS 26+, native sampler reduction is applied via
+				// MTLSamplerDescriptor.reductionMode unless shader emulation overrides it.
+				// Below Apple10, MTLSamplerDescriptor.reductionMode is silently inert in Metal
+				// (measured in tests), so MIN/MAX reduction is
+				// fulfilled in shaders via MVKSamplerRecord when device->usesSamplerRecords() is
+				// active, and left at weighted-average when the feature was not enabled.
+				const auto* reductionInfo = (const VkSamplerReductionModeCreateInfo*)next;
+				vkReductionMode = reductionInfo->reductionMode;
 				break;
 			}
 			default:
@@ -5504,16 +5622,54 @@ MVKSampler::MVKSampler(MVKDevice* device, const VkSamplerCreateInfo* pCreateInfo
 		}
 	}
 
+	_record = mvkPackSamplerRecord(device->usesSamplerReductionLowering(),
+								   device->usesSamplerLodBiasLowering(),
+								   vkReductionMode,
+								   _ycbcrConversion != nullptr,
+								   pCreateInfo->compareEnable,
+								   pCreateInfo->magFilter,
+								   pCreateInfo->minFilter,
+								   pCreateInfo->mipmapMode,
+								   pCreateInfo->unnormalizedCoordinates,
+								   pCreateInfo->addressModeU,
+								   pCreateInfo->addressModeV,
+								   pCreateInfo->addressModeW,
+								   pCreateInfo->minLod,
+								   pCreateInfo->maxLod,
+								   pCreateInfo->mipLodBias);
+
 	_requiresConstExprSampler = (pCreateInfo->compareEnable && !getMetalFeatures().depthSampleCompare) || _ycbcrConversion;
 
 	@autoreleasepool {
+		MTLSamplerDescriptor* mtlSampDesc = [newMTLSamplerDescriptor(pCreateInfo) autorelease];
 		auto mtlDev = getMTLDevice();
 		@synchronized (mtlDev) {
-			_mtlSamplerState = [mtlDev newSamplerStateWithDescriptor: [newMTLSamplerDescriptor(pCreateInfo) autorelease]];
+			_mtlSamplerState = [mtlDev newSamplerStateWithDescriptor: mtlSampDesc];
 		}
 	}
 
+	if (_record.isNonZero()) {
+		device->noteSamplerLoweringCreated(
+			_record.loweringMask(device->usesSamplerLodBiasLowering(),
+			                     device->usesSamplerReductionLowering()));
+		const uint32_t redMode = _record.y & 3u;
+		if (redMode != 0u) {
+			device->warnSamplerReductionEmulationUse(redMode);
+		}
+		if ((_record.y >> 16) != 0u) {
+			device->noteSamplerLodBiasEmulated(pCreateInfo->mipLodBias);
+		}
+		MVKLogDebug("Emulated VkSampler created: record=(0x%08x, 0x%08x) mode=%u minLod=%.3f maxLod=%.3f bias=%.3f.",
+					_record.x, _record.y, redMode,
+					pCreateInfo->minLod, pCreateInfo->maxLod, pCreateInfo->mipLodBias);
+	} else if (!getMetalFeatures().samplerMipLodBias &&
+			   pCreateInfo->mipLodBias != 0.0f &&
+			   (pCreateInfo->mipLodBias == pCreateInfo->mipLodBias)) {
+		device->warnSamplerLodBiasDropped(pCreateInfo->mipLodBias);
+	}
+
 	device->getLiveResources().add(_mtlSamplerState);
+	_gpuResourceID = _mtlSamplerState ? _mtlSamplerState.gpuResourceID : MTLResourceID{0};
 
 	initConstExprSampler(pCreateInfo);
 }

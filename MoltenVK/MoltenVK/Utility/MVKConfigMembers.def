@@ -100,6 +100,8 @@ MVK_CONFIG_MEMBER(consolidateComputeBarriers,             VkBool32,             
 MVK_CONFIG_MEMBER(presentLate,                            VkBool32,                                 PRESENT_LATE)
 MVK_CONFIG_MEMBER(consolidateXStageBarriers,              VkBool32,                                 CONSOLIDATE_XSTAGE_BARRIERS)
 MVK_CONFIG_MEMBER(concurrentComputeDispatch,              VkBool32,                                 CONCURRENT_COMPUTE_DISPATCH)
+MVK_CONFIG_MEMBER(emulateSamplerReduction,                MVKConfigSamplerEmulation,                EMULATE_SAMPLER_REDUCTION)
+MVK_CONFIG_MEMBER(emulateSamplerLodBias,                  MVKConfigSamplerEmulation,                EMULATE_SAMPLER_LOD_BIAS)
 MVK_CONFIG_MEMBER(forceCompactIFB,                        VkBool32,                                 FORCE_COMPACT_IFB)
 MVK_CONFIG_MEMBER(untrackedVulkanResources,               VkBool32,                                 UNTRACKED_VULKAN_RESOURCES)
 MVK_CONFIG_MEMBER(enableRobustBufferAccess,               VkBool32,                                 ENABLE_ROBUST_BUFFER_ACCESS)
@@ -123,5 +125,5 @@ MVK_CONFIG_MEMBER(forcePositionInvariant,                 VkBool32,             
  * Once  MVKConfiguration and the list above are in agreement, it may be necessary to modify
  * this value if the internal padding has changed as a result of new MVKConfiguration members.
  */
-#define kMVKConfigurationInternalPaddingByteCount  8	/* sizeof(MVKConfiguration) == 272 - .def sum 264 = 8. */
+#define kMVKConfigurationInternalPaddingByteCount  8	/* sizeof(MVKConfiguration) == 280 - .def sum 272 = 8. */
 

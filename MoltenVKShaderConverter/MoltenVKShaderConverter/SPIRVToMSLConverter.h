@@ -211,6 +211,27 @@ namespace mvk {
 	} DescriptorBinding;
 
 	/**
+	 * Identifies a sampler reduction record for a descriptor binding, either carrying the two
+	 * constant packed record words directly (immutable sampler) or the index into the per-stage
+	 * sampler records buffer (mutable sampler).
+	 *
+	 * THIS STRUCT IS STREAMED OUT AS PART OF THE PIPELINE CACHE.
+	 * CHANGES TO THIS STRUCT SHOULD BE CAPTURED IN THE STREAMING LOGIC OF THE PIPELINE CACHE.
+	 */
+	typedef struct SamplerRecordDescriptor {
+		spv::ExecutionModel stage = spv::ExecutionModelMax;
+		uint32_t descriptorSet = 0;
+		uint32_t binding = 0;
+		uint32_t indexOrWord0 = 0;
+		uint32_t word1 = 0;
+		bool isConstant = false;
+
+		bool matches(const SamplerRecordDescriptor& other) const;
+
+	} SamplerRecordDescriptor;
+	static_assert(sizeof(SamplerRecordDescriptor) == 24, "SamplerRecordDescriptor layout changed; update Cereal archive padding.");
+
+	/**
 	 * Identifies a SPIR-V resource binding used by the shader through CompilerMSL's automatic
 	 * fallback index assignment (when no explicit MSLResourceBinding was supplied in the
 	 * configuration). Recorded separately from resourceBindings so identical repeat pre-convert
@@ -317,6 +338,7 @@ namespace mvk {
 		 by MVKShaderModule only for modules that HAVE such arrays; empty otherwise, leaving
 		 conversion identity (and cache keys) untouched. Part of conversion identity. */
 		std::vector<std::pair<uint32_t, uint32_t>> fixedSpecConstants;
+		std::vector<SamplerRecordDescriptor> samplerRecordDescriptors;
 		std::vector<MSLFallbackUsedBinding> outFallbackUsedBindings;
 		MSLFramebufferFetchSlotMap fbFetchSlotMap;
 
@@ -438,6 +460,7 @@ namespace mvk {
 		bool needsAtomic64LockTable = false;
 		bool usesEmulatedInt64Atomics = false;
 		bool emulatedInt64AtomicsMinMaxOnly = false;
+		bool needsSamplerRecordsBuffer = false;
 		bool needsRobustZeroBuffer = false;
 		bool emitsMeshSlabDispatch = false;
 		bool needsMeshSlabSpecConstant = false;

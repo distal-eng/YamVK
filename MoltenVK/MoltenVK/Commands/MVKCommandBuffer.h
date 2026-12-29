@@ -1239,7 +1239,15 @@ public:
 	/** Prepares the Metal compute pipeline state to dispatch the given stage of the Vulkan render pipeline. */
 	void prepareComputeDispatch() { _state.prepareComputeDispatch(_mtlComputeEncoder, *this); }
 
+	/** Evaluates whether the current graphics draw requires a lazily compiled sampler-lowering pipeline twin. */
+	MVKSamplerLoweringSlot prepareSamplerLoweringPipeline();
+
+	/** Returns the active sampler-lowering variant slot for the current graphics draw. */
+	MVKSamplerLoweringSlot drawSamplerLoweringSlot() const { return _drawSamplerLoweringSlot; }
+
 	MVKSamplerRecordStats& getSamplerRecordStats() { return _samplerRecordStats; }
+
+	/** Returns latched revision-cache bypass flag for this encode pass. */
 
 	/** Returns the graphics pipeline. */
 	MVKGraphicsPipeline* getGraphicsPipeline() { return getVkGraphics()._pipeline; }
@@ -2029,6 +2037,9 @@ public:
 
 	/** Per-command-buffer sampler-record gather telemetry (SRSTAT). */
 	MVKSamplerRecordStats _samplerRecordStats = {};
+
+	/** Latched once per beginEncoding() to avoid per-draw getenv() in gatherSamplerRecords. */
+	[[maybe_unused]] uint8_t _samplerTestNoRevisionCachePad = 0;
 
 #pragma mark Construction
 

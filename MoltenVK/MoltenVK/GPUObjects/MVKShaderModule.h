@@ -24,7 +24,9 @@
 #include "MVKCodec.h"
 #include "MVKSmallVector.h"
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <atomic>
 #include <set>
 
@@ -59,6 +61,12 @@ struct MVKLivePipelineCacheHandle {
  * MVKPipeline) go through this one function so they cannot disagree about the source.
  */
 const char* mvkShaderDumpDir();
+
+/**
+ * Refreshes the cached MVK_SAMPLER_OBS_LOG destination path from getenv() on device creation
+ * so background async specialization threads never call getenv() or race with setenv().
+ */
+void mvkRefreshSamplerObsLogPath();
 
 /**
  * Emits one line to MVK_SAMPLER_OBS_LOG (stderr if "1", else atomically appended via O_APPEND
@@ -422,8 +430,39 @@ public:
 	/** Returns a key as a means of identifying this shader module in a pipeline cache. */
 	MVKShaderModuleKey getKey() { return _key; }
 
+	/**
+	 * Reflects static SPIR-V reachability for the given entry point to determine which (set, binding)
+	 * samplers require lod-bias and/or reduction lowering. Cached under _accessLock.
+	 */
+	MVKSamplerLoweringUsage getSamplerLoweringUsage(spv::ExecutionModel execModel,
+													const std::string& entryPointName,
+													bool texture1DAs2D,
+													bool emulateCubeArray) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
+	/**
+	 * Retains this shader module for lazy sampler-reduction twin compilation, charging its
+	 * LZFSE-compressed SPIR-V size against the per-device 64 MiB cap (U2). Returns false if
+	 * the module has no SPIR-V (direct MSL) or if the per-device cap would be exceeded.
+	 */
+	bool retainForLazySamplerLowering() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
+	/**
+	 * Returns whether this shader module already holds reserved compressed SPIR-V or an active
+	 * lazy-sampler-lowering retain count (0 compression, 0 budget mutation).
+	 */
+	bool hasReservedLazySPIRV() const MVK_EXCLUDES(_compressedSPIRVLock);
+
+	/** Releases a lazy sampler-reduction pipeline's hold on this shader module, refunding the cap when the last lazy pipeline releases. */
+	void releaseFromLazySamplerLowering() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
 	/** Retains this shader module for an RT library pipeline so lazy trimming never discards SPIR-V while the library exists. */
 	void retainForLibrary() MVK_EXCLUDES(_compressedSPIRVLock);
+
+	/** Releases an RT library pipeline's hold on this shader module. */
+	void releaseFromLibrary() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
+	/** Trims uncompressed SPIR-V and cached shader libraries when destroyed by the app while still retained by lazy pipelines. */
+	void destroy() override MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 
 	MVKShaderModule(MVKDevice* device, const VkShaderModuleCreateInfo* pCreateInfo);
 
@@ -437,6 +476,8 @@ protected:
 	void trimUncompressedSPIRV() MVK_EXCLUDES(_accessLock);
 	std::vector<uint32_t> getIOArraySizeSpecIDs(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 	std::vector<MVKSPIRVSpecConstantDesc> getSPIRVSpecConstantDescs() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
+	MVKSamplerReductionCompileSink _twinCompileSink;
 	MVKShaderLibraryCache _shaderLibraryCache;
 	mvk::SPIRVToMSLConverter _spvConverter;
 	MVKShaderLibrary* _directMSLLibrary;
@@ -460,6 +501,7 @@ protected:
 		MVKSamplerLoweringUsage usage;
 	};
 	std::vector<SamplerLoweringUsageCacheEntry> _samplerLoweringUsageCache MVK_GUARDED_BY(_accessLock);
+	MVKShaderLibraryCache _twinShaderLibraryCache MVK_GUARDED_BY(_accessLock);
 	uint32_t _twinResolvesInFlight MVK_GUARDED_BY(_accessLock) = 0;
 	MVKSmallVector<MVKShaderLibrary*, 8> _deferredTwinDestroyLibs MVK_GUARDED_BY(_accessLock);
 	bool _spirvSpecConstantsCached MVK_GUARDED_BY(_accessLock) = false;

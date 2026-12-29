@@ -1743,3 +1743,16 @@ void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLD
 		enableFormatFeatures(Vertex, Buf, getMTLVertexFormatDesc(vkDesc.mtlVertexFormat).mtlFmtCaps, vkProps.bufferFeatures);
 	}
 }
+
+void MVKPixelFormats::enableSamplerFilterMinmax() {
+	for (auto& vkDesc : _vkFormatDescriptions) {
+		if (getChromaSubsamplingComponentBits(vkDesc.vkFormat) == 0) {
+			if (mvkIsAnyFlagEnabled(vkDesc.properties.optimalTilingFeatures, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
+				vkDesc.properties.optimalTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+			}
+			if (mvkIsAnyFlagEnabled(vkDesc.properties.linearTilingFeatures, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
+				vkDesc.properties.linearTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+			}
+		}
+	}
+}

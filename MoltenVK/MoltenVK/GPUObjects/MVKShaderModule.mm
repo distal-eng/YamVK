@@ -64,6 +64,65 @@ static std::atomic<uint32_t> gTwinLibMisses{0};
 static std::atomic<uint32_t> gTwinLibOverflows{0};
 
 static std::atomic<bool> gSamplerObsArmed{false};
+static std::mutex gSamplerObsPathLock;
+static std::string gSamplerObsPath MVK_GUARDED_BY(gSamplerObsPathLock);
+
+void mvkRefreshSamplerObsLogPath() {
+	const char* envPath = getenv("MVK_SAMPLER_OBS_LOG");
+	const bool armed = (envPath && *envPath);
+	{
+		std::lock_guard<std::mutex> lk(gSamplerObsPathLock);
+		gSamplerObsPath = armed ? std::string(envPath) : std::string();
+	}
+	gSamplerObsArmed.store(armed, std::memory_order_release);
+}
+
+void mvkRecordSamplerObsLine(const char* line) {
+	if (!line || !*line || !gSamplerObsArmed.load(std::memory_order_acquire)) { return; }
+	std::string pathCopy;
+	{
+		std::lock_guard<std::mutex> lk(gSamplerObsPathLock);
+		pathCopy = gSamplerObsPath;
+	}
+	if (pathCopy.empty()) { return; }
+	std::string buf(line);
+	buf.push_back('\n');
+	if (pathCopy == "1") {
+		const char* p = buf.data();
+		size_t rem = buf.size();
+		while (rem > 0) {
+			ssize_t w = ::write(STDERR_FILENO, p, rem);
+			if (w > 0) {
+				p += w;
+				rem -= static_cast<size_t>(w);
+			} else if (w < 0 && errno == EINTR) {
+				continue;
+			} else {
+				break;
+			}
+		}
+		return;
+	}
+	mvkAppendPresentObsBytes(pathCopy.c_str(), buf.data(), buf.size());
+}
+
+static void mvkRecordTwinLibObs(const char* event, bool isHit, bool isOverflow) {
+	uint32_t hits = gTwinLibHits.load(std::memory_order_relaxed);
+	uint32_t misses = gTwinLibMisses.load(std::memory_order_relaxed);
+	uint32_t overflows = gTwinLibOverflows.load(std::memory_order_relaxed);
+	if (isHit) {
+		hits = gTwinLibHits.fetch_add(1, std::memory_order_relaxed) + 1;
+	} else {
+		misses = gTwinLibMisses.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (isOverflow) {
+			overflows = gTwinLibOverflows.fetch_add(1, std::memory_order_relaxed) + 1;
+		}
+	}
+	char line[160];
+	snprintf(line, sizeof(line), "TWINLIB event=%s hits=%u misses=%u overflows=%u",
+			 event, hits, misses, overflows);
+	mvkRecordSamplerObsLine(line);
+}
 
 MVKMTLFunction::MVKMTLFunction(id<MTLFunction> mtlFunc, const SPIRVToMSLConversionResultInfo scRslts, MTLSize tgSize) {
 	_mtlFunction = [mtlFunc retain];		// retained
@@ -96,18 +155,22 @@ MVKMTLFunction::~MVKMTLFunction() {
 #pragma mark -
 #pragma mark MVKShaderLibrary
 
-// If the size of the workgroup dimension is specialized, extract it from the
-// specialization info, otherwise use the value specified in the SPIR-V shader code.
-static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgDim, const VkSpecializationInfo* pSpecInfo) {
-	if (wgDim.isSpecialized && pSpecInfo) {
-		for (uint32_t specIdx = 0; specIdx < pSpecInfo->mapEntryCount; specIdx++) {
-			const VkSpecializationMapEntry* pMapEntry = &pSpecInfo->pMapEntries[specIdx];
-			if (pMapEntry->constantID == wgDim.specializationID) {
-				return *reinterpret_cast<uint32_t*>((uintptr_t)pSpecInfo->pData + pMapEntry->offset) ;
-			}
-		}
+static size_t mvkMTLDataTypeByteSize(MTLDataType dt) {
+	switch (dt) {
+		case MTLDataTypeBool:
+		case MTLDataTypeChar:
+		case MTLDataTypeUChar:   return 1;
+		case MTLDataTypeShort:
+		case MTLDataTypeUShort:
+		case MTLDataTypeHalf:
+		case MTLDataTypeBFloat:  return 2;
+		case MTLDataTypeInt:
+		case MTLDataTypeUInt:
+		case MTLDataTypeFloat:   return 4;
+		case MTLDataTypeLong:
+		case MTLDataTypeULong:   return 8;
+		default:                 return 8;
 	}
-	return wgDim.size;
 }
 
 void mvkSnapshotReflectedFunctionConstants(NSArray<MTLFunctionConstant*>* mtlFCs,
@@ -122,6 +185,27 @@ void mvkSnapshotReflectedFunctionConstants(NSArray<MTLFunctionConstant*>* mtlFCs
 	std::sort(outFCs.begin(), outFCs.end(), [](const MVKReflectedFunctionConstant& a, const MVKReflectedFunctionConstant& b) {
 		return a.index < b.index;
 	});
+}
+
+// If the size of the workgroup dimension is specialized, extract it from the
+// specialization info, otherwise use the value specified in the SPIR-V shader code.
+static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgDim, const VkSpecializationInfo* pSpecInfo) {
+	if (wgDim.isSpecialized && pSpecInfo && pSpecInfo->pMapEntries && pSpecInfo->pData) {
+		for (uint32_t specIdx = 0; specIdx < pSpecInfo->mapEntryCount; specIdx++) {
+			const VkSpecializationMapEntry* pMapEntry = &pSpecInfo->pMapEntries[specIdx];
+			if (pMapEntry->constantID == wgDim.specializationID) {
+				if (pMapEntry->size >= sizeof(uint32_t) &&
+				    pMapEntry->offset <= pSpecInfo->dataSize &&
+				    (pSpecInfo->dataSize - pMapEntry->offset) >= sizeof(uint32_t)) {
+					uint32_t dimSize = wgDim.size;
+					memcpy(&dimSize, reinterpret_cast<const uint8_t*>(pSpecInfo->pData) + pMapEntry->offset, sizeof(uint32_t));
+					return dimSize;
+				}
+				break;
+			}
+		}
+	}
+	return wgDim.size;
 }
 
 MVKMTLFunction MVKShaderLibrary::getMTLFunction(const VkSpecializationInfo* pSpecializationInfo,
@@ -680,6 +764,603 @@ void MVKShaderModule::populateCanonicalFixedSpecConstants(const VkSpecialization
 	}
 }
 
+static MVKSamplerLoweringUsage mvkComputeSPIRVSamplerLoweringUsage(const std::vector<uint32_t>& words,
+																  spv::ExecutionModel execModel,
+																  const std::string& entryPointName,
+																  bool texture1DAs2D,
+																  bool emulateCubeArray) {
+	MVKSamplerLoweringUsage out;
+	if (words.size() < 5 || words[0] != spv::MagicNumber) { return out; }
+	uint32_t bound = words[3];
+	if (bound == 0 || bound > (1u << 22)) { return out; }
+
+	struct SPVImageType {
+		uint32_t dim = 0;
+		uint32_t arrayed = 0;
+		uint32_t ms = 0;
+		bool valid = false;
+	};
+	struct SPVCallSite {
+		int32_t callerIdx = -1;
+		uint32_t callResId = 0;
+		uint32_t calleeId = 0;
+		std::vector<uint32_t> args;
+	};
+	struct SPVSampleSite {
+		spv::Op op = spv::OpNop;
+		uint32_t sampledImgId = 0;
+		uint32_t flags = 0;
+	};
+	struct SPVFuncInfo {
+		std::vector<uint32_t> params;
+		std::vector<uint32_t> returnIds;
+		std::vector<size_t> callIndices;
+		std::vector<SPVSampleSite> sampleSites;
+		bool hasFunctionPointerCall = false;
+	};
+
+	std::vector<SPVImageType> imageTypes(bound);
+	std::vector<uint8_t> isSamplerType(bound, 0);
+	std::vector<uint8_t> isPointerType(bound, 0);
+	std::vector<uint8_t> isArrayType(bound, 0);
+	std::vector<uint8_t> isUniformConstantVar(bound, 0);
+	std::vector<uint32_t> sampledImageUnderlying(bound, 0);
+	std::vector<uint32_t> elemType(bound, 0);
+	std::vector<uint32_t> resultTypeOf(bound, 0);
+	std::vector<uint32_t> descSetOf(bound, 0);
+	std::vector<uint32_t> bindingOf(bound, 0);
+	std::vector<uint8_t> hasDescSet(bound, 0);
+	std::vector<uint8_t> hasBinding(bound, 0);
+	std::vector<uint32_t> uniformConstantVars;
+	std::vector<int32_t> funcIndexOf(bound, -1);
+	std::vector<int32_t> paramOwnerFunc(bound, -1);
+	std::vector<uint32_t> paramIndexOf(bound, 0);
+	std::vector<int32_t> callSiteOfRes(bound, -1);
+	std::vector<SPVFuncInfo> funcs;
+	std::vector<SPVCallSite> allCallSites;
+	std::vector<std::pair<uint32_t, uint32_t>> rawEdges;
+	struct MVKGroupDecoratePair { uint32_t groupID; uint32_t targetID; };
+	MVKSmallVector<MVKGroupDecoratePair, 16> groupDecoratePairs;
+
+	auto isArrayLikeType = [&](uint32_t typeId) -> bool {
+		uint32_t depth = 0;
+		for (; depth < 16 && typeId < bound && isPointerType[typeId] != 0; depth++) {
+			typeId = elemType[typeId];
+		}
+		if (depth >= 16 || typeId >= bound) { return true; }
+		return isArrayType[typeId] != 0;
+	};
+
+	uint32_t entryFuncId = 0;
+	int32_t curFuncIdx = -1;
+
+	const size_t wordEnd = words.size();
+	for (size_t idx = 5; idx < wordEnd; ) {
+		uint32_t word0 = words[idx];
+		uint32_t wc = word0 >> 16;
+		spv::Op op = static_cast<spv::Op>(word0 & 0xFFFFu);
+		if (wc == 0 || wc > wordEnd - idx) { return out; }
+		const uint32_t* w = &words[idx];
+		idx += wc;
+
+		switch (op) {
+			case spv::OpEntryPoint:
+				if (wc >= 4 && w[1] == static_cast<uint32_t>(execModel) && w[2] < bound) {
+					const char* namePtr = reinterpret_cast<const char*>(&w[3]);
+					size_t maxBytes = static_cast<size_t>(wc - 3) * sizeof(uint32_t);
+					if (entryPointName.size() < maxBytes &&
+					    std::memcmp(namePtr, entryPointName.data(), entryPointName.size()) == 0 &&
+					    namePtr[entryPointName.size()] == '\0') {
+						entryFuncId = w[2];
+					}
+				}
+				break;
+			case spv::OpDecorate:
+				if (wc >= 4 && w[1] < bound) {
+					if (w[2] == spv::DecorationDescriptorSet) {
+						descSetOf[w[1]] = w[3];
+						hasDescSet[w[1]] = 1;
+					} else if (w[2] == spv::DecorationBinding) {
+						bindingOf[w[1]] = w[3];
+						hasBinding[w[1]] = 1;
+					}
+				}
+				break;
+			case spv::OpGroupDecorate:
+				if (wc >= 2 && w[1] < bound) {
+					for (uint32_t tIdx = 2; tIdx < wc; tIdx++) {
+						if (w[tIdx] < bound) {
+							groupDecoratePairs.push_back({ w[1], w[tIdx] });
+						}
+					}
+				}
+				break;
+			case spv::OpTypeImage:
+				if (wc >= 9 && w[1] < bound) {
+					imageTypes[w[1]] = { w[3], w[5], w[6], true };
+				}
+				break;
+			case spv::OpTypeSampler:
+				if (wc >= 2 && w[1] < bound) { isSamplerType[w[1]] = 1; }
+				break;
+			case spv::OpTypeSampledImage:
+				if (wc >= 3 && w[1] < bound) { sampledImageUnderlying[w[1]] = w[2]; }
+				break;
+			case spv::OpTypeArray:
+				if (wc >= 4 && w[1] < bound) {
+					elemType[w[1]] = w[2];
+					isArrayType[w[1]] = 1;
+				}
+				break;
+			case spv::OpTypeRuntimeArray:
+				if (wc >= 3 && w[1] < bound) {
+					elemType[w[1]] = w[2];
+					isArrayType[w[1]] = 1;
+				}
+				break;
+			case spv::OpTypePointer:
+				if (wc >= 4 && w[1] < bound) {
+					elemType[w[1]] = w[3];
+					isPointerType[w[1]] = 1;
+				}
+				break;
+			case spv::OpTypeStruct:
+				if (wc >= 2 && w[1] < bound) {
+					for (uint32_t m = 2; m < wc; m++) {
+						if (w[m] < bound && isArrayLikeType(w[m])) {
+							isArrayType[w[1]] = 1;
+							break;
+						}
+					}
+				}
+				break;
+			case spv::OpVariable:
+				if (wc >= 4 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx < 0 && w[3] == spv::StorageClassUniformConstant) {
+						isUniformConstantVar[w[2]] = 1;
+						uniformConstantVars.push_back(w[2]);
+					}
+				}
+				break;
+			case spv::OpFunction:
+				if (wc >= 5 && w[2] < bound) {
+					curFuncIdx = static_cast<int32_t>(funcs.size());
+					funcIndexOf[w[2]] = curFuncIdx;
+					funcs.emplace_back();
+				}
+				break;
+			case spv::OpFunctionParameter:
+				if (curFuncIdx >= 0 && wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					paramOwnerFunc[w[2]] = curFuncIdx;
+					paramIndexOf[w[2]] = static_cast<uint32_t>(funcs[curFuncIdx].params.size());
+					funcs[curFuncIdx].params.push_back(w[2]);
+				}
+				break;
+			case spv::OpFunctionEnd:
+				curFuncIdx = -1;
+				break;
+			case spv::OpLoad:
+			case spv::OpAccessChain:
+			case spv::OpInBoundsAccessChain:
+			case spv::OpPtrAccessChain:
+			case spv::OpInBoundsPtrAccessChain:
+			case spv::OpCopyObject:
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0 && wc >= 4 && w[3] < bound) {
+						rawEdges.emplace_back(w[2], w[3]);
+					}
+				}
+				break;
+			case spv::OpSelect:
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0 && wc >= 6) {
+						if (w[4] < bound) { rawEdges.emplace_back(w[2], w[4]); }
+						if (w[5] < bound) { rawEdges.emplace_back(w[2], w[5]); }
+					}
+				}
+				break;
+			case spv::OpPhi:
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0) {
+						for (uint32_t p = 3; p + 1 < wc; p += 2) {
+							if (w[p] < bound) { rawEdges.emplace_back(w[2], w[p]); }
+						}
+					}
+				}
+				break;
+			case spv::OpSampledImage:
+				// Track ONLY the sampler operand (w[4]), never the texture operand (w[3]),
+				// matching SPIRV-Cross get_sampler_record_source().
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0 && wc >= 5 && w[4] < bound) {
+						rawEdges.emplace_back(w[2], w[4]);
+					}
+				}
+				break;
+			case spv::OpCompositeExtract:
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0 && wc >= 4 && w[3] < bound) {
+						rawEdges.emplace_back(w[2], w[3]);
+					}
+				}
+				break;
+			case spv::OpCompositeConstruct:
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0) {
+						for (uint32_t cIdx = 3; cIdx < wc; cIdx++) {
+							if (w[cIdx] < bound) { rawEdges.emplace_back(w[2], w[cIdx]); }
+						}
+					}
+				}
+				break;
+			case spv::OpStore:
+				if (curFuncIdx >= 0 && wc >= 3 && w[1] < bound && w[2] < bound) {
+					rawEdges.emplace_back(w[1], w[2]);
+				}
+				break;
+			case spv::OpFunctionCall:
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0 && wc >= 4 && w[3] < bound) {
+						SPVCallSite cs;
+						cs.callerIdx = curFuncIdx;
+						cs.callResId = w[2];
+						cs.calleeId = w[3];
+						cs.args.assign(w + 4, w + wc);
+						size_t csIdx = allCallSites.size();
+						allCallSites.push_back(std::move(cs));
+						funcs[curFuncIdx].callIndices.push_back(csIdx);
+						callSiteOfRes[w[2]] = static_cast<int32_t>(csIdx);
+					}
+				}
+				break;
+			case spv::OpFunctionPointerCallINTEL:
+				if (curFuncIdx >= 0) {
+					funcs[curFuncIdx].hasFunctionPointerCall = true;
+				}
+				break;
+			case spv::OpReturnValue:
+				if (curFuncIdx >= 0 && wc >= 2 && w[1] < bound) {
+					funcs[curFuncIdx].returnIds.push_back(w[1]);
+				}
+				break;
+			case spv::OpImageQueryLod:
+			case spv::OpImageSampleImplicitLod:
+			case spv::OpImageSampleExplicitLod:
+			case spv::OpImageSampleProjImplicitLod:
+			case spv::OpImageSampleProjExplicitLod:
+				if (wc >= 3 && w[2] < bound) {
+					resultTypeOf[w[2]] = w[1];
+					if (curFuncIdx >= 0 && wc >= 5 && w[3] < bound) {
+						uint32_t flags = (op != spv::OpImageQueryLod && wc > 5) ? w[5] : 0u;
+						funcs[curFuncIdx].sampleSites.push_back({ op, w[3], flags });
+					}
+				}
+				break;
+			default:
+				break;
+		}
+	}
+
+	if (entryFuncId == 0 || funcIndexOf[entryFuncId] < 0) { return out; }
+	const int32_t entryIdx = funcIndexOf[entryFuncId];
+
+	std::vector<uint8_t> funcReachable(funcs.size(), 0);
+	std::vector<int32_t> funcQueue;
+	std::vector<std::vector<size_t>> callSitesByCallee(funcs.size());
+	funcQueue.push_back(entryIdx);
+	funcReachable[entryIdx] = 1;
+	for (size_t qi = 0; qi < funcQueue.size(); qi++) {
+		const SPVFuncInfo& caller = funcs[funcQueue[qi]];
+		if (caller.hasFunctionPointerCall) { return out; }
+		for (size_t csIdx : caller.callIndices) {
+			const SPVCallSite& cs = allCallSites[csIdx];
+			int32_t calleeIdx = (cs.calleeId < bound) ? funcIndexOf[cs.calleeId] : -1;
+			if (calleeIdx < 0) { return out; }
+			callSitesByCallee[calleeIdx].push_back(csIdx);
+			if (!funcReachable[calleeIdx]) {
+				funcReachable[calleeIdx] = 1;
+				funcQueue.push_back(calleeIdx);
+			}
+		}
+	}
+
+	std::vector<uint32_t> edgeOffset(bound + 1, 0);
+	std::vector<uint32_t> flatSrcs;
+	if (!rawEdges.empty()) {
+		std::vector<uint32_t> edgeCount(bound, 0);
+		for (const auto& e : rawEdges) { edgeCount[e.first]++; }
+		for (uint32_t i = 0; i < bound; i++) { edgeOffset[i + 1] = edgeOffset[i] + edgeCount[i]; }
+		std::vector<uint32_t> cursor = edgeOffset;
+		flatSrcs.resize(rawEdges.size());
+		for (const auto& e : rawEdges) { flatSrcs[cursor[e.first]++] = e.second; }
+	}
+
+	// Phase 2: monotone per-function return summaries (call-site-sensitive for scalar params,
+	// conservative for array params, matching SPIRV-Cross array bounds deduction).
+	auto insertUnique = [](std::vector<uint32_t>& vec, uint32_t val) -> bool {
+		for (uint32_t existing : vec) {
+			if (existing == val) { return false; }
+		}
+		vec.push_back(val);
+		return true;
+	};
+	std::vector<std::vector<uint32_t>> retScalarParams(funcs.size());
+	std::vector<std::vector<uint32_t>> retArrayParams(funcs.size());
+	std::vector<std::vector<uint32_t>> retGlobalVars(funcs.size());
+	std::vector<uint8_t> isReturnedCallResult(allCallSites.size(), 0);
+	std::vector<uint32_t> seenEpoch(bound, 0);
+	uint32_t curEpoch = 0;
+	std::vector<uint32_t> sq;
+
+	bool summaryChanged = true;
+	while (summaryChanged) {
+		summaryChanged = false;
+		for (int32_t fIdx : funcQueue) {
+			const auto& fn = funcs[fIdx];
+			if (fn.returnIds.empty()) { continue; }
+			curEpoch++;
+			sq.clear();
+			for (uint32_t rv : fn.returnIds) {
+				if (rv < bound && seenEpoch[rv] != curEpoch) {
+					seenEpoch[rv] = curEpoch;
+					sq.push_back(rv);
+				}
+			}
+			for (size_t si = 0; si < sq.size(); si++) {
+				uint32_t u = sq[si];
+				if (paramOwnerFunc[u] == fIdx) {
+					uint32_t pIdx = paramIndexOf[u];
+					auto& targetVec = isArrayLikeType(resultTypeOf[u]) ? retArrayParams[fIdx] : retScalarParams[fIdx];
+					if (insertUnique(targetVec, pIdx)) { summaryChanged = true; }
+				} else if (isUniformConstantVar[u]) {
+					if (insertUnique(retGlobalVars[fIdx], u)) { summaryChanged = true; }
+				}
+				for (uint32_t ei = edgeOffset[u], end = edgeOffset[u + 1]; ei < end; ei++) {
+					uint32_t v = flatSrcs[ei];
+					if (v < bound && seenEpoch[v] != curEpoch) {
+						seenEpoch[v] = curEpoch;
+						sq.push_back(v);
+					}
+				}
+				int32_t csIdx = callSiteOfRes[u];
+				if (csIdx >= 0) {
+					if (!isReturnedCallResult[csIdx]) {
+						isReturnedCallResult[csIdx] = 1;
+						summaryChanged = true;
+					}
+					const SPVCallSite& cs = allCallSites[csIdx];
+					int32_t gIdx = (cs.calleeId < bound) ? funcIndexOf[cs.calleeId] : -1;
+					if (gIdx >= 0) {
+						for (uint32_t gv : retGlobalVars[gIdx]) {
+							if (insertUnique(retGlobalVars[fIdx], gv)) { summaryChanged = true; }
+						}
+						for (uint32_t k : retScalarParams[gIdx]) {
+							if (k < cs.args.size()) {
+								uint32_t argId = cs.args[k];
+								if (argId < bound && seenEpoch[argId] != curEpoch) {
+									seenEpoch[argId] = curEpoch;
+									sq.push_back(argId);
+								}
+							}
+						}
+						for (uint32_t k : retArrayParams[gIdx]) {
+							if (k < cs.args.size()) {
+								uint32_t argId = cs.args[k];
+								if (argId < bound && seenEpoch[argId] != curEpoch) {
+									seenEpoch[argId] = curEpoch;
+									sq.push_back(argId);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	const bool isRTStage = (execModel == spv::ExecutionModelRayGenerationKHR ||
+							execModel == spv::ExecutionModelIntersectionKHR ||
+							execModel == spv::ExecutionModelAnyHitKHR ||
+							execModel == spv::ExecutionModelClosestHitKHR ||
+							execModel == spv::ExecutionModelMissKHR ||
+							execModel == spv::ExecutionModelCallableKHR);
+
+	std::vector<uint8_t> visitedMask(bound, 0);
+	std::vector<uint8_t> unconditionalMask(bound, 0);
+	std::vector<uint8_t> returnDemandMask(funcs.size(), 0);
+	std::vector<uint32_t> worklist;
+	std::vector<std::pair<int32_t, uint8_t>> retQueue;
+
+	auto pushUnconditional = [&](uint32_t id, uint8_t mask) {
+		if (id >= bound || mask == 0) { return; }
+		visitedMask[id] |= mask;
+		if ((unconditionalMask[id] & mask) != mask) {
+			unconditionalMask[id] |= mask;
+			worklist.push_back(id);
+		}
+	};
+
+	auto activateReturnCallee = [&](int32_t startFuncIdx, uint8_t initMask) {
+		retQueue.clear();
+		retQueue.emplace_back(startFuncIdx, initMask);
+		for (size_t ri = 0; ri < retQueue.size(); ri++) {
+			int32_t fIdx = retQueue[ri].first;
+			uint8_t mask = retQueue[ri].second;
+			if (fIdx < 0 || static_cast<size_t>(fIdx) >= funcs.size() || fIdx == entryIdx) { continue; }
+			uint8_t newM = mask & ~returnDemandMask[fIdx];
+			if (newM == 0) { continue; }
+			returnDemandMask[fIdx] |= newM;
+
+			for (uint32_t gv : retGlobalVars[fIdx]) {
+				pushUnconditional(gv, newM);
+			}
+			for (uint32_t k : retArrayParams[fIdx]) {
+				if (k < funcs[fIdx].params.size()) {
+					pushUnconditional(funcs[fIdx].params[k], newM);
+				}
+			}
+			for (size_t csIdx : funcs[fIdx].callIndices) {
+				if (isReturnedCallResult[csIdx]) {
+					const SPVCallSite& subCs = allCallSites[csIdx];
+					int32_t subCalleeIdx = (subCs.calleeId < bound) ? funcIndexOf[subCs.calleeId] : -1;
+					if (subCalleeIdx >= 0) {
+						retQueue.emplace_back(subCalleeIdx, newM);
+					}
+				}
+			}
+		}
+	};
+
+	for (int32_t fIdx : funcQueue) {
+		for (const SPVSampleSite& site : funcs[fIdx].sampleSites) {
+			uint32_t sampImgType = (site.sampledImgId < bound) ? resultTypeOf[site.sampledImgId] : 0u;
+			uint32_t imgTypeId = (sampImgType < bound && sampledImageUnderlying[sampImgType] != 0)
+								 ? sampledImageUnderlying[sampImgType] : sampImgType;
+			if (imgTypeId >= bound || !imageTypes[imgTypeId].valid) { return out; }
+			const SPVImageType& it = imageTypes[imgTypeId];
+			if (it.ms != 0 || it.dim == spv::DimBuffer || it.dim == spv::DimSubpassData) { continue; }
+
+			uint8_t mask = 0;
+			if (site.op == spv::OpImageQueryLod) {
+				if (it.dim != spv::Dim1D || texture1DAs2D) { mask |= kMVKSamplerLowerLodBias; }
+			} else {
+				const bool isImplicit = (site.op == spv::OpImageSampleImplicitLod ||
+										 site.op == spv::OpImageSampleProjImplicitLod);
+				const bool hasBiasOrLodOrGrad = (site.flags & (spv::ImageOperandsBiasMask |
+																spv::ImageOperandsLodMask |
+																spv::ImageOperandsGradMask)) != 0;
+				if ((it.dim != spv::Dim1D || texture1DAs2D) &&
+				    (hasBiasOrLodOrGrad || !isImplicit || execModel == spv::ExecutionModelFragment)) {
+					mask |= kMVKSamplerLowerLodBias;
+				}
+				const bool isProj = (site.op == spv::OpImageSampleProjImplicitLod ||
+									 site.op == spv::OpImageSampleProjExplicitLod);
+				const bool dimLowered = (it.dim == spv::Dim2D || it.dim == spv::Dim3D ||
+										 (it.dim == spv::DimCube && !isProj && !(it.arrayed != 0 && emulateCubeArray)) ||
+										 (it.dim == spv::Dim1D && texture1DAs2D));
+				const bool implicitInRT = isRTStage &&
+										  (site.flags & (spv::ImageOperandsGradMask | spv::ImageOperandsLodMask)) == 0;
+				if (dimLowered && !implicitInRT) { mask |= kMVKSamplerLowerReduction; }
+			}
+
+			if (mask != 0) {
+				pushUnconditional(site.sampledImgId, mask);
+			}
+		}
+	}
+
+	for (size_t wi = 0; wi < worklist.size(); wi++) {
+		uint32_t u = worklist[wi];
+		uint8_t m = unconditionalMask[u];
+
+		int32_t pOwner = paramOwnerFunc[u];
+		if (pOwner >= 0) {
+			uint32_t k = paramIndexOf[u];
+			for (size_t csIdx : callSitesByCallee[pOwner]) {
+				const SPVCallSite& cs = allCallSites[csIdx];
+				if (k < cs.args.size()) {
+					pushUnconditional(cs.args[k], m);
+				}
+			}
+		}
+
+		int32_t csIdx = callSiteOfRes[u];
+		if (csIdx >= 0) {
+			const SPVCallSite& cs = allCallSites[csIdx];
+			int32_t gIdx = (cs.calleeId < bound) ? funcIndexOf[cs.calleeId] : -1;
+			if (gIdx >= 0) {
+				activateReturnCallee(gIdx, m);
+				for (uint32_t k : retScalarParams[gIdx]) {
+					if (k < cs.args.size()) {
+						pushUnconditional(cs.args[k], m);
+					}
+				}
+			}
+		}
+
+		for (uint32_t ei = edgeOffset[u], end = edgeOffset[u + 1]; ei < end; ei++) {
+			pushUnconditional(flatSrcs[ei], m);
+		}
+	}
+
+	// Resolve OpGroupDecorate copies in order-independent pass before collecting bindings.
+	for (const auto& gd : groupDecoratePairs) {
+		if (hasDescSet[gd.groupID] && !hasDescSet[gd.targetID]) {
+			descSetOf[gd.targetID] = descSetOf[gd.groupID];
+			hasDescSet[gd.targetID] = 1;
+		}
+		if (hasBinding[gd.groupID] && !hasBinding[gd.targetID]) {
+			bindingOf[gd.targetID] = bindingOf[gd.groupID];
+			hasBinding[gd.targetID] = 1;
+		}
+	}
+
+	for (uint32_t varId : uniformConstantVars) {
+		uint8_t mask = visitedMask[varId];
+		if (mask == 0) { continue; }
+		// Fail closed (`out.valid = false`) whenever a used sampler/image lacks (set, binding)
+		// or its type cannot be resolved cleanly — never skip silently with `out.valid = true`.
+		if (!hasDescSet[varId] || !hasBinding[varId]) { return out; }
+		uint32_t tId = resultTypeOf[varId];
+		for (uint32_t depth = 0; depth < 16 && tId < bound && elemType[tId] != 0; depth++) {
+			tId = elemType[tId];
+		}
+		if (tId >= bound || elemType[tId] != 0) { return out; }
+		if (isSamplerType[tId] == 0 && sampledImageUnderlying[tId] == 0) { return out; }
+		uint32_t setIdx = descSetOf[varId];
+		uint32_t bindIdx = bindingOf[varId];
+		bool merged = false;
+		for (auto& existing : out.bindings) {
+			if (existing.descriptorSet == setIdx && existing.binding == bindIdx) {
+				existing.loweringMask |= mask;
+				merged = true;
+				break;
+			}
+		}
+		if (!merged) {
+			out.bindings.push_back({ setIdx, bindIdx, mask });
+		}
+	}
+
+	out.valid = true;
+	return out;
+}
+
+MVKSamplerLoweringUsage MVKShaderModule::getSamplerLoweringUsage(spv::ExecutionModel execModel,
+																 const std::string& entryPointName,
+																 bool texture1DAs2D,
+																 bool emulateCubeArray) {
+	lock_guard<mutex> lock(_accessLock);
+	for (const auto& entry : _samplerLoweringUsageCache) {
+		if (entry.execModel == execModel &&
+		    entry.texture1DAs2D == texture1DAs2D &&
+		    entry.emulateCubeArray == emulateCubeArray &&
+		    entry.entryPointName == entryPointName) {
+			return entry.usage;
+		}
+	}
+
+	MVKSamplerLoweringUsage usage;
+	if (!_directMSLLibrary) {
+		const auto& spvVec = _spvConverter.getSPIRV();
+		if (!spvVec.empty()) {
+			usage = mvkComputeSPIRVSamplerLoweringUsage(spvVec, execModel, entryPointName, texture1DAs2D, emulateCubeArray);
+		}
+	}
+
+	_samplerLoweringUsageCache.push_back({ execModel, entryPointName, texture1DAs2D, emulateCubeArray, usage });
+	return usage;
+}
+
 static bool mvkWriteDumpFileAtomic(const char* finalPath,
 									 const void* p1, size_t n1,
 									 const void* p2 = nullptr, size_t n2 = 0) {
@@ -701,6 +1382,16 @@ static bool mvkWriteDumpFileAtomic(const char* finalPath,
 		return false;
 	}
 	return true;
+}
+
+static void writeCachedShaderDump(const char* dumpDir,
+								  const char* path,
+								  const std::string& msl) {
+	if (!dumpDir || !path || msl.empty()) { return; }
+	mkdir(dumpDir, 0755);
+	static const char kHeader[] =
+		"// MVK_CONFIG_SHADER_DUMP_DIR: written from the PIPELINE CACHE (convert() did not run for this module in this process)\n";
+	mvkWriteDumpFileAtomic(path, kHeader, sizeof(kHeader) - 1, msl.data(), msl.size());
 }
 
 void MVKShaderModule::prepareShaderConfig(SPIRVToMSLConversionConfiguration* pShaderConfig,
@@ -822,6 +1513,44 @@ std::shared_ptr<const std::vector<uint32_t>> MVKShaderModule::getSPIRVSnapshotLo
 	return kEmpty;
 }
 
+bool MVKShaderModule::retainForLazySamplerLowering() {
+	if (_directMSLLibrary) { return false; }
+	// Enforce global lock hierarchy `_accessLock` -> `_compressedSPIRVLock` everywhere.
+	lock_guard<mutex> accessLock(_accessLock);
+	lock_guard<mutex> compLock(_compressedSPIRVLock);
+	if (_lazyPipelineRetainCount == 0) {
+		if (_compressedSPIRV._compressed.empty()) {
+			if (!_spirvSnapshot || _spirvSnapshot->empty()) { return false; }
+			const std::vector<uint32_t>& spv = *_spirvSnapshot;
+			const size_t rawSize = spv.size() * sizeof(uint32_t);
+			// Strict pre-compression fast bailout when remaining headroom cannot fit any valid LZFSE frame (< 32 B);
+			// avoids false rejections on compressible shaders while authoritative cap enforcement remains tryReserveRetainedSPIRVBytes().
+			if (_device->isRetainedSPIRVCapExhausted()) { return false; }
+			std::vector<uint8_t> rawBytes(rawSize);
+			memcpy(rawBytes.data(), spv.data(), rawBytes.size());
+			MVKCompressor<std::vector<uint8_t>> comp;
+			comp.compress(rawBytes, MVK_CONFIG_COMPRESSION_ALGORITHM_LZFSE);
+			size_t compBytes = comp._compressed.size();
+			if (!_device->tryReserveRetainedSPIRVBytes(compBytes)) {
+				return false;
+			}
+			_compressedSPIRV = std::move(comp);
+			_reservedSPIRVBytes = compBytes;
+		}
+		_lazyPipelineRetainCount = 1;
+	} else {
+		_lazyPipelineRetainCount++;
+	}
+	retain();
+	return true;
+}
+
+bool MVKShaderModule::hasReservedLazySPIRV() const {
+	if (_directMSLLibrary) { return false; }
+	lock_guard<mutex> compLock(_compressedSPIRVLock);
+	return _reservedSPIRVBytes > 0 || _lazyPipelineRetainCount > 0;
+}
+
 void MVKShaderModule::trimUncompressedSPIRV() {
 	lock_guard<mutex> accessLock(_accessLock);
 	_spirvSnapshot.reset();
@@ -829,6 +1558,38 @@ void MVKShaderModule::trimUncompressedSPIRV() {
 		slPair.second->destroy();
 	}
 	_shaderLibraryCache._shaderLibraries.clear();
+}
+
+void MVKShaderModule::releaseFromLazySamplerLowering() {
+	MVKSmallVector<MVKShaderLibrary*, 8> staleTwinLibs;
+	{
+		lock_guard<mutex> accessLock(_accessLock);
+		lock_guard<mutex> compLock(_compressedSPIRVLock);
+		assert(_lazyPipelineRetainCount > 0);
+		if (--_lazyPipelineRetainCount == 0) {
+			for (auto& slPair : _twinShaderLibraryCache._shaderLibraries) {
+				if (_twinResolvesInFlight > 0) {
+					_deferredTwinDestroyLibs.push_back(slPair.second);
+				} else {
+					staleTwinLibs.push_back(slPair.second);
+				}
+			}
+			_twinShaderLibraryCache._shaderLibraries.clear();
+			if (_libraryRetainCount == 0) {
+				if (_reservedSPIRVBytes > 0) {
+					_device->releaseRetainedSPIRVBytes(_reservedSPIRVBytes);
+					_reservedSPIRVBytes = 0;
+				}
+				_compressedSPIRV._compressed.clear();
+				_compressedSPIRV._compressed.shrink_to_fit();
+				_compressedSPIRV._uncompressedSize = 0;
+			}
+		}
+	}
+	for (MVKShaderLibrary* lib : staleTwinLibs) {
+		lib->destroy();
+	}
+	release();
 }
 
 void MVKShaderModule::retainForLibrary() {
@@ -839,6 +1600,46 @@ void MVKShaderModule::retainForLibrary() {
 	retain();
 }
 
+void MVKShaderModule::releaseFromLibrary() {
+	bool shouldTrim = false;
+	{
+		lock_guard<mutex> compLock(_compressedSPIRVLock);
+		assert(_libraryRetainCount > 0);
+		if (--_libraryRetainCount == 0) {
+			if (_lazyPipelineRetainCount == 0) {
+				if (_reservedSPIRVBytes > 0) {
+					_device->releaseRetainedSPIRVBytes(_reservedSPIRVBytes);
+					_reservedSPIRVBytes = 0;
+				}
+				_compressedSPIRV._compressed.clear();
+				_compressedSPIRV._compressed.shrink_to_fit();
+				_compressedSPIRV._uncompressedSize = 0;
+			} else if (_appDestroyed) {
+				shouldTrim = true;
+			}
+		}
+	}
+	if (shouldTrim) {
+		trimUncompressedSPIRV();
+	}
+	release();
+}
+
+void MVKShaderModule::destroy() {
+	bool shouldTrim = false;
+	{
+		lock_guard<mutex> compLock(_compressedSPIRVLock);
+		if (!_appDestroyed && _lazyPipelineRetainCount > 0 && _libraryRetainCount == 0) {
+			shouldTrim = true;
+		}
+		_appDestroyed = true;
+	}
+	if (shouldTrim) {
+		trimUncompressedSPIRV();
+	}
+	MVKVulkanAPIDeviceObject::destroy();
+}
+
 void MVKShaderModule::setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z) {
 	if(_directMSLLibrary) { _directMSLLibrary->setWorkgroupSize(x, y, z); }
 }
@@ -847,7 +1648,11 @@ void MVKShaderModule::setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z) {
 #pragma mark Construction
 
 MVKShaderModule::MVKShaderModule(MVKDevice* device,
-								 const VkShaderModuleCreateInfo* pCreateInfo) : MVKVulkanAPIDeviceObject(device), _shaderLibraryCache(this) {
+								 const VkShaderModuleCreateInfo* pCreateInfo) :
+	MVKVulkanAPIDeviceObject(device),
+	_twinCompileSink(device),
+	_shaderLibraryCache(this),
+	_twinShaderLibraryCache(&_twinCompileSink) {
 
 	_directMSLLibrary = nullptr;
 
@@ -871,10 +1676,56 @@ MVKShaderModule::MVKShaderModule(MVKDevice* device,
 			size_t spvCount = (codeSize + 3) >> 2;			// Round up if byte length not exactly on uint32_t boundary
 
 			uint64_t startTime = getPerformanceTimestamp();
-			codeHash = mvkHash(pCreateInfo->pCode, spvCount);
+			codeHash = mvkHashBlob(pCreateInfo->pCode, codeSize);
 			addPerformanceInterval(getPerformanceStats().shaderCompilation.hashShaderCode, startTime);
 
 			_spvConverter.setSPIRV(pCreateInfo->pCode, spvCount);
+			_spirvSnapshot = std::make_shared<const std::vector<uint32_t>>(
+				pCreateInfo->pCode, pCreateInfo->pCode + spvCount);
+			{
+				const uint32_t* spv = pCreateInfo->pCode;
+				bool mayRayQuery = false;
+				bool hasInputAttCap = false;
+				bool hasSubpassImg = false;
+				if (!spv || spvCount < 5 || spv[0] != spv::MagicNumber) {
+					mayRayQuery = true;
+				} else {
+					size_t idx = 5;
+					while (idx < spvCount) {
+						uint32_t word0 = spv[idx];
+						uint32_t wc = word0 >> spv::WordCountShift;
+						uint32_t op = word0 & spv::OpCodeMask;
+						if (wc == 0 || wc > spvCount - idx) { mayRayQuery = true; break; }
+						if (op != spv::OpCapability) { break; }
+						if (wc >= 2) {
+							const uint32_t cap = spv[idx + 1];
+							if (cap == spv::CapabilityRayQueryKHR) { mayRayQuery = true; }
+							if (cap == spv::CapabilityInputAttachment ||
+								cap == spv::CapabilityInputAttachmentArrayDynamicIndexing ||
+								cap == spv::CapabilityInputAttachmentArrayNonUniformIndexing) {
+								hasInputAttCap = true;
+							}
+						}
+						idx += wc;
+					}
+					if (hasInputAttCap) {
+						while (idx < spvCount) {
+							uint32_t word0 = spv[idx];
+							uint32_t wc = word0 >> spv::WordCountShift;
+							uint32_t op = word0 & spv::OpCodeMask;
+							if (wc == 0 || wc > spvCount - idx) { break; }
+							if (op == spv::OpFunction) { break; }
+							if (op == spv::OpTypeImage && wc >= 4 && spv[idx + 3] == spv::DimSubpassData) {
+								hasSubpassImg = true;
+								break;
+							}
+							idx += wc;
+						}
+					}
+				}
+				_mayUseRayQuery = mayRayQuery;
+				_hasSubpassInput = hasSubpassImg;
+			}
 
 			break;
 		}
@@ -885,7 +1736,7 @@ MVKShaderModule::MVKShaderModule(MVKDevice* device,
 
 			uint64_t startTime = getPerformanceTimestamp();
 			codeHash = mvkHash(&magicNum);
-			codeHash = mvkHash(pMSLCode, mslCodeLen, codeHash);
+			codeHash = mvkHashBlob(pMSLCode, mslCodeLen, codeHash);
 			addPerformanceInterval(getPerformanceStats().shaderCompilation.hashShaderCode, startTime);
 
 			SPIRVToMSLConversionResult conversionResult;
@@ -901,7 +1752,7 @@ MVKShaderModule::MVKShaderModule(MVKDevice* device,
 
 			uint64_t startTime = getPerformanceTimestamp();
 			codeHash = mvkHash(&magicNum);
-			codeHash = mvkHash(pMSLCode, mslCodeLen, codeHash);
+			codeHash = mvkHashBlob(pMSLCode, mslCodeLen, codeHash);
 			addPerformanceInterval(getPerformanceStats().shaderCompilation.hashShaderCode, startTime);
 
 			_directMSLLibrary = new MVKShaderLibrary(this, (void*)(pMSLCode), mslCodeLen);
@@ -917,6 +1768,14 @@ MVKShaderModule::MVKShaderModule(MVKDevice* device,
 }
 
 MVKShaderModule::~MVKShaderModule() {
+	for (MVKShaderLibrary* lib : _deferredTwinDestroyLibs) {
+		lib->destroy();
+	}
+	_deferredTwinDestroyLibs.clear();
+	if (_reservedSPIRVBytes > 0 && _device) {
+		_device->releaseRetainedSPIRVBytes(_reservedSPIRVBytes);
+		_reservedSPIRVBytes = 0;
+	}
 	if (_directMSLLibrary) { _directMSLLibrary->destroy(); }
 }
 

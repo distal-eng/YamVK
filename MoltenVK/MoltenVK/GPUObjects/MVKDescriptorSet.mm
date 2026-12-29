@@ -27,7 +27,10 @@
 #include "MVKInstance.h"
 #include "MVKImage.h"
 #include "MVKOSExtensions.h"
+#include <cstdio>
+#include <mutex>
 #include <sstream>
+#include <vector>
 
 static constexpr uint32_t alignDescriptorOffset(uint32_t offset, uint32_t align) {
 	return (offset + align - 1) & ~(align - 1);
@@ -1557,6 +1560,53 @@ static inline void mvkUpdateSamplerLoweringBit(
 	}
 }
 
+static inline void mvkApplySamplerRecordSlotUpdate(
+	MVKDescriptorSetSamplerRecords* sr,
+	uint32_t dynOrdinal,
+	uint32_t recIdx,
+	MVKSamplerRecord newRec,
+	bool deviceUsesLodBias,
+	bool deviceUsesReduction,
+	uint64_t newRevision)
+{
+	MVKSamplerRecord oldRec = sr->loadRecord(recIdx, std::memory_order_relaxed);
+	if (oldRec == newRec) {
+		return;
+	}
+	sr->storeRecord(recIdx, newRec, std::memory_order_release);
+	const uint8_t oldMask = oldRec.loweringMask(deviceUsesLodBias, deviceUsesReduction);
+	const uint8_t newMask = newRec.loweringMask(deviceUsesLodBias, deviceUsesReduction);
+	// Publish maxNonZeroRecordEnd and recordRevision before updating lowering mask bits
+	// so concurrent readers never observe an enabled binding ahead of stale record metadata.
+	if (newRec.isNonZero()) {
+		uint32_t endIdx = recIdx + 1u;
+		uint32_t curEnd = sr->maxNonZeroRecordEnd.load(std::memory_order_relaxed);
+		if (endIdx > curEnd) {
+			sr->maxNonZeroRecordEnd.store(endIdx, std::memory_order_release);
+		}
+	}
+	sr->recordRevision.store(newRevision, std::memory_order_release);
+	if (oldMask != newMask) {
+		const uint32_t dynBindings = sr->dynamicBindingCount;
+		const bool wasRed = (oldMask & kMVKSamplerLowerReduction) != 0;
+		const bool isRed  = (newMask & kMVKSamplerLowerReduction) != 0;
+		const bool wasBias = (oldMask & kMVKSamplerLowerLodBias) != 0, isBias = (newMask & kMVKSamplerLowerLodBias) != 0;
+		auto updateRed = [&]() {
+			if (wasRed != isRed) {
+				mvkUpdateSamplerLoweringBit(dynOrdinal, isRed, sr->nonZeroElementCounts[dynOrdinal],
+				                            sr->overflowReductionBindings, sr->reductionBindingMask);
+			}
+		};
+		auto updateBias = [&]() {
+			if (wasBias != isBias) {
+				mvkUpdateSamplerLoweringBit(dynOrdinal, isBias, sr->nonZeroElementCounts[dynBindings + dynOrdinal],
+				                            sr->overflowLodBiasBindings, sr->lodBiasBindingMask);
+			}
+		};
+		if (isBias && !wasBias) { updateBias(); updateRed(); } else { updateRed(); updateBias(); }
+	}
+}
+
 static std::atomic<uint64_t> sIOSurfReaderLocks{0};
 static std::atomic<uint64_t> sIOSurfWriterLocks{0};
 
@@ -1611,6 +1661,41 @@ static inline int mvkCompareIOSurfaceEntryKey(
 	if (aElem != bElem) { return (aElem < bElem) ? -1 : 1; }
 	if (aPlane != bPlane) { return (aPlane < bPlane) ? -1 : 1; }
 	return 0;
+}
+
+static inline id<MTLTexture> copyIOSurfaceEntryTextureRetained(
+	const MVKDescriptorSet* ds,
+	uint32_t binding,
+	uint32_t elemIdx,
+	uint32_t planeIdx)
+{
+	const MVKDescriptorSetSamplerRecords* sr = ds ? ds->samplerRecords.load(std::memory_order_acquire) : nullptr;
+	if (!sr || sr->ioSurfaceCountHint.load(std::memory_order_acquire) == 0) {
+		return nil;
+	}
+	MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+	mvkRecordIOSurfWriterLockAcquired();
+	if (sr->ioSurfaceCount == 0 || !sr->ioSurfaceEntries) {
+		return nil;
+	}
+	uint32_t lo = 0, hi = sr->ioSurfaceCount;
+	while (lo < hi) {
+		uint32_t mid = lo + ((hi - lo) >> 1);
+		const auto& e = sr->ioSurfaceEntries[mid];
+		int cmp = mvkCompareIOSurfaceEntryKey(e.binding, e.elementIndex, e.planeIndex, binding, elemIdx, static_cast<uint8_t>(planeIdx));
+		if (cmp < 0) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	if (lo < sr->ioSurfaceCount) {
+		const auto& e = sr->ioSurfaceEntries[lo];
+		if (e.binding == binding && e.elementIndex == elemIdx && e.planeIndex == static_cast<uint8_t>(planeIdx)) {
+			return [e.mtlTexture retain];
+		}
+	}
+	return nil;
 }
 
 static void writeDescriptorSetBinding(

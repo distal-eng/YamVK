@@ -902,6 +902,203 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 	}
 }
 
+/** If the contents of an implicit buffer changes, call this to ensure that the contents will be rebound before the next draw. */
+static void invalidateImplicitBuffer(MVKMetalGraphicsCommandEncoderState& state, MVKNonVolatileImplicitBuffer buffer);
+static void invalidateImplicitBuffer(MVKMetalComputeCommandEncoderState& state, MVKNonVolatileImplicitBuffer buffer);
+
+/** Populates per-set dynamic sampler emulation records into `state.recordWords` using `dirtyWordHighWater`. */
+static bool gatherSamplerRecordsWords(MVKSamplerRecordGatherState& state,
+                                      uint32_t wordCount,
+                                      bool compareExisting,
+                                      const MVKPipeline* pipeline,
+                                      MVKDescriptorSet* const* descriptorSets) {
+	const uint32_t oldSize = static_cast<uint32_t>(state.recordWords.size());
+	const bool resized = (oldSize != wordCount);
+	if (wordCount > oldSize) {
+		state.recordWords.resize(wordCount, 0u);
+	} else if (wordCount < oldSize) {
+		state.recordWords.resize(wordCount);
+		state.dirtyWordHighWater = std::min<uint32_t>(state.dirtyWordHighWater, wordCount);
+	}
+	uint32_t* dst = state.recordWords.data();
+	const uint32_t prevHighWater = state.dirtyWordHighWater;
+	const bool checkCompare = compareExisting && !resized;
+
+	const MVKPipelineLayout* layout = pipeline->getLayout();
+	const MVKPipelineLayoutSamplerInfo* layoutInfo = layout ? layout->samplerInfo() : nullptr;
+	const uint32_t setCnt = pipeline->getDescriptorSetCount();
+	bool changed = resized;
+	uint32_t writtenCursor = 0;
+	uint32_t newHighWater = 0;
+
+	if (layoutInfo) {
+		for (uint32_t s = 0; s < setCnt; s++) {
+			uint32_t setStartWord = std::min<uint32_t>(layoutInfo->setDynamicRecordOffsets[s] * 2u, wordCount);
+			if (writtenCursor < setStartWord) {
+				uint32_t gapEnd = std::min<uint32_t>(setStartWord, prevHighWater);
+				for (uint32_t w = writtenCursor; w < gapEnd; w++) {
+					if (!checkCompare || dst[w] != 0u) { dst[w] = 0u; changed = true; }
+				}
+				writtenCursor = setStartWord;
+			}
+			const MVKDescriptorSet* set = descriptorSets[s];
+			const MVKDescriptorSetLayout* dsl = layout->getDescriptorSetLayout(s);
+			const auto* dslInfo = dsl ? dsl->samplerInfo() : nullptr;
+			uint32_t setMaxWords = dslInfo ? std::min<uint32_t>(dslInfo->maxDynamicRecordCount * 2u, wordCount - setStartWord) : 0u;
+			uint32_t varBoundRecs = (set && dslInfo) ? std::min<uint32_t>(dsl->dynamicSamplerRecordCount(set->variableDescriptorCount), setMaxWords / 2u) : (setMaxWords / 2u);
+
+			uint32_t copyRecs = 0u;
+			const std::atomic<uint64_t>* src = nullptr;
+			if (set) {
+				if (const auto* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+					if (sr->nonZeroBindingMask() != 0 && sr->records) {
+						uint32_t nzEndRecs = sr->maxNonZeroRecordEnd.load(std::memory_order_acquire);
+						copyRecs = std::min<uint32_t>({ sr->recordCount, nzEndRecs, varBoundRecs });
+						src = sr->records;
+					}
+				}
+			}
+			uint32_t copyWords = copyRecs * 2u;
+
+			if (dsl && dsl->isPushDescriptorSetLayout() && dslInfo && dslInfo->hasNonZeroImmutableArray) {
+				MVKSmallVector<uint32_t, 16> setWords;
+				setWords.resize(setMaxWords, 0u);
+				for (uint32_t r = 0; r < copyRecs; r++) {
+					MVKSamplerRecord rec = MVKDescriptorSetSamplerRecords::unpackSamplerRecord(src[r].load(std::memory_order_acquire));
+					setWords[r * 2u] = rec.x;
+					setWords[r * 2u + 1u] = rec.y;
+				}
+				const auto bindings = dsl->bindings();
+				const auto immSamplers = dsl->immutableSamplers();
+				uint32_t immEndWords = copyWords;
+				for (size_t bIdx = 0, bEnd = bindings.size(); bIdx < bEnd; bIdx++) {
+					uint32_t sbIdx = dslInfo->bindingIndexToSamplerInfo[bIdx];
+					if (sbIdx == ~0u) { continue; }
+					const auto& sb = dslInfo->bindings[sbIdx];
+					if (!sb.isImmutableArray) { continue; }
+					const MVKDescriptorBinding& b = bindings[bIdx];
+					for (uint32_t elemIdx = 0; elemIdx < b.descriptorCount; elemIdx++) {
+						MVKSampler* immSamp = immSamplers[b.immSamplerIndex + elemIdx];
+						MVKSamplerRecord rec = immSamp ? immSamp->getSamplerRecord() : MVKSamplerRecord{};
+						uint32_t localWord = (sb.localRecordOffset + elemIdx) * 2u;
+						if (localWord + 1u < setMaxWords) {
+							setWords[localWord] = rec.x;
+							setWords[localWord + 1u] = rec.y;
+							if (rec.isNonZero() && localWord + 2u > immEndWords) {
+								immEndWords = localWord + 2u;
+							}
+						}
+					}
+				}
+				for (uint32_t w = 0; w < immEndWords; w++) {
+					uint32_t v = setWords[w];
+					if (!checkCompare || dst[setStartWord + w] != v) {
+						dst[setStartWord + w] = v;
+						changed = true;
+					}
+				}
+				if (immEndWords > 0u) {
+					newHighWater = std::max<uint32_t>(newHighWater, setStartWord + immEndWords);
+				}
+				uint32_t zeroEnd = std::min<uint32_t>(setStartWord + setMaxWords, prevHighWater);
+				for (uint32_t w = setStartWord + immEndWords; w < zeroEnd; w++) {
+					if (!checkCompare || dst[w] != 0u) {
+						dst[w] = 0u;
+						changed = true;
+					}
+				}
+			} else {
+				for (uint32_t r = 0; r < copyRecs; r++) {
+					MVKSamplerRecord rec = MVKDescriptorSetSamplerRecords::unpackSamplerRecord(src[r].load(std::memory_order_acquire));
+					uint32_t wIdx = setStartWord + r * 2u;
+					if (!checkCompare || dst[wIdx] != rec.x) {
+						dst[wIdx] = rec.x;
+						changed = true;
+					}
+					if (!checkCompare || dst[wIdx + 1u] != rec.y) {
+						dst[wIdx + 1u] = rec.y;
+						changed = true;
+					}
+				}
+				if (copyWords > 0u) {
+					newHighWater = std::max<uint32_t>(newHighWater, setStartWord + copyWords);
+				}
+				uint32_t zeroEnd = std::min<uint32_t>(setStartWord + setMaxWords, prevHighWater);
+				for (uint32_t w = setStartWord + copyWords; w < zeroEnd; w++) {
+					if (!checkCompare || dst[w] != 0u) {
+						dst[w] = 0u;
+						changed = true;
+					}
+				}
+			}
+			writtenCursor = setStartWord + setMaxWords;
+		}
+	}
+	if (writtenCursor < prevHighWater) {
+		for (uint32_t w = writtenCursor; w < prevHighWater; w++) {
+			if (!checkCompare || dst[w] != 0u) { dst[w] = 0u; changed = true; }
+		}
+	}
+	state.dirtyWordHighWater = newHighWater;
+	return changed;
+}
+
+/** Gathers per-set dynamic sampler emulation records into `gatherState` keyed on layoutSamplerID and set revisions. */
+static bool gatherSamplerRecords(std::unique_ptr<MVKSamplerRecordGatherState>& gatherStatePtr,
+                                 MVKCommandEncoder& mvkEncoder,
+                                 const MVKPipeline* pipeline,
+                                 MVKDescriptorSet* const* descriptorSets,
+                                 uint32_t minWords = 2u) {
+	if (!gatherStatePtr) {
+		gatherStatePtr = std::make_unique<MVKSamplerRecordGatherState>();
+	}
+	MVKSamplerRecordGatherState& state = *gatherStatePtr;
+	const MVKPipelineLayout* layout = pipeline->getLayout();
+	const MVKPipelineLayoutSamplerInfo* layoutInfo = layout ? layout->samplerInfo() : nullptr;
+	uint64_t layoutID = layoutInfo ? layoutInfo->layoutSamplerID : 0u;
+	uint32_t totalRecords = layoutInfo ? layoutInfo->totalMaxDynamicRecords : 0u;
+	uint32_t wordCount = std::max<uint32_t>(totalRecords * 2u, minWords);
+	uint32_t setCnt = std::min<uint32_t>(pipeline->getDescriptorSetCount(), kMVKMaxDescriptorSetCount);
+
+	bool cacheHit = !false &&
+	                state.layoutSamplerID == layoutID &&
+	                state.wordCount == wordCount &&
+	                state.setCount == setCnt;
+	uint64_t curRevs[kMVKMaxDescriptorSetCount] = {};
+	for (uint32_t s = 0; s < setCnt; s++) {
+		const MVKDescriptorSet* set = descriptorSets[s];
+		uint64_t rev = 0u;
+		if (set) {
+			if (const auto* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+				rev = sr->recordRevision.load(std::memory_order_acquire);
+			}
+		}
+		curRevs[s] = rev;
+		if (cacheHit && (state.sets[s] != set || state.revisions[s] != rev)) {
+			cacheHit = false;
+		}
+	}
+	if (cacheHit) {
+		mvkEncoder.getSamplerRecordStats().hits++;
+		return false;
+	}
+
+	mvkEncoder.getSamplerRecordStats().scans++;
+	bool firstPopulate = (state.recordWords.size() != wordCount);
+	state.layoutSamplerID = layoutID;
+	state.wordCount = wordCount;
+	state.setCount = setCnt;
+	for (uint32_t s = 0; s < setCnt; s++) {
+		state.sets[s] = descriptorSets[s];
+		state.revisions[s] = curRevs[s];
+	}
+	bool changed = gatherSamplerRecordsWords(state, wordCount, !firstPopulate, pipeline, descriptorSets);
+	if (changed) {
+		state.cachedAlloc = nullptr;
+	}
+	return changed;
+}
+
 /**
  * Binds resources for running Vulkan graphics commands on a Metal render command encoder.
  *
@@ -1235,9 +1432,82 @@ void MVKUseResourceHelper::bindAndResetCompute(id<MTLComputeCommandEncoder> enco
 
 #pragma mark - MVKVulkanCommonCommandEncoderState
 
+static bool arePushLayoutsSamplerRecordCompatible(const MVKDescriptorSetLayout* a,
+                                                  const MVKDescriptorSetLayout* b) {
+	if (a == b) { return true; }
+	if (!a || !b || a->cpuSize() != b->cpuSize()) { return false; }
+	const MVKDescriptorSetLayoutSamplerInfo* sa = a->samplerInfo();
+	const MVKDescriptorSetLayoutSamplerInfo* sb = b->samplerInfo();
+	if (!sa || !sb) { return sa == sb; }
+	if (sa->dynamicBindingCount != sb->dynamicBindingCount ||
+	    sa->maxDynamicRecordCount != sb->maxDynamicRecordCount ||
+	    sa->bindings.size() != sb->bindings.size()) {
+		return false;
+	}
+	for (size_t i = 0, n = sa->bindings.size(); i < n; i++) {
+		const auto& ba = sa->bindings[i];
+		const auto& bb = sb->bindings[i];
+		if (ba.binding != bb.binding ||
+		    ba.descriptorCount != bb.descriptorCount ||
+		    ba.localRecordOffset != bb.localRecordOffset ||
+		    ba.dynamicOrdinal != bb.dynamicOrdinal ||
+		    ba.isConstant != bb.isConstant ||
+		    ba.isImmutableArray != bb.isImmutableArray) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool arePushLayoutsColdRecordCompatible(const MVKDescriptorSetLayout* a,
+                                               const MVKDescriptorSetLayout* b) {
+	if (a == b) { return true; }
+	if (!a || !b || a->cpuSize() != b->cpuSize()) { return false; }
+	if (!arePushLayoutsSamplerRecordCompatible(a, b)) { return false; }
+	if (a->hasIOSurfaceCandidateBindings() != b->hasIOSurfaceCandidateBindings()) { return false; }
+	if (a->hasIOSurfaceCandidateBindings()) {
+		const auto ab = a->bindings();
+		const auto bb = b->bindings();
+		if (ab.size() != bb.size()) { return false; }
+		for (size_t i = 0, n = ab.size(); i < n; i++) {
+			if (ab[i].binding != bb[i].binding ||
+			    ab[i].descriptorType != bb[i].descriptorType ||
+			    ab[i].descriptorCount != bb[i].descriptorCount ||
+			    ab[i].stageFlags != bb[i].stageFlags ||
+			    ab[i].cpuOffset != bb[i].cpuOffset ||
+			    ab[i].cpuLayout != bb[i].cpuLayout ||
+			    ab[i].gpuLayout != bb[i].gpuLayout ||
+			    ab[i].hasImmutableSamplers() != bb[i].hasImmutableSamplers()) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 void MVKVulkanCommonEncoderState::ensurePushDescriptorSize(uint32_t size) {
 	if (size > _pushDescData.size()) {
+		const size_t oldSize = _pushDescData.size();
+		const uint8_t* oldBase = _pushDescData.data();
+		const MVKDescriptorSetSamplerRecords* oldSR = _pushDescriptor.samplerRecords.load(std::memory_order_acquire);
+		const ptrdiff_t srOff = oldSR ? (reinterpret_cast<const uint8_t*>(oldSR) - oldBase) : 0;
+		const ptrdiff_t cntOff = (oldSR && oldSR->nonZeroElementCounts)
+			? (reinterpret_cast<const uint8_t*>(oldSR->nonZeroElementCounts) - oldBase) : -1;
+		const ptrdiff_t recOff = (oldSR && oldSR->records)
+			? (reinterpret_cast<const uint8_t*>(oldSR->records) - oldBase) : -1;
 		_pushDescData.resize(size);
+		uint8_t* newBase = _pushDescData.data();
+		if (!oldSR && size > oldSize) {
+			memset(newBase + oldSize, 0, size - oldSize);
+		}
+		_pushDescriptor.cpuBuffer = reinterpret_cast<char*>(newBase);
+		if (oldSR) {
+			auto* newSR = reinterpret_cast<MVKDescriptorSetSamplerRecords*>(newBase + srOff);
+			newSR->nonZeroElementCounts = (cntOff >= 0) ? reinterpret_cast<uint32_t*>(newBase + cntOff) : nullptr;
+			newSR->records = (recOff >= 0) ? reinterpret_cast<std::atomic<uint64_t>*>(newBase + recOff) : nullptr;
+			_pushDescriptor.samplerRecords.store(newSR, std::memory_order_release);
+		}
+	} else if (!_pushDescriptor.cpuBuffer && _pushDescData.size() > 0) {
 		_pushDescriptor.cpuBuffer = reinterpret_cast<char*>(_pushDescData.data());
 	}
 }
@@ -1252,6 +1522,45 @@ void MVKVulkanCommonEncoderState::ensurePushDescriptorArgBufSize(uint32_t size) 
 	}
 }
 
+MVKDescriptorSetSamplerRecords* MVKVulkanCommonEncoderState::allocatePushSamplerRecords(
+	void* ctx, const MVKDescriptorSetLayout* dsl, MVKDescriptorSet* set) {
+	if (MVKDescriptorSetSamplerRecords* existing = set->samplerRecords.load(std::memory_order_acquire)) {
+		return existing;
+	}
+	auto* self = static_cast<MVKVulkanCommonEncoderState*>(ctx);
+	if (!dsl) {
+		return nullptr;
+	}
+	const MVKDescriptorSetLayoutSamplerInfo* sInfo = dsl->samplerInfo();
+	const uint32_t dynBindings = sInfo ? sInfo->dynamicBindingCount : 0;
+	const uint32_t maxRecs = (dynBindings > 0) ? sInfo->maxDynamicRecordCount : 0;
+	const size_t tailOffset = mvkAlignByteCount(dsl->cpuSize(), alignof(MVKDescriptorSetSamplerRecords));
+	const size_t countsOffset = mvkAlignByteCount(tailOffset + sizeof(MVKDescriptorSetSamplerRecords), alignof(uint32_t));
+	const size_t recordsOffset = mvkAlignByteCount(countsOffset + size_t(2u) * size_t(dynBindings) * sizeof(uint32_t), alignof(std::atomic<uint64_t>));
+	const size_t totalBytes = recordsOffset + size_t(maxRecs) * sizeof(std::atomic<uint64_t>);
+	if (totalBytes > self->_pushDescData.size()) {
+		const size_t oldSize = self->_pushDescData.size();
+		self->_pushDescData.resize(totalBytes);
+		if (tailOffset > oldSize) {
+			memset(self->_pushDescData.data() + oldSize, 0, tailOffset - oldSize);
+		}
+	}
+	uint8_t* base = self->_pushDescData.data();
+	self->_pushDescriptor.cpuBuffer = reinterpret_cast<char*>(base);
+	memset(base + tailOffset, 0, totalBytes - tailOffset);
+	auto* sr = new (base + tailOffset) MVKDescriptorSetSamplerRecords();
+	sr->dynamicBindingCount = dynBindings;
+	sr->recordCount = maxRecs;
+	sr->nonZeroElementCounts = dynBindings ? reinterpret_cast<uint32_t*>(base + countsOffset) : nullptr;
+	sr->records = maxRecs ? new (base + recordsOffset) std::atomic<uint64_t>[maxRecs]() : nullptr;
+	if (false) {
+		sr->ioSurfaceStageMask.store(kMVKIOSurfForceReaderLockBit, std::memory_order_release);
+	}
+	sr->recordRevision.store(dsl->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+	set->samplerRecords.store(sr, std::memory_order_release);
+	return sr;
+}
+
 void MVKVulkanCommonEncoderState::setLayout(MVKPipelineLayout* layout) {
 	_layout = layout;
 	if (layout && layout->hasPushDescriptor()) {
@@ -1264,18 +1573,127 @@ void MVKVulkanCommonEncoderState::setLayout(MVKPipelineLayout* layout) {
 	}
 }
 
-MVKVulkanCommonEncoderState::MVKVulkanCommonEncoderState(const MVKVulkanCommonEncoderState& other) {
-	memcpy(_descriptorSets, other._descriptorSets, sizeof(_descriptorSets));
-	_pushDescriptor = other._pushDescriptor;
-	setLayout(other._layout);
-	memcpy(_pushDescriptor.cpuBuffer, other._pushDescriptor.cpuBuffer, _pushDescriptor.cpuBufferSize);
+// Zero-init lives on the member declaration (MVKCommandEncoderState.h:198), so this body runs
+// AFTER it, restoring the pre-fix un-bound slot bytes without touching the shipped declaration.
+MVKVulkanCommonEncoderState::MVKVulkanCommonEncoderState() {
+	new (&_pushDescriptor.samplerRecords) std::atomic<MVKDescriptorSetSamplerRecords*>(nullptr);
+	if (mvkEncStatePoisonDescSets()) { memset(_descriptorSets, 0xAB, sizeof(_descriptorSets)); }
+}
+
+MVKVulkanCommonEncoderState::~MVKVulkanCommonEncoderState() {
+	if (MVKDescriptorSetSamplerRecords* sr = _pushDescriptor.samplerRecords.exchange(nullptr, std::memory_order_acq_rel)) {
+		sr->releaseIOSurfaceEntries();
+	}
+}
+
+void MVKVulkanCommonEncoderState::copyFrom(const MVKVulkanCommonEncoderState& other) {
+	if (this == &other) {
+		return;
+	}
+	if (MVKDescriptorSetSamplerRecords* sr = _pushDescriptor.samplerRecords.exchange(nullptr, std::memory_order_acq_rel)) {
+		sr->releaseIOSurfaceEntries();
+	}
+	_layout = other._layout;
+	for (size_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+		_descriptorSets[s] = (other._descriptorSets[s] == &other._pushDescriptor)
+			? &_pushDescriptor
+			: other._descriptorSets[s];
+	}
+	_pushDescriptor.layout = other._pushDescriptor.layout;
+	_pushDescriptor.gpuBuffer = nullptr;
+	_pushDescriptor.auxIndices = other._pushDescriptor.auxIndices;
+	_pushDescriptor.gpuBufferObject = nil;
+	_pushDescriptor.gpuBufferOffset = 0;
+	_pushDescriptor.gpuBufferSize = 0u;
+	_pushDescriptor.cpuBufferSize = other._pushDescriptor.cpuBufferSize;
+	_pushDescriptor.variableDescriptorCount = other._pushDescriptor.variableDescriptorCount;
+	_pushDescData.resize(other._pushDescData.size());
+	if (other._pushDescData.size() > 0) {
+		memcpy(_pushDescData.data(), other._pushDescData.data(), other._pushDescData.size());
+		_pushDescriptor.cpuBuffer = reinterpret_cast<char*>(_pushDescData.data());
+	} else {
+		_pushDescriptor.cpuBuffer = nullptr;
+	}
+	if (const auto* oldSR = other._pushDescriptor.samplerRecords.load(std::memory_order_acquire)) {
+		const uint8_t* oldBase = other._pushDescData.data();
+		uint8_t* newBase = _pushDescData.data();
+		auto* newSR = new (newBase + (reinterpret_cast<const uint8_t*>(oldSR) - oldBase)) MVKDescriptorSetSamplerRecords();
+		newSR->reductionBindingMask.store(oldSR->reductionBindingMask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		newSR->lodBiasBindingMask.store(oldSR->lodBiasBindingMask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		newSR->overflowReductionBindings = oldSR->overflowReductionBindings;
+		newSR->overflowLodBiasBindings = oldSR->overflowLodBiasBindings;
+		newSR->dynamicBindingCount = oldSR->dynamicBindingCount;
+		newSR->recordCount = oldSR->recordCount;
+		newSR->maxNonZeroRecordEnd.store(oldSR->maxNonZeroRecordEnd.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		const VkShaderStageFlags forceBit = false ? kMVKIOSurfForceReaderLockBit : 0u;
+		newSR->ioSurfaceStageMask.store(forceBit, std::memory_order_relaxed);
+		newSR->ioSurfaceCountHint.store(0, std::memory_order_relaxed);
+		newSR->nonZeroElementCounts = oldSR->nonZeroElementCounts
+			? reinterpret_cast<uint32_t*>(newBase + (reinterpret_cast<const uint8_t*>(oldSR->nonZeroElementCounts) - oldBase))
+			: nullptr;
+		if (oldSR->records && oldSR->recordCount > 0) {
+			newSR->records = new (newBase + (reinterpret_cast<const uint8_t*>(oldSR->records) - oldBase)) std::atomic<uint64_t>[oldSR->recordCount];
+			for (uint32_t i = 0; i < oldSR->recordCount; i++) {
+				newSR->records[i].store(oldSR->records[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+			}
+		} else {
+			newSR->records = nullptr;
+		}
+		if (oldSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0) {
+			MVKSmallVector<MVKDescriptorSetIOSurfaceEntry, 8> snapshot;
+			VkShaderStageFlags clonedStageMask = 0;
+			{
+				MVKUnfairLockGuard srcLock(oldSR->ioSurfaceLock);
+				if (oldSR->ioSurfaceCount > 0 && oldSR->ioSurfaceEntries) {
+					snapshot.assign(oldSR->ioSurfaceEntries, oldSR->ioSurfaceEntries + oldSR->ioSurfaceCount);
+					for (auto& e : snapshot) {
+						[e.mtlTexture retain];
+					}
+					clonedStageMask = oldSR->ioSurfaceStageMask.load(std::memory_order_relaxed);
+				}
+			}
+			if (!snapshot.empty()) {
+				auto* cloned = static_cast<MVKDescriptorSetIOSurfaceEntry*>(
+					std::malloc(snapshot.size() * sizeof(MVKDescriptorSetIOSurfaceEntry)));
+				if (cloned) {
+					memcpy(cloned, snapshot.data(), snapshot.size() * sizeof(MVKDescriptorSetIOSurfaceEntry));
+					MVKUnfairLockGuard dstLock(newSR->ioSurfaceLock);
+					newSR->ioSurfaceEntries = cloned;
+					newSR->ioSurfaceCount = static_cast<uint32_t>(snapshot.size());
+					newSR->ioSurfaceCapacity = static_cast<uint32_t>(snapshot.size());
+					newSR->ioSurfaceCountHint.store(static_cast<uint32_t>(snapshot.size()), std::memory_order_release);
+					newSR->ioSurfaceStageMask.store(clonedStageMask | forceBit, std::memory_order_release);
+				} else {
+					for (auto& e : snapshot) {
+						[e.mtlTexture release];
+					}
+				}
+			}
+		}
+		MVKDevice* revDev = other._pushDescriptor.layout ? other._pushDescriptor.layout->getDevice()
+			: (other._layout ? other._layout->getDevice() : nullptr);
+		uint64_t newRev = revDev ? revDev->nextSamplerRecordRevision() : (oldSR->recordRevision.load(std::memory_order_relaxed) + 1u);
+		newSR->recordRevision.store(newRev, std::memory_order_release);
+		_pushDescriptor.samplerRecords.store(newSR, std::memory_order_release);
+	} else {
+		_pushDescriptor.samplerRecords.store(nullptr, std::memory_order_release);
+	}
+	// MVKSmallVector has a copy constructor but no copy ASSIGNMENT (the implicit one is deleted),
+	// so carry the staged bytes over by hand.
+	_pushDescArgBufData.resize(other._pushDescArgBufData.size());
+	if (other._pushDescArgBufData.size() > 0) {
+		memcpy(_pushDescArgBufData.data(), other._pushDescArgBufData.data(), other._pushDescArgBufData.size());
+	}
+}
+
+MVKVulkanCommonEncoderState::MVKVulkanCommonEncoderState(const MVKVulkanCommonEncoderState& other) : MVKVulkanCommonEncoderState() {
+	copyFrom(other);
 }
 
 MVKVulkanCommonEncoderState& MVKVulkanCommonEncoderState::operator=(const MVKVulkanCommonEncoderState& other) {
-	memmove(_descriptorSets, other._descriptorSets, sizeof(_descriptorSets));
-	_pushDescriptor = other._pushDescriptor;
-	setLayout(other._layout);
-	memmove(_pushDescriptor.cpuBuffer, other._pushDescriptor.cpuBuffer, _pushDescriptor.cpuBufferSize);
+	if (this != &other) {
+		copyFrom(other);
+	}
 	return *this;
 }
 
@@ -1325,12 +1743,17 @@ void MVKVulkanGraphicsCommandEncoderState::bindDescriptorSets(
 	uint32_t dynamicOffsetCount,
 	const uint32_t* dynamicOffsets)
 {
-	for (uint32_t i = 0; i <= kMVKShaderStageFragment; i++) {
-		MVKShaderStage stage = static_cast<MVKShaderStage>(i);
-		::bindDescriptorSets(_implicitBufferData[stage], stage, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+	if (dynamicOffsetCount > 0 || descriptorSetsHaveOffModeSet(layout, firstSet, setCount)) {
+		for (uint32_t i = 0; i <= kMVKShaderStageFragment; i++) {
+			MVKShaderStage stage = static_cast<MVKShaderStage>(i);
+			::bindDescriptorSets(_implicitBufferData[stage], stage, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+		}
 	}
 	for (uint32_t i = 0; i < setCount; i++) {
 		_descriptorSets[firstSet + i] = sets[i];
+	}
+	if (_samplerRecordGatherState) {
+		_samplerRecordGatherState->specMemo.allowFastHit = false;
 	}
 }
 
@@ -1358,9 +1781,14 @@ void MVKVulkanComputeCommandEncoderState::bindDescriptorSets(
 	uint32_t dynamicOffsetCount,
 	const uint32_t* dynamicOffsets)
 {
-	::bindDescriptorSets(_implicitBufferData, kMVKShaderStageCompute, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+	if (dynamicOffsetCount > 0 || descriptorSetsHaveOffModeSet(layout, firstSet, setCount)) {
+		::bindDescriptorSets(_implicitBufferData, kMVKShaderStageCompute, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+	}
 	for (uint32_t i = 0; i < setCount; i++) {
 		_descriptorSets[firstSet + i] = sets[i];
+	}
+	if (_samplerRecordGatherState) {
+		_samplerRecordGatherState->specMemo.allowFastHit = false;
 	}
 }
 
@@ -1455,6 +1883,29 @@ void MVKMetalGraphicsCommandEncoderState::changePipeline(MVKGraphicsPipeline* fr
 	}
 	if (to)
 		markDirty(to->getStaticStateFlags());
+	// Output topology or rasterization-disable transitions must re-enter
+	// FlagsWithSpecialHandling even when both pipelines declare CullMode/PolygonMode dynamic,
+	// so RasterizationDisabledByScissor and Cull/Fill state stay coherent across pipeline switches.
+	// Guard on from != to so same-pipeline rebinds skip redundant GS topology checks.
+	if (from != to) {
+		if ((!from || !to ||
+			 from->isAnyMeshRasterPipeline() != to->isAnyMeshRasterPipeline() ||
+			 from->getOutputPrimitiveTopologyClass() != to->getOutputPrimitiveTopologyClass() ||
+			 from->isRasterizationDisabled() != to->isRasterizationDisabled()) &&
+			!false) {
+			markDirty({MVKRenderStateFlag::CullMode,
+					   MVKRenderStateFlag::FrontFace,
+					   MVKRenderStateFlag::PolygonMode,
+					   MVKRenderStateFlag::LineWidth,
+					   MVKRenderStateFlag::LineRasterizationMode});
+		}
+		if (__builtin_expect((from && from->usesGSDirectBind()) || (to && to->usesGSDirectBind()), 0)) {
+			_exists.mesh().descriptorSetData.reset();
+			invalidateImplicitBuffer(_bindings.mesh(), MVKNonVolatileImplicitBuffer::BufferSize);
+			invalidateImplicitBuffer(_bindings.mesh(), MVKNonVolatileImplicitBuffer::DynamicOffset);
+			_lastGSArgBufFallback = false;
+		}
+	}
 }
 
 static constexpr MVKRenderStateFlags FlagsViewportScissor {
@@ -2013,6 +2464,15 @@ void MVKMetalComputeCommandEncoderState::prepareRenderDispatch(
 	mvkEncoder.getState().mtlShared()._useResource.bindAndResetCompute(encoder);
 }
 
+void MVKMetalComputeCommandEncoderState::invalidateNonRobustGraphicsResources(uint8_t dirtyMask) {
+	if (dirtyMask & kMVKGSHoistDirtyDescSets)  { _exists.descriptorSetData.reset(); }
+	if (dirtyMask & kMVKGSHoistDirtyPushConst) { invalidateImplicitBuffer(_bindings, MVKNonVolatileImplicitBuffer::PushConstant); }
+	if (dirtyMask & kMVKGSHoistDirtyDynOff)    { invalidateImplicitBuffer(_bindings, MVKNonVolatileImplicitBuffer::DynamicOffset); }
+	if (dirtyMask & kMVKGSHoistDirtyBufSize)   { invalidateImplicitBuffer(_bindings, MVKNonVolatileImplicitBuffer::BufferSize); }
+	if (dirtyMask & kMVKGSHoistDirtySwizzle)   { invalidateImplicitBuffer(_bindings, MVKNonVolatileImplicitBuffer::Swizzle); }
+	if (dirtyMask & kMVKGSHoistDirtySampRec)   { invalidateImplicitBuffer(_bindings, MVKNonVolatileImplicitBuffer::SamplerRecords); }
+}
+
 void MVKMetalComputeCommandEncoderState::reset() {
 	memset((void*)this, 0, offsetof(MVKMetalComputeCommandEncoderState, MEMSET_RESET_LINE));
 	_vkStage = kMVKShaderStageCount;
@@ -2079,6 +2539,39 @@ void MVKCommandEncoderState::setGraphicsEmulatedReversedDepthViewportMask(uint32
 	}
 	if (changed) {
 		invalidateImplicitBuffer(*this, VK_PIPELINE_BIND_POINT_GRAPHICS, MVKNonVolatileImplicitBuffer::EmulatedReversedDepthViewport);
+	}
+}
+
+static void invalidateImplicitBuffersOnLayoutGrowth(MVKCommandEncoderState& state,
+                                                    VkPipelineBindPoint bindPoint,
+                                                    MVKPipelineLayout* oldLayout,
+                                                    MVKPipelineLayout* newLayout,
+                                                    uint32_t startStage,
+                                                    uint32_t endStage) {
+	if (false || !oldLayout || oldLayout == newLayout) {
+		return;
+	}
+	const MVKShaderResourceBinding& oldCounts = oldLayout->getResourceCounts();
+	const MVKShaderResourceBinding& newCounts = newLayout->getResourceCounts();
+	bool invBufSize = false;
+	bool invDynOffset = false;
+	bool invSwizzle = false;
+	const bool checkSwizzle = !newLayout->getMetalFeatures().nativeTextureSwizzle;
+	for (uint32_t s = startStage; s <= endStage; s++) {
+		const MVKShaderStageResourceBinding& oldC = oldCounts.stages[s];
+		const MVKShaderStageResourceBinding& newC = newCounts.stages[s];
+		if (oldC.bufferIndex < newC.bufferIndex) { invBufSize = true; }
+		if (oldC.dynamicOffsetBufferIndex < newC.dynamicOffsetBufferIndex) { invDynOffset = true; }
+		if (checkSwizzle && oldC.textureIndex < newC.textureIndex) { invSwizzle = true; }
+	}
+	if (invBufSize) {
+		invalidateImplicitBuffer(state, bindPoint, MVKNonVolatileImplicitBuffer::BufferSize);
+	}
+	if (invDynOffset) {
+		invalidateImplicitBuffer(state, bindPoint, MVKNonVolatileImplicitBuffer::DynamicOffset);
+	}
+	if (invSwizzle) {
+		invalidateImplicitBuffer(state, bindPoint, MVKNonVolatileImplicitBuffer::Swizzle);
 	}
 }
 
@@ -2152,6 +2645,16 @@ MVKVulkanCommonEncoderState* MVKCommandEncoderState::getVkEncoderState(VkPipelin
 		case VK_PIPELINE_BIND_POINT_COMPUTE:         return &_vkCompute;
 		case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: return &_vkRayTracing;
 		default: return nullptr;
+	}
+}
+
+void MVKCommandEncoderState::invalidateSamplerRecordSpecMemo(VkPipelineBindPoint bindPoint) {
+	if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+		if (_vkGraphics._samplerRecordGatherState) { _vkGraphics._samplerRecordGatherState->specMemo.allowFastHit = false; }
+	} else if (bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+		if (_vkCompute._samplerRecordGatherState) { _vkCompute._samplerRecordGatherState->specMemo.allowFastHit = false; }
+	} else if (bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+		if (_vkRayTracing._samplerRecordGatherState) { _vkRayTracing._samplerRecordGatherState->specMemo.allowFastHit = false; }
 	}
 }
 
@@ -2285,6 +2788,49 @@ void MVKCommandEncoderState::beginComputeEncoding() {
 	_mtlCompute.reset();
 	_mtlShared.reset();
 	_mtlActiveEncoder = CommandEncoderClass::Compute;
+}
+
+void MVKCommandEncoderState::clearSamplerRecordAllocCaches(bool resetRevisionKeys) {
+	auto clearOne = [resetRevisionKeys](std::unique_ptr<MVKSamplerRecordGatherState>& gs) {
+		if (!gs) { return; }
+		gs->cachedAlloc = nullptr;
+		if (resetRevisionKeys) {
+			gs->layoutSamplerID = 0;
+			gs->setCount = 0;
+			gs->wordCount = 0;
+			gs->dirtyWordHighWater = 0;
+			gs->recordWords.clear();
+			gs->specMemo.reset();
+		}
+	};
+	auto clearPushAlloc = [](MVKVulkanCommonEncoderState& vk) {
+		vk._pushDescriptor.gpuBufferObject = nil;
+		vk._pushDescriptor.gpuBufferOffset = 0;
+		vk._pushDescriptor.gpuBufferSize = 0u;
+	};
+	clearOne(_vkGraphics._samplerRecordGatherState);
+	clearOne(_vkCompute._samplerRecordGatherState);
+	clearOne(_vkRayTracing._samplerRecordGatherState);
+	clearPushAlloc(_vkGraphics);
+	clearPushAlloc(_vkCompute);
+	clearPushAlloc(_vkRayTracing);
+}
+
+const MVKMTLBufferAllocation* MVKCommandEncoderState::gatherRTSamplerRecords(
+		MVKCommandEncoder& mvkEncoder,
+		MVKRayTracingPipeline* pipeline,
+		uint32_t wordCount) {
+	gatherSamplerRecords(_vkRayTracing._samplerRecordGatherState, mvkEncoder, pipeline, _vkRayTracing._descriptorSets, wordCount);
+	MVKSamplerRecordGatherState* gs = _vkRayTracing._samplerRecordGatherState.get();
+	if (!gs) { return nullptr; }
+	if (!gs->cachedAlloc) {
+		const MVKMTLBufferAllocation* alloc = mvkEncoder.getTempMTLBuffer(wordCount * sizeof(uint32_t));
+		if (!alloc) { return nullptr; }
+		memcpy(alloc->getContents(), gs->recordWords.data(), wordCount * sizeof(uint32_t));
+		gs->cachedAlloc = alloc;
+		mvkEncoder.getSamplerRecordStats().uploads++;
+	}
+	return gs->cachedAlloc;
 }
 
 template <typename Fn>

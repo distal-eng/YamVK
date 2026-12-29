@@ -3321,18 +3321,41 @@ uint32_t MVKCommandEncoder::getFramebufferLayerCount() {
 
 void MVKCommandEncoder::bindPipeline(VkPipelineBindPoint pipelineBindPoint, MVKPipeline* pipeline) {
     switch (pipelineBindPoint) {
-        case VK_PIPELINE_BIND_POINT_GRAPHICS:
-            _state.bindGraphicsPipeline(static_cast<MVKGraphicsPipeline*>(pipeline));
-            static_cast<MVKGraphicsPipeline*>(pipeline)->wasBound(this);
+        case VK_PIPELINE_BIND_POINT_GRAPHICS: {
+            auto* gfxPipeline = static_cast<MVKGraphicsPipeline*>(pipeline);
+            _state.bindGraphicsPipeline(gfxPipeline);
+            _drawSamplerLoweringSlot = MVKSamplerLoweringSlot::Primary;
+            markSubpassModeNeedsSync();
+            gfxPipeline->wasBound(this);
             break;
+        }
 
-        case VK_PIPELINE_BIND_POINT_COMPUTE:
-            _state.bindComputePipeline(static_cast<MVKComputePipeline*>(pipeline));
+        case VK_PIPELINE_BIND_POINT_COMPUTE: {
+            auto* compPipeline = static_cast<MVKComputePipeline*>(pipeline);
+            _state.bindComputePipeline(compPipeline);
             break;
+        }
+
+        case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: {
+            auto* rtPipeline = static_cast<MVKRayTracingPipeline*>(pipeline);
+            _state.bindRayTracingPipeline(rtPipeline);
+            break;
+        }
 
         default:
             break;
     }
+}
+
+MVKSamplerLoweringSlot MVKCommandEncoder::prepareSamplerLoweringPipeline() {
+	MVKGraphicsPipeline* pipeline = getGraphicsPipeline();
+	if (!pipeline) {
+		_drawSamplerLoweringSlot = MVKSamplerLoweringSlot::Primary;
+		return _drawSamplerLoweringSlot;
+	}
+	MVKDynamicSamplerLoweringReq dynReq = mvkComputeDynamicSamplerLoweringMask(pipeline, getVkGraphics()._descriptorSets);
+	_drawSamplerLoweringSlot = pipeline->resolveSamplerLoweringSlot(dynReq);
+	return _drawSamplerLoweringSlot;
 }
 
 void MVKCommandEncoder::signalEvent(MVKEvent* mvkEvent, bool status) {

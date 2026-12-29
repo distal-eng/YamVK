@@ -256,6 +256,53 @@ static constexpr VkShaderStageFlags kMVKAllRTShaderStages =
 	VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
 	VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
 
+__attribute__((noinline))
+static void bindRTDescriptorSetIOSurfaceResources(MVKCommandEncoder* cmdEncoder,
+                                                  MVKCommandEncoderState& state,
+                                                  id<MTLComputeCommandEncoder> mtlEncoder,
+                                                  const MVKDescriptorSetSamplerRecords* sr) {
+	if (!cmdEncoder->getDevice()->hasResidencySet() || false) { return; }
+
+	struct IOSurfSnapshot {
+		id<MTLTexture> tex;
+		bool writable;
+	};
+	MVKSmallVector<IOSurfSnapshot, 8> localSnap;
+	{
+		MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+		mvkRecordIOSurfReaderLockAcquired();
+		for (uint32_t eIdx = 0, eCnt = sr->ioSurfaceCount; eIdx < eCnt; eIdx++) {
+			const auto& e = sr->ioSurfaceEntries[eIdx];
+			if (e.stageFlags & kMVKAllRTShaderStages) {
+				localSnap.push_back({ [e.mtlTexture retain], e.isWritable != 0 });
+			}
+		}
+	}
+	if (!localSnap.empty()) {
+		MVKMetalSharedCommandEncoderState& shared = state.mtlShared();
+		for (const auto& item : localSnap) {
+			shared._useResource.add(item.tex, MVKResourceUsageStages::Compute, item.writable);
+		}
+		shared._useResource.bindAndResetCompute(mtlEncoder);
+		for (const auto& item : localSnap) {
+			cmdEncoder->transferRetainedIOSurfaceTexture(item.tex);
+		}
+	}
+}
+
+static inline void checkRTDescriptorSetIOSurfaceResources(MVKCommandEncoder* cmdEncoder,
+                                                         MVKCommandEncoderState& state,
+                                                         id<MTLComputeCommandEncoder> mtlEncoder,
+                                                         MVKDescriptorSet* mvkDS) {
+	if (!mvkDS) { return; }
+	if (const auto* sr = mvkDS->samplerRecords.load(std::memory_order_acquire)) {
+		const VkShaderStageFlags srMask = sr->ioSurfaceStageMask.load(std::memory_order_acquire);
+		if (__builtin_expect((srMask & (kMVKAllRTShaderStages | kMVKIOSurfForceReaderLockBit)) != 0, 0)) {
+			bindRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, sr);
+		}
+	}
+}
+
 void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launchSizeAddress, uint64_t indirectCommand2Address) {
 	auto& state = cmdEncoder->getState();
 	const auto& vkRT = state.vkRayTracing();
@@ -298,17 +345,20 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 	bool hasCompactCandidate = (indirectCommand2Address != 0) ||
 	                           (_hitSBT.deviceAddress != 0 && _hitSBT.size >= 32 &&
 	                            (_hitSBT.stride >= compactMinStride || (compactAllStrides && _hitSBT.stride == 0)));
-	bool compactIFBNeeded = false; (void)hasCompactCandidate; (void)supportsApple10;
+	bool compactIFBNeeded = pipeline->usesIntersectionFunctionBuffer() &&
+	                        hasCompactCandidate &&
+	                        !false &&
+	                        (compactAllStrides || !supportsApple10 || cmdEncoder->getMVKConfig().forceCompactIFB);
 	bool compactInd2 = compactIFBNeeded && indirectCommand2Address != 0;
 	bool compactDirect = compactIFBNeeded && indirectCommand2Address == 0;
 	id<MTLComputePipelineState> compactPSO = nil;
-	struct { const MVKMTLBufferAllocation* alloc = nullptr; NSUInteger offset = 0; bool needsBarrier = false; } compactIFB;
+	MVKCommandEncoder::MVKRTScratchSlice compactIFB;
 	uint32_t compactMaxRecs = 0;
 	uint32_t compactBankStrideQwords = 0;
 	uint64_t compactLogicalBytes = 0;
 	NSUInteger compactAllocBytes = 0;
 	if (compactInd2 || compactDirect) {
-		compactPSO = nil; (void)compactInd2;
+		compactPSO = cmdEncoder->getDevice()->getRTCompactHitSBTIFBMTLComputePipelineState(compactInd2);
 		if ( !compactPSO ) { return; }
 		const bool dualBank = pipeline->usesDualKindHardwareIFB();
 		const uint64_t maxBufSz = cmdEncoder->getMetalFeatures().maxMTLBufferSize;
@@ -333,7 +383,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 
 	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch);
 	if (compactInd2 || compactDirect) {
-		(void)compactAllocBytes;
+		compactIFB = cmdEncoder->acquireRTCompactIFBBuffer(compactAllocBytes, mtlEncoder);
 		if ( !compactIFB.alloc ) { return; }
 	}
 	auto& mtlState = state.mtlCompute();
@@ -486,6 +536,7 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 		if ( !mvkDS->gpuBufferObject ) { continue; }
 		params.descriptorSets[dsIdx] = mvkDS->gpuBufferObject.gpuAddress + mvkDS->gpuBufferOffset;
 		[mtlEncoder useResource: mvkDS->gpuBufferObject usage: MTLResourceUsageRead];
+		checkRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, mvkDS);
 	}
 	(void)boundDBIOSurfaceRT;
 

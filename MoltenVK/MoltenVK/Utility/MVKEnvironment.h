@@ -636,6 +636,37 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * Controls shader emulation of VK_EXT_sampler_filter_minmax / Vulkan 1.2 samplerFilterMinmax:
+ *   - MVK_CONFIG_SAMPLER_EMULATION_NEVER (0): Never emulate sampler reduction in shaders.
+ *   - MVK_CONFIG_SAMPLER_EMULATION_WHERE_UNSUPPORTED (1, default): Emulate sampler reduction in
+ *     shaders on Apple GPUs that lack native Metal sampler reduction support, when Metal 3 argument
+ *     buffers or discrete descriptor sets, native texture swizzle, texture1DAs2D, and non-prefilled
+ *     command buffers are active.
+ *   - MVK_CONFIG_SAMPLER_EMULATION_ALWAYS (2): Always emulate sampler reduction in shaders when
+ *     those channel prerequisites are met, even on GPUs with native Metal support.
+ * Out-of-range values are treated as MVK_CONFIG_SAMPLER_EMULATION_NEVER.
+ */
+#ifndef MVK_CONFIG_EMULATE_SAMPLER_REDUCTION
+#   define MVK_CONFIG_EMULATE_SAMPLER_REDUCTION MVK_CONFIG_SAMPLER_EMULATION_WHERE_UNSUPPORTED
+#endif
+
+/**
+ * Controls shader emulation of VkSamplerCreateInfo::mipLodBias / VK_KHR_portability_subset
+ * samplerMipLodBias:
+ *   - MVK_CONFIG_SAMPLER_EMULATION_NEVER (0): Never emulate sampler mipLodBias in shaders.
+ *   - MVK_CONFIG_SAMPLER_EMULATION_WHERE_UNSUPPORTED (1, default): Emulate sampler mipLodBias in
+ *     shaders on Apple GPUs that lack native Metal MTLSamplerDescriptor.lodBias support, when
+ *     Metal 3 argument buffers or discrete descriptor sets, native texture swizzle, texture1DAs2D,
+ *     and non-prefilled command buffers are active.
+ *   - MVK_CONFIG_SAMPLER_EMULATION_ALWAYS (2): Always emulate sampler mipLodBias in shaders when
+ *     those channel prerequisites are met, even on GPUs with native Metal support.
+ * Out-of-range values are treated as MVK_CONFIG_SAMPLER_EMULATION_NEVER.
+ */
+#ifndef MVK_CONFIG_EMULATE_SAMPLER_LOD_BIAS
+#   define MVK_CONFIG_EMULATE_SAMPLER_LOD_BIAS MVK_CONFIG_SAMPLER_EMULATION_WHERE_UNSUPPORTED
+#endif
+
+/**
  * Enable MTLHazardTrackingModeUntracked on non-external, non-host-visible DEVICE_LOCAL
  * MTLHeap, MTLBuffer, and MTLTexture allocations when stage-fence barriers are active
  * and multi-queue MTLEvent synchronization is active (default-on).

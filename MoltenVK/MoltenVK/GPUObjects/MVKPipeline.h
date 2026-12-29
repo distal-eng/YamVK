@@ -32,8 +32,11 @@
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <array>
 #include <ostream>
 #include <mutex>
+#include <condition_variable>
+#include <atomic>
 #include <functional>
 
 #import <Metal/Metal.h>
@@ -101,8 +104,6 @@ struct MVKPipelineLayoutSamplerInfo {
 	VkShaderStageFlags nonZeroImmutableStageFlags = 0;
 };
 
-#pragma mark - MVKPipelineLayout
-
 class MVKPipelineLayout : public MVKVulkanAPIDeviceObject, public MVKInlineConstructible {
 public:
 	/** Returns the Vulkan type of this object. */
@@ -138,6 +139,18 @@ public:
 	void populateShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
 	                                    bool forRayTracing = false,
 	                                    VkShaderStageFlags activeStages = VK_SHADER_STAGE_ALL) const;
+	/** Populates sampler-record descriptors for a lowered conversion of `stage`. */
+	void populateSamplerRecordDescriptors(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
+	                                      MVKShaderStage stage,
+	                                      uint8_t activeLoweringMask,
+	                                      const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeLodBiasMaskPerSet = nullptr,
+	                                      const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeReductionMaskPerSet = nullptr) const;
+	/** Populates sampler-record descriptors for a lowered conversion of ray tracing `execModel`. */
+	void populateRTSamplerRecordDescriptors(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
+	                                        spv::ExecutionModel execModel,
+	                                        uint8_t activeLoweringMask,
+	                                        const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeLodBiasMaskPerSet = nullptr,
+	                                        const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeReductionMaskPerSet = nullptr) const;
 	/** Populates dynamic-offset buffer descriptors for ray tracing `execModel`. */
 	void populateRTDynamicBufferDescriptors(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
 	                                        spv::ExecutionModel execModel) const;
@@ -147,6 +160,13 @@ public:
 	uint32_t getRTDynamicOffsetCount(uint32_t descSetIndex) const { return _samplerInfo ? (_samplerInfo->rtDynamicOffsetBases[descSetIndex + 1] - _samplerInfo->rtDynamicOffsetBases[descSetIndex]) : 0; }
 	/** Returns the total number of RT-visible dynamic-offset slots across all sets in this pipeline layout. */
 	uint32_t getRTDynamicOffsetTotalCount() const { return _samplerInfo ? _samplerInfo->rtDynamicOffsetBases[std::min<size_t>(_descriptorSetLayouts.size(), kMVKMaxDescriptorSetCount)] : 0; }
+	/** Reflects static SPIR-V reachability for one stage and partitions sampler lowering needs across immutable and mutable bindings. */
+	struct MVKStageSamplerLoweringMasks computeStageSamplerLoweringMasks(MVKShaderModule* module,
+																		 const char* entryPointName,
+																		 spv::ExecutionModel execModel,
+																		 bool texture1DAs2D,
+																		 bool emulateCubeArray,
+																		 uint8_t deviceLoweringMask) const;
 	/** Adds all used bindings to the given bind script. */
 	void populateBindOperations(MVKPipelineBindScript& script,
 	                            const mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -158,6 +178,14 @@ public:
 	bool hasPushDescriptor() const { return _pushDescriptor >= 0; }
 	/** If this pipeline layout has a push descriptor, returns the set ID of that descriptor. */
 	size_t pushDescriptor() const { assert(hasPushDescriptor()); return _pushDescriptor; }
+	/** Returns whether any descriptor set layout in this pipeline layout uses VK_EXT_descriptor_buffer. */
+	bool hasDescriptorBuffer() const { return (_layoutFlags & FlagHasDescriptorBuffer) != 0; }
+	/** Returns whether any descriptor set layout in this pipeline layout uses Metal 2 ArgEncoder mode. */
+	bool hasArgEncoder() const { return (_layoutFlags & FlagHasArgEncoder) != 0; }
+	/** Returns whether any descriptor set layout in this pipeline layout tracks sampler emulation records. */
+	bool hasSamplerRecordBindings() const { return (_layoutFlags & FlagHasSamplerRecordBindings) != 0; }
+	/** Returns cold sampler-record layout offsets across sets, or nullptr if none. */
+	const MVKPipelineLayoutSamplerInfo* samplerInfo() const { return hasSamplerRecordBindings() ? _samplerInfo.get() : nullptr; }
 
 	/** Constructs an instance for the specified device. */
 	static MVKPipelineLayout* Create(MVKDevice* device, const VkPipelineLayoutCreateInfo* pCreateInfo);
@@ -173,7 +201,15 @@ private:
 	VkShaderStageFlags _pushConstantStages = 0;
 	MVKShaderResourceBinding _mtlResourceCounts;
 	uint8_t _pushConstantResourceIndices[kMVKShaderStageCount];
+	enum LayoutFlag : uint8_t {
+		FlagHasSamplerRecordBindings     = 1u << 0,
+		FlagPushUsesArgumentBuffer       = 1u << 1,
+		FlagHasDescriptorBuffer          = 1u << 2,
+		FlagHasArgEncoder                = 1u << 3,
+		FlagHasEmbeddedImmutableSamplers = 1u << 4,
+	};
 	int8_t _pushDescriptor = -1;
+	uint8_t _layoutFlags = 0;
 	std::unique_ptr<MVKPipelineLayoutSamplerInfo> _samplerInfo;
 	void propagateDebugName() override {}
 	friend class MVKInlineObjectConstructor<MVKPipelineLayout>;
@@ -227,7 +263,7 @@ public:
 	bool hasValidMTLPipelineStates() { return _hasValidMTLPipelineStates; }
 
 	/** Returns the number of descriptor sets in this pipeline layout. */
-	uint32_t getDescriptorSetCount() { return _descriptorSetCount; }
+	uint32_t getDescriptorSetCount() const { return _descriptorSetCount; }
 
 	/** Returns the pipeline cache used by this pipeline. */
 	MVKPipelineCache* getPipelineCache() { return _pipelineCache; }
@@ -397,6 +433,17 @@ enum class MVKSamplerLoweringSlot : uint8_t {
 	TwinRedWide = 4,
 };
 
+/** Returns 0/1/2/3 index into a 4-element twin array (`slots[4]`), or `~0u` for `Primary`. */
+static inline uint32_t mvkSamplerTwinSlotIndex(MVKSamplerLoweringSlot slot) {
+	switch (slot) {
+		case MVKSamplerLoweringSlot::TwinC13:     return 0u;
+		case MVKSamplerLoweringSlot::TwinC13Wide: return 1u;
+		case MVKSamplerLoweringSlot::TwinRed:     return 2u;
+		case MVKSamplerLoweringSlot::TwinRedWide: return 3u;
+		default:                                  return ~0u;
+	}
+}
+
 /** Per-stage static sampler lowering usage partitioned across immutable and mutable bindings. */
 struct MVKStageSamplerLoweringMasks {
 	uint8_t immutableMask = 0; /**< MVKSamplerLoweringBits needed by statically used immutable samplers/arrays. */
@@ -483,6 +530,38 @@ struct MVKLazyFeederSlotBank {
 };
 
 class MVKSamplerRecordSpecCache;
+struct MVKDescriptorSetSamplerRecords;
+
+/** Per-Metal-encoder fast revision memo for MVKSamplerRecordSpecCache (<= 2-3 ns steady state). */
+struct MVKSamplerRecordSpecMemo {
+	const MVKSamplerRecordSpecCache* specCache = nullptr;
+	id fallbackPSO = nil;
+	id resolvedPSO = nil;
+	const std::atomic<uint32_t>* publishedEpochPtr = nullptr;
+	uint32_t publishedEpoch = 0;
+	uint8_t watchedSetMask = 0;
+	bool allowFastHit = false;
+	bool skipSetCheckOnFastHit = false;
+	const MVKDescriptorSet* sets[kMVKMaxDescriptorSetCount] = {};
+	const MVKDescriptorSetSamplerRecords* srPtrs[kMVKMaxDescriptorSetCount] = {};
+	uint64_t revisions[kMVKMaxDescriptorSetCount] = {};
+
+	void reset() {
+		specCache = nullptr;
+		fallbackPSO = nil;
+		resolvedPSO = nil;
+		publishedEpochPtr = nullptr;
+		publishedEpoch = 0;
+		watchedSetMask = 0;
+		allowFastHit = false;
+		skipSetCheckOnFastHit = false;
+		for (uint32_t i = 0; i < kMVKMaxDescriptorSetCount; ++i) {
+			sets[i] = nullptr;
+			srPtrs[i] = nullptr;
+			revisions[i] = 0;
+		}
+	}
+};
 
 /** By-value snapshot of fused subpass / local-read framebuffer-fetch metadata (zero post-ctor MVKRenderPass* derefs). */
 struct MVKGraphicsPipelineFBFetchSnapshot {
@@ -496,6 +575,118 @@ struct MVKGraphicsPipelineFBFetchSnapshot {
 	bool subpassHasStencil = false;
 	bool requiresUnfusedSubpassSplit = false;
 	bool usesLocalReadAttIdxOrder = false;
+};
+
+/** Cold state retained on an MVKGraphicsPipeline for lazy sampler-lowering twin compilation. */
+struct MVKGraphicsPipelineSamplerLoweringState {
+	enum StageSlot : uint8_t {
+		kStageVertex = 0,
+		kStageTessCtl,
+		kStageTessEval,
+		kStageGeometry,
+		kStageFragment,
+		kStageTask,
+		kStageMesh,
+		kStageCount
+	};
+	struct StageSnapshot {
+		MVKShaderModule* retainedModule = nullptr;
+		VkShaderStageFlagBits stageBit = (VkShaderStageFlagBits)0;
+		VkPipelineShaderStageCreateFlags flags = 0;
+		std::string entryPointName;
+		bool hasSpecInfo = false;
+		MVKSmallVector<VkSpecializationMapEntry> specEntries;
+		MVKSmallVector<char> specData;
+		bool hasRequiredSubgroupSize = false;
+		uint32_t requiredSubgroupSize = 0;
+	};
+	struct TwinSlot {
+		id<MTLRenderPipelineState> mtlPipelineState = nil;
+		std::unordered_map<uint32_t, id<MTLRenderPipelineState>> multiviewMTLPipelineStates;
+		MVKLazyFeederSlotBank feederBank;
+		id<MTLComputePipelineState> tessControlStageState = nil;
+		MVKPipelineStageResourceInfo stageResources[kMVKShaderStageFragment + 1] = {};
+		bool hasValidPSOs = false;
+		bool plainPSOSupportsICB = false;
+		bool meshPSOSupportsICB = false;
+
+		MVKMeshSlabCompanionSlot meshSlabSlot;
+		std::unique_ptr<MVKGSArgBufFallbackSlot> gsArgBufFallback;
+		const MVKSamplerRecordSpecCache* specCache = nullptr;
+
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> compiledBiasMask = {};
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> compiledReductionMask = {};
+		uint8_t loweringMask = 0;
+		std::atomic<bool> needed{false};
+		std::atomic<uint8_t> compileState{0}; // 0 = uncompiled, 1 = compiling, 2 = ready
+		std::mutex waitLock;
+		std::condition_variable waitCV;
+
+		void releasePSOs(id<MTLDevice> mtlDev = nil);
+		void detachPSOs(MVKSmallVector<id, 32>& outMetalObjs);
+	};
+
+	StageSnapshot stages[kStageCount];
+	mvk::SPIRVTessReflectionData reflectData = {};
+
+	uint32_t viewMask = 0;
+	MVKSmallVector<VkFormat, kMVKDefaultAttachmentCount> colorAttachmentFormats;
+	VkFormat depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+	VkFormat stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+
+	MVKGraphicsPipelineFBFetchSnapshot fbFetchSnapshot;
+
+	bool hasInputAssemblyState = false;
+	VkPrimitiveTopology iaTopology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+	VkBool32 iaPrimitiveRestartEnable = VK_FALSE;
+
+	bool hasTessState = false;
+	uint32_t patchControlPoints = 0;
+	bool hasTessDomainOrigin = false;
+	VkTessellationDomainOrigin tessDomainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+
+	bool hasVertexInputState = false;
+	MVKSmallVector<VkVertexInputBindingDescription> vbDescs;
+	MVKSmallVector<VkVertexInputAttributeDescription> vaDescs;
+	bool hasVbDivisors = false;
+	MVKSmallVector<VkVertexInputBindingDivisorDescription> vbDivisors;
+
+	bool depthClipNegativeOneToOne = false;
+	uint32_t gsRasterizationStream = 0;
+	bool robustBufferAccess = false;
+
+	bool hasMultisampleState = false;
+	VkSampleCountFlagBits rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	bool hasSampleMask = false;
+	VkSampleMask sampleMask0 = 0xffffffffu;
+	VkBool32 alphaToCoverageEnable = VK_FALSE;
+	VkBool32 alphaToOneEnable = VK_FALSE;
+	VkBool32 sampleShadingEnable = VK_FALSE;
+	float minSampleShading = 0.0f;
+
+	bool hasColorBlendState = false;
+	VkBool32 logicOpEnable = VK_FALSE;
+	VkLogicOp logicOp = VK_LOGIC_OP_CLEAR;
+	MVKSmallVector<VkPipelineColorBlendAttachmentState, kMVKDefaultAttachmentCount> blendAttachments;
+
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> usedMutableLodBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> usedMutableReductionMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> dslSamplerHashes = {};
+	std::array<std::array<uint64_t, kMVKMaxDescriptorSetCount>, kMVKShaderStageFragment + 1> stageMutableLodBiasMask = {};
+	std::array<std::array<uint64_t, kMVKMaxDescriptorSetCount>, kMVKShaderStageFragment + 1> stageMutableReductionMask = {};
+	uint64_t pipelineLoweringKey = 0;
+	std::shared_ptr<MVKLivePipelineCacheHandle> livePipelineCache;
+	uint8_t stageImmMask[kMVKShaderStageFragment + 1] = {};
+	uint8_t stageMutMask[kMVKShaderStageFragment + 1] = {};
+
+	std::mutex retainReleaseLock;
+	id<MTLDevice> mtlDevice = nil;
+	uint8_t initialStagesMask = 0;
+	uint8_t pendingModuleSlotsMask = 0;
+	TwinSlot slots[4]; // [0] = TwinC13, [1] = TwinC13Wide, [2] = TwinRed, [3] = TwinRedWide
+
+	void releaseRetainedModules();
+	~MVKGraphicsPipelineSamplerLoweringState();
 };
 
 /** Represents an Vulkan graphics pipeline. */
@@ -557,7 +748,8 @@ public:
 	MTLSize getObjectThreadsPerThreadgroup() { return MTLSizeMake(_taskThreadsPerThreadgroup[0], _taskThreadsPerThreadgroup[1], _taskThreadsPerThreadgroup[2]); }
 
 	/** whether the mesh PSO was built with supportIndirectCommandBuffers (the ICB fast-path gate). */
-	bool meshPSOSupportsICB() const {
+	bool meshPSOSupportsICB(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const {
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->meshPSOSupportsICB; }
 		return _meshPSOSupportsICB;
 	}
 
@@ -565,13 +757,14 @@ public:
 	 * Pure side-effect-free predicate reporting whether `slot` is eligible to execute mesh draws
 	 * through an ICB (never triggers companion PSO compilation on `Primary` or unhydrated twins).
 	 */
-	bool isMeshICBEligible() const;
+	bool isMeshICBEligible(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const;
 
 	/**
 	 * Pure side-effect-free predicate reporting whether `slot`'s mesh stage emits the slab-dispatch
 	 * payload ABI (true for mesh-only SPIR-V pipelines; false for Task+Mesh or direct-MSL pipelines).
 	 */
-	bool emitsMeshSlabDispatch() const {
+	bool emitsMeshSlabDispatch(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const {
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->meshSlabSlot.emitsDispatch; }
 		return _meshSlabSlot.emitsDispatch;
 	}
 
@@ -579,7 +772,8 @@ public:
 	bool usesRayQuery() const { return _usesRayQuery; }
 
 	/** whether the plain-raster PSO was built with supportIndirectCommandBuffers. */
-	bool plainPSOSupportsICB() const {
+	bool plainPSOSupportsICB(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const {
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->plainPSOSupportsICB; }
 		return _plainPSOSupportsICB;
 	}
 
@@ -672,42 +866,104 @@ public:
 	/** Returns the number of output tessellation patch control points. */
 	uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
 
+	using MVKPipeline::hasValidMTLPipelineStates;
+	bool hasValidMTLPipelineStates(MVKSamplerLoweringSlot slot) const {
+		if (slot == MVKSamplerLoweringSlot::Primary) { return _hasValidMTLPipelineStates; }
+		return readyTwinSlot(slot) != nullptr;
+	}
+
+	/** Returns whether this pipeline retains cold lazy-twin state for sampler lowering. */
+	bool hasLazySamplerLoweringTwin() const { return _samplerLowering != nullptr; }
+
+	/** Returns the MVKSamplerLoweringBits mask baked into the primary PSOs at creation. */
+	uint8_t getPrimaryLoweringMask() const { return _primaryLoweringMask; }
+
+	/** Returns the effective MVKSamplerLoweringBits mask of the given active slot. */
+	uint8_t activeLoweringMask(MVKSamplerLoweringSlot slot) const {
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->loweringMask; }
+		return _primaryLoweringMask;
+	}
+
+	/** Returns the per-set bitmask of mutable dynamic samplers statically used with lod-bias lowering. */
+	uint64_t getUsedMutableLodBiasMask(uint32_t setIndex) const {
+		return (_samplerLowering && setIndex < kMVKMaxDescriptorSetCount)
+		       ? _samplerLowering->usedMutableLodBiasMask[setIndex]
+		       : 0;
+	}
+
+	/** Returns the per-set bitmask of mutable dynamic samplers statically used with reduction lowering. */
+	uint64_t getUsedMutableReductionMask(uint32_t setIndex) const {
+		return (_samplerLowering && setIndex < kMVKMaxDescriptorSetCount)
+		       ? _samplerLowering->usedMutableReductionMask[setIndex]
+		       : 0;
+	}
+
+	/** Ensures the requested lazy twin slot is compiled (once, single-flight) and returns the slot to execute. */
+	MVKSamplerLoweringSlot resolveSamplerLoweringSlot(const MVKDynamicSamplerLoweringReq& dynReq);
+
+	/** Lazily compiles (once, single-flight, outside any lock) the requested twin slot; returns true if valid lowered PSOs are ready. */
+	bool ensureLazySlotCompiled(MVKSamplerLoweringSlot slot,
+								const std::array<uint64_t, kMVKMaxDescriptorSetCount>* triggerBiasMask = nullptr,
+								const std::array<uint64_t, kMVKMaxDescriptorSetCount>* triggerReductionMask = nullptr);
+
 	/** Returns whether this GS->Mesh pipeline uses stage-scoped direct Metal binding . */
 	bool usesGSDirectBind() const { return _usesGSDirectBind; }
 
-	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
-	id<MTLRenderPipelineState> getMainPipelineState() const { return _mtlPipelineState; }
+	/** Returns whether any bound GS-direct-bind descriptor set is copy-tainted and requires argbuf fallback. */
+	bool shouldUseGSArgBufFallback(MVKDescriptorSet* const* descriptorSets) const;
 
 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
-	id<MTLRenderPipelineState> getMultiviewPipelineState(uint32_t mv) const {
+	id<MTLRenderPipelineState> getMainPipelineState(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary,
+	                                                bool useGSArgBufFallback = false) const {
+		(void)useGSArgBufFallback;
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->mtlPipelineState; }
+		return _mtlPipelineState;
+	}
+
+	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
+	id<MTLRenderPipelineState> getMultiviewPipelineState(uint32_t mv,
+	                                                     MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary,
+	                                                     bool useGSArgBufFallback = false) const {
+		(void)useGSArgBufFallback;
+		if (const auto* ts = readyTwinSlot(slot)) {
+			return ts->multiviewMTLPipelineStates.empty()
+			       ? ts->mtlPipelineState
+			       : ts->multiviewMTLPipelineStates.find(mv)->second;
+		}
 		return _multiviewMTLPipelineStates.empty() ? _mtlPipelineState : _multiviewMTLPipelineStates.find(mv)->second;
 	}
 
 	/** Returns the MTLComputePipelineState object for the vertex stage of a tessellated draw with no indices.
 	    A geometry pipeline's VS-as-compute feeder reuses these three states (same machinery, same bank). */
-	id<MTLComputePipelineState> getTessVertexStageState() {
+	id<MTLComputePipelineState> getTessVertexStageState(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) {
+		if (auto* ts = readyTwinSlot(slot)) { return ts->feederBank.getOrCompile(0u, _device); }
 		return _feederBank.getOrCompile(0u, _device);
 	}
 
 	/** Returns the MTLComputePipelineState object for the vertex stage of a tessellated draw with 16-bit indices. */
-	id<MTLComputePipelineState> getTessVertexStageIndex16State() {
+	id<MTLComputePipelineState> getTessVertexStageIndex16State(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) {
+		if (auto* ts = readyTwinSlot(slot)) { return ts->feederBank.getOrCompile(1u, _device); }
 		return _feederBank.getOrCompile(1u, _device);
 	}
 
 	/** Returns the MTLComputePipelineState object for the vertex stage of a tessellated draw with 32-bit indices. */
-	id<MTLComputePipelineState> getTessVertexStageIndex32State() {
+	id<MTLComputePipelineState> getTessVertexStageIndex32State(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) {
+		if (auto* ts = readyTwinSlot(slot)) { return ts->feederBank.getOrCompile(2u, _device); }
 		return _feederBank.getOrCompile(2u, _device);
 	}
 
 	/** Returns the MTLComputePipelineState object for the tessellation control stage of a tessellated draw. */
-	id<MTLComputePipelineState> getTessControlStageState() { return _mtlTessControlStageState; }
+	id<MTLComputePipelineState> getTessControlStageState(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) {
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->tessControlStageState; }
+		return _mtlTessControlStageState;
+	}
 
 	/** Returns true if the vertex shader needs the draw ID in a buffer. */
 	bool needsDrawIdBuffer() const { return _stageResources[kMVKShaderStageVertex].implicitBuffers.needed.has(MVKImplicitBuffer::DrawId); }
 
 	/** Returns true if the geometry/mesh stage needs the draw ID in a buffer . */
-	bool needsMeshDrawIdBuffer() const {
-		return getStageResources(kMVKShaderStageGeometry).implicitBuffers.needed.has(MVKImplicitBuffer::DrawId);
+	bool needsMeshDrawIdBuffer(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const {
+		return getStageResources(kMVKShaderStageGeometry, slot).implicitBuffers.needed.has(MVKImplicitBuffer::DrawId);
 	}
 
 	/** Returns true if the vertex shader needs a buffer to store its output. */
@@ -741,10 +997,18 @@ public:
 	bool isRasterizationDisabled() const { return !_isRasterizing; }
 
 	/** Returns a list of implicit buffers used by the given stage. */
-	const MVKImplicitBufferBindings& getImplicitBuffers(MVKShaderStage stage) const { return getStageResources(stage).implicitBuffers; }
+	const MVKImplicitBufferBindings& getImplicitBuffers(MVKShaderStage stage, MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const {
+		return getStageResources(stage, slot).implicitBuffers;
+	}
 
 	/** Returns info about the given stage's bindings. */
-	const MVKPipelineStageResourceInfo& getStageResources(MVKShaderStage stage) const { return _stageResources[stage]; }
+	const MVKPipelineStageResourceInfo& getStageResources(MVKShaderStage stage,
+	                                                      MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary,
+	                                                      bool useGSArgBufFallback = false) const {
+		(void)useGSArgBufFallback;
+		if (const auto* ts = readyTwinSlot(slot)) { return ts->stageResources[stage]; }
+		return _stageResources[stage];
+	}
 
 	/** Returns whether the fragment stage may write to non-attachment memory (SSBO/storage image/BDA/descbuf/direct MSL/mutable). */
 	bool fragmentMayWriteNonAttachmentMemory() const { return _stageResources[kMVKShaderStageFragment].usesWritableResources; }
@@ -790,6 +1054,7 @@ protected:
 	void initSampleLocations(const VkGraphicsPipelineCreateInfo* pCreateInfo);
     void initMTLRenderPipelineState(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, VkPipelineCreationFeedback* pPipelineFB, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo* pGeometrySS, VkPipelineCreationFeedback* pGeometryFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB, const VkPipelineShaderStageCreateInfo* pTaskSS, VkPipelineCreationFeedback* pTaskFB, const VkPipelineShaderStageCreateInfo* pMeshSS, VkPipelineCreationFeedback* pMeshFB);
 	void compileGraphicsPipeline(const VkGraphicsPipelineCreateInfo* pCreateInfo, const mvk::SPIRVTessReflectionData& reflectData, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pVertexSS, VkPipelineCreationFeedback* pVertexFB, const VkPipelineShaderStageCreateInfo* pTessCtlSS, VkPipelineCreationFeedback* pTessCtlFB, const VkPipelineShaderStageCreateInfo* pTessEvalSS, VkPipelineCreationFeedback* pTessEvalFB, const VkPipelineShaderStageCreateInfo* pGeometrySS, VkPipelineCreationFeedback* pGeometryFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB, const VkPipelineShaderStageCreateInfo* pTaskSS, VkPipelineCreationFeedback* pTaskFB, const VkPipelineShaderStageCreateInfo* pMeshSS, VkPipelineCreationFeedback* pMeshFB);
+	void finalizeConstructorModuleAndCacheState();
     // Mesh shader (VK_EXT_mesh_shader): build the ONE MTLMeshRenderPipelineDescriptor for an app
     // mesh pipeline ({object,}mesh,fragment), then compile it via the shared getOrCompilePipeline seam.
     MTLMeshRenderPipelineDescriptor* newMTLMeshRasterStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo, mvk::SPIRVToMSLConversionConfiguration& shaderConfig, MVKGraphicsCompileContext& ctx, const VkPipelineShaderStageCreateInfo* pTaskSS, VkPipelineCreationFeedback* pTaskFB, const VkPipelineShaderStageCreateInfo* pMeshSS, VkPipelineCreationFeedback* pMeshFB, const VkPipelineShaderStageCreateInfo* pFragmentSS, VkPipelineCreationFeedback* pFragmentFB);
@@ -845,6 +1110,8 @@ protected:
 								  MTLFunctionConstantValues** pOutBaseFCValues = nullptr);
 	void populateRenderingAttachmentInfo(const VkGraphicsPipelineCreateInfo* pCreateInfo);
 	bool shouldAbortForFBFetchDemotion(const MVKGraphicsCompileContext& ctx) const;
+	MVKGraphicsPipelineSamplerLoweringState::TwinSlot* readyTwinSlot(MVKSamplerLoweringSlot slot);
+	const MVKGraphicsPipelineSamplerLoweringState::TwinSlot* readyTwinSlot(MVKSamplerLoweringSlot slot) const;
 
 	MVKRenderStateFlags _dynamicStateFlags;
 	MVKRenderStateFlags _staticStateFlags;
@@ -945,11 +1212,57 @@ protected:
 	bool _inputAttachmentIsDSAttachment = false;
 	bool _hasRemappedAttachmentLocations = false;
 	bool _hasExplicitColorAttachmentInputIndices = false;
+	uint8_t _primaryLoweringMask = 0;
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryLodBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryReductionMask = {};
+	std::unique_ptr<MVKGraphicsPipelineSamplerLoweringState> _samplerLowering;
+	const MVKSamplerRecordSpecCache* _primarySpecCache = nullptr;
 };
 
 
 #pragma mark -
 #pragma mark MVKComputePipeline
+
+/** Cold state retained on an MVKComputePipeline for lazy sampler-lowering twin compilation. */
+struct MVKComputeSamplerLoweringState {
+	struct TwinSlot {
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> compiledBiasMask = {};
+		std::array<uint64_t, kMVKMaxDescriptorSetCount> compiledReductionMask = {};
+		uint8_t loweringMask = 0;
+		std::atomic<bool> needed{false};
+		std::atomic<uint8_t> compileState{0}; // 0 = uncompiled, 1 = compiling, 2 = ready
+		std::mutex waitLock;
+		std::condition_variable waitCV;
+		id<MTLComputePipelineState> loweredPipelineState = nil;
+		MVKPipelineStageResourceInfo loweredStageResources = {};
+		const MVKSamplerRecordSpecCache* specCache = nullptr;
+	};
+
+	MVKShaderModule* retainedModule = nullptr;
+	MTLComputePipelineDescriptor* templatePipelineDesc = nil;
+	std::string entryPointName;
+	VkPipelineShaderStageCreateFlags stageFlags = 0;
+	uint32_t requiredSubgroupSize = 0;
+	bool hasRequiredSubgroupSize = false;
+	bool robustBufferAccess = false;
+	bool hasSpecInfo = false;
+	MVKSmallVector<VkSpecializationMapEntry> specEntries;
+	MVKSmallVector<char> specData;
+	uint8_t stageImmMask = 0;
+	uint8_t stageMutMask = 0;
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> usedMutableLodBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> usedMutableReductionMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> dslSamplerHashes = {};
+	uint64_t pipelineLoweringKey = 0;
+	std::shared_ptr<MVKLivePipelineCacheHandle> livePipelineCache;
+	std::mutex retainReleaseLock;
+	id<MTLDevice> mtlDevice = nil;
+	uint8_t pendingModuleSlotsMask = 0;
+	TwinSlot slots[4]; // [0] = TwinC13, [1] = TwinC13Wide, [2] = TwinRed, [3] = TwinRedWide
+
+	void releaseRetainedInputs();
+	~MVKComputeSamplerLoweringState();
+};
 
 /** Represents an Vulkan compute pipeline. */
 class MVKComputePipeline : public MVKPipeline {
@@ -960,6 +1273,29 @@ public:
 
 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
 	id<MTLComputePipelineState> getPipelineState() const { return _mtlPipelineState; }
+
+	/** Returns whether this pipeline retains cold lazy-twin state for sampler lowering. */
+	bool hasLazySamplerLoweringTwin() const { return _samplerLowering != nullptr; }
+
+	/** Returns the MVKSamplerLoweringBits mask baked into the primary PSO at creation. */
+	uint8_t getPrimaryLoweringMask() const { return _primaryLoweringMask; }
+
+	/** Returns the effective MVKSamplerLoweringBits mask of the active slot. */
+	uint8_t activeLoweringMask(MVKSamplerLoweringSlot slot) const;
+
+	/** Returns the per-set bitmask of mutable dynamic samplers statically used with lod-bias lowering. */
+	uint64_t getUsedMutableLodBiasMask(uint32_t setIndex) const {
+		return (_samplerLowering && setIndex < kMVKMaxDescriptorSetCount)
+		       ? _samplerLowering->usedMutableLodBiasMask[setIndex]
+		       : 0;
+	}
+
+	/** Returns the per-set bitmask of mutable dynamic samplers statically used with reduction lowering. */
+	uint64_t getUsedMutableReductionMask(uint32_t setIndex) const {
+		return (_samplerLowering && setIndex < kMVKMaxDescriptorSetCount)
+		       ? _samplerLowering->usedMutableReductionMask[setIndex]
+		       : 0;
+	}
 
 	/** Returns a list of implicit buffers used by the given stage. */
 	const MVKImplicitBufferBindings& getImplicitBuffers(MVKShaderStage stage = kMVKShaderStageCompute) const { return getStageResources(stage).implicitBuffers; }
@@ -999,7 +1335,25 @@ public:
 
 protected:
     MVKMTLFunction getMTLFunction(const VkComputePipelineCreateInfo* pCreateInfo,
-								  VkPipelineCreationFeedback* pStageFB);
+								  VkPipelineCreationFeedback* pStageFB,
+								  id<MTLLibrary>* pOutMTLLib = nullptr,
+								  MTLFunctionConstantValues** pOutBaseFCValues = nullptr);
+	MVKMTLFunction compileComputeStageFunction(MVKShaderModule* module,
+											   const char* entryPointName,
+											   VkPipelineShaderStageCreateFlags stageFlags,
+											   bool hasReqSubgroupSize,
+											   uint32_t reqSubgroupSize,
+											   bool robustBufferAccess,
+											   const VkSpecializationInfo* pSpecInfo,
+											   uint8_t stageLoweringMask,
+											   const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeLodBiasMaskPerSet,
+											   const std::array<uint64_t, kMVKMaxDescriptorSetCount>* activeReductionMaskPerSet,
+											   const std::shared_ptr<MVKLivePipelineCacheHandle>& liveCache,
+											   bool isLazyTwin,
+											   MVKPipelineStageResourceInfo& outStageResources,
+											   VkPipelineCreationFeedback* pStageFB,
+											   id<MTLLibrary>* pOutMTLLib = nullptr,
+											   MTLFunctionConstantValues** pOutBaseFCValues = nullptr);
 	uint32_t getImplicitBufferIndex(uint32_t bufferIndexOffset);
 
     id<MTLComputePipelineState> _mtlPipelineState;
@@ -1010,6 +1364,11 @@ protected:
 	MVKShaderModule* _module = nullptr;
 	uint64_t _shaderHash = 0;		// captured while _module is live; see getShaderHash()
 	bool _ownsModule = false;
+	uint8_t _primaryLoweringMask = 0;
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryLodBiasMask = {};
+	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryReductionMask = {};
+	std::unique_ptr<MVKComputeSamplerLoweringState> _samplerLowering;
+	const MVKSamplerRecordSpecCache* _primarySpecCache = nullptr;
 };
 
 
@@ -1104,6 +1463,12 @@ struct MVKRTRaygenTelemetrySlot {
 	}
 };
 
+/** Maps a plain RT pipeline's intersection-function handle GPU resource ID to its lowered twin's handle. */
+struct MVKRTFnHandlePair {
+	uint64_t plainID;
+	uint64_t loweredID;
+};
+
 struct MVKRayTracingSamplerLoweringState;
 
 
@@ -1135,11 +1500,24 @@ public:
 	/** Returns whether this pipeline may execute with sampler lowering enabled. */
 	bool usesSamplerLowering() const { return _primaryLoweringMask != 0 || _samplerLowering != nullptr; }
 
+	/** Returns the bitmask of mutable dynamic samplers in `setIndex` statically used with lod-bias lowering. */
+	uint64_t getUsedMutableLodBiasMask(uint32_t setIndex) const;
+
+	/** Returns the bitmask of mutable dynamic samplers in `setIndex` statically used with reduction lowering. */
+	uint64_t getUsedMutableReductionMask(uint32_t setIndex) const;
+
 	/** Returns the MVKSamplerLoweringBits mask baked into the primary RT PSO at creation time. */
 	uint8_t getPrimaryLoweringMask() const { return _primaryLoweringMask; }
 
 	/** Returns whether the primary RT pipeline references the dynamic `samplerRecords` buffer. */
 	bool primaryNeedsSamplerRecordsBuffer() const { return _primaryNeedsSamplerRecordsBuffer; }
+
+	/** Resolves and lazily compiles (if needed) the requested twin slot for live dynamic sampler state. */
+	MVKSamplerLoweringSlot resolveSamplerLoweringSlot(const MVKDynamicSamplerLoweringReq& dynReq,
+													  id<MTLComputePipelineState>* outPSO,
+													  id<MTLVisibleFunctionTable>* outVFT,
+													  bool* outNeedsSamplerRecordsBuffer,
+													  MVKArrayRef<const MVKRTFnHandlePair>* outHandlePairs);
 
 	/** Returns the resources used by the pipeline stages (union across all stages). */
 	const MVKPipelineStageResourceInfo& getStageResources() const { return _stageResources; }
@@ -1178,6 +1556,8 @@ public:
 						  MVKPipelineCache* pipelineCache,
 						  MVKPipeline* parent,
 						  const VkRayTracingPipelineCreateInfoKHR* pCreateInfo);
+
+	~MVKRayTracingPipeline() override;
 
 protected:
 	void initRTStageConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -1278,7 +1658,7 @@ protected:
 	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryLodBiasMask = {};
 	std::array<uint64_t, kMVKMaxDescriptorSetCount> _primaryReductionMask = {};
 	bool _primaryNeedsSamplerRecordsBuffer = false;
-	MVKRayTracingSamplerLoweringState* _samplerLowering = nullptr;
+	std::unique_ptr<MVKRayTracingSamplerLoweringState> _samplerLowering;
 };
 
 
@@ -1442,6 +1822,21 @@ public:
 
 	/** Returns the live thread-safe handle to this cache (null if created EXTERNALLY_SYNCHRONIZED). */
 	std::shared_ptr<MVKLivePipelineCacheHandle> getLiveHandle() const { return _liveHandle; }
+
+	/** Detaches `_liveHandle` under its exclusive lock prior to destruction. */
+	void detachLiveHandle();
+
+	/** Returns the warm per-pipeline C13 lod-bias bitmask per descriptor set if recorded in this cache. */
+	bool getPipelineLodBiasMask(uint64_t pipelineKey, std::array<uint64_t, kMVKMaxDescriptorSetCount>& outMask);
+
+	/** Records the active C13 lod-bias bitmask per descriptor set compiled for `pipelineKey`. */
+	void recordPipelineLodBiasMask(uint64_t pipelineKey, const std::array<uint64_t, kMVKMaxDescriptorSetCount>& mask);
+
+	/** Returns the warm per-pipeline C14 reduction bitmask per descriptor set if recorded in this cache. */
+	bool getPipelineReductionMask(uint64_t pipelineKey, std::array<uint64_t, kMVKMaxDescriptorSetCount>& outMask);
+
+	/** Records the active C14 reduction bitmask per descriptor set compiled for `pipelineKey`. */
+	void recordPipelineReductionMask(uint64_t pipelineKey, const std::array<uint64_t, kMVKMaxDescriptorSetCount>& mask);
 
 	/** Returns the warm observed heavy-RayGen stage-table bitmask for `pipelineKey` if recorded. */
 	bool getPipelineActive2DRaygenMask(uint64_t pipelineKey, uint64_t& outMask);

@@ -1137,6 +1137,9 @@ public:
 
 	/** Returns the cached Metal GPU resource ID of the sampler state. */
 	inline MTLResourceID getMTLResourceID() const { return _gpuResourceID; }
+
+	/** Returns the shader-emulation record for this sampler ({0, 0} when native sampling suffices). */
+	const MVKSamplerRecord& getSamplerRecord() const { return _record; }
     
     /** Returns the number of planes if this is a ycbcr conversion or 0 otherwise. */
     uint8_t getPlaneCount() { return (_ycbcrConversion) ? _ycbcrConversion->getPlaneCount() : 0; }
@@ -1173,6 +1176,7 @@ protected:
 	SPIRV_CROSS_NAMESPACE::MSLConstexprSampler _constExprSampler;
 	MVKSamplerYcbcrConversion* _ycbcrConversion;
 	bool _requiresConstExprSampler;
+	MVKSamplerRecord _record;
 };
 
 

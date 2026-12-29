@@ -156,6 +156,15 @@ MVK_PUBLIC_SYMBOL bool mvk::DescriptorBinding::matches(const mvk::DescriptorBind
 	return true;
 }
 
+MVK_PUBLIC_SYMBOL bool mvk::SamplerRecordDescriptor::matches(const mvk::SamplerRecordDescriptor& other) const {
+	if (stage != other.stage) { return false; }
+	if (descriptorSet != other.descriptorSet) { return false; }
+	if (binding != other.binding) { return false; }
+	if (isConstant != other.isConstant) { return false; }
+	if (indexOrWord0 != other.indexOrWord0) { return false; }
+	if (isConstant && word1 != other.word1) { return false; }
+	return true;
+}
 
 MVK_PUBLIC_SYMBOL bool mvk::MSLFramebufferFetchSlotMap::isIdentity() const {
 	if (subpassInputCount != 0) { return false; }
@@ -303,6 +312,14 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
 		}
 	}
 
+	for (const auto& sr : samplerRecordDescriptors) {
+		if (sr.stage == srStage &&
+			!containsMatching(other.samplerRecordDescriptors, sr)) { return false; }
+	}
+	for (const auto& sr : other.samplerRecordDescriptors) {
+		if (sr.stage == srStage &&
+			!containsMatching(samplerRecordDescriptors, sr)) { return false; }
+	}
 
 	if (options.mslOptions.argument_buffers) {
 		for (uint32_t dsIdx : discreteDescriptorSets) {
@@ -672,6 +689,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 	// backend saturates them at end of main so the hardware slot gets cull, not clip, semantics.
 	uint32_t cullSatFirst = 0xFFFFFFFFu, cullSatEnd = 0;
 	shaderConfig.outFallbackUsedBindings.clear();
+	conversionResult.resultInfo.needsSamplerRecordsBuffer = false;
 	conversionResult.resultInfo.needsRobustZeroBuffer = false;
 	conversionResult.resultInfo.emitsMeshSlabDispatch = false;
 	conversionResult.resultInfo.needsMeshSlabSpecConstant = false;
@@ -1068,6 +1086,16 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			}
 		}
 
+		// Add any sampler reduction records for this stage.
+		for (const auto& sr : shaderConfig.samplerRecordDescriptors) {
+			if (sr.stage == bindingMatchStage) {
+				if (sr.isConstant) {
+					pMSLCompiler->add_constant_sampler_record(sr.descriptorSet, sr.binding, sr.indexOrWord0, sr.word1);
+				} else {
+					pMSLCompiler->add_dynamic_sampler_record(sr.descriptorSet, sr.binding, sr.indexOrWord0);
+				}
+			}
+		}
 
 		// Forward fragment framebuffer-fetch color input and output slot remappings.
 		if (compiledStage == ExecutionModelFragment) {
@@ -1089,6 +1117,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 		}
 
 		conversionResult.msl = pMSLCompiler->compile();
+		conversionResult.resultInfo.needsSamplerRecordsBuffer = pMSLCompiler->needs_sampler_records_buffer();
 		conversionResult.resultInfo.needsRobustZeroBuffer = pMSLCompiler->needs_robust_zero_buffer();
 		conversionResult.resultInfo.emitsMeshSlabDispatch = pMSLCompiler->emits_mesh_slab_dispatch();
 		conversionResult.resultInfo.needsMeshSlabSpecConstant = pMSLCompiler->needs_mesh_slab_spec_constant();

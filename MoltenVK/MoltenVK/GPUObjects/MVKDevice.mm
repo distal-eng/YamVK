@@ -2728,9 +2728,10 @@ MVKPhysicalDevice::MVKPhysicalDevice(MVKInstance* mvkInstance, id<MTLDevice> mtl
 	initMTLDevice();           			// Call first.
 	initProperties();           		// Call second.
 	initMetalFeatures();        		// Call third.
+	initSamplerEmulation();
 	initFeatures();             		// Call fourth.
-	initLimits();						// Call fifth.
-	initExtensions();
+	initExtensions();           		// Call fifth (finalizes _supportedExtensions for initLimits() in L2).
+	initLimits();						// Call sixth (L2 reads supportsDescriptorBuffer()).
 	initMemoryProperties();
 	initExternalMemoryProperties();
 	initCounterSets();
@@ -3186,6 +3187,64 @@ void MVKPhysicalDevice::initMetalFeatures() {
 
 bool MVKPhysicalDevice::isTier2MetalArgumentBuffers() {
 	return _isUsingMetalArgumentBuffers && (_metalFeatures.argumentBuffersTier >= MTLArgumentBuffersTier2);
+}
+
+void MVKPhysicalDevice::initSamplerEmulation() {
+	const uint32_t kMinMSLVersion = MVK_MACOS
+		? SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(2, 2)
+		: SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(2, 3);
+	const bool channel = _gpuCapabilities.isAppleGPU &&
+						 getMVKConfig().prefillMetalCommandBuffers == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_NO_PREFILL &&
+						 (!_isUsingMetalArgumentBuffers ||
+						  !_metalFeatures.needsArgumentBufferEncoders) &&
+						 _metalFeatures.nativeTextureSwizzle &&
+						 _metalFeatures.mslVersion >= kMinMSLVersion;
+	const auto redKnob = getMVKConfig().emulateSamplerReduction;
+	const bool wantsRed = (redKnob == MVK_CONFIG_SAMPLER_EMULATION_ALWAYS) ||
+						  (redKnob == MVK_CONFIG_SAMPLER_EMULATION_WHERE_UNSUPPORTED && !_gpuCapabilities.supportsSamplerReduction);
+	_emulatesSamplerReduction = wantsRed && channel && getMVKConfig().texture1DAs2D;
+	const auto biasKnob = getMVKConfig().emulateSamplerLodBias;
+	const bool wantsBias = (biasKnob == MVK_CONFIG_SAMPLER_EMULATION_ALWAYS) ||
+						   (biasKnob == MVK_CONFIG_SAMPLER_EMULATION_WHERE_UNSUPPORTED && !_metalFeatures.samplerMipLodBias);
+	_emulatesSamplerLodBias = wantsBias && channel && getMVKConfig().texture1DAs2D;
+	if (_emulatesSamplerReduction) {
+		_pixelFormats.enableSamplerFilterMinmax();
+		if (_gpuCapabilities.supportsSamplerReduction) {
+			MVKLogInfo("VK_EXT_sampler_filter_minmax on GPU %s: shader gather emulation forced via MVK_CONFIG_EMULATE_SAMPLER_REDUCTION=2 (overriding native MTLSamplerDescriptor.reductionMode).",
+					   getName());
+		} else {
+			MVKLogInfo("VK_EXT_sampler_filter_minmax on GPU %s: native MTLSamplerDescriptor.reductionMode unsupported (< MTLGPUFamilyApple10); lazy shader gather emulation armed (MVK_CONFIG_EMULATE_SAMPLER_REDUCTION=1).",
+					   getName());
+		}
+	} else if (_gpuCapabilities.supportsSamplerReduction) {
+		MVKLogInfo("VK_EXT_sampler_filter_minmax on GPU %s: using native hardware MTLSamplerDescriptor.reductionMode.",
+				   getName());
+	} else {
+		MVKLogInfo("VK_EXT_sampler_filter_minmax on GPU %s: disabled (native MTLSamplerDescriptor.reductionMode unsupported and shader emulation %s).",
+				   getName(),
+				   (redKnob == MVK_CONFIG_SAMPLER_EMULATION_NEVER)
+					   ? "disabled via MVK_CONFIG_EMULATE_SAMPLER_REDUCTION=0"
+					   : "unavailable under active descriptor/prefill configuration");
+	}
+	if (_emulatesSamplerLodBias) {
+		if (_metalFeatures.samplerMipLodBias) {
+			MVKLogInfo("Sampler mipLodBias on GPU %s: shader emulation forced via MVK_CONFIG_EMULATE_SAMPLER_LOD_BIAS=2 (overriding native MTLSamplerDescriptor.lodBias).",
+					   getName());
+		} else {
+			MVKLogInfo("Sampler mipLodBias on GPU %s: native MTLSamplerDescriptor.lodBias unsupported (< MTLGPUFamilyApple10); lazy shader emulation armed (MVK_CONFIG_EMULATE_SAMPLER_LOD_BIAS=1).",
+					   getName());
+		}
+	} else if (_metalFeatures.samplerMipLodBias) {
+		MVKLogInfo("Sampler mipLodBias on GPU %s: using native hardware MTLSamplerDescriptor.lodBias.",
+				   getName());
+	} else {
+		MVKLogInfo("Sampler mipLodBias on GPU %s: disabled (native MTLSamplerDescriptor.lodBias unsupported and shader emulation %s).",
+				   getName(),
+				   (biasKnob == MVK_CONFIG_SAMPLER_EMULATION_NEVER)
+					   ? "disabled via MVK_CONFIG_EMULATE_SAMPLER_LOD_BIAS=0"
+					   : "unavailable under active descriptor/prefill configuration");
+	}
+	initPipelineCacheUUID();
 }
 
 // Initializes the physical device features of this instance.
@@ -3760,6 +3819,8 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	// might affect the contents of the pipeline cache (mostly MSL content).
 	uint32_t mtlFeatures = 0;
 	mtlFeatures |= (_isUsingMetalArgumentBuffers ? 1u : 0u) << 0;
+	mtlFeatures |= (_emulatesSamplerReduction ? 1u : 0u) << 1;
+	mtlFeatures |= (_emulatesSamplerLodBias ? 1u : 0u) << 2;
 	mtlFeatures |= (supportsFragmentShaderBarycentric() ? 1u : 0u) << 3;
 	mtlFeatures |= (getMVKConfig().enableRobustBufferAccess ? 1u : 0u) << 4;
 	mtlFeatures |= (getMVKConfig().forcePositionInvariant ? 1u : 0u) << 5;
@@ -3771,7 +3832,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 32;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 33;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
@@ -5114,7 +5175,10 @@ MVKPipelineCache* MVKDevice::createPipelineCache(const VkPipelineCacheCreateInfo
 
 void MVKDevice::destroyPipelineCache(MVKPipelineCache* mvkPLC,
 									 const VkAllocationCallbacks* pAllocator) {
-	if (mvkPLC) { mvkPLC->destroy(); }
+	if (mvkPLC) {
+		mvkPLC->detachLiveHandle();
+		mvkPLC->destroy();
+	}
 }
 
 MVKPipelineLayout* MVKDevice::createPipelineLayout(const VkPipelineLayoutCreateInfo* pCreateInfo,
@@ -5813,6 +5877,263 @@ id<MTLBuffer> MVKDevice::getNullVertexMTLBuffer() {
 	return _nullVertexMTLBuffer;
 }
 
+static NSString* const _MVKRTPatchHitSBTHandlesShaderSource = @R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct spvRTFnHandlePair {
+    ulong plainID;
+    ulong loweredID;
+};
+
+struct spvRTPatchSBTParams {
+    ulong srcSBTAddress;
+    ulong sbtSize;
+    ulong sbtStride;
+    uint pairCount;
+    uint pad;
+};
+
+struct spvRTPatchSBTIndirect2Params {
+    ulong srcCmd2Address;
+    ulong shadowSBTAddress;
+    ulong shadowSBTMaxBytes;
+    uint pairCount;
+    uint pad;
+};
+
+static inline ulong spvTranslateRTFnHandle(ulong h, constant spvRTFnHandlePair* pairs, uint pairCount) {
+    if (h == 0ul) { return 0ul; }
+    for (uint i = 0u; i < pairCount; i++) {
+        if (pairs[i].plainID == h) { return pairs[i].loweredID; }
+    }
+    return h;
+}
+
+static inline void spvCopyAndPatchHitSBT(device uchar* dstBytes,
+                                         ulong srcSBTAddress,
+                                         ulong sbtSize,
+                                         ulong sbtStride,
+                                         constant spvRTFnHandlePair* pairs,
+                                         uint pairCount,
+                                         uint tid,
+                                         uint gridThreads) {
+    if (srcSBTAddress == 0ul || sbtSize == 0ul) { return; }
+    device const uchar* srcBytes = reinterpret_cast<device const uchar*>(srcSBTAddress);
+    if ((srcSBTAddress & 7ul) != 0ul) {
+        if (tid == 0u) {
+            for (ulong b = 0ul; b < sbtSize; b++) { dstBytes[b] = srcBytes[b]; }
+        }
+        return;
+    }
+    ulong fullWords = sbtSize >> 3;
+    device ulong* dstWords = reinterpret_cast<device ulong*>(dstBytes);
+    device const ulong* srcWords = reinterpret_cast<device const ulong*>(srcBytes);
+    bool canTranslate = (sbtSize >= 32ul && (sbtStride == 0ul || (sbtStride >= 32ul && (sbtStride & 7ul) == 0ul)));
+    for (ulong w = tid; w < fullWords; w += gridThreads) {
+        ulong val = srcWords[w];
+        if (canTranslate && val != 0ul) {
+            ulong byteOff = w << 3;
+            ulong inRec = (sbtStride == 0ul) ? byteOff : (byteOff % sbtStride);
+            if ((inRec == 0ul || inRec == 8ul) && (byteOff - inRec + 32ul <= sbtSize)) {
+                ulong recBaseWord = (byteOff - inRec) >> 3;
+                device const uint* hdr = reinterpret_cast<device const uint*>(&srcWords[recBaseWord]);
+                if ((hdr[4] | hdr[5] | hdr[6] | hdr[7]) != 0u) {
+                    val = spvTranslateRTFnHandle(val, pairs, pairCount);
+                }
+            }
+        }
+        dstWords[w] = val;
+    }
+    if (tid == 0u) {
+        for (ulong b = (fullWords << 3); b < sbtSize; b++) {
+            dstBytes[b] = srcBytes[b];
+        }
+    }
+}
+
+kernel void spvPatchRTHitSBTHandles(device uchar* dstSBT [[buffer(0)]],
+                                    constant spvRTPatchSBTParams& p [[buffer(1)]],
+                                    constant spvRTFnHandlePair* pairs [[buffer(2)]],
+                                    uint tid [[thread_position_in_grid]],
+                                    uint gridThreads [[threads_per_grid]]) {
+    spvCopyAndPatchHitSBT(dstSBT, p.srcSBTAddress, p.sbtSize, p.sbtStride, pairs, p.pairCount, tid, gridThreads);
+}
+
+inline ulong spvLoadU64FromU32Words(device const uint* words, uint qwordIdx) {
+    return static_cast<ulong>(words[qwordIdx * 2u]) |
+           (static_cast<ulong>(words[qwordIdx * 2u + 1u]) << 32);
+}
+
+kernel void spvPatchRTHitSBTHandlesIndirect2(device ulong* dstCmd2 [[buffer(0)]],
+                                             device uchar* dstSBT [[buffer(1)]],
+                                             constant spvRTPatchSBTIndirect2Params& p [[buffer(2)]],
+                                             constant spvRTFnHandlePair* pairs [[buffer(3)]],
+                                             uint tid [[thread_position_in_grid]],
+                                             uint gridThreads [[threads_per_grid]]) {
+    device const uint* srcCmd2 = reinterpret_cast<device const uint*>(p.srcCmd2Address);
+    ulong srcHitAddr = spvLoadU64FromU32Words(srcCmd2, 5u);
+    ulong srcHitSize = spvLoadU64FromU32Words(srcCmd2, 6u);
+    ulong srcHitStride = spvLoadU64FromU32Words(srcCmd2, 7u);
+    bool redirect = (srcHitAddr != 0ul && srcHitSize >= 32ul && (srcHitStride == 0ul || srcHitStride >= 32ul) && srcHitSize <= p.shadowSBTMaxBytes);
+    if (tid == 0u) {
+        for (uint i = 0u; i < 11u; i++) {
+            dstCmd2[i] = spvLoadU64FromU32Words(srcCmd2, i);
+        }
+        if (redirect) {
+            dstCmd2[5] = p.shadowSBTAddress;
+        } else if (srcHitAddr != 0ul && srcHitSize > p.shadowSBTMaxBytes) {
+            dstCmd2[5] = 0ul;
+            dstCmd2[6] = 0ul;
+        }
+        device const uint* srcLaunch = srcCmd2 + 22u;
+        device uint* dstLaunch = reinterpret_cast<device uint*>(dstCmd2 + 11);
+        dstLaunch[0] = srcLaunch[0];
+        dstLaunch[1] = srcLaunch[1];
+        dstLaunch[2] = srcLaunch[2];
+        dstLaunch[3] = 0u;
+    }
+    if (redirect) {
+        spvCopyAndPatchHitSBT(dstSBT, srcHitAddr, srcHitSize, srcHitStride, pairs, p.pairCount, tid, gridThreads);
+    }
+}
+
+struct spvRTCompactIFBParams {
+    ulong srcSBTAddress;
+    ulong sbtSize;
+    ulong sbtStride;
+    ulong minStride;
+    uint maxRecords;
+    uint bankStrideQwords;
+};
+
+struct spvRTCompactIFBIndirect2Params {
+    ulong srcCmd2Address;
+    ulong minStride;
+    uint maxRecords;
+    uint bankStrideQwords;
+};
+
+static inline void spvCompactHitSBTRecordsPlanar(device ulong* dstCompact,
+                                                 ulong srcSBTAddress,
+                                                 ulong sbtSize,
+                                                 ulong sbtStride,
+                                                 ulong minStride,
+                                                 uint maxRecords,
+                                                 uint bankStrideQwords,
+                                                 uint tid,
+                                                 uint gridThreads) {
+    if (srcSBTAddress == 0ul || sbtSize < 32ul || maxRecords == 0u) { return; }
+    bool zeroStride = (minStride <= 32ul) && (sbtStride == 0ul);
+    if (!zeroStride && (sbtStride < minStride || sbtStride == 0ul)) { return; }
+    ulong recCount = zeroStride ? 1ul : min(((sbtSize - 32ul) / sbtStride) + 1ul, (ulong)maxRecords);
+    ulong bankQwords = (ulong)bankStrideQwords;
+    if ((srcSBTAddress & 7ul) == 0ul && (sbtStride & 7ul) == 0ul) {
+        if (bankQwords == 0ul) {
+            for (ulong r = tid; r < recCount; r += gridThreads) {
+                dstCompact[r] = *reinterpret_cast<device const ulong*>(srcSBTAddress + r * sbtStride);
+            }
+        } else {
+            for (ulong r = tid; r < recCount; r += gridThreads) {
+                device const ulong* rec = reinterpret_cast<device const ulong*>(srcSBTAddress + r * sbtStride);
+                dstCompact[r] = rec[0];
+                dstCompact[bankQwords + r] = rec[1];
+            }
+        }
+        return;
+    }
+    for (ulong r = tid; r < recCount; r += gridThreads) {
+        device const uchar* recBytes = reinterpret_cast<device const uchar*>(srcSBTAddress + r * sbtStride);
+        ulong h0 = 0ul;
+        for (uint b = 0u; b < 8u; b++) {
+            h0 |= (ulong)recBytes[b] << (b * 8u);
+        }
+        dstCompact[r] = h0;
+        if (bankQwords != 0ul) {
+            ulong h1 = 0ul;
+            for (uint b = 0u; b < 8u; b++) {
+                h1 |= (ulong)recBytes[8u + b] << (b * 8u);
+            }
+            dstCompact[bankQwords + r] = h1;
+        }
+    }
+}
+
+kernel void spvCompactRTHitSBTIFB(device ulong* dstCompact [[buffer(0)]],
+                                  constant spvRTCompactIFBParams& p [[buffer(1)]],
+                                  uint tid [[thread_position_in_grid]],
+                                  uint gridThreads [[threads_per_grid]]) {
+    spvCompactHitSBTRecordsPlanar(dstCompact, p.srcSBTAddress, p.sbtSize, p.sbtStride,
+                                  p.minStride, p.maxRecords, p.bankStrideQwords, tid, gridThreads);
+}
+
+kernel void spvCompactRTHitSBTIFBIndirect2(device ulong* dstCompact [[buffer(0)]],
+                                           constant spvRTCompactIFBIndirect2Params& p [[buffer(1)]],
+                                           uint tid [[thread_position_in_grid]],
+                                           uint gridThreads [[threads_per_grid]]) {
+    device const uint* srcCmd2 = reinterpret_cast<device const uint*>(p.srcCmd2Address);
+    spvCompactHitSBTRecordsPlanar(dstCompact,
+                                  spvLoadU64FromU32Words(srcCmd2, 5u),
+                                  spvLoadU64FromU32Words(srcCmd2, 6u),
+                                  spvLoadU64FromU32Words(srcCmd2, 7u),
+                                  p.minStride, p.maxRecords, p.bankStrideQwords, tid, gridThreads);
+}
+)MSL";
+
+id<MTLComputePipelineState> MVKDevice::getRTUtilityMTLComputePipelineState(id<MTLComputePipelineState>& slot,
+																			 NSString* fnName,
+																			 const char* errLabel) {
+	id<MTLComputePipelineState> cps = nil;
+	std::string errMsg;
+	long errCode = 0;
+	bool failed = false;
+	{
+		lock_guard<mutex> lock(_rtPatchHitSBTLock);
+		if (!slot) {
+			@autoreleasepool {
+				NSError* err = nil;
+				id<MTLLibrary> lib = [_physicalDevice->getMTLDevice() newLibraryWithSource: _MVKRTPatchHitSBTHandlesShaderSource
+																				   options: getMTLCompileOptions()
+																					 error: &err];
+				if (lib && !err) {
+					id<MTLFunction> fn = [lib newFunctionWithName: fnName];
+					if (fn) {
+						slot = [_physicalDevice->getMTLDevice() newComputePipelineStateWithFunction: fn error: &err];
+						[fn release];
+					}
+				}
+				[lib release];
+				if (!slot) {
+					failed = true;
+					errCode = err ? (long)err.code : 0;
+					if (err && err.localizedDescription) { errMsg = err.localizedDescription.UTF8String; }
+				}
+			}
+		}
+		cps = slot;
+	}
+	if (failed) {
+		reportError(VK_ERROR_INITIALIZATION_FAILED,
+					"Could not compile %s (Error code %li): %s",
+					errLabel, errCode, errMsg.empty() ? "unknown" : errMsg.c_str());
+	}
+	return cps;
+}
+
+id<MTLComputePipelineState> MVKDevice::getRTPatchHitSBTHandlesMTLComputePipelineState(bool indirect2) {
+	return getRTUtilityMTLComputePipelineState(
+		indirect2 ? _rtPatchHitSBTHandlesIndirect2MTLComputePipelineState : _rtPatchHitSBTHandlesMTLComputePipelineState,
+		indirect2 ? @"spvPatchRTHitSBTHandlesIndirect2" : @"spvPatchRTHitSBTHandles",
+		"ray tracing SBT handle translation kernel");
+}
+
+id<MTLComputePipelineState> MVKDevice::getRTCompactHitSBTIFBMTLComputePipelineState(bool indirect2) {
+	return getRTUtilityMTLComputePipelineState(
+		indirect2 ? _rtCompactHitSBTIFBIndirect2MTLComputePipelineState : _rtCompactHitSBTIFBMTLComputePipelineState,
+		indirect2 ? @"spvCompactRTHitSBTIFBIndirect2" : @"spvCompactRTHitSBTIFB",
+		"ray tracing IFB compaction kernel");
+}
+
 id<MTLComputePipelineState> MVKDevice::getCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	os_unfair_lock_lock(&_convertPSOLock);
 	if ( !_traceRaysConvertMTLComputePipelineState ) {
@@ -6254,6 +6575,102 @@ VkResult MVKDevice::getMemoryMetalHandleProperties(VkExternalMemoryHandleTypeFla
 	return VK_SUCCESS;
 }
 
+
+#pragma mark Construction
+
+struct MVKDevice::MVKDescriptorPoolDirectory {
+	struct Range {
+		uintptr_t begin = 0;
+		uintptr_t end = 0;
+		MVKDescriptorPool* pool = nullptr;
+	};
+	std::mutex lock;
+	std::vector<Range> ranges MVK_GUARDED_BY(lock);
+};
+
+bool MVKDevice::tryReserveRetainedSPIRVBytes(size_t bytes) {
+	if (bytes == 0) { return true; }
+	const size_t maxBytes = getMaxRetainedSPIRVBytes();
+	if (bytes > maxBytes) { return false; }
+	uint64_t raw = _retainedCompressedSPIRVBytes.load(std::memory_order_relaxed);
+	while (true) {
+		const size_t cur = static_cast<size_t>(raw & 0xFFFFFFFFull);
+		const size_t prevFail = static_cast<size_t>(raw >> 32);
+		if (cur > maxBytes - bytes) {
+			// Record the smallest failed near-cap reservation (<= kMVKNearCapLatchMaxBytes = 64 KiB)
+			// when cur > 0 so FAIL_ON_COMPILE_REQUIRED selects the eager key in 1 pass when saturated,
+			// while preventing large-shader failures from poisoning >99.9% of the 64 MiB cap;
+			// conditional CAS preserves any concurrent release.
+			if (cur > 0 && bytes <= kMVKNearCapLatchMaxBytes && (prevFail == 0 || bytes < prevFail)) {
+				const uint64_t nextRaw = (static_cast<uint64_t>(bytes) << 32) | static_cast<uint64_t>(cur);
+				if (!_retainedCompressedSPIRVBytes.compare_exchange_weak(
+						raw, nextRaw, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					continue;
+				}
+			}
+			return false;
+		}
+		const size_t nextCur = cur + bytes;
+		const size_t nextFail = (prevFail > 0 && nextCur > maxBytes - prevFail) ? prevFail : 0;
+		const uint64_t nextRaw = (static_cast<uint64_t>(nextFail) << 32) | static_cast<uint64_t>(nextCur);
+		if (_retainedCompressedSPIRVBytes.compare_exchange_weak(
+				raw, nextRaw, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			return true;
+		}
+	}
+}
+
+void MVKDevice::releaseRetainedSPIRVBytes(size_t bytes) {
+	if (bytes == 0) { return; }
+	const size_t maxBytes = getMaxRetainedSPIRVBytes();
+	uint64_t raw = _retainedCompressedSPIRVBytes.load(std::memory_order_relaxed);
+	while (true) {
+		const size_t cur = static_cast<size_t>(raw & 0xFFFFFFFFull);
+		const size_t prevFail = static_cast<size_t>(raw >> 32);
+		assert(cur >= bytes);
+		const size_t nextCur = (cur >= bytes) ? (cur - bytes) : 0;
+		const size_t nextFail = (prevFail > 0 && nextCur > maxBytes - prevFail) ? prevFail : 0;
+		const uint64_t nextRaw = (static_cast<uint64_t>(nextFail) << 32) | static_cast<uint64_t>(nextCur);
+		if (_retainedCompressedSPIRVBytes.compare_exchange_weak(
+				raw, nextRaw, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			return;
+		}
+	}
+}
+
+void MVKDevice::registerDescriptorPool(const void* setBegin, const void* setEnd, MVKDescriptorPool* pool) {
+	if (!_descriptorPoolDirectory || setBegin == setEnd) { return; }
+	const uintptr_t b = reinterpret_cast<uintptr_t>(setBegin);
+	const uintptr_t e = reinterpret_cast<uintptr_t>(setEnd);
+	std::lock_guard<std::mutex> guard(_descriptorPoolDirectory->lock);
+	auto& v = _descriptorPoolDirectory->ranges;
+	auto it = std::lower_bound(v.begin(), v.end(), b, [](const auto& r, uintptr_t val) { return r.begin < val; });
+	v.insert(it, {b, e, pool});
+}
+
+void MVKDevice::unregisterDescriptorPool(MVKDescriptorPool* pool) {
+	if (!_descriptorPoolDirectory) { return; }
+	std::lock_guard<std::mutex> guard(_descriptorPoolDirectory->lock);
+	auto& v = _descriptorPoolDirectory->ranges;
+	for (auto it = v.begin(); it != v.end(); ++it) {
+		if (it->pool == pool) {
+			v.erase(it);
+			break;
+		}
+	}
+}
+
+MVKDescriptorPool* MVKDevice::findDescriptorPool(const MVKDescriptorSet* set) {
+	if (!_descriptorPoolDirectory || !set) { return nullptr; }
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(set);
+	std::lock_guard<std::mutex> guard(_descriptorPoolDirectory->lock);
+	const auto& v = _descriptorPoolDirectory->ranges;
+	auto it = std::upper_bound(v.begin(), v.end(), addr, [](uintptr_t val, const auto& r) { return val < r.begin; });
+	if (it == v.begin()) { return nullptr; }
+	--it;
+	return (addr >= it->begin && addr < it->end) ? it->pool : nullptr;
+}
+
 NSString* mvkBarrierStageName(MVKBarrierStage stage) {
 	switch (stage) {
 	case kMVKBarrierStageVertex:                return @"Vertex";
@@ -6280,6 +6697,7 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 
 	_disableIndirectCountICB = mvkTestKnobOn(getenv("MVK_DISABLE_INDIRECT_COUNT_ICB"));
 	_supportsApple7 = physicalDevice->getMTLDeviceCapabilities().supportsApple7;
+	mvkRefreshSamplerObsLogPath();
 	const char* gpuObsPath = getenv("MVK_PRESENT_OBS_FILE");
 	if (gpuObsPath && *gpuObsPath) {
 		_gpuIntervalObsArmed = true;
@@ -6292,6 +6710,13 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	initPerformanceTracking();
 	enableExtensions(pCreateInfo);
 	enableFeatures(pCreateInfo);
+	{
+		const bool minmaxEnabled = _enabledVulkan12NoExtFeatures.samplerFilterMinmax ||
+								   _enabledExtensions.vk_EXT_sampler_filter_minmax.enabled;
+		_usesSamplerReduction = _physicalDevice->emulatesSamplerReduction() && minmaxEnabled;
+		_usesSamplerLodBias = _physicalDevice->emulatesSamplerLodBias();
+		_usesSamplerRecords = _usesSamplerReduction || _usesSamplerLodBias;
+	}
 	initRobustnessMachinery();
 	initQueues(pCreateInfo);
 	reservePrivateData(pCreateInfo);
@@ -7175,6 +7600,13 @@ void MVKDevice::warnSamplerReductionEmulationUse(uint32_t mode) {
 	}
 }
 
+void MVKDevice::noteSamplerLodBiasEmulated(float bias) {
+	if ((_emulationLogMask.fetch_or(kMVKEmuLogSamplerLodBias, std::memory_order_relaxed) & kMVKEmuLogSamplerLodBias) == 0u) {
+		MVKLogInfo("VkSampler created with shader-emulated mipLodBias (%.3f) packed into MVKSamplerRecord. Reported once per device.",
+				   bias);
+	}
+}
+
 void MVKDevice::warnSamplerLodBiasDropped(float bias) {
 	if ((_emulationLogMask.fetch_or(kMVKEmuLogSamplerLodBiasDrop, std::memory_order_relaxed) & kMVKEmuLogSamplerLodBiasDrop) == 0u) {
 		reportWarning(VK_SUCCESS,
@@ -7508,6 +7940,32 @@ void MVKDevice::noteRayTracingPipelineCreated(MVKRTSWTraversalReason swReason, b
 		case MVKRTSWTraversalReason::ForcedByTestKnob:
 			break;
 	}
+}
+
+void MVKDevice::noteObservedLodBiasBinding(uint64_t dslSamplerHash, uint64_t bitMask) {
+	if (dslSamplerHash == 0 || bitMask == 0) { return; }
+	std::lock_guard<std::mutex> lock(_observedSamplerMasksLock);
+	_observedLodBiasMasks[dslSamplerHash] |= bitMask;
+}
+
+uint64_t MVKDevice::getObservedLodBiasMask(uint64_t dslSamplerHash) const {
+	if (dslSamplerHash == 0) { return 0; }
+	std::lock_guard<std::mutex> lock(_observedSamplerMasksLock);
+	auto it = _observedLodBiasMasks.find(dslSamplerHash);
+	return (it != _observedLodBiasMasks.end()) ? it->second : 0ull;
+}
+
+void MVKDevice::noteObservedReductionBinding(uint64_t dslSamplerHash, uint64_t bitMask) {
+	if (dslSamplerHash == 0 || bitMask == 0) { return; }
+	std::lock_guard<std::mutex> lock(_observedSamplerMasksLock);
+	_observedReductionMasks[dslSamplerHash] |= bitMask;
+}
+
+uint64_t MVKDevice::getObservedReductionMask(uint64_t dslSamplerHash) const {
+	if (dslSamplerHash == 0) { return 0; }
+	std::lock_guard<std::mutex> lock(_observedSamplerMasksLock);
+	auto it = _observedReductionMasks.find(dslSamplerHash);
+	return (it != _observedReductionMasks.end()) ? it->second : 0ull;
 }
 
 id<MTLIndirectCommandBuffer> MVKDevice::acquirePooledDrawICB(bool isMesh, uint32_t bucket, bool& outContended) {

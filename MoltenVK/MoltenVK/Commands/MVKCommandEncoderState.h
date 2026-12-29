@@ -122,6 +122,9 @@ struct MVKVertexBufferBinder {
 /** Tracks state that's shared across both render and compute bind points. */
 struct MVKVulkanSharedCommandEncoderState {
 	MVKSmallVector<uint8_t, 128> _pushConstants;
+	void copyFrom(const MVKVulkanSharedCommandEncoderState& other) {
+		_pushConstants.assign(other._pushConstants.begin(), other._pushConstants.end());
+	}
 };
 
 struct MVKImplicitBufferData {
@@ -131,11 +134,62 @@ struct MVKImplicitBufferData {
 	uint32_t emulatedReversedDepthViewportMask = 0;
 };
 
+/** Cold stage-shared dynamic sampler-record gather cache allocated lazily on Vulkan bind-point state. */
+struct MVKSamplerRecordGatherState {
+	uint64_t layoutSamplerID = 0;
+	uint32_t wordCount = 0;
+	uint32_t dirtyWordHighWater = 0;
+	uint32_t setCount = 0;
+	const MVKDescriptorSet* sets[kMVKMaxDescriptorSetCount] = {};
+	uint64_t revisions[kMVKMaxDescriptorSetCount] = {};
+	const MVKMTLBufferAllocation* cachedAlloc = nullptr;
+	MVKSmallVector<uint32_t, 64> recordWords;
+	MVKSamplerRecordSpecMemo specMemo;
+};
+
 struct MVKSamplerRecordStats {
 	uint64_t scans = 0;
 	uint64_t hits = 0;
 	uint64_t uploads = 0;
 };
+
+/** Computes the bitmask and per-set lod-bias ordinals active on currently bound dynamic samplers. */
+template <typename PipelineT>
+inline MVKDynamicSamplerLoweringReq mvkComputeDynamicSamplerLoweringMask(const PipelineT* pipeline, MVKDescriptorSet* const* descriptorSets) {
+	MVKDynamicSamplerLoweringReq req;
+	if (!pipeline || !pipeline->hasLazySamplerLoweringTwin() || !pipeline->getDevice()->hasCreatedNonZeroSamplerRecord()) {
+		return req;
+	}
+	uint8_t devMask = pipeline->getDevice()->getCreatedSamplerLoweringMask();
+	uint32_t setCnt = std::min<uint32_t>(pipeline->getDescriptorSetCount(), kMVKMaxDescriptorSetCount);
+	for (uint32_t s = 0; s < setCnt; s++) {
+		const MVKDescriptorSet* set = descriptorSets[s];
+		if (!set) { continue; }
+		const auto* sr = set->samplerRecords.load(std::memory_order_acquire);
+		if (!sr) { continue; }
+		if ((devMask & kMVKSamplerLowerLodBias) != 0) {
+			uint64_t pipeBias = pipeline->getUsedMutableLodBiasMask(s);
+			if (pipeBias != 0) {
+				uint64_t setBias = sr->lodBiasBindingMask.load(std::memory_order_acquire) & pipeBias;
+				if (setBias != 0) {
+					req.activeLodBiasMask[s] = setBias;
+					req.needsMask |= kMVKSamplerLowerLodBias;
+				}
+			}
+		}
+		if ((devMask & kMVKSamplerLowerReduction) != 0) {
+			uint64_t pipeRed = pipeline->getUsedMutableReductionMask(s);
+			if (pipeRed != 0) {
+				uint64_t setRed = sr->reductionBindingMask.load(std::memory_order_acquire) & pipeRed;
+				if (setRed != 0) {
+					req.activeReductionMask[s] = setRed;
+					req.needsMask |= kMVKSamplerLowerReduction;
+				}
+			}
+		}
+	}
+	return req;
+}
 
 enum class MVKResourceUsageStages : uint8_t {
 	Vertex   = static_cast<uint32_t>(MVKMetalGraphicsStage::Vertex),
@@ -198,12 +252,28 @@ struct MVKVulkanCommonEncoderState {
 	 * so it stays empty — untouched, unallocated — for fitting discrete graphics and compute sets.
 	 */
 	MVKSmallVector<uint8_t, 16> _pushDescArgBufData;
+	static constexpr uint32_t kMVKPushArgBufPendingUpload = ~0u;
 	void ensurePushDescriptorSize(uint32_t size);
 	void ensurePushDescriptorArgBufSize(uint32_t size);
+	static MVKDescriptorSetSamplerRecords* allocatePushSamplerRecords(void* ctx, const MVKDescriptorSetLayout* dsl, MVKDescriptorSet* set);
 	void setLayout(MVKPipelineLayout* layout);
-	MVKVulkanCommonEncoderState() = default;
+	void copyFrom(const MVKVulkanCommonEncoderState& other);
+	/**
+	 * Defined out-of-line rather than `= default` so that optional diagnostic poisoning
+	 * behaviour is unchanged: the NSDMI above still runs, and the body is a no-op with the knob
+	 * off. See MVKCommandEncoderState.mm.
+	 */
+	MVKVulkanCommonEncoderState();
+	~MVKVulkanCommonEncoderState();
 	MVKVulkanCommonEncoderState(const MVKVulkanCommonEncoderState& other);
 	MVKVulkanCommonEncoderState& operator=(const MVKVulkanCommonEncoderState& other);
+};
+struct MVKVulkanCommonEncoderStateSizeBaseline {
+	MVKPipelineLayout* _layout;
+	MVKDescriptorSet* _descriptorSets[kMVKMaxDescriptorSetCount];
+	MVKDescriptorSet _pushDescriptor;
+	MVKSmallVector<uint8_t, 16> _pushDescData;
+	MVKSmallVector<uint8_t, 16> _pushDescArgBufData;
 };
 
 /** Tracks the state of a Vulkan render encoder. */
@@ -269,6 +339,7 @@ struct MVKVulkanGraphicsCommandEncoderState: public MVKVulkanCommonEncoderState 
 	void bindVertexBuffers(uint32_t firstBinding, MVKArrayRef<const MVKVertexMTLBufferBinding> buffers);
 	/** Clones Feeder-VS-visible graphics state (deep-copying push descriptors, fresh sampler-record gather state). */
 
+	std::unique_ptr<MVKSamplerRecordGatherState> _samplerRecordGatherState;
 };
 
 /** Tracks the state of a Vulkan compute encoder. */
@@ -283,6 +354,8 @@ struct MVKVulkanComputeCommandEncoderState: public MVKVulkanCommonEncoderState {
 	                        MVKDescriptorSet*const* sets,
 	                        uint32_t dynamicOffsetCount,
 	                        const uint32_t* dynamicOffsets);
+
+	std::unique_ptr<MVKSamplerRecordGatherState> _samplerRecordGatherState;
 };
 
 /**
@@ -301,6 +374,8 @@ struct MVKVulkanRayTracingCommandEncoderState: public MVKVulkanCommonEncoderStat
 	                        MVKDescriptorSet*const* sets,
 	                        uint32_t dynamicOffsetCount,
 	                        const uint32_t* dynamicOffsets);
+
+	mutable std::unique_ptr<MVKSamplerRecordGatherState> _samplerRecordGatherState;
 };
 
 struct MVKMetalSharedCommandEncoderState {
@@ -554,6 +629,8 @@ struct MVKMetalComputeCommandEncoderState {
 	template <typename T> void bindStructBytes(id<MTLComputeCommandEncoder> encoder, const T* t, NSUInteger index) { bindBytes(encoder, t, sizeof(T), index); }
 	void prepareComputeDispatch(id<MTLComputeCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanComputeCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared);
 	void prepareRenderDispatch(id<MTLComputeCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanGraphicsCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared, MVKShaderStage stage);
+	/** Invalidates descriptor sets and non-robust implicit buffers while preserving _vertexBoundsKey & VertexRobustness cache across coalesced Feeder VS draws. */
+	void invalidateNonRobustGraphicsResources(uint8_t dirtyMask = 0x3Fu);
 
 	/** For API compatibility with MVKMetalGraphicsCommandEncoderState. */
 	MVKArrayRef<MVKStageResourceBits> exists() { return {&_exists, 1}; }
@@ -582,6 +659,8 @@ class MVKCommandEncoderState {
 
 	/** Get the encoder state associated with the given bind point, or nullptr if the bindPoint isn't supported. */
 	MVKVulkanCommonEncoderState* getVkEncoderState(VkPipelineBindPoint bindPoint);
+	/** Invalidates specMemo.allowFastHit on the sampler-record gather state for `bindPoint`. */
+	void invalidateSamplerRecordSpecMemo(VkPipelineBindPoint bindPoint);
 
 public:
 	/** Get a reference to the Vulkan state shared between graphics and compute.  Read-only, use methods on this class (which will invalidate associated Metal state) to modify. */
@@ -663,6 +742,11 @@ public:
 	void beginGraphicsEncoding(VkSampleCountFlags sampleCount);
 	/** Begins tracking for a fresh MTLComputeCommandEncoder. */
 	void beginComputeEncoding();
+	/** Clears per-MTLCommandBuffer temporary sampler-record buffer allocations across all bind points. */
+	void clearSamplerRecordAllocCaches(bool resetRevisionKeys = false);
+
+	/** Gathers and returns a temporary MTLBuffer allocation holding RT dynamic sampler records (or nullptr on OOM). */
+	const MVKMTLBufferAllocation* gatherRTSamplerRecords(MVKCommandEncoder& mvkEncoder, MVKRayTracingPipeline* pipeline, uint32_t wordCount);
 
 	/**
 	 * Calls the given function on either the Metal graphics or compute state tracker, whichever one is active (or neither if neither is active).

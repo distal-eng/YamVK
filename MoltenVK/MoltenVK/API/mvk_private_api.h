@@ -194,6 +194,14 @@ typedef enum MVKConfigUseMTLHeap {
 	MVK_CONFIG_USE_MTLHEAP_MAX_ENUM   = 0x7FFFFFFF
 } MVKConfigUseMTLHeap;
 
+/** Identifies when sampler state Metal cannot apply is emulated in shaders. */
+typedef enum MVKConfigSamplerEmulation {
+	MVK_CONFIG_SAMPLER_EMULATION_NEVER             = 0,  /**< Never emulate sampler state in shaders. */
+	MVK_CONFIG_SAMPLER_EMULATION_WHERE_UNSUPPORTED = 1,  /**< Emulate sampler state in shaders on GPUs where Metal does not support it natively. */
+	MVK_CONFIG_SAMPLER_EMULATION_ALWAYS            = 2,  /**< Always emulate sampler state in shaders, even on GPUs with native Metal support. */
+	MVK_CONFIG_SAMPLER_EMULATION_MAX_ENUM          = 0x7FFFFFFF
+} MVKConfigSamplerEmulation;
+
 /**
  * MoltenVK configuration. You can retrieve a copy of this structure using the vkGetMoltenVKConfigurationMVK() function.
  *
@@ -261,6 +269,8 @@ typedef struct {
 	VkBool32 presentLate;                                                      /**< MVK_CONFIG_PRESENT_LATE */
 	VkBool32 consolidateXStageBarriers;                                        /**< MVK_CONFIG_CONSOLIDATE_XSTAGE_BARRIERS */
 	VkBool32 concurrentComputeDispatch;                                        /**< MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH */
+	MVKConfigSamplerEmulation emulateSamplerReduction;                         /**< MVK_CONFIG_EMULATE_SAMPLER_REDUCTION */
+	MVKConfigSamplerEmulation emulateSamplerLodBias;                           /**< MVK_CONFIG_EMULATE_SAMPLER_LOD_BIAS */
 	VkBool32 forceCompactIFB;                                                  /**< MVK_CONFIG_FORCE_COMPACT_IFB */
 	VkBool32 untrackedVulkanResources;                                         /**< MVK_CONFIG_UNTRACKED_VULKAN_RESOURCES */
 	VkBool32 enableRobustBufferAccess;                                         /**< MVK_CONFIG_ENABLE_ROBUST_BUFFER_ACCESS */

@@ -412,6 +412,9 @@ public:
 	MTLVertexFormat getMTLVertexFormat(VkFormat vkFormat);
     
     static VkFormatFeatureFlags convertFormatPropertiesFlagBits(VkFormatFeatureFlags2 flags);
+
+	/** Enables VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT on all non-chroma-subsampled sampled image formats. */
+	void enableSamplerFilterMinmax();
 #pragma mark Construction
 
 	MVKPixelFormats(MVKPhysicalDevice* physicalDevice = nullptr);

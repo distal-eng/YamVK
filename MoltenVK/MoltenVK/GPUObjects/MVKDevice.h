@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <memory>
 #include <atomic>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <os/lock.h>
@@ -73,6 +74,50 @@ class MVKPipelineLayout;
 class MVKPipeline;
 class MVKSampler;
 class MVKSamplerYcbcrConversion;
+
+/**
+ * Packed 8-byte per-sampler emulation record matching generated MSL's `uint2` element in
+ * `spvSamplerRecords`:
+ *   .x[15:0]  = minLod (u8.8 fixed-point, multiple of 1/64)
+ *   .x[31:16] = maxLod (u8.8 fixed-point, >= minLod)
+ *   .y[1:0]   = reduction mode (0 = none, 1 = MIN, 2 = MAX)
+ *   .y[2]     = magFilter == VK_FILTER_LINEAR
+ *   .y[3]     = minFilter == VK_FILTER_LINEAR
+ *   .y[4]     = mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR
+ *   .y[5]     = unnormalizedCoordinates != VK_FALSE
+ *   .y[8:6]   = addressModeU & 7
+ *   .y[11:9]  = addressModeV & 7
+ *   .y[14:12] = addressModeW & 7
+ *   .y[15]    = reserved (0)
+ *   .y[31:16] = mipLodBias (s8.8 two's complement, truncated to 1/64)
+ */
+/** Orthogonal 2-bit shader lowering kinds tracked per sampler record, shader stage, and device. */
+enum MVKSamplerLoweringBits : uint8_t {
+	kMVKSamplerLowerNone      = 0x0,
+	kMVKSamplerLowerLodBias   = 0x1,
+	kMVKSamplerLowerReduction = 0x2,
+	kMVKSamplerLowerBoth      = 0x3,
+};
+
+struct MVKSamplerRecord {
+	uint32_t x = 0;
+	uint32_t y = 0;
+
+	constexpr bool isNonZero() const { return (x | y) != 0; }
+	constexpr uint8_t loweringMask(bool deviceUsesLodBias, bool deviceUsesReduction) const {
+		uint8_t mask = kMVKSamplerLowerNone;
+		if (deviceUsesLodBias && ((y >> 16) != 0u)) {
+			mask |= kMVKSamplerLowerLodBias;
+		}
+		if (deviceUsesReduction && ((y & 3u) != 0u)) {
+			mask |= kMVKSamplerLowerReduction;
+		}
+		return mask;
+	}
+	constexpr bool operator==(const MVKSamplerRecord& rhs) const { return x == rhs.x && y == rhs.y; }
+	constexpr bool operator!=(const MVKSamplerRecord& rhs) const { return !(*this == rhs); }
+};
+static_assert(sizeof(MVKSamplerRecord) == 8 && alignof(MVKSamplerRecord) == 4, "spvSamplerRecords element is uint2");
 class MVKDescriptorSetLayout;
 class MVKDescriptorPool;
 struct MVKDescriptorSet;
@@ -512,6 +557,15 @@ public:
 	/** Returns whether argument buffers are in use. */
 	bool isUsingMetalArgumentBuffers() const { return _isUsingMetalArgumentBuffers; }
 
+	/** Returns whether shader-emulated sampler reduction is active on this physical device. */
+	bool emulatesSamplerReduction() const { return _emulatesSamplerReduction; }
+
+	/** Returns whether shader-emulated sampler LOD bias is active on this physical device. */
+	bool emulatesSamplerLodBias() const { return _emulatesSamplerLodBias; }
+
+	/** Returns whether any sampler state is shader-emulated on this physical device. */
+	bool emulatesSamplerState() const { return _emulatesSamplerReduction || _emulatesSamplerLodBias; }
+
 	/** Returns whether VK_EXT_sampler_filter_minmax / samplerFilterMinmax is advertised. */
 	bool advertisesSamplerReduction() const { return _gpuCapabilities.supportsSamplerReduction || _emulatesSamplerReduction; }
 
@@ -577,6 +631,7 @@ protected:
 
 	void propagateDebugName() override {}
     void initMetalFeatures();
+	void initSamplerEmulation();
 	void initFeatures();
 	void initMTLDevice();
 	void initProperties();
@@ -1334,6 +1389,8 @@ public:
 	 * nothing about it varies per command pool. The owner receives any creation error.
 	 */
 	id<MTLComputePipelineState> getCmdTraceRaysConvertDispatchMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> getRTPatchHitSBTHandlesMTLComputePipelineState(bool indirect2);
+	id<MTLComputePipelineState> getRTCompactHitSBTIFBMTLComputePipelineState(bool indirect2);
 
 	/** As above, for the acceleration-structure instance-buffer convert kernel PSO. */
 	id<MTLComputePipelineState> getCmdBuildAccelerationStructureConvertBuffersMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
@@ -1510,6 +1567,7 @@ public:
 
 	/** Once-per-device developer logs for active software emulations, fallbacks, and dropped states. */
 	void warnSamplerReductionEmulationUse(uint32_t mode);
+	void noteSamplerLodBiasEmulated(float bias);
 	void warnSamplerLodBiasDropped(float bias);
 	void warnSparseBindingEmulationUse();
 	void warnUntrackedBufferHeapFallback();
@@ -1787,8 +1845,43 @@ public:
 	 */
 	id<MTLFence> getEncoderSerialFence() { return _encoderSerialFence; }
 
+#pragma mark Sampler Emulation
+
+	/** Maximum per-device byte budget for LZFSE-compressed SPIR-V retained by lazy sampler-lowering pipelines. */
+	static constexpr size_t kMVKMaxRetainedSPIRVBytes = 64ull * 1024ull * 1024ull;
+	static_assert(kMVKMaxRetainedSPIRVBytes <= UINT32_MAX,
+				  "Packed _retainedCompressedSPIRVBytes requires max <= 4 GiB");
+
+	/** Minimum plausible LZFSE-compressed SPIR-V size (20B header + LZFSE frame) for strict pre-compression cap bailout. */
+	static constexpr size_t kMVKMinPossibleCompressedSPIRVBytes = 32u;
+
+	/**
+	 * Maximum failed reservation size eligible to latch the near-cap hint in _retainedCompressedSPIRVBytes.
+	 * Bounding latches to <= 64 KiB ensures >99.9% of the 64 MiB cap cannot be poisoned by a single
+	 * large-shader failure while still latching saturated small-shader workloads for 1-pass eager lookup.
+	 */
+	static constexpr size_t kMVKNearCapLatchMaxBytes = 64u * 1024u;
+
+	/** Returns the per-device retained compressed SPIR-V byte cap. */
+	static constexpr size_t getMaxRetainedSPIRVBytes() { return kMVKMaxRetainedSPIRVBytes; }
+
+	/** Returns whether this device tracks per-sampler emulation records. */
+	bool usesSamplerRecords() const { return _usesSamplerRecords; }
+
+	/** Returns whether this logical device lowers sampler min/max reduction in shaders. */
+	bool usesSamplerReductionLowering() const { return _usesSamplerReduction; }
+
+	/** Returns whether this logical device lowers sampler mipLodBias in shaders. */
+	bool usesSamplerLodBiasLowering() const { return _usesSamplerLodBias; }
+
 	/** Returns the bitmask of MVKSamplerLoweringBits for samplers created on this device. */
 	uint8_t getCreatedSamplerLoweringMask() const { return _createdSamplerLoweringMask.load(std::memory_order_acquire); }
+
+	/** Returns whether any MVKSampler requiring lod-bias lowering has been created on this device. */
+	bool hasCreatedLodBiasSampler() const { return (getCreatedSamplerLoweringMask() & kMVKSamplerLowerLodBias) != 0; }
+
+	/** Returns whether any MVKSampler requiring reduction lowering has been created on this device. */
+	bool hasCreatedReductionSampler() const { return (getCreatedSamplerLoweringMask() & kMVKSamplerLowerReduction) != 0; }
 
 	/** Returns whether any MVKSampler with a non-zero emulation record has been created on this device. */
 	bool hasCreatedNonZeroSamplerRecord() const { return getCreatedSamplerLoweringMask() != 0; }
@@ -1806,6 +1899,18 @@ public:
 	/** Allocates a monotonically increasing ID for pipeline layouts with sampler-record bindings. */
 	uint64_t nextPipelineLayoutSamplerID() { return _nextPipelineLayoutSamplerID.fetch_add(1, std::memory_order_relaxed); }
 
+	/** Records that a mutable dynamic sampler binding `dynamicOrdinal` on DSL `dslSamplerHash` was written with non-zero mipLodBias. */
+	void noteObservedLodBiasBinding(uint64_t dslSamplerHash, uint64_t bitMask);
+
+	/** Returns the bitmask of mutable dynamic sampler ordinals on DSL `dslSamplerHash` observed with non-zero mipLodBias on this device. */
+	uint64_t getObservedLodBiasMask(uint64_t dslSamplerHash) const;
+
+	/** Records that a mutable dynamic sampler binding `dynamicOrdinal` on DSL `dslSamplerHash` was written with MIN/MAX reduction mode. */
+	void noteObservedReductionBinding(uint64_t dslSamplerHash, uint64_t bitMask);
+
+	/** Returns the bitmask of mutable dynamic sampler ordinals on DSL `dslSamplerHash` observed with MIN/MAX reduction on this device. */
+	uint64_t getObservedReductionMask(uint64_t dslSamplerHash) const;
+
 	/** Returns whether descriptor pools and sets may allocate cold side records (sampler emulation, Metal 3 residency-set IOSurface tracking, or GS copy-taint fallback). */
 	bool usesDescriptorSetColdRecords() const {
 		return _usesSamplerRecords ||
@@ -1818,6 +1923,12 @@ public:
 	/** Marks that at least one GS-direct-bind descriptor set on this device is copy-tainted and requires argbuf fallback. */
 	void noteGSCopyTaintedSet() { _hasAnyGSCopyTaintedSet.store(true, std::memory_order_release); }
 
+	/** Atomically reserves bytes against the per-device retained SPIR-V cap, returning false if the cap would be exceeded. */
+	bool tryReserveRetainedSPIRVBytes(size_t bytes);
+
+	/** Refunds bytes previously reserved via tryReserveRetainedSPIRVBytes(). */
+	void releaseRetainedSPIRVBytes(size_t bytes);
+
 	/** Acquires a recycled draw ICB from the bounded device-level shared pool (L2), or nil on miss. */
 	id<MTLIndirectCommandBuffer> acquirePooledDrawICB(bool isMesh, uint32_t bucket, bool& outContended) MVK_EXCLUDES(_drawICBPoolLock);
 
@@ -1826,6 +1937,46 @@ public:
 
 	/** Releases all unused draw ICBs held in the device-level shared pool (L2). */
 	void releaseFreeDrawICBs() MVK_EXCLUDES(_drawICBPoolLock);
+
+	/** Returns the current retained compressed SPIR-V byte count on this device. */
+	size_t getRetainedSPIRVBytes() const {
+		return static_cast<size_t>(_retainedCompressedSPIRVBytes.load(std::memory_order_relaxed) & 0xFFFFFFFFull);
+	}
+
+	/**
+	 * Strict pre-compression cap bailout check (0% false positives on compressible shaders):
+	 * returns true only when remaining headroom is below kMVKMinPossibleCompressedSPIRVBytes (32 B).
+	 */
+	bool isRetainedSPIRVCapExhausted() const {
+		const size_t cur = getRetainedSPIRVBytes();
+		return cur >= getMaxRetainedSPIRVBytes() ||
+		       (getMaxRetainedSPIRVBytes() - cur) < kMVKMinPossibleCompressedSPIRVBytes;
+	}
+
+	/**
+	 * Heuristic 0-compression cap check used ONLY by FAIL_ON_PIPELINE_COMPILE_REQUIRED warm lookup
+	 * to pick the eager lowered key in 1 pass when the device is saturated near the 64 MiB cap
+	 * (after a <= 64 KiB reservation failed at the current fill level) and the module's uncompressed
+	 * SPIR-V exceeds remaining headroom.
+	 */
+	bool isRetainedSPIRVCapLikelyExhaustedForFailOnCompile(size_t uncompressedBytes) const {
+		const uint64_t raw = _retainedCompressedSPIRVBytes.load(std::memory_order_relaxed);
+		const size_t cur = static_cast<size_t>(raw & 0xFFFFFFFFull);
+		if (cur >= getMaxRetainedSPIRVBytes()) { return true; }
+		const size_t rem = getMaxRetainedSPIRVBytes() - cur;
+		if (rem < kMVKMinPossibleCompressedSPIRVBytes) { return true; }
+		const size_t failBytes = static_cast<size_t>(raw >> 32);
+		return failBytes > 0 && rem < failBytes && uncompressedBytes > rem;
+	}
+
+	/** Registers a descriptor pool's set array address range for cold sampler-record arena lookup. */
+	void registerDescriptorPool(const void* setBegin, const void* setEnd, MVKDescriptorPool* pool);
+
+	/** Unregisters a descriptor pool upon destruction. */
+	void unregisterDescriptorPool(MVKDescriptorPool* pool);
+
+	/** Resolves the owning MVKDescriptorPool for a descriptor set on the cold first non-zero sampler write. */
+	MVKDescriptorPool* findDescriptorPool(const MVKDescriptorSet* set);
 
 	/** Returns the lazy shared-event listener used to bridge MTL4CommandQueue sparse bind completions to Vulkan fences/semaphores. */
 	MTLSharedEventListener* getSparseSharedEventListener() MVK_EXCLUDES(_sparseLock);
@@ -2107,6 +2258,9 @@ protected:
 														   VkDescriptorSetLayoutSupport* pSupport,
 														   VkDescriptorSetVariableDescriptorCountLayoutSupport* pVarDescSetCountSupport);
 	bool readGPUCapturePipe() { char dummy; return _capturePipeFileDesc >= 0 && read(_capturePipeFileDesc, &dummy, 1) > 0; };
+	id<MTLComputePipelineState> getRTUtilityMTLComputePipelineState(id<MTLComputePipelineState>& slot,
+																	NSString* fnName,
+																	const char* errLabel);
 	void adjustSparseAliasOverlapLocked(const MVKSparseVirtTileRef& ref, int32_t delta) MVK_REQUIRES(_sparseAliasLock);
 	void unbindSparseVirtTileLocked(std::unordered_map<uint64_t, MVKSparsePhysTileKey>& boundTiles,
 									void* resource, MVKSparseAliasResourceKind kind,
@@ -2183,6 +2337,7 @@ protected:
 	id<MTLComputePipelineState> _rtPatchHitSBTHandlesIndirect2MTLComputePipelineState = nil;
 	id<MTLComputePipelineState> _rtCompactHitSBTIFBMTLComputePipelineState = nil;
 	id<MTLComputePipelineState> _rtCompactHitSBTIFBIndirect2MTLComputePipelineState = nil;
+	std::mutex _rtPatchHitSBTLock;
 	id<MTLBuffer> _atomic64LockTableBuffer = nil;	/**< MoltenVK: 64-bit-atomics emulation lock table (MVK_CONFIG_EMULATE_INT64_ATOMICS). Created only under MVK_XCODE_16 — its raw-GPU-address delivery requires the residency set. */
 	id<MTLBuffer> _robustZeroMTLBuffer = nil;		/**< MoltenVK : 128B read-only zero buffer for branchless device SSBO robustBufferAccess loads. */
 	std::atomic<bool> _atomic64EmulationWarned = false;
@@ -2231,6 +2386,8 @@ protected:
 	bool _isPerformanceTracking = false;
 	bool _isCurrentlyAutoGPUCapturing = false;
 	bool _usesSamplerRecords = false;
+	bool _usesSamplerReduction = false;
+	bool _usesSamplerLodBias = false;
 	std::atomic<uint8_t> _createdSamplerLoweringMask{0};
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
@@ -2241,6 +2398,9 @@ protected:
 	std::atomic<bool> _hasAnySparseResource{false};
 	std::atomic<uint64_t> _sparseResourceStateEpoch{0};
 	std::atomic<bool> _warnedLargeTBDRRenderPass{false};
+	// Packed lock-free U2 retained-SPIR-V cap state: low 32 bits = reserved bytes (<= 64 MiB),
+	// high 32 bits = smallest failed near-cap reservation size (<= 64 KiB; 0 when headroom recovered).
+	std::atomic<uint64_t> _retainedCompressedSPIRVBytes{0};
 	std::mutex _drawICBPoolLock;
 	MVKDeviceDrawICBPool::BucketArray _meshDrawsICBs MVK_GUARDED_BY(_drawICBPoolLock);
 	MVKDeviceDrawICBPool::BucketArray _plainDrawsICBs MVK_GUARDED_BY(_drawICBPoolLock);
@@ -2276,6 +2436,8 @@ protected:
 	std::atomic<uint64_t> _asConditionPooledCount{0};
 	std::atomic<uint64_t> _asConditionUnpooledCount{0};
 	std::atomic<uint64_t> _asCopyVerticesModeCount[4]{};
+	struct MVKDescriptorPoolDirectory;
+	std::unique_ptr<MVKDescriptorPoolDirectory> _descriptorPoolDirectory;
 
 	std::shared_ptr<MVKGPUIntervalRecorder> _gpuIntervalRecorder;
 	bool _gpuIntervalObsArmed = false;
