@@ -1395,6 +1395,45 @@ static inline void mvkUpdateSamplerLoweringBit(
 
 static std::atomic<uint64_t> sIOSurfReaderLocks{0};
 
+static inline id<MTLTexture> mvkGetRootIOSurfaceMTLTexture(id<MTLTexture> tex) {
+	while (tex) {
+		id<MTLTexture> parent = tex.parentTexture;
+		if (!parent || parent == tex) { break; }
+		tex = parent;
+	}
+	return tex;
+}
+
+static inline bool mvkIsIOSurfaceBackedTexture(id<MTLTexture> tex) {
+	return tex != nil && mvkGetRootIOSurfaceMTLTexture(tex).iosurface != nil;
+}
+
+static inline bool mvkIsIOSurfaceCandidateDescriptorType(VkDescriptorType type) {
+	switch (type) {
+		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+		case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+		case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static inline uint8_t mvkIsWritableDescriptorType(VkDescriptorType type) {
+	return (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ? 1u : 0u;
+}
+
+static inline int mvkCompareIOSurfaceEntryKey(
+	uint32_t aBinding, uint32_t aElem, uint8_t aPlane,
+	uint32_t bBinding, uint32_t bElem, uint8_t bPlane)
+{
+	if (aBinding != bBinding) { return (aBinding < bBinding) ? -1 : 1; }
+	if (aElem != bElem) { return (aElem < bElem) ? -1 : 1; }
+	if (aPlane != bPlane) { return (aPlane < bPlane) ? -1 : 1; }
+	return 0;
+}
+
 static void writeDescriptorSetBinding(
 	const MVKDescriptorSetLayout* layout,
 	const MVKDescriptorBinding* binding, const MVKDescriptorSet* set, id<MTLArgumentEncoder> enc,
@@ -1949,6 +1988,29 @@ static uint32_t calcGroupSizeWithPadding(uint32_t size, uint32_t groups, uint32_
 }
 
 MVKDescriptorPool::MVKDescriptorPool(MVKDevice* device): MVKVulkanAPIDeviceObject(device) {}
+
+// discarding the 16-byte raise an inline-uniform-block pool applies.
+//
+// ⚠ THE ASSERT THAT WOULD HAVE CAUGHT THIS IS DELETED IN RELEASE. MVKDescriptorSet.mm asserts the
+// pool's alignment covers the layout's, and NDEBUG=1 removes it — so on a shipping build an
+// under-aligned pool is silent until a Metal constant buffer is bound at a bad offset. The DP
+// records below are the Release-visible form of that assert.
+static bool mvkDescPoolNoDataAlign() {
+	return false;
+}
+
+
+// DP records: one per descriptor pool at creation, one per set at allocation. Off unless
+// MVK_PRESENT_OBS_FILE is set; they append, like every other obs record here.
+static void mvkDescPoolObsLog(const char* fmt, ...) __printflike(1, 2);
+static void mvkDescPoolObsLog(const char* fmt, ...) {
+	static const char* const obsPath = getenv("MVK_PRESENT_OBS_FILE");
+	if (!obsPath || !*obsPath) { return; }
+	va_list args;
+	va_start(args, fmt);
+	mvkAppendPresentObsVFmt(obsPath, fmt, args);
+	va_end(args);
+}
 
 MVKDescriptorPool* MVKDescriptorPool::Create(MVKDevice* device, const VkDescriptorPoolCreateInfo* pCreateInfo) {
 	using Constructor = MVKInlineObjectConstructor<MVKDescriptorPool>;

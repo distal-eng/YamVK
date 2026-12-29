@@ -123,6 +123,16 @@ public:
 	/** Returns the Metal heap underlying this memory allocation. */
 	id<MTLHeap> getMTLHeap() { return _mtlHeap; }
 
+	/** Returns the exported external memory handle types enabled on this allocation. */
+	inline VkExternalMemoryHandleTypeFlags getExportMemoryHandleTypes() const { return _exportMemoryHandleTypes; }
+
+	/** Returns whether this dedicated allocation is owned by the specified image. */
+	inline bool isDedicatedOwnerImage(const MVKImage* img) const {
+		return !_dedicatedDonorDetached.load(std::memory_order_acquire) &&
+		       _dedicatedImageTag != nullptr &&
+		       _dedicatedImageTag == static_cast<const void*>(img);
+	}
+
 	/** Returns the Metal storage mode used by this memory allocation. */
 	MTLStorageMode getMTLStorageMode() { return _mtlStorageMode; }
 
@@ -165,6 +175,9 @@ protected:
 
 	MVKSmallVector<MVKBuffer*, 4> _buffers;
 	MVKSmallVector<MVKImageMemoryBinding*, 4> _imageMemoryBindings;
+	MVKSmallVector<MVKImageMemoryBinding*, 2> _dedicatedAliasBindings;
+	const void* _dedicatedImageTag = nullptr;
+	std::atomic<bool> _dedicatedDonorDetached{false};
 	std::mutex _rezLock;
 	std::mutex _heapLock MVK_ACQUIRED_AFTER(_rezLock);
     VkDeviceSize _allocationSize = 0;
@@ -190,5 +203,6 @@ protected:
 	bool _importsMetalTexture = false;
 	bool _isHostMemImported = false;
 	VkExternalMemoryHandleTypeFlags _externalMemoryHandleType = 0u;
+	VkExternalMemoryHandleTypeFlags _exportMemoryHandleTypes = 0u;
 };
 

@@ -29,6 +29,15 @@
 
 using namespace std;
 
+// flushToDevice()/pullFromDevice()'s image walk, so vkFlushMappedMemoryRanges and the coherent
+// vkUnmapMemory/vkMapMemory syncs go back to being silent no-ops for every image on heap-backed
+// memory. It is the INJECTOR for flush-channel gate: previous builds prove the pre-fix
+// reading, so toggling on the same binary is required for a diagnostic check, and there is
+// no other way to close that channel on a build that carries the fix.
+static bool mvkDeviceMemoryNoUnaliasedImageFlush() {
+	return false;
+}
+
 // leaving the WIDE advertisement in place, i.e. the driver offers LAZILY_ALLOCATED to an image whose
 // views are heap aliases and then fails to back it. That combination is exactly the historical
 // null-heap fault tests exists for, and since it is the

@@ -3158,9 +3158,21 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkTransitionImageLayout(
     const VkHostImageLayoutTransitionInfo*      pTransitions) {
 
 	MVKTraceVulkanCallStart();
-	// Metal lacks the concept of image layouts, so nothing to do.
+	// . Metal lacks the concept of image layouts, so for every oldLayout but one there is
+	// still nothing to do. The exception is VK_IMAGE_LAYOUT_PREINITIALIZED, which does not
+	// describe a synchronisation state but says WHERE THE DATA IS — the application wrote it
+	// through the memory mapping — and this call is the only event between that write and any
+	// use of the image. MVKImage::hostTransitionLayout() carries the measurement, the VU
+	// citations and the no-op-for-everything-else predicate.
+	VkResult rslt = VK_SUCCESS;
+	for (uint32_t tIdx = 0; tIdx < transitionCount; tIdx++) {
+		MVKImage* mvkImg = (MVKImage*)pTransitions[tIdx].image;
+		if ( !mvkImg ) { continue; }
+		VkResult tRslt = mvkImg->hostTransitionLayout(pTransitions[tIdx]);
+		if (rslt == VK_SUCCESS) { rslt = tRslt; }
+	}
 	MVKTraceVulkanCallEnd();
-	return VK_SUCCESS;
+	return rslt;
 }
 
 MVK_PUBLIC_VULKAN_SYMBOL void vkCmdSetLineStipple(

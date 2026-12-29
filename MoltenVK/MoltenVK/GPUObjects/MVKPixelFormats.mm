@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKPixelFormats.h"
 #include "MVKDevice.h"
 #include "MVKFoundation.h"
@@ -111,6 +112,33 @@ bool MVKPixelFormats::isPVRTCFormat(MTLPixelFormat mtlFormat) {
 		case MTLPixelFormatPVRTC_RGB_2BPP_sRGB:
 		case MTLPixelFormatPVRTC_RGB_4BPP:
 		case MTLPixelFormatPVRTC_RGB_4BPP_sRGB:
+			return true;
+		default:
+			return false;
+	}
+}
+
+bool MVKPixelFormats::isSRGBFormat(MTLPixelFormat mtlFormat) {
+	// Every non-sRGB format (incl. MTLPixelFormatInvalid) registers mtlPixelFormatLinear == mtlFormat;
+	// every addMTLPixelFormatDescSRGB entry registers its distinct linear counterpart.
+	return mtlFormat != MTLPixelFormatInvalid &&
+		   getMTLPixelFormatDesc(mtlFormat).mtlPixelFormatLinear != mtlFormat;
+}
+
+bool MVKPixelFormats::isFloatingPointColorFormat(MTLPixelFormat mtlFormat) {
+	switch (mtlFormat) {
+		case MTLPixelFormatR16Float:
+		case MTLPixelFormatR32Float:
+		case MTLPixelFormatRG16Float:
+		case MTLPixelFormatRG11B10Float:
+		case MTLPixelFormatRGB9E5Float:
+		case MTLPixelFormatRG32Float:
+		case MTLPixelFormatRGBA16Float:
+		case MTLPixelFormatRGBA32Float:
+#if !MVK_OS_SIMULATOR
+		case MTLPixelFormatBGR10_XR:
+		case MTLPixelFormatBGRA10_XR:
+#endif
 			return true;
 		default:
 			return false;
@@ -1406,10 +1434,16 @@ void MVKPixelFormats::modifyMTLFormatCapabilities(const MVKMTLDeviceCapabilities
 	setMTLPixFmtCapsIf( iosOnly2, RG11B10Float, RFCMRB );
 	setMTLPixFmtCapsIf( iosOnly2, RGB9E5Float, RFCMRB );
 
-	// Blending is actually supported for RGB9E5Float, but format channels cannot
-	// be individually write-enabled during blending on macOS. Disabling blending
-	// on macOS is the least-intrusive way to handle this in a Vulkan-friendly way.
-	disableMTLPixFmtCapsIfGPU( Mac2, RGB9E5Float, Blend);
+	// Blending is actually supported for RGB9E5Float, but the format requires an
+	// all-or-nothing color write mask (Metal PSO validation asserts on partial
+	// masks; MVKPipeline already clamps them to All/None for this format).
+	// Upstream disabled blending on all of macOS for that reason — but Mac2 is
+	// also reported by Apple-silicon Macs, whose GPUs blend this format natively
+	// and exactly (M3 probe: additive blend bit-exact; same silicon advertises
+	// full caps on iOS). Keep the disable for Intel/AMD-era hardware only.
+	// id Tech 8 blends its HDR scene color in this format on (spoofed) AMD —
+	// stripping blend there broke RGB9E5Float additive lighting passes.
+	disableMTLPixFmtCapsIf( gpuCaps.supportsMac2 && !gpuCaps.supportsApple2, RGB9E5Float, Blend);
 
 	// RGB9E5Float cannot be used as a render target on the simulator
 	disableMTLPixFmtCapsIf( MVK_OS_SIMULATOR, RGB9E5Float, ColorAtt );

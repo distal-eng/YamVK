@@ -116,6 +116,7 @@ typedef struct MVKMTLDeviceCapabilities {
 	bool supportsApple8;
 	bool supportsApple9;
 	bool supportsApple10;
+	bool supportsApple11;
 	bool supportsMac1;
 	bool supportsMac2;
 	bool supportsMetal3;
@@ -128,6 +129,10 @@ typedef struct MVKMTLDeviceCapabilities {
 	bool supports32BitMSAA;
 	bool supportsRenderLinearTextures;
 	bool supportsSamplerReduction;
+	bool supportsPlacementSparse;
+	bool supportsTextureViewMinLOD;
+	bool supportsRGBTextureBuffers;
+	bool supportsVertexValue;
 
 	uint8_t getHighestAppleGPU() const;
 	uint8_t getHighestMacGPU() const;
@@ -175,6 +180,7 @@ struct MVKPhysicalDeviceArgumentBufferSizes {
 	Entry texture;
 	Entry sampler;
 	Entry pointer;
+	Entry ulong;	/**< MTLDataTypeULong: an acceleration-structure descriptor's address slot. */
 };
 
 /** Represents a Vulkan physical GPU device. */
@@ -535,6 +541,7 @@ protected:
 	MVKPhysicalDeviceArgumentBufferSizes _argumentBufferSizes;
 	bool _hasUnifiedMemory = true;
 	bool _isUsingMetalArgumentBuffers = true;
+	bool _supportsMeshShaders = false;
 };
 
 
@@ -591,8 +598,22 @@ public:
 	void remove(id object);
 	IsLiveResult isLive(id object) { return isLive_(object); }
 
+	/**
+	 * Instrumentation for the resource-lifetime diagnostics: how many objects are still tracked, the SUM of
+	 * their reference counts, and how many add() calls this list has ever seen.
+	 *
+	 * ⚠ BOTH SURVIVOR METRICS ARE REPORTED BECAUSE ONE OF THEM CANNOT TELL TWO BUGS APART.
+	 * remove() erases only when the count reaches 1, so a STRAY ADD (count 2, one remove, one
+	 * entry left at count 1) and a SKIPPED REMOVE (count 1, no remove, one entry left at count 1)
+	 * both leave exactly one entry. The refcount sum separates them. `adds` is what proves the
+	 * ledger was actually ENABLED for the run — a disabled ledger reports 0/0/0, which is
+	 * indistinguishable from a perfectly clean one under the survivor metrics alone.
+	 */
+	void stats(size_t& outEntries, uint64_t& outRefSum, uint64_t& outAdds);
+
 private:
 	std::pair<Lock*, bool> isLive_(id object);
+	std::atomic<uint64_t> _adds{0};
 };
 
 struct MVKLiveResourceSet {
@@ -600,6 +621,11 @@ struct MVKLiveResourceSet {
 	MVKLiveList textures;
 	MVKLiveList buffers;
 	MVKLiveList samplers;
+
+	/** Survivor counts for the whole set, for the LR obs record. See MVKLiveList::stats(). */
+	void stats(size_t& texEntries, uint64_t& texRefSum, uint64_t& texAdds) {
+		textures.stats(texEntries, texRefSum, texAdds);
+	}
 
 	void add(id<MTLTexture> tex)       { if (enabled) textures.add(tex); }
 	void add(id<MTLBuffer> buf)        { if (enabled) buffers .add(buf); }

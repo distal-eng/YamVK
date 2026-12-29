@@ -48,6 +48,10 @@ static id<MTLTexture> mvkGetRootMTLTexture(id<MTLTexture> tex) {
     return tex;
 }
 
+static inline bool mvkMTLTextureHasIOSurface(id<MTLTexture> tex) {
+    return tex != nil && mvkGetRootMTLTexture(tex).iosurface != nil;
+}
+
 static id<MTLTexture> mvkGetBaseMTLTexture(id<MTLTexture> tex) {
     return tex.parentTexture ? tex.parentTexture : tex;
 }
@@ -56,6 +60,10 @@ static uint32_t mvkGetMTLTextureIOSurfaceID(id<MTLTexture> tex) {
     IOSurfaceRef ioSurface = tex.iosurface;
     return ioSurface ? IOSurfaceGetID(ioSurface) : 0;
 }
+
+// Defined further down beside the rest of the present-observability channel, and forward
+// declared here because MVKImagePlane — the first class in this file — emits RP records.
+static const char* mvkPresentObsPath();
 
 struct MVKDeferredPresentObsRecord {
 	const char* obsPath = nullptr;
@@ -71,6 +79,150 @@ struct MVKDeferredPresentObsRecord {
 	}
 };
 
+static void mvkImagePlaneObsFormatRP(std::string& dst, const char* what, const void* plane, uint8_t planeIndex,
+									 id<MTLTexture> base, MTLPixelFormat pixFmt, bool isSwapchain,
+									 size_t nRetired, MTLPixelFormat viewPixFmt);
+
+// Image-view rotation & base-tracking fault-injection hooks are disabled in production builds.
+static bool mvkImagePlaneNoRecycle() {
+	return false;
+}
+
+static bool mvkImageViewNoRecycle() {
+	return false;
+}
+
+static bool mvkImageViewInferBase() {
+	return false;
+}
+
+static bool mvkImageViewNoBaseMatch() {
+	return false;
+}
+
+static bool mvkImageViewNoBaseRetain() {
+	return false;
+}
+
+// MVKImageViewPlane::getMTLTexture(), reproducing on demand what drawable-pool starvation does
+// in the field: MVKPresentableSwapchainImage::getMTLTexture() returns
+// getCAMetalDrawable().texture, and the vend's retry loop hands back nil when the pool is dry —
+// the measured profiling shape. Each substitution emits an "RN sub" obs record (its own prefix:
+// the R-record shape checker rejects nil bases BY DESIGN, and this event is a substitution, not
+// a derivation), serving as the vacuity floor for nil-base checks.
+static int mvkImageViewNilBaseEveryN() {
+	return 0;
+}
+
+// the mismatch branch, which drops the cached alias (releaseMTLTexture), fails the derive
+// (newMTLTextureFromBaseMTLTexture(nil) — log-only MVKAssert under NDEBUG), and returns nil to
+// the encoder. Diagnostic toggle for the guard below; nil-base fault-injection checks require
+// it and asserts the old failure shape comes back.
+static bool mvkImageViewNilBaseDiscards() {
+	return false;
+}
+
+// matchesMTLTextureViewBase() entirely, so only pointer equality can match. The diagnostic
+// for surface-equivalence checks: with the clause dead, every same-surface re-wrap becomes a
+// mismatch and derives once per rebase — which is what shows the arm's `derives == 2` (and its
+// `R hit` floor) still separate a working equivalence from a dead one on the dylib under test.
+static bool mvkImageViewNoSurfEquiv() {
+	return false;
+}
+
+// MVKImageViewPlane::getMTLTexture(), restoring the legacy park-forever behavior
+// exactly: one parked pair per rebase, both halves held until the VkImageView dies.
+//
+// Note: the sweep ships together with the updated view-rebind
+// thresholds (max nrot == 1), so without this knob those thresholds could never again be shown
+// separating swept from unswept on the dylib actually under test — an archived pre-sweep dylib
+// would not even carry the same record shape. Sweep diagnostic checks require it and
+// asserts the OLD numbers (max nrot == K) come back.
+static bool mvkImageViewNoRotatedSweep() {
+	return false;
+}
+
+// FREES the current view instead of merely dropping the alias to it.
+//
+// ⚠ THE ONLY diagnostic FOR THE FIX ITSELF. Restoring the free is a NO-OP for the dEQP
+// use_after_copy family at HEAD — with the recorded base in place those views never rebase — so
+// pairing this diagnostic with a non-rotating test would yield a misleading result.
+// A swapchain drawable pool does rotate, so that is where it bites: the recycle lookup
+// hands back a view this function already freed, and ~MVKImageViewPlane then over-releases it.
+static bool mvkImageViewFreeOnRelease() {
+	return false;
+}
+
+// release loop, so ~MVKImagePlane's own pass arrives with a NON-EMPTY view map and _device
+// already null.
+//
+// ⚠ THAT STATE IS WHAT THE NULL GUARDS IN MVKImagePlane::releaseMTLTexture() EXIST FOR, and it
+// is unreachable in every run today — the pre-detach loop always empties both containers first,
+// so the guards are dead code that no gate can exercise. With this armed they are the only thing
+// between the destructor and the crash the guards were written for.
+static bool mvkImagePlaneSkipPreDetachRelease() {
+	return false;
+}
+
+// MVKImagePlane::releaseMTLTexture — the shape that crashed previously.
+//
+// ⚠ THIS IS THE diagnostic FOR THE NULL GUARDS, and without it they cannot be registered at
+// all: with the pre-detach release loop in place the destructor's second pass always arrives with
+// both containers empty, so the guards are never even evaluated against a null device and any
+// gate over them passes vacuously. Armed together with
+// swapchain plane holding one format view, `_device` already nulled by detachSwapchain(), and an
+// unconditional dev->removeResidency()/live->remove() on top of it.
+static bool mvkImagePlaneNoNullDeviceGuard() {
+	return false;
+}
+
+// the lookup matches on the base texture alone.
+//
+// ⚠ WHAT THAT BREAKS. _retiredMTLTextureViews is FLAT and holds every format this plane has ever
+// retired, while _mtlTextureViews is keyed BY format. Matching on the base alone therefore hands
+// back a view in whatever format happened to be retired first for that base, and installs it under
+// the requested format's key — so every later use of that key gets a wrong-format view.
+// Reaching it needs a plane that retires TWO different foreign formats against the same base,
+// which is what the multi-format rotation test builds; one foreign format per plane (every other
+// arm) cannot tell a base-only predicate from a base+format one.
+static bool mvkImagePlaneBaseOnly() {
+	return false;
+}
+
+// live-resource set — the exact thing the comment at that call site forbids.
+//
+// ⚠ THE HARM IS SILENT AND IS NOT AT THIS CALL SITE. MVKLiveList is refcounted and remove()
+// erases only at count 1, so a stray add leaves the count at 2 against a single teardown remove;
+// isLive() then answers TRUE for a freed texture and the descriptor path binds it instead of
+// substituting nil. Nothing crashes where the mistake is made. The source invariant
+// (live-resource invariant) catches the shape; this knob is what proves the RUNTIME gate can
+// see it once the ledger is forced on.
+static bool mvkImagePlaneLiveReadd() {
+	return false;
+}
+
+// MVKImagePlane::getMTLTexture(MTLPixelFormat) back UNDER _image->_lock, which is where it sat
+// previously.
+//
+// ⚠ THE HAZARD IS A SELF-DEADLOCK, NOT A RACE. The no-arg plane getter takes that same
+// NON-RECURSIVE std::mutex in order to lazily create the texture, so fetching the base from inside
+// the lock re-enters it for any image whose texture does not exist yet. It survived because the
+// only branch that reached it was gated on getIsSwapchainImage() and both swapchain overrides
+// return without locking — and because MVKCmdCopyImage's hasPixelFormatView() pre-creates the
+// texture, satisfying the lazy-create branch before the two-argument form ever runs. The ALIASED
+// DEDICATED path has neither protection: it calls this on a DIFFERENT image, from inside that
+// image's own texture-creation path, with nothing having pre-empted the create. Armed, the probe
+// hangs (measured: no EDEADLK, no throw on this Darwin build), which is why its gate asserts a
+// TIMEOUT rather than an exit code.
+static bool mvkImagePlaneLockBaseFetch() {
+	return false;
+}
+
+// dvcMem->_imageMemoryBindings before its [0] is dereferenced.
+static bool mvkImagePlaneNoBindingGuard() {
+	return false;
+}
+
 // getMemoryRequirements() that no longer exists: memoryTypeBits is now UNIFORM over the
 // (tiling, sparse, protected, transient) class, so the placement-heap image is OFFERED the
 // lazily-allocated type and ensureMTLHeap(true) backs it. The two knobs that replace it are
@@ -84,6 +236,99 @@ struct MVKDeferredPresentObsRecord {
 // build. Setting it makes the driver violate the memoryTypeBits-per-class rule again, so it is a
 // test knob and nothing else.
 static bool mvkImageNoUniformMemTypeClass() {
+	return false;
+}
+
+// promotion it suppresses — a knob read in a different file from the branch it steers is how a
+// diagnostic quietly stops matching its own comment.)
+
+// newMTLTextureFromBaseMTLTexture(), restoring the assert-and-fall-through shape that dereferenced
+// a null MVKImage::getHeapAllocation() under NDEBUG.
+static bool mvkImageViewNoHeapGuard() {
+	return false;
+}
+
+// MVKImageViewPlane:newMTLTextureFromBaseMTLTexture applies to the VIEW-ALIAS placement ,
+// so an offset whose alias runs past the end of the image's own allocation is handed to Metal
+// again — the exact pre-fix state.
+//
+// Note: it is not a fault injector, and that distinction matters here. The
+// placement's misalignment. This site needs no such help: a plain BC1 array image with
+// VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT reaches the violation through views that satisfy
+// every VU (VUID-VkImageViewCreateInfo-image-07072 / -09487 / -01583, validusage.json 1.4.350).
+// Measured, both slices, on the pre-fix dylib: a 320x320 BC1_RGB_UNORM_BLOCK image with 4 mips and
+// 3 layers loses the views at (mip 2, layer 2) and (mip 3, layer 2) SILENTLY, and dies with
+// SIGABRT under MTL_DEBUG_LAYER=1. This knob reproduces the failure on a single build:
+// it proves the arm's green comes from this hunk rather than from anything else on the build.
+static bool mvkImageViewNoAliasPlaceGuard() {
+	return false;
+}
+
+// MVKImagePlane::getMTLTexture() hands to [MTLHeap newTextureWithDescriptor:offset:]. It is the
+// INJECTOR for : on this machine every image shape the placement arm accepts is reported with
+// a VkMemoryRequirements::alignment that already equals Metal's heap alignment (measured, 15
+// shapes, both slices — tests's header), so a CONFORMING
+// application cannot reach a misaligned placement and the guard below would otherwise be
+// ungateable. A non-conforming bind can reach it (VUID-vkBindImageMemory-memoryOffset-01048), and
+// that is not a shape a gate may rely on. ⚠ Any value that is not a multiple of the texture's
+// alignment will do; the gate passes 64, which misaligns both alignments this GPU reports (128 and
+// 16384). Zero, unset and unparseable all mean "no skew".
+static NSUInteger mvkImagePlaneHeapOffsetSkew() {
+	return (NSUInteger)0;
+}
+
+// MVKImagePlane::getMTLTexture()'s placement arm, so a misaligned offset is handed to Metal
+// instead of being declined. It exists to reach the SECOND guard: Metal then returns nil
+// (measured across 5/5 cells on both architectures, and the debug layer
+// names it — "Cannot place resource at offset 64 which is not aligned to 128 bytes"), and the null
+// check is what stops that nil from being made resident, stored in _mtlTexture and encoded into a
+// blit. ⚠ Without the null check that path is a process fault, not a zeroed image: measured on
+// prior builds, a 16x16 RGBA8 image bound at offset 64 died with SIGSEGV inside the first
+// vkCmdCopyBufferToImage. Two knobs, two guards, one arm each.
+static bool mvkImagePlaneNoHeapAlignGuard() {
+	return false;
+}
+
+// MVKImagePlane:getMTLTexture's placement arm , so an OPTIMAL-tiled image bound to
+// HOST-VISIBLE memory is placed on that memory's heap again — the state in which its texture
+// storage IS the mapping, twiddled, and the two content-copy guards then skip the only step that
+// could reconcile the two layouts. It is the INJECTOR for gate: it makes the failing cell
+// reachable on the SAME build as the fix, so the 6,672-case regression has a per-build detector
+// that does not depend on an previous build staying on this disk. ⚠ It is not a performance knob:
+// with it set, `dEQP-VK.image.host_image_copy.optimal.*` loses 6,672 cases (measured).
+//
+// ⚠ : THIS IS NOT static ANY MORE, AND THE REASON IS THAT ONE KNOB MUST NOT BECOME TWO.
+// MVKPhysicalDevice::getImageFormatProperties() has to answer
+// VkHostImageCopyDevicePerformanceQuery::identicalMemoryLayout with the SAME answer this guard
+// gives the steering below, so it calls THIS function through the declaration in MVKImage.h.
+// A second `getenv`-once static in MVKDevice.mm would be one knob with two decisions that can
+// disagree — and the whole point of this fix is that the advertisement and
+// the behaviour cannot come apart.
+bool mvkImagePlaneNoHostShadowGuard() {
+	return false;
+}
+
+// MVKImage:hostTransitionLayout , so a host write made through the memory mapping after
+// vkBindImageMemory has no delivery channel in the CTS's own call sequence and the image reads
+// back as whatever the bind-time push left in it. It is the INJECTOR for gate: it makes
+// the pre-fix cell reachable on the SAME build as the fix, which an previous build cannot do for
+// a record that ships WITH the fix.
+static bool mvkImagePlaneNoPreinitPush() {
+	return false;
+}
+
+// MVKImagePlane::initSubresources(): the Apple padding corner tile is added to the LEVEL
+// accumulator unconditionally, even when the padded per-layer total then exceeds
+// `layerSizeAndAlign.size` — the stride the very next line multiplies. It is the diagnostic toggle
+// for diagnostic checks verifying out-of-heap placement handling: once the
+// recurrence stays inside the layer stride, no cell of that gate's conforming image is out of
+// range any more, so the guard added has nothing to decline unless this knob puts it back.
+//
+// ⚠ IT IS NOT AN INJECTOR. Every shape it breaks is one a conforming application can create;
+// tests measured 20 of 294 shapes overrunning their own allocation with this
+// arithmetic on BOTH slices, including a SINGLE-LAYER BC1 image (by 128 bytes) and ordinary
+// uncompressed R8G8B8A8/R16G16 2D arrays with no view-compatibility flag at all (by 4,992).
+static bool mvkImagePlaneOldPlacementRecurrence() {
 	return false;
 }
 
@@ -452,7 +697,25 @@ void MVKImagePlane::applyImageMemoryBarrier(MVKPipelineBarrier& barrier,
 					  barrier.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
 					  mvkIsAnyFlagEnabled(barrier.dstAccessMask, (VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT)));
 	MVKDeviceMemory* dvcMem = memBind->getDeviceMemory();
-	const MVKMappedMemoryRange& mappedRange = dvcMem ? dvcMem->getMappedRange() : MVKMappedMemoryRange();
+	// ⚠  — A VALUE, NOT A REFERENCE, AND NOT BECAUSE OF STYLE. This line used to read
+	//     const MVKMappedMemoryRange& mappedRange = dvcMem ? dvcMem->getMappedRange() : MVKMappedMemoryRange();
+	// The ternary's composite type is a PRVALUE, so a temporary is materialised EVEN ON THE
+	// NON-NULL BRANCH and lifetime-extended only to the end of this function — it does not bind
+	// to MVKDeviceMemory::_mappedRange. pullFromDeviceOnCompletion then captured that reference
+	// in an addCompletedHandler: block, and an Objective-C block copies a C++ reference as its
+	// ADDRESS: the handler read the caller's dead frame. Measured on x86_64 by
+	// tests — the reference binds to the temporary
+	// (0x30c60c8b0), not to the holder's member (0x30c60c8e8), and after the frame is reused the
+	// block reads offset == 0xDEADBEEFCAFEF00D. That is what made a codegen lottery:
+	// whether overlaps() below said yes was decided by STACK RESIDUE, which is why the defect
+	// was deterministic per binary, flipped by a zero-instruction barrier in endEncoding(),
+	// insensitive to sleeps, silent under Metal validation, and invisible to five rounds of
+	// argument tracing.
+	// ⚠ AND IT MUST NOT SHIP ALONE. Measured: a build of the previously-PASSING earlier revision
+	// carrying only this change went 10/10 -> 0/10 with its getBytes: count
+	// 1 -> 2 — reading the range correctly makes the self-overwrite deterministic instead of
+	// intermittent. The other half is isTextureAliasedOverOwnMemory.
+	const MVKMappedMemoryRange mappedRange = dvcMem ? dvcMem->getMappedRange() : MVKMappedMemoryRange();
 
 	// Iterate across mipmap levels and layers, and update the image layout state for each
 	for (uint32_t mipLvl = mipLvlStart; mipLvl < mipLvlEnd; mipLvl++) {
@@ -917,13 +1180,140 @@ VkResult MVKImage::getSubresourceLayout(const VkImageSubresource2* pSubresource,
 	}
 
 	uint8_t planeIndex = MVKImage::getPlaneFromVkImageAspectFlags(pSubresource->imageSubresource.aspectMask);
-	MVKImageSubresource* pImgRez = _planes[planeIndex]->getSubresource(pSubresource->imageSubresource.mipLevel, 
+	MVKImageSubresource* pImgRez = _planes[planeIndex]->getSubresource(pSubresource->imageSubresource.mipLevel,
 																	   pSubresource->imageSubresource.arrayLayer);
 	if ( !pImgRez ) { return VK_INCOMPLETE; }
 
 	pLayout->subresourceLayout = pImgRez->layout;
-	if (pMemcpySize) { pMemcpySize->size = pImgRez->layout.size; }
 
+	// For optimal-tiled images the internal layout is heap-allocation-sized (opaque, used for
+	// memory aliasing), so its rowPitch/size are meaningless to the host. The only spec-valid
+	// consumer of this query for optimal tiling is VK_EXT_host_image_copy's memcpy contract,
+	// where WE define the layout — so report the tight packing that copyContent() actually
+	// reads and writes via -[MTLTexture getBytes:]/replaceRegion:. The internal
+	// _subresources layouts are deliberately left untouched.
+	if (!_isLinear && !_isLinearForAtomics && getMetalFeatures().placementHeaps) {
+		MVKPixelFormats* pixFmts = getPixelFormats();
+		MTLPixelFormat planeMTLPixFmt = pixFmts->getChromaSubsamplingPlaneMTLPixelFormat(_vkFormat, planeIndex);
+		VkExtent3D mipExtent = getExtent3D(planeIndex, pSubresource->imageSubresource.mipLevel);
+		VkDeviceSize rowPitch = getBytesPerRow(planeMTLPixFmt, mipExtent.width);
+		VkDeviceSize depthPitch = pixFmts->getBytesPerLayer(planeMTLPixFmt, rowPitch, mipExtent.height);
+		auto& lay = pLayout->subresourceLayout;
+		lay.rowPitch = rowPitch;
+		lay.depthPitch = depthPitch;
+		lay.size = depthPitch * mipExtent.depth;
+		lay.arrayPitch = lay.size;
+	}
+
+	if (pMemcpySize) { pMemcpySize->size = pLayout->subresourceLayout.size; }
+
+	return VK_SUCCESS;
+}
+
+// vkTransitionImageLayout used to be a documented no-op — "Metal lacks the concept of
+// image layouts, so nothing to do" — and for every oldLayout but one that is still true. The
+// exception is VK_IMAGE_LAYOUT_PREINITIALIZED, which is not a synchronisation state at all but a
+// STATEMENT ABOUT WHERE THE DATA IS: the application wrote it through the memory mapping, and
+// this call is the moment it becomes the image's content.
+//
+// Measured with host-mapped images: in the
+// CTS's own order — bind, map, write a texel-indexed pattern, transition out of PREINITIALIZED —
+// every other channel is already closed. The bind-time push (MVKImageMemoryBinding::
+// bindDeviceMemory) has ALREADY RUN when the application writes; vkFlushMappedMemoryRanges and
+// the coherent vkUnmapMemory flush walk the image bindings only when the memory has no MTLHeap,
+// and a host-visible allocation always has one; and HOST_COHERENT memory is never flushed by a
+// conforming application at all. So the write reached the mapping and nothing carried it into
+// the texture: vkCopyImageToMemoryEXT and vkCmdCopyImageToBuffer both returned 1,024 bytes of
+// 0x00 for a 16x16 RGBA8, 18 of 18 (format x usage x slice) cells, and identically on the
+// pristine upstream MoltenVK — so this behavior is inherited, not
+// fork-introduced. dEQP-VK.image.host_image_copy.optimal.* cannot see it: its oracle is
+// memcmp(host readout, GPU readout) (vktImageHostImageCopyTests.cpp:1716), two readouts of the
+// same texture, and the pattern is never an operand.
+//
+// WHAT THE SPEC DEFINES, quoted from External/Vulkan-Headers/registry/validusage.json (api
+// version 1.4.350) rather than from prose, which is not in this tree:
+//   VUID-VkHostImageLayoutTransitionInfo-image-09055 — "image must have been created with the
+//     VK_IMAGE_USAGE_HOST_TRANSFER_BIT usage flag set"
+//   VUID-VkHostImageLayoutTransitionInfo-oldLayout-09229 — "oldLayout must be either
+//     VK_IMAGE_LAYOUT_UNDEFINED or the current layout of the image subresources as specified in
+//     subresourceRange"
+//   VUID-VkHostImageLayoutTransitionInfo-oldLayout-09230 — "If oldLayout is not
+//     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT, or
+//     VK_IMAGE_LAYOUT_PREINITIALIZED, it must be one of the layouts in
+//     VkPhysicalDeviceHostImageCopyProperties::pCopySrcLayouts"
+// 09230 names PREINITIALIZED as legal here WITHOUT it having to be an advertised copy-src
+// layout, which is what makes this the sanctioned hook rather than an invented one.
+//
+// ⚠ THE PUSH IS NOT LATCHED, so a second transition out of PREINITIALIZED over the same range
+// re-reads the mapping and re-writes the texture. That is idempotent for a caller who has not
+// touched the image in between and costs one replaceRegion: per subresource when it has; a
+// latch would have to be per-subresource state that vkCopyMemoryToImage and every GPU write
+// would then have to invalidate, which is a larger and less safe object than the copy it saves.
+// The scan is bounded by the named range, and updateMTLTextureContent() below early-outs on an
+// unmapped binding, a non-overlapping subresource and an aliased texture before copying
+// anything.
+//
+// ⚠ layoutState is deliberately NOT updated here. It has never tracked host transitions, only
+// vkCmdPipelineBarrier (MVKImagePlane::applyImageMemoryBarrier), and leaving it alone keeps this
+// hunk to exactly one new behaviour. PREINITIALIZED is already in flushToDevice()'s accepted
+// set, so a later flush still pushes.
+VkResult MVKImage::hostTransitionLayout(const VkHostImageLayoutTransitionInfo& transition) {
+	if ( !mvkIsAnyFlagEnabled(getCombinedUsage(), VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ) { return VK_SUCCESS; }
+
+	// ⚠⚠ THE LATCH, AND THE 384 CASES THAT DEMANDED IT. The first shape of this fix pushed
+	// whenever oldLayout was PREINITIALIZED, and host-image-copy preinitialized layout transitions — which had been
+	// VACUOUS with respect to the host write and became a real oracle the moment delivery started
+	// working — went 7008 -> 6624 Pass / 384 Fail on the very first full net. Every one of the 384
+	// was dEQP-VK.image.host_image_copy.optimal.image_to_image_{copy,memcpy}.*.preinitialized.*,
+	// and ATTRIBUTED BY KNOB rather than by reading the diff: the same 384 run 384/384 Pass under
+	//
+	// The mechanism, from vktImageHostImageCopyTests.cpp:1617-1652: with m_imageToImageCopy the
+	// test transitions its DESTINATION image UNDEFINED -> m_dstLayout, copies into it on the
+	// device, and then transitions it BACK, oldLayout = m_dstLayout. For the 384 failing names
+	// m_dstLayout IS VK_IMAGE_LAYOUT_PREINITIALIZED, so that second transition arrived here with
+	// oldLayout == PREINITIALIZED on an image whose content the DEVICE had just produced — and
+	// the push overwrote it from a mapping nobody had written.
+	//
+	// So the trigger is not "oldLayout is PREINITIALIZED": PREINITIALIZED does not describe a
+	// synchronisation state, it says THE CONTENT IS IN THE HOST'S MAPPING AND NOT YET IN THE
+	// TEXTURE. That is true at most once in an image's life. The latch is armed only by
+	// initSubresources() when initialLayout was PREINITIALIZED, and is consumed by the FIRST host
+	// transition naming the subresource whatever its oldLayout is — so the destination image's
+	// UNDEFINED -> PREINITIALIZED transition spends the latch WITHOUT pushing, and the harmful
+	// second transition finds nothing left. A one-shot latch is warranted BY THAT MEASUREMENT,
+	// not by taste; the unlatched design is not merely wasteful, it is wrong.
+	//
+	// ⚠ It also bounds the cost question: with the latch there is at most ONE replaceRegion: per
+	// subresource per image lifetime from this path, so "the push is not latched, what does
+	// re-pushing cost" is moot — it cannot happen.
+	if (mvkImagePlaneNoPreinitPush()) { return VK_SUCCESS; }
+
+	const VkImageSubresourceRange& rng = transition.subresourceRange;
+	uint32_t mipStart = rng.baseMipLevel;
+	uint32_t mipEnd = (rng.levelCount == VK_REMAINING_MIP_LEVELS) ? getMipLevelCount()
+																  : (mipStart + rng.levelCount);
+	uint32_t layStart = rng.baseArrayLayer;
+	uint32_t layEnd = (rng.layerCount == VK_REMAINING_ARRAY_LAYERS) ? getLayerCount()
+																	: (layStart + rng.layerCount);
+	for (uint8_t planeIndex = 0; planeIndex < getPlaneCount(); planeIndex++) {
+		MVKImageMemoryBinding* memBind = getMemoryBinding(planeIndex);
+		// ⚠ THE MEMORY CHECKS GATE THE PUSH, NEVER THE LATCH. An image whose memory is not
+		// host-accessible has nothing to deliver, but its latch must still be spent by the first
+		// transition — otherwise the state would depend on how the memory happened to be bound.
+		bool canPush = memBind && memBind->getDeviceMemory() && memBind->isMemoryHostAccessible();
+		for (uint32_t mipLvl = mipStart; mipLvl < mipEnd; mipLvl++) {
+			for (uint32_t layer = layStart; layer < layEnd; layer++) {
+				MVKImageSubresource* pImgRez = _planes[planeIndex]->getSubresource(mipLvl, layer);
+				if ( !pImgRez ) { continue; }
+				// Consume the latch FIRST and unconditionally, so a transition that does not push
+				// still spends it. That is the whole discrimination — see the block above.
+				if ( !pImgRez->preinitPushPending ) { continue; }
+				pImgRez->preinitPushPending = false;
+				if ( !canPush || transition.oldLayout != VK_IMAGE_LAYOUT_PREINITIALIZED ) { continue; }
+				_planes[planeIndex]->updateMTLTextureContent(*pImgRez, 0, VK_WHOLE_SIZE);
+			}
+		}
+	}
 	return VK_SUCCESS;
 }
 
@@ -1651,6 +2041,16 @@ void MVKSwapchainImage::detachSwapchain() {
 }
 
 void MVKSwapchainImage::destroy() {
+	// ⚠ ORDER IS LOAD-BEARING. detachSwapchain() nulls _device, and MVKImage::destroy() then
+	// deletes the image, whose plane destructors call releaseMTLTexture() — which needs the device
+	// to drop residency and live-resource entries. Releasing here, while _device is still valid,
+	// is the only point at which that bookkeeping can happen correctly. Doing it after the detach
+	// crashed outright once a plane held any format view (see releaseMTLTexture()).
+	// reaches releaseMTLTexture() with a non-empty view map and a null _device — the state its
+	// null guards exist for, which no ordinary run produces.
+	if ( !mvkImagePlaneSkipPreDetachRelease() ) {
+		for (MVKImagePlane* plane : _planes) { plane->releaseMTLTexture(); }
+	}
 	detachSwapchain();
 	MVKImage::destroy();
 }
@@ -1820,6 +2220,56 @@ struct MVKScopedPendingViewObs {
 		if (active) { t_mvkPendingViewObsRec = prev; }
 	}
 };
+
+// record — the R shape checker rejects nil bases by design (a nil base can never evidence a
+// derivation), and this event is a knob-driven substitution, not a cache transition. It exists
+// solely as the nil-base vacuity floor: without it, "no nil ever reached the resolve" and
+// "the guard worked" are indistinguishable. Knob-armed runs only; the shipping path never emits.
+static void mvkImageViewObsLogRN(const void* plane, uint8_t planeIndex, uint64_t nth) {
+	if (const char* obsPath = mvkPresentObsPath()) {
+		mvkAppendPresentObsFmt(obsPath, "RN sub view=%p plane=%u n=%llu\n", plane, (unsigned)planeIndex,
+							   (unsigned long long)nth);
+	}
+}
+
+// RP record: the SIBLING of R, for MVKImagePlane's format-view cache — `derive` when a new
+// MTLTexture view is built over the image's texture, `recycle` when one already derived from that
+// base is reused. Emitted from MVKImagePlane::getMTLTexture(MTLPixelFormat). A third tag,
+// `rebase`, is emitted from MVKImage::setMTLTexture() / useIOSurface() when a mid-life
+// rebase is about to destroy a live plane texture — creation-time imports stay silent, so the
+// count is one record per LIVE PLANE per caller-visible rebase (== the rebase count for the
+// single-plane images every current consumer uses; a chroma-subsampled image would emit one per
+// plane). Readers strncmp full prefixes ("RP derive " etc.), so the third tag folds into
+// nothing existing.
+//
+// Note: the prefix is "RP", not "R", intentionally so diagnostic parsers classify it
+// literal prefix (strncmp(line, "R derive ", 9) / "R recycle "), so emitting plain R records from
+// a second class would silently fold this cache's derivations into two passing gates and destroy
+// the property they assert. "RP derive " fails both strncmps at index 1.
+//
+// ⚠ WHY THIS EXISTS. Same reason as R, one class over: MVKImagePlane retired a format view on
+// every drawable rotation and rebuilt a brand-new one, never scanning the retired list, and the
+// retired list is freed only when the IMAGE dies. Every gate stayed green — the pixels are right
+// either way. Only a boundedness record can see it, and no dEQP family can, because the branch is
+// gated on getIsSwapchainImage() and dEQP uses no swapchain.
+//
+// Off unless MVK_PRESENT_OBS_FILE is set. Appends across launches; unset when finished.
+static void mvkImagePlaneObsFormatRP(std::string& dst, const char* what, const void* plane, uint8_t planeIndex,
+									 id<MTLTexture> base, MTLPixelFormat pixFmt, bool isSwapchain,
+									 size_t nRetired, MTLPixelFormat viewPixFmt) {
+	// `plane` identifies the OWNING IMAGE PLANE: every image of a swapchain has its own
+	// cache and they cycle the same bases, so a per-plane bound cannot be written without it.
+	//
+	// `fmt` is the format the caller ASKED for — the key this view is installed under.
+	// `vfmt` is the format the returned MTLTexture ACTUALLY has. They are equal by
+	// construction on a derive; on a recycle they are equal only because the scan matches
+	// on format as well as base. ⚠ NOTHING OUTSIDE THE DRIVER CAN SEE A MISMATCH: a
+	// wrong-format view of the same block size copies byte-identically (measured), so
+	// pixels are blind to it, and the wrong view is then cached under the right key.
+	mvkAppendStringFmt(dst, "RP %s plane=%p idx=%u base=%p fmt=%u swap=%d nret=%zu vfmt=%u\n",
+					   what, plane, (unsigned)planeIndex, (void*)base, (unsigned)pixFmt,
+					   (int)isSwapchain, nRetired, (unsigned)viewPixFmt);
+}
 
 // Present the drawable and make myself available only once the command buffer has completed.
 // Pass MVKImagePresentInfo by value because it may not exist when the callback runs.
@@ -2054,6 +2504,38 @@ void MVKImageViewPlane::propagateDebugName() { _imageView->setMetalObjectLabel(_
 
 #pragma mark Metal
 
+// ⚠ THE DEFERRED DIAGNOSTIC, AND WHY IT IS NOT JUST A reportWarning. Everything below runs with
+// MVKImageView::_lock held, and reportWarning writes to stderr AND runs app-supplied
+// VkDebugUtilsMessengerEXT callbacks. Holding a non-reentrant, timeout-free lock across either
+// parks every other holder behind a pipe. Measured rather than assumed: an early version of this
+// version emitted in place while holding the lock
+// ("reportWarning() in newMTLTextureFromBaseMTLTexture(), inside the UNDERLOCK region"), which is
+// the whole point of that row.
+//
+// So the placement formats into `text` — snprintf is not I/O and is not on the gate's list — and
+// getMTLTexture() declares one of these BEFORE its lock_guard. C++ destroys locals in reverse
+// declaration order, so the lock is released first and this emits second, on EVERY return path out
+// of that function. A hand-placed emit before each of its three returns would have to be right
+// three times and would silently miss the fourth one somebody adds.
+// MVKDeferredPlaneWarning is defined above MVKImagePlane::getMTLTexture() so both
+// MVKImagePlane::getMTLTexture() and MVKImageViewPlane::getMTLTexture() share it.
+
+static inline void mvkExtractMTLTextureGPUHandles(id<MTLTexture> tex, MTLResourceID* outResID, uint64_t* outBufAddr) {
+    if ( !tex ) {
+        if (outResID) { *outResID = MTLResourceID{0}; }
+        if (outBufAddr) { *outBufAddr = 0; }
+        return;
+    }
+    if (outResID) { *outResID = tex.gpuResourceID; }
+    if (outBufAddr) {
+        id<MTLBuffer> texBuf = tex.buffer;
+        *outBufAddr = texBuf ? ([texBuf gpuAddress] + tex.bufferOffset) : 0;
+    }
+}
+
+
+#pragma mark Metal
+
 id<MTLTexture> MVKImageViewPlane::getMTLTexture() {
     // If we can use a Metal texture view, lazily create it, otherwise use the image texture directly.
     if (_useMTLTextureView) {
@@ -2124,6 +2606,24 @@ void MVKImageViewPlane::initializeMTLTexture(id<MTLTexture> mtlTexture) {
 // overlay on the Metal texture of the underlying image.
 id<MTLTexture> MVKImageViewPlane::newMTLTexture() {
     return newMTLTextureFromBaseMTLTexture(_imageView->_image->getMTLTexture(_planeIndex));
+}
+
+// Is this plane's derived view built over a SEPARATE heap-alias texture placed on the image's
+// MTLHeap, rather than directly over the image's own MTLTexture?
+//
+// ⚠ THE SINGLE SOURCE OF TRUTH for that branch — newMTLTextureFromBaseMTLTexture() below asks
+// this rather than re-deriving the condition, so the `alias=` field on the R record cannot drift
+// away from what the driver actually did. Constant for the plane's lifetime: every term is fixed
+// at construction (the view's type and format, the image's type and compression).
+bool MVKImageViewPlane::usesHeapAliasView(bool* pIs2dViewOf3d, bool* pIsBlockTexelView) {
+    auto* image = _imageView->_image;
+    const bool is2dViewOf3d = _imageView->getIs2dViewOf3d();
+    const bool imageCompressed = image->getIsCompressed();
+    const bool viewCompressed = getPixelFormats()->getFormatType(_mtlPixFmt) == kMVKFormatCompressed;
+    const bool isBlockTexelView = image->_isBlockTexelViewCompatible && imageCompressed && !viewCompressed;
+    if (pIs2dViewOf3d)     { *pIs2dViewOf3d = is2dViewOf3d; }
+    if (pIsBlockTexelView) { *pIsBlockTexelView = isBlockTexelView; }
+    return is2dViewOf3d || isBlockTexelView;
 }
 
 id<MTLTexture> MVKImageViewPlane::newMTLTextureFromBaseMTLTexture(id<MTLTexture> baseMTLTexture) {

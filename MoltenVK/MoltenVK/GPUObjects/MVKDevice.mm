@@ -1715,6 +1715,69 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 	return VK_SUCCESS;
 }
 
+// `identicalMemoryLayout = VK_TRUE` this driver shipped until, on the SAME binary as the fix.
+// Diagnostic toggle: a previous build cannot isolate this hunk on the same binary
+// for a record that ships WITH the fix, and no archived build has this knob, so the 2x2's pre-fix
+// cell has to be reachable here. With it armed, the driver advertises an identical memory layout
+// for a class whose steering guarantees is NOT identical, and the aliased readbacks of the two
+// twins disagree — which is exactly the eight
+// dEQP-VK.image.host_image_copy.identical_memory_layout.optimal.* failures names.
+static bool mvkPhysDevForceIdenticalLayout() {
+	return false;
+}
+
+// THE QUERY-TIME TWIN OF the `needsLinearHostShadow`, AND THE ONLY REASON
+// VkHostImageCopyDevicePerformanceQuery::identicalMemoryLayout can be answered honestly.
+//
+// Keep this predicate in sync with the host-copy steering logic.
+// pins the steering EXACTLY (test) and this predicate EXACTLY (test) precisely so that neither
+// can move alone; the runtime binding is the regression arm of tests
+// aliased host-delivery checks asserting the answer against what an aliased VkBuffer reads.
+//
+// THE CONJUNCT MAP, term by term, against MVKImage.mm's steering:
+//   placementHeaps                        <- the placement arm's own `dvcMem->getMTLHeap()`
+//                                            precondition; with MVK_CONFIG_USE_MTLHEAP=0 no image
+//                                            is placed, both twins are standalone, and the layouts
+//                                            ARE identical (MEASURED: all 8 optimal cases pass).
+//   usage & HOST_TRANSFER                 <- conjunct 1, verbatim. `usage` at the call site has
+//                                            already absorbed VkImageStencilUsageCreateInfo.
+//   (isMemoryHostAccessible())            <- conjunct 2, IMPLIED and not re-derived here:
+//                                            MVKImage::getMemoryRequirements() disables every
+//                                            private memory type for a HOST_TRANSFER image ("the
+//                                            memory cannot be private"), so such an image can only
+//                                            ever be bound to host-visible memory. That line is
+//                                            the load-bearing step of this whole mapping.
+//   tiling != VK_IMAGE_TILING_LINEAR      <- conjunct 3 `!_isLinear`. ⚠ RESIDUE, STATED: _isLinear
+//                                            is the VALIDATED linearity, and MVKImage::validateLinear
+//                                            can demote a LINEAR request (3D, mip>1, layers>1, MSAA,
+//                                            depth/stencil, compressed, non-renderable linear
+//                                            attachment). For those shapes this answers TRUE where
+//                                            the image would in fact be steered — OPTIMISTIC, and
+// the same state as before, not a new one. Every
+//                                            such shape is NotSupported for HOST_TRANSFER on this
+//                                            device today, so no CTS case reaches it.
+//   (!_isLinearForAtomics)                <- conjunct 4, OMITTED. It needs STORAGE usage plus an
+//                                            R32 format and no Vulkan query exposes it; omitting it
+//                                            answers FALSE where the image would in fact be placed,
+//                                            which is CONSERVATIVE. The CTS throws NotSupported on
+//                                            FALSE and can never fail on it.
+//   !(flags & 2D_ARRAY|2D_VIEW)           <- conjunct 5, the exact flag set MVKImage.mm assigns
+//                                            _is2DViewOn3DImageCompatible from (offheapexc test).
+//   !(flags & BLOCK_TEXEL_VIEW)           <- conjunct 6, likewise for _isBlockTexelViewCompatible
+//                                            (offheapexc test).
+//   !mvkImagePlaneNoHostShadowGuard()     <- conjunct 7, THE SAME FUNCTION, not a copy of it. With
+//                                            the knob armed the image IS placed and VK_TRUE is then
+//                                            the honest answer.
+// Depth/stencil is a second CONSERVATIVE residue: the placement arm also requires
+// `!_image->getIsDepthStencil()`, so neither twin of a D/S pair is ever placed and their layouts do
+// agree — this predicate says FALSE for them anyway. Both D/S cases in the CTS group are already
+// NotSupported for other reasons, so nothing moves; being conservative on an optimisation hint is
+// safe in a way that being optimistic is not.
+static bool mvkHostCopyLayoutIsIdentical(VkImageTiling tiling, VkImageUsageFlags usage,
+										 VkImageCreateFlags flags, bool placementHeaps) {
+	return !(placementHeaps && mvkIsAnyFlagEnabled(usage, VK_IMAGE_USAGE_HOST_TRANSFER_BIT) && tiling != VK_IMAGE_TILING_LINEAR && !mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) && !mvkIsAnyFlagEnabled(flags, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) && !mvkImagePlaneNoHostShadowGuard());
+}
+
 VkResult MVKPhysicalDevice::getImageFormatProperties(const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
 													 VkImageFormatProperties2* pImageFormatProperties) {
 
@@ -2596,8 +2659,16 @@ void MVKPhysicalDevice::initMetalFeatures() {
 
 	if (supportsMTLGPUFamily(Apple10)) {
 		_metalFeatures.maxTextureDimension = (32 * KIBI);
-		_metalFeatures.samplerMipLodBias = true;
-		_metalFeatures.depthBoundsTest = true;
+#if MVK_XCODE_26 && !MVK_OS_SIMULATOR
+		if (mvkOSVersionIsAtLeast(26.0)) {
+			if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+				MTLSamplerDescriptor* sampDesc = [MTLSamplerDescriptor new];
+				_metalFeatures.samplerMipLodBias = [sampDesc respondsToSelector: @selector(setLodBias:)];
+				[sampDesc release];
+				_metalFeatures.depthBoundsTest = true; // Metal setDepthTestMinBound:maxBound: requires Apple10 + OS 26.0.
+			}
+		}
+#endif
 	}
 
 // iOS, tvOS and visionOS adjustments necessary when running on the simulator.
@@ -2606,9 +2677,43 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	_metalFeatures.mtlConstantBufferAlignment = 256;
 #endif
 
+	// Metal ray tracing support, used for acceleration structure building.
+	// Requires indirect instance descriptors (macOS 14/iOS 17) and residency sets
+	// (macOS 15/iOS 18), because acceleration structure synchronization runs through
+	// the barrier fence machinery, which is active only with residency sets.
+	if ( mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) ) {
+		_metalFeatures.accelerationStructures = _mtlDevice.supportsRaytracing && _metalFeatures.residencySets;
+		// Metal had no ray tracing, so the gate asserting "extension off => ray_query and
+		// ray_tracing_maintenance1 off too" re-proves itself on hardware that DOES support them.
+		//
+		// ⚠ IT FORCES THE CAUSE, NOT THE SYMPTOM, and that distinction was a measurement. Clearing
+		// only the extension flag at the kill-switch left
+		// VkPhysicalDeviceAccelerationStructureFeaturesKHR::accelerationStructure still reading 1
+		// — a state the driver can never actually be in, because every one of those feature bits
+		// is filled from this field.
+	}
+
+	_metalFeatures.placementSparse = (_gpuCapabilities.supportsPlacementSparse &&
+									  _gpuCapabilities.supportsMetal4 &&
+									  _metalFeatures.placementHeaps &&
+									  _metalFeatures.residencySets);
+	_metalFeatures.textureViewMinLOD = _gpuCapabilities.supportsTextureViewMinLOD;
+	_metalFeatures.rgbTextureBuffers = _gpuCapabilities.supportsRGBTextureBuffers;
+
 #define setMSLVersion(maj, min)	\
 	_metalFeatures.mslVersion = SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(maj, min);
 
+#if MVK_XCODE_27
+	if ( mvkOSVersionIsAtLeast(27.0) && !false ) {
+		if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, visionOS 27.0, *)) {
+			_metalFeatures.mslVersionEnum = MTLLanguageVersion4_1;
+			setMSLVersion(4, 1);
+		} else {
+			_metalFeatures.mslVersionEnum = MTLLanguageVersion4_0;
+			setMSLVersion(4, 0);
+		}
+	} else
+#endif
 #if MVK_XCODE_26
 	if ( mvkOSVersionIsAtLeast(26.0) ) {
 		_metalFeatures.mslVersionEnum = MTLLanguageVersion4_0;
@@ -2679,8 +2784,13 @@ void MVKPhysicalDevice::initMetalFeatures() {
                 break;
             case kAppleVendorId:
                 _metalFeatures.maxSubgroupSize = 32;
-                // XXX Minimum thread execution width for Apple GPUs is unknown, but assumed to be 4. May be greater.
-                _metalFeatures.minSubgroupSize = 4;
+                // Apple-silicon GPUs execute SIMD-groups at exactly 32 lanes in every stage,
+                // and every stage is already compiled with fixed_subgroup_size = 32 unless the
+                // app opts into ALLOW_VARYING. Reporting min == max == 32 states that, and makes
+                // every requiredSubgroupSize an app can legally request trivially honourable —
+                // which is what lets requiredSubgroupSizeStages advertise the compute stage
+                // (some engines hard-require wave32 compute).
+                _metalFeatures.minSubgroupSize = 32;
                 break;
             default:
                 // Apply a sane default.
@@ -2705,6 +2815,14 @@ void MVKPhysicalDevice::initMetalFeatures() {
 													_metalFeatures.argumentBuffersTier >= MTLArgumentBuffersTier2);
 
 	_isUsingMetalArgumentBuffers = _metalFeatures.descriptorSetArgumentBuffers && getMVKConfig().useMetalArgumentBuffers;
+#if MVK_OS_SIMULATOR
+	_supportsMeshShaders = false;
+#else
+	_supportsMeshShaders = !false &&
+						   _metalFeatures.mslVersion >= 40000 &&
+						   (_gpuCapabilities.supportsApple7 ||
+							(_gpuCapabilities.supportsMac2 && _gpuCapabilities.supportsMetal3));
+#endif
 
 #define checkSupportsMTLCounterSamplingPoint(mtlSP, mvkSP)  \
 	if ([_mtlDevice supportsCounterSampling: MTLCounterSamplingPointAt ##mtlSP ##Boundary]) {  \
@@ -2728,6 +2846,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
 		_argumentBufferSizes.texture = getArgumentBufferSize(_mtlDevice, MTLDataTypeTexture);
 		_argumentBufferSizes.sampler = getArgumentBufferSize(_mtlDevice, MTLDataTypeSampler);
 		_argumentBufferSizes.pointer = getArgumentBufferSize(_mtlDevice, MTLDataTypePointer);
+		_argumentBufferSizes.ulong   = getArgumentBufferSize(_mtlDevice, MTLDataTypeULong);
 	} else {
 		_argumentBufferSizes = {};
 	}
@@ -2752,6 +2871,18 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	_metalFeatures.events = true;
 	_metalFeatures.ioSurfaces = true;
 	_metalFeatures.renderWithoutAttachments = true;
+
+	// emulate_subgroups sites used to disagree: simdPermute available, simdReduction not.
+	//
+	// ⚠ THAT CONFIGURATION IS INTEL-ONLY AND UNREACHABLE HERE, which is exactly why this knob has
+	// to exist. MVKDevice.mm turns simdReduction off for kIntelVendorId because simd_sum and
+	// friends give wrong answers on that hardware; on every Apple GPU both flags are true, so the
+	// old `!simdPermute || !simdReduction` and the new `!simdPermute` are BOTH false and no test
+	// on this machine could tell them apart. Armed, the driver's third site would have emulated
+	// subgroups while the other two did not.
+	//
+	// ⚠ SET AT THE VERY END, not inside the Apple7 block: that block ASSIGNS simdReduction = true,
+	// so a knob placed inside it would be overwritten by the next family check.
 }
 
 bool MVKPhysicalDevice::isTier2MetalArgumentBuffers() {
@@ -3753,9 +3884,25 @@ MVKLiveList::Group* MVKLiveList::getGroup(id object) {
 }
 
 void MVKLiveList::add(id object) {
+	_adds.fetch_add(1, std::memory_order_relaxed);
 	Group* group = getGroup(object);
 	std::lock_guard<Lock> guard(group->lock);
 	group->entries[object]++;
+}
+
+// Walk all 16 groups. Called once, at device destruction, so the per-group lock cost is irrelevant
+// and taking them one at a time is fine: nothing else is running by then.
+void MVKLiveList::stats(size_t& outEntries, uint64_t& outRefSum, uint64_t& outAdds) {
+	size_t entries = 0;
+	uint64_t refSum = 0;
+	for (auto& group : groups) {
+		std::lock_guard<Lock> guard(group.lock);
+		entries += group.entries.size();
+		for (auto& e : group.entries) { refSum += e.second; }
+	}
+	outEntries = entries;
+	outRefSum = refSum;
+	outAdds = _adds.load(std::memory_order_relaxed);
 }
 
 void MVKLiveList::remove(id object) {

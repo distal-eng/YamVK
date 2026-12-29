@@ -611,4 +611,4 @@ private:
 	bool _shouldAccumulate = false;
 };
 
-
+/** Test diagnostic knob skipping cold IOSurface-backed texture useResource emission. */

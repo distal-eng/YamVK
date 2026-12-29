@@ -1,4 +1,3 @@
-// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKImage.h
  *
@@ -17,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKResource.h"
@@ -26,6 +26,7 @@
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 
 #import <IOSurface/IOSurfaceRef.h>
 
@@ -44,6 +45,20 @@ typedef struct {
     VkImageSubresource subresource;
     VkSubresourceLayout layout;
     VkImageLayout layoutState;
+	/**
+	 * . ONE-SHOT: true from creation iff initialLayout was VK_IMAGE_LAYOUT_PREINITIALIZED, and
+	 * consumed by the FIRST vkTransitionImageLayout that names this subresource, whatever that
+	 * transition's oldLayout is.
+	 *
+	 * ⚠ IT IS A LATCH RATHER THAN A PREDICATE, AND THE 384 CASES THAT DEMANDED IT ARE NAMED IN
+	 * MVKImage::hostTransitionLayout(). PREINITIALIZED does not describe a synchronisation state;
+	 * it says the CONTENT IS IN THE HOST'S MAPPING AND NOT YET IN THE TEXTURE, which is true at
+	 * most once and stops being true the moment anything writes the texture. `layoutState` cannot
+	 * carry this: a caller may legally transition an image INTO PREINITIALIZED (the CTS does), so
+	 * a driver keying only on the layout would push a second time over content the DEVICE
+	 * produced and destroy it.
+	 */
+	bool preinitPushPending;
 } MVKImageSubresource;
 
 class MVKImagePlane : public MVKBaseObject {
@@ -58,6 +73,12 @@ public:
 
     /** Returns a Metal texture that interprets the pixels in the specified format. */
     id<MTLTexture> getMTLTexture(MTLPixelFormat mtlPixFmt);
+
+    struct MVKDetachedPlaneTextures {
+        id<MTLTexture> baseTex = nil;
+        id<MTLTexture> retiredMemorylessTex = nil;
+        MVKSmallVector<id<MTLTexture>, 4> views;
+    };
 
     void releaseMTLTexture();
 
@@ -91,9 +112,41 @@ protected:
     uint32_t _bytesPerBlock;
     MTLPixelFormat _mtlPixFmt;
     id<MTLTexture> _mtlTexture;
+    id<MTLTexture> _retiredMemorylessMTLTexture = nil;
+    /**
+     * The format view CURRENTLY in use for each foreign pixel format.
+     *
+     * ⚠ Read and written ONLY under _image->_lock. It used to carry an unlocked
+     * `_mtlTextureViews[fmt]` fast path, which is not a read at all:
+     * std::unordered_map::operator[] INSERTS on a miss, so that line structurally mutated the
+     * map — rehash included — concurrently with the locked writers. See MVKImage.mm.
+     */
     std::unordered_map<NSUInteger, id<MTLTexture>> _mtlTextureViews;
+    /**
+     * Format views retired because the swapchain image's drawable rotated out from under
+     * them. Kept (retained, live-listed) until releaseMTLTexture: an in-flight command
+     * buffer may still reference a retired view, so it cannot be released mid-frame.
+     *
+     * ⚠ OWNERSHIP. Every view built by newTextureViewWithPixelFormat: carries exactly one +1,
+     * owned by exactly ONE of _mtlTextureViews / _retiredMTLTextureViews at any moment.
+     * Retiring MOVES it here; recycling MOVES it back and ERASES the entry here.
+     * releaseMTLTexture() releases both containers, so a view left in both is released twice
+     * against one +1. Recycling must also NOT call getLiveResources().add() again: that list is
+     * refcounted and its add/remove pair straddles CREATE and DESTROY, not container moves.
+     *
+     * ⚠ THE RECYCLE KEY is the view's own `.parentTexture` (plus `.pixelFormat`), which is right
+     * HERE only because these views are built directly over the image's texture — unlike
+     * MVKImageViewPlane, whose 2D-view-of-3D and block-texel views sit on a heap ALIAS that makes
+     * parentTexture structurally wrong. The key needs no separate
+     * retain: a texture view holds a strong reference to its parent (measured: retainCount 1 -> 2,
+     * parent outlives the creator's release), so a retired view's parentTexture cannot dangle
+     * while the view itself is retained — which is until the image dies.
+     */
+    MVKSmallVector<id<MTLTexture>, 2> _retiredMTLTextureViews;
     MVKSmallVector<MVKImageSubresource, 1> _subresources;
     HeapAllocation _heapAllocation;
+    std::atomic<uint64_t> _mtlResourceID{0};
+    std::atomic<uint64_t> _mtlTexelBufferGPUAddress{0};
 };
 
 
@@ -188,6 +241,9 @@ public:
 	/** Returns whether this image is allowed to alias another image. */
 	bool getIsAliasable() { return _isAliasable; }
 
+	/** Returns whether this image uses a direct Metal 4 placement-sparse MTLTexture. */
+	bool useDirectPlacementSparseTexture() const { return _isDirectPlacementSparse; }
+
 	/**  Returns the 3D extent of this image at the specified mipmap level. */
 	VkExtent3D getExtent3D(uint8_t planeIndex = 0, uint32_t mipLevel = 0);
 
@@ -271,6 +327,16 @@ public:
 	/** Host-copy the content of an image from memory using the CPU. */
 	VkResult copyMemoryToImage(const VkCopyMemoryToImageInfo* pCopyMemoryToImageInfo);
 
+	/**
+	 * Applies one vkTransitionImageLayout transition.
+	 *
+	 * Metal has no image layouts, so this is a no-op for every oldLayout but one: a transition
+	 * OUT OF VK_IMAGE_LAYOUT_PREINITIALIZED is the point at which the application's own writes
+	 * into the mapped memory become the image's content, and on this driver it is the only
+	 * event between that write and any use of the image. See the definition for the measurement.
+	 */
+	VkResult hostTransitionLayout(const VkHostImageLayoutTransitionInfo& transition);
+
 
 #pragma mark Metal
 
@@ -312,6 +378,15 @@ public:
      * or nil if no IOSurface has been set via useIOSurface().
      */
     IOSurfaceRef getIOSurface();
+
+	/** Returns whether this image may be backed by an IOSurface or swapchain drawable. */
+	inline bool mayHaveIOSurface() const { return _mayHaveIOSurface.load(std::memory_order_acquire); }
+
+	/** Marks this image as potentially backed by an IOSurface or swapchain drawable. */
+	inline void markMayHaveIOSurface() { _mayHaveIOSurface.store(true, std::memory_order_release); }
+
+	/** MoltenVK (MetalFX): Dekker seq_cst registration & teardown flags, monotonic backing epoch, and locked plane retain. */
+	inline void markHasMetalFXViewRegistrations() { _hasMetalFXViewRegistrations.store(true, std::memory_order_seq_cst); }
 
 	/** Returns the Metal pixel format of this image. */
 	inline MTLPixelFormat getMTLPixelFormat(uint8_t planeIndex = 0) { return _planes[planeIndex]->_mtlPixFmt; }
@@ -397,6 +472,7 @@ protected:
     bool _hasChromaSubsampling;
 	bool _isLinear;
 	bool _isAliasable;
+	std::atomic<bool> _mayHaveIOSurface{false};
 	std::atomic<bool> _hasMaterializedMemorylessBacking{false};
 	bool _hasExtendedUsage;
 	bool _hasMutableFormat;
@@ -405,6 +481,8 @@ protected:
 	bool _is2DViewOn3DImageCompatible = false;
 	bool _isBlockTexelViewCompatible = false;
 	bool _isSparse = false;
+	bool _isDirectPlacementSparse = false;
+	std::atomic<bool> _hasMetalFXViewRegistrations{false};
 };
 
 
@@ -510,6 +588,7 @@ protected:
 	MVKSwapchainSignaler getPresentationSignaler();
 
 	id<CAMetalDrawable> _mtlDrawable = nil;
+
 	id<MTLTexture> _mtlTextureHeadless = nil;
 	MVKSwapchainImageAvailability _availability;
 	MVKSmallVector<MVKSwapchainSignaler, 1> _availabilitySignalers;
@@ -545,6 +624,29 @@ public:
 #pragma mark -
 #pragma mark MVKImageViewPlane
 
+/**
+ * ⚠ A DIAGNOSTIC THE ALIAS PLACEMENT CAPTURES UNDER A LOCK AND EMITS AFTER IT.
+ *
+ * MVKImageViewPlane::newMTLTextureFromBaseMTLTexture() runs with MVKImageView::_lock held (its one
+ * caller, getMTLTexture, takes it before calling), and the refusal path reports clearly. A
+ * `reportWarning` there would be a blocking write to stderr — plus app-supplied
+ * VkDebugUtilsMessengerEXT callbacks — with a non-reentrant, timeout-free lock held, parking every
+ * other holder behind a pipe. lock-safety static checks caught
+ * exactly that on the first build of the fix, which is what this type exists for.
+ *
+ * The placement formats into `text` (snprintf is not I/O); the object is declared BEFORE the scoped
+ * lock in getMTLTexture(), so C++'s reverse-order destruction emits it AFTER the unlock, on EVERY
+ * return path out of that function — which is the property a hand-placed emit before each of its
+ * three returns would not have.
+ *
+ * Note: the wording above is load-bearing so lock-order static checks discover lock-bearing
+ * files with a grep for the scoped-lock type names, and this header has no lock of its own. Writing
+ * that type name here (even in a comment) puts MVKImage.h in the discovered set while the region
+ * tracker finds nothing in it, and the gate FAILS on the two methods disagreeing — measured, not
+ * predicted, on the first draft of this comment. Say "scoped lock", never the type.
+ */
+struct MVKDeferredPlaneWarning;
+
 class MVKImageViewPlane : public MVKBaseDeviceObject {
 
 	/** Returns the Vulkan API opaque object controlling this object. */
@@ -566,6 +668,7 @@ protected:
     void initializeMTLTexture(id<MTLTexture> mtlTexture);
     id<MTLTexture> newMTLTexture();
     id<MTLTexture> newMTLTextureFromBaseMTLTexture(id<MTLTexture> baseMTLTexture);
+    bool usesHeapAliasView(bool* pIs2dViewOf3d = nullptr, bool* pIsBlockTexelView = nullptr);
     bool matchesMTLTextureViewBase(id<MTLTexture> mtlTexture);
     VkResult initSwizzledMTLPixelFormat(const VkImageViewCreateInfo* pCreateInfo);
     MVKImageViewPlane(MVKImageView* imageView, uint8_t planeIndex, MTLPixelFormat mtlPixFmt, const VkImageViewCreateInfo* pCreateInfo);
@@ -573,6 +676,60 @@ protected:
     friend MVKImageView;
     MVKImageView* _imageView;
 	id<MTLTexture> _mtlTexture;
+	std::atomic<id<MTLTexture>> _mtlTextureBase;
+	std::atomic<uint64_t> _mtlTextureResourceID{0};
+	std::atomic<uint64_t> _mtlTexelBufferGPUAddress{0};
+	std::atomic<uint64_t> _cacheSeq{0};
+	/**
+	 * The IOSurfaceGetID of the current base, recorded when the base is published
+	 * so matchesMTLTextureViewBase()'s equivalence clause never has to message the
+	 * recorded base pointer — which, now that the sweep below actually frees outgoing pairs,
+	 * could be a stale load of freed memory in a lock-free reader. PLAIN, not atomic, on
+	 * purpose: it is written under _imageView->_lock beside the base publish, and read only by
+	 * the full predicate, which since the same change runs exclusively under that lock (the
+	 * unlocked fast path is pointer-equality only). 0 = the base carries no IOSurface.
+	 *
+	 * _mtlTextureBaseSurfPlane narrows the equivalence to same-plane matches
+	 * ): two textures over different planes of one multi-planar surface report the SAME
+	 * IOSurfaceGetID (measured), so the ID alone false-matches
+	 * across planes, which unlike the same-plane re-wrap is different memory in a different
+	 * format. Same locking rules as the ID.
+	 */
+	uint32_t _mtlTextureBaseSurfID = 0;
+	NSUInteger _mtlTextureBaseSurfPlane = 0;
+	/**
+	 * EVERY texture view this plane has derived — swapchain and non-swapchain alike — as
+	 * {base, view} pairs. This container OWNS both halves: the view is retained when created and
+	 * the base is retained alongside it; both are released by sweepRotatedViews() when a
+	 * NON-swapchain base is stepped off (see below), and whatever remains is released in
+	 * ~MVKImageViewPlane(). _mtlTexture is never more than an alias into an entry.
+	 *
+	 * ⚠ The key is the IMAGE TEXTURE THE VIEW WAS DERIVED FROM, which is NOT the view's
+	 * parentTexture: for a 2D-view-of-3D or a block-texel view, newMTLTextureFromBaseMTLTexture()
+	 * builds the view over a heap ALIAS texture, so parentTexture is the alias and matching on it
+	 * is exactly the bug this design replaced. Key on the base.
+	 *
+	 * Reclamation is split by image kind:
+	 *
+	 * SWAPCHAIN images park and never sweep. A drawable rotates out from under views while prior
+	 * frames are in flight, so an outgoing pair cannot be freed at detection; the pool is small
+	 * and closed and the recycle scan bounds the list at pool depth. Freed at destruction.
+	 *
+	 * NON-swapchain images sweep at detection. Their base changes ONLY via the deprecated
+	 * mid-life rebase API (vkSetMTLTextureMVK / vkUseIOSurfaceMVK — every in-driver caller runs
+	 * inside vkCreateImage), and that rebase is CALLER-SYNCHRONISED per mvk_deprecated_api.h
+	 * (by contract no submitted work referencing the image is in flight at
+	 * the rebase, so at the next resolve the outgoing pair is unreferenced and
+	 * sweepRotatedViews() frees it. Size therefore stays 1 where it used to grow one pair
+	 * (+ one pinned base, 16.7 MB each at 2048×2048 RGBA8 — measured) per rebase, unboundedly.
+	 */
+	struct MVKRotatedTextureView {
+		id<MTLTexture> base = nil;
+		id<MTLTexture> view = nil;
+		MTLResourceID resourceID = {0};
+		uint64_t texelBufferGPUAddress = 0;
+	};
+	MVKSmallVector<MVKRotatedTextureView, 4> _rotatedViews;
 	VkComponentMapping _componentSwizzle;
     MTLPixelFormat _mtlPixFmt;
 	uint8_t _planeIndex;
@@ -602,6 +759,9 @@ public:
 	/** Return the underlying image. */
 	MVKImage* getImage() { return _image; }
 
+	/** Returns whether the underlying image may be backed by an IOSurface or swapchain drawable. */
+	inline bool mayHaveIOSurface() const { return _image && _image->mayHaveIOSurface(); }
+
 #pragma mark Metal
 
 	/** Returns the Metal texture underlying this image view.  */
@@ -621,6 +781,11 @@ public:
 
 	/** Returns the number of planes of this image view. */
 	uint8_t getPlaneCount() { return _planes.size(); }
+
+	/** Returns whether planeIndex resolves through a heap-alias view (2D-view-of-3D or block-texel view). */
+	bool usesHeapAliasView(uint32_t planeIndex = 0) {
+		return planeIndex < _planes.size() && _planes[planeIndex]->usesHeapAliasView();
+	}
 
 	/** Returns the Metal texture type of this image view. */
 	MTLTextureType getMTLTextureType() { return _mtlTextureType; }
@@ -756,3 +921,20 @@ protected:
 	MVKSamplerYcbcrConversion* _ycbcrConversion;
 	bool _requiresConstExprSampler;
 };
+
+
+#pragma mark -
+#pragma mark Host-copy steering, shared with MVKPhysicalDevice
+
+/**
+ *
+ * Note: this declaration exists so the knob stays single-sourced. The steering in
+ * MVKImagePlane::getMTLTexture() refuses a placement heap to an OPTIMAL host-transfer image, and
+ * MVKPhysicalDevice::getImageFormatProperties() must report
+ * VkHostImageCopyDevicePerformanceQuery::identicalMemoryLayout = VK_FALSE for exactly that class —
+ * so both sites read the same guard through this one accessor rather than through two
+ * `getenv`-once statics that could disagree. The definition, and the knob's full brief, are in
+ * MVKImage.mm; keep host-copy steering and layout reporting in sync.
+ * advertisement, and the two are twins by construction.
+ */
+bool mvkImagePlaneNoHostShadowGuard();

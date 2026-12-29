@@ -24,6 +24,7 @@
 #include "MVKBitArray.h"
 #include "MVKInlineArray.h"
 #include <atomic>
+#include <cstdlib>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -261,6 +262,24 @@ struct MVKDescriptorBinding {
 	bool isVariable() const { return mvkIsAnyFlagEnabled(flags, MVK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT); }
 };
 
+/**
+ * Cold sparse entry for an IOSurface-backed MTLTexture written into a Metal 3 argument-buffer
+ * descriptor set on a residency-set device . Retained (+1) while stored so partially-bound
+ * sets whose unused imageView/image was destroyed never dereference a dangling id<MTLTexture>.
+ */
+struct MVKDescriptorSetIOSurfaceEntry {
+	id<MTLTexture> mtlTexture;          /**< Non-nil, +1 ObjC retained while in [0..ioSurfaceCount). */
+	uint32_t binding;                   /**< Vulkan binding number. */
+	uint32_t elementIndex;              /**< Vulkan array element index (0 .. descriptorCount-1). */
+	VkShaderStageFlags stageFlags;      /**< MVKDescriptorBinding::stageFlags. */
+	uint8_t planeIndex;                 /**< 0..2 for multi-planar YCbCr IOSurfaces, 0 otherwise. */
+	uint8_t isWritable;                 /**< 1 = MTLResourceUsageRead|Write (STORAGE_IMAGE), 0 = Read. */
+	uint16_t _pad;
+};
+static_assert(sizeof(MVKDescriptorSetIOSurfaceEntry) == 24, "MVKDescriptorSetIOSurfaceEntry is 24 bytes.");
+static_assert(alignof(MVKDescriptorSetIOSurfaceEntry) == 8, "MVKDescriptorSetIOSurfaceEntry is 8-byte aligned.");
+void mvkRecordIOSurfWriterLockAcquired();
+
 #pragma mark - MVKDescriptorSetLayout
 
 /** Holds and manages the lifecycle of a MTLArgumentEncoder. */
@@ -385,6 +404,9 @@ public:
 		assert(!isMainGPUBufferVariable());
 		return *_mtlArgumentEncoder;
 	}
+
+	/** Returns whether this layout has image bindings that can hold IOSurface-backed textures . */
+	bool hasIOSurfaceCandidateBindings() const { return _flags.has(Flag::HasIOSurfaceCandidateBindings); }
 
 	enum class Flag {
 		IsPushDescriptorSetLayout,         /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
@@ -561,6 +583,9 @@ protected:
 private:
 	uint32_t _gpuBufferAlignment = 0;
 	uint32_t _cpuBufferAlignment = 0;
+	/** Does this pool contain an inline uniform block? Only used to decide whether the per-set
+	 *  DP.s observability record is worth emitting — see mvkDescPoolObsLog in the .mm. */
+	bool _hasInlineUniformBlock = false;
 	uint32_t _numAllocatedDescriptorSets = 0;
 	uint32_t _cpuBufferUsed = 0;
 	uint32_t _gpuBufferUsed = 0;

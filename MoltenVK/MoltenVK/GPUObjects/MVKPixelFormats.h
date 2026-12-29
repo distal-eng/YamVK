@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKBaseObject.h"
@@ -206,6 +207,12 @@ public:
 
 	/** Returns whether the specified Metal MTLPixelFormat is a PVRTC format. */
 	bool isPVRTCFormat(MTLPixelFormat mtlFormat);
+
+	/** Returns whether the specified Metal MTLPixelFormat is an sRGB format. */
+	bool isSRGBFormat(MTLPixelFormat mtlFormat);
+
+	/** Returns whether the specified Metal MTLPixelFormat is a floating-point (or XR fixed-float) color attachment format. */
+	bool isFloatingPointColorFormat(MTLPixelFormat mtlFormat);
 
 	/**
 	 * Returns whether the VkFormat only differs from the MTLPixelFormat in that one may be the sRGB

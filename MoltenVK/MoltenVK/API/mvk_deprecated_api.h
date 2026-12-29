@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #ifndef __mvk_deprecated_api_h_
 #define __mvk_deprecated_api_h_ 1
 
@@ -164,6 +165,10 @@ typedef struct {
     VkSampleCountFlags supportedSamplePosCounts;    /**< A bitmask identifying the sample counts for which the device supports sample positions. */
     VkBool32 depthBoundsTest;                       /**< If true, depth bounds test is supported. */
 	VkDeviceSize mtlConstantBufferAlignment;		/**< Minimum Metal constant buffer offset alignment (in bytes). */
+    VkBool32 accelerationStructures;                /**< If true, acceleration structure building is supported. */
+    VkBool32 placementSparse;                       /**< If true, Metal 4 placement sparse buffers and textures are supported. */
+    VkBool32 textureViewMinLOD;                     /**< If true, MTLTextureViewDescriptor.minLOD clamping is supported (Apple11 + OS 27.0+). */
+    VkBool32 rgbTextureBuffers;                     /**< If true, 3-component RGB texture buffer formats are supported (Apple11 + OS 27.0+). */
 } MVKPhysicalDeviceMetalFeatures;
 
 
@@ -295,7 +300,17 @@ void VKAPI_CALL vkGetMTLDeviceMVK(
  * Any differences in the properties of mtlTexture and this image will modify the
  * properties of this image.
  *
- * If a MTLTexture has already been created for this image, it will be destroyed.
+ * If a MTLTexture has already been created for this image, it will be destroyed,
+ * immediately, along with any Metal texture views that were derived from it. The
+ * application must therefore ensure that all submitted commands that refer to this
+ * image, either directly or via a VkImageView, have completed execution before this
+ * call — the same obligation vkDestroyImage carries — and must treat previously
+ * recorded command buffers and previously written descriptor sets that reference the
+ * image or its views as stale: re-record and re-write them before the next use.
+ * Calling this function while such commands are executing results in undefined
+ * behavior: depending on how the in-flight work references the image, submitted
+ * commands may complete against the destroyed texture's memory, or fail with
+ * device loss.
  *
  * Returns VK_SUCCESS.
  *
@@ -355,7 +370,17 @@ void VKAPI_CALL vkGetMTLCommandQueueMVK(
  * If ioSurface is null, this image will create and use an IOSurface
  * whose properties are compatible with the properties of this image.
  *
- * If a MTLTexture has already been created for this image, it will be destroyed.
+ * If a MTLTexture has already been created for this image, it will be destroyed,
+ * immediately, along with any Metal texture views that were derived from it. The
+ * application must therefore ensure that all submitted commands that refer to this
+ * image, either directly or via a VkImageView, have completed execution before this
+ * call — the same obligation vkDestroyImage carries — and must treat previously
+ * recorded command buffers and previously written descriptor sets that reference the
+ * image or its views as stale: re-record and re-write them before the next use.
+ * Calling this function while such commands are executing results in undefined
+ * behavior: depending on how the in-flight work references the image, submitted
+ * commands may complete against the destroyed texture's memory, or fail with
+ * device loss.
  *
  * IOSurfaces are supported on the following platforms:
  *   -  macOS 10.11 and above
