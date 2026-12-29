@@ -201,21 +201,25 @@ void MVKRenderSubpass::populateMTLRenderPassDescriptor(MTLRenderPassDescriptor* 
 													   MVKArrayRef<MVKImageView*const> attachments,
 													   MVKArrayRef<const VkClearValue> clearValues,
 													   bool isRenderingEntireAttachment,
-													   bool loadOverride) {
+													   bool loadOverride,
+													   bool useUnfusedSubpass) {
 	MVKPixelFormats* pixFmts = _renderPass->getPixelFormats();
+	const bool useUnified = usesUnifiedGroupLayout(useUnfusedSubpass);
+	const MVKFusedSubpassGroup& group = getFusedSubpassGroup();
+	const bool isSingletonGroup = (!useUnified || group.firstSubpass == group.lastSubpass);
 
 	// Populate the Metal color attachments
-	uint32_t caCnt = getColorAttachmentCount();
+	uint32_t caCnt = useUnified ? group.unifiedColorSlotCount : getColorAttachmentCount();
 	uint32_t caUsedCnt = 0;
 	for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
-		uint32_t clrRPAttIdx = _colorAttachments[caIdx].attachment;
+		uint32_t clrRPAttIdx = useUnified ? group.unifiedColorRPAtts[caIdx] : _colorAttachments[caIdx].attachment;
         if (clrRPAttIdx != VK_ATTACHMENT_UNUSED) {
 			++caUsedCnt;
             MTLRenderPassColorAttachmentDescriptor* mtlColorAttDesc = mtlRPDesc.colorAttachments[caIdx];
 
             // If it exists, configure the resolve attachment first,
             // as it affects the store action of the color attachment.
-            uint32_t rslvRPAttIdx = caIdx < _resolveAttachments.size() ? _resolveAttachments[caIdx].attachment : VK_ATTACHMENT_UNUSED;
+            uint32_t rslvRPAttIdx = (isSingletonGroup && caIdx < _resolveAttachments.size()) ? _resolveAttachments[caIdx].attachment : VK_ATTACHMENT_UNUSED;
             bool hasResolveAttachment = (rslvRPAttIdx != VK_ATTACHMENT_UNUSED);
 			bool canResolveFormat = true;
 			if (hasResolveAttachment) {
@@ -241,7 +245,7 @@ void MVKRenderSubpass::populateMTLRenderPassDescriptor(MTLRenderPassDescriptor* 
 			if (clrMVKRPAtt->populateMTLRenderPassAttachmentDescriptor(mtlColorAttDesc, this, attachments[clrRPAttIdx],
                                                                        isRenderingEntireAttachment,
                                                                        hasResolveAttachment, canResolveFormat,
-																	   false, loadOverride)) {
+																	   false, loadOverride, useUnified)) {
 				mtlColorAttDesc.clearColor = pixFmts->getMTLClearColor(clearValues[clrRPAttIdx].color, clrMVKRPAtt->getFormat());
 			}
 			if (isMultiview()) {
@@ -255,20 +259,22 @@ void MVKRenderSubpass::populateMTLRenderPassDescriptor(MTLRenderPassDescriptor* 
 	}
 
 	// Populate the Metal depth attachment
-	uint32_t depthRPAttIdx = _depthAttachment.attachment;
+	const uint32_t fbLayerCount = framebuffer ? framebuffer->getLayerCount() : 0u;
+	uint32_t depthRPAttIdx = useUnified ? group.depthRPAtt : _depthAttachment.attachment;
 	if (depthRPAttIdx != VK_ATTACHMENT_UNUSED) {
 		MVKAttachmentDescription* depthMVKRPAtt = &_renderPass->_attachments[depthRPAttIdx];
 		MVKImageView* depthImage = attachments[depthRPAttIdx];
 
 		MVKImageView* depthRslvImage = nullptr;
-		uint32_t depthRslvRPAttIdx = _depthResolveAttachment.attachment;
+		uint32_t depthRslvRPAttIdx = isSingletonGroup ? _depthResolveAttachment.attachment : VK_ATTACHMENT_UNUSED;
 		if (depthRslvRPAttIdx != VK_ATTACHMENT_UNUSED) {
 			depthRslvImage = attachments[depthRslvRPAttIdx];
 		}
 
 		MTLRenderPassDepthAttachmentDescriptor* mtlDepthAttDesc = mtlRPDesc.depthAttachment;
 		bool hasDepthResolve = depthRslvRPAttIdx != VK_ATTACHMENT_UNUSED && _depthResolveMode != VK_RESOLVE_MODE_NONE;
-		if (hasDepthResolve) {
+		bool canResolveDepth = hasDepthResolve && !needsShaderDepthResolve(isRenderingEntireAttachment, attachments, passIdx, fbLayerCount);
+		if (canResolveDepth) {
 			depthRslvImage->populateMTLRenderPassAttachmentDescriptorResolve(mtlDepthAttDesc);
 			mtlDepthAttDesc.depthResolveFilter = mvkMTLMultisampleDepthResolveFilterFromVkResolveModeFlagBits(_depthResolveMode);
 			if (isMultiview()) {
@@ -277,8 +283,8 @@ void MVKRenderSubpass::populateMTLRenderPassDescriptor(MTLRenderPassDescriptor* 
 		}
 		if (depthMVKRPAtt->populateMTLRenderPassAttachmentDescriptor(mtlDepthAttDesc, this, depthImage,
 																	 isRenderingEntireAttachment,
-																	 hasDepthResolve, true,
-																	 false, loadOverride)) {
+																	 hasDepthResolve, canResolveDepth,
+																	 false, loadOverride, useUnified)) {
 			mtlDepthAttDesc.clearDepth = pixFmts->getMTLClearDepthValue(clearValues[depthRPAttIdx].depthStencil);
 		}
 		if (isMultiview()) {
@@ -287,20 +293,21 @@ void MVKRenderSubpass::populateMTLRenderPassDescriptor(MTLRenderPassDescriptor* 
 	}
 
 	// Populate the Metal stencil attachment
-	uint32_t stencilRPAttIdx = _stencilAttachment.attachment;
+	uint32_t stencilRPAttIdx = useUnified ? group.stencilRPAtt : _stencilAttachment.attachment;
 	if (stencilRPAttIdx != VK_ATTACHMENT_UNUSED) {
 		MVKAttachmentDescription* stencilMVKRPAtt = &_renderPass->_attachments[stencilRPAttIdx];
 		MVKImageView* stencilImage = attachments[stencilRPAttIdx];
 
 		MVKImageView* stencilRslvImage = nullptr;
-		uint32_t stencilRslvRPAttIdx = _stencilResolveAttachment.attachment;
+		uint32_t stencilRslvRPAttIdx = isSingletonGroup ? _stencilResolveAttachment.attachment : VK_ATTACHMENT_UNUSED;
 		if (stencilRslvRPAttIdx != VK_ATTACHMENT_UNUSED) {
 			stencilRslvImage = attachments[stencilRslvRPAttIdx];
 		}
 
 		MTLRenderPassStencilAttachmentDescriptor* mtlStencilAttDesc = mtlRPDesc.stencilAttachment;
 		bool hasStencilResolve = (stencilRslvRPAttIdx != VK_ATTACHMENT_UNUSED && _stencilResolveMode != VK_RESOLVE_MODE_NONE);
-		if (hasStencilResolve) {
+		bool canResolveStencil = hasStencilResolve && !needsShaderStencilResolve(isRenderingEntireAttachment, attachments, passIdx, fbLayerCount);
+		if (canResolveStencil) {
 			stencilRslvImage->populateMTLRenderPassAttachmentDescriptorResolve(mtlStencilAttDesc);
 			mtlStencilAttDesc.stencilResolveFilter = mvkMTLMultisampleStencilResolveFilterFromVkResolveModeFlagBits(_stencilResolveMode);
 			if (isMultiview()) {
@@ -309,8 +316,8 @@ void MVKRenderSubpass::populateMTLRenderPassDescriptor(MTLRenderPassDescriptor* 
 		}
 		if (stencilMVKRPAtt->populateMTLRenderPassAttachmentDescriptor(mtlStencilAttDesc, this, stencilImage,
 																	   isRenderingEntireAttachment,
-																	   hasStencilResolve, true,
-																	   true, loadOverride)) {
+																	   hasStencilResolve, canResolveStencil,
+																	   true, loadOverride, useUnified)) {
 			mtlStencilAttDesc.clearStencil = pixFmts->getMTLClearStencilValue(clearValues[stencilRPAttIdx].depthStencil);
 		}
 		if (isMultiview()) {
@@ -338,29 +345,62 @@ void MVKRenderSubpass::populateMTLRenderPassDescriptor(MTLRenderPassDescriptor* 
 void MVKRenderSubpass::encodeStoreActions(MVKCommandEncoder* cmdEncoder,
                                           bool isRenderingEntireAttachment,
                                           MVKArrayRef<MVKImageView*const> attachments,
-                                          bool storeOverride) {
+                                          bool storeOverride,
+                                          bool useUnfusedSubpass) {
     if (!cmdEncoder->_mtlRenderEncoder) { return; }
 
 	MVKPixelFormats* pixFmts = _renderPass->getPixelFormats();
-    uint32_t caCnt = getColorAttachmentCount();
+	const bool useUnified = usesUnifiedGroupLayout(useUnfusedSubpass);
+	const MVKFusedSubpassGroup& group = getFusedSubpassGroup();
+	const bool isSingletonGroup = (!useUnified || group.firstSubpass == group.lastSubpass);
+
+    uint32_t caCnt = useUnified ? group.unifiedColorSlotCount : getColorAttachmentCount();
     for (uint32_t caIdx = 0; caIdx < caCnt; ++caIdx) {
-        uint32_t clrRPAttIdx = _colorAttachments[caIdx].attachment;
+        uint32_t clrRPAttIdx = useUnified ? group.unifiedColorRPAtts[caIdx] : _colorAttachments[caIdx].attachment;
         if (clrRPAttIdx != VK_ATTACHMENT_UNUSED) {
-			uint32_t rslvRPAttIdx = caIdx < _resolveAttachments.size() ? _resolveAttachments[caIdx].attachment : VK_ATTACHMENT_UNUSED;
+			uint32_t rslvRPAttIdx = (isSingletonGroup && caIdx < _resolveAttachments.size()) ? _resolveAttachments[caIdx].attachment : VK_ATTACHMENT_UNUSED;
 			bool hasResolveAttachment = (rslvRPAttIdx != VK_ATTACHMENT_UNUSED);
 			bool canResolveFormat = hasResolveAttachment && mvkAreAllFlagsEnabled(pixFmts->getCapabilities(attachments[rslvRPAttIdx]->getMTLPixelFormat()), kMVKMTLFmtCapsResolve);
-			_renderPass->_attachments[clrRPAttIdx].encodeStoreAction(cmdEncoder, this, attachments[clrRPAttIdx], isRenderingEntireAttachment, hasResolveAttachment, canResolveFormat, caIdx, false, storeOverride);
+			if (canResolveFormat && caIdx < MVKCommandEncoder::kMVKMaxColorAttachmentMaskBits &&
+				!cmdEncoder->isBoundRenderPassAttachmentResolvable(caIdx)) {
+				hasResolveAttachment = false; canResolveFormat = false;
+			}
+			_renderPass->_attachments[clrRPAttIdx].encodeStoreAction(cmdEncoder, this, attachments[clrRPAttIdx], isRenderingEntireAttachment, hasResolveAttachment, canResolveFormat, caIdx, caIdx, false, storeOverride, useUnified);
         }
     }
-	if (_depthAttachment.attachment != VK_ATTACHMENT_UNUSED) {
-		_renderPass->_attachments[_depthAttachment.attachment].encodeStoreAction(cmdEncoder, this, attachments[_depthAttachment.attachment], isRenderingEntireAttachment,
-																				 (_depthResolveAttachment.attachment != VK_ATTACHMENT_UNUSED && _depthResolveMode != VK_RESOLVE_MODE_NONE),
-																				 true, 0, false, storeOverride);
+	const uint32_t passIdx = cmdEncoder->getMultiviewPassIndex();
+	const uint32_t fbLayerCount = cmdEncoder->getFramebufferLayerCount();
+	uint32_t depthRPAttIdx = useUnified ? group.depthRPAtt : _depthAttachment.attachment;
+	if (depthRPAttIdx != VK_ATTACHMENT_UNUSED) {
+		bool hasDepthResolve = (isSingletonGroup && _depthResolveAttachment.attachment != VK_ATTACHMENT_UNUSED && _depthResolveMode != VK_RESOLVE_MODE_NONE);
+		bool canResolveDepth = hasDepthResolve && !needsShaderDepthResolve(isRenderingEntireAttachment, attachments, passIdx, fbLayerCount, false, cmdEncoder);
+		if (storeOverride && hasDepthResolve && canResolveDepth &&
+			!cmdEncoder->isBoundRenderPassAttachmentMemoryless(MVKCommandEncoder::kMVKDepthAttachmentMaskBit) &&
+			depthRPAttIdx < attachments.size() &&
+			_depthResolveAttachment.attachment < attachments.size() &&
+			isShaderDSResolveRequired(attachments[depthRPAttIdx], attachments[_depthResolveAttachment.attachment], false, passIdx, fbLayerCount, cmdEncoder)) {
+			canResolveDepth = false;
+			cmdEncoder->markDeferredUntrackedDSResolve();
+			cmdEncoder->markDeferredSubpassResolve();
+		}
+		_renderPass->_attachments[depthRPAttIdx].encodeStoreAction(cmdEncoder, this, attachments[depthRPAttIdx], isRenderingEntireAttachment,
+																 hasDepthResolve, canResolveDepth, 0, MVKCommandEncoder::kMVKDepthAttachmentMaskBit, false, storeOverride, useUnified);
 	}
-	if (_stencilAttachment.attachment != VK_ATTACHMENT_UNUSED) {
-		_renderPass->_attachments[_stencilAttachment.attachment].encodeStoreAction(cmdEncoder, this, attachments[_stencilAttachment.attachment], isRenderingEntireAttachment,
-																				   (_stencilResolveAttachment.attachment != VK_ATTACHMENT_UNUSED && _stencilResolveMode != VK_RESOLVE_MODE_NONE),
-																				   true, 0, true, storeOverride);
+	uint32_t stencilRPAttIdx = useUnified ? group.stencilRPAtt : _stencilAttachment.attachment;
+	if (stencilRPAttIdx != VK_ATTACHMENT_UNUSED) {
+		bool hasStencilResolve = (isSingletonGroup && _stencilResolveAttachment.attachment != VK_ATTACHMENT_UNUSED && _stencilResolveMode != VK_RESOLVE_MODE_NONE);
+		bool canResolveStencil = hasStencilResolve && !needsShaderStencilResolve(isRenderingEntireAttachment, attachments, passIdx, fbLayerCount, false, cmdEncoder);
+		if (storeOverride && hasStencilResolve && canResolveStencil &&
+			!cmdEncoder->isBoundRenderPassAttachmentMemoryless(MVKCommandEncoder::kMVKStencilAttachmentMaskBit) &&
+			stencilRPAttIdx < attachments.size() &&
+			_stencilResolveAttachment.attachment < attachments.size() &&
+			isShaderDSResolveRequired(attachments[stencilRPAttIdx], attachments[_stencilResolveAttachment.attachment], true, passIdx, fbLayerCount, cmdEncoder)) {
+			canResolveStencil = false;
+			cmdEncoder->markDeferredUntrackedDSResolve();
+			cmdEncoder->markDeferredSubpassResolve();
+		}
+		_renderPass->_attachments[stencilRPAttIdx].encodeStoreAction(cmdEncoder, this, attachments[stencilRPAttIdx], isRenderingEntireAttachment,
+																   hasStencilResolve, canResolveStencil, 0, MVKCommandEncoder::kMVKStencilAttachmentMaskBit, true, storeOverride, useUnified);
 	}
 }
 
@@ -471,6 +511,148 @@ static NSUInteger mvkGetTextureSliceCount(id<MTLTexture> tex) {
 	return (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray)
 	       ? (tex.arrayLength * 6u)
 	       : tex.arrayLength;
+}
+
+bool MVKRenderSubpass::canUseShaderDSResolve(MVKImageView* msaaView, MVKImageView* rslvView, bool isStencil,
+											 const MVKCommandEncoder* cmdEncoder) const {
+	if (mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT)) { return false; }
+	if (!msaaView || !rslvView || msaaView->getSampleCount() <= VK_SAMPLE_COUNT_1_BIT) { return false; }
+	MVKImage* msaaImg = msaaView->getImage();
+	MVKImage* rslvImg = rslvView->getImage();
+	if (!msaaImg || !rslvImg) { return false; }
+	const uint32_t dsBit = isStencil
+		? MVKCommandEncoder::kMVKStencilAttachmentMaskBit
+		: MVKCommandEncoder::kMVKDepthAttachmentMaskBit;
+	const bool msaaIsMemoryless = cmdEncoder
+		? cmdEncoder->isBoundRenderPassAttachmentMemoryless(dsBit)
+		: msaaImg->hasMemorylessAttachmentBacking();
+	if (msaaIsMemoryless || rslvImg->hasMemorylessAttachmentBacking()) {
+		return false;
+	}
+	id<MTLTexture> srcTex = msaaImg->getMTLTexture(0);
+	if (!srcTex || (srcTex.usage != MTLTextureUsageUnknown && !mvkAreAllFlagsEnabled(srcTex.usage, MTLTextureUsageShaderRead))) {
+		return false;
+	}
+	MVKPixelFormats* pixFmts = _renderPass->getPixelFormats();
+	if (isStencil) {
+		if (!_renderPass->getMetalFeatures().stencilFeedback) { return false; }
+		MTLPixelFormat msaaBaseFmt = msaaImg->getMTLPixelFormat(0);
+		if (pixFmts->isDepthFormat(msaaBaseFmt) && pixFmts->isStencilFormat(msaaBaseFmt) &&
+			srcTex.usage != MTLTextureUsageUnknown && !mvkAreAllFlagsEnabled(srcTex.usage, MTLTextureUsagePixelFormatView)) {
+			return false;
+		}
+		return pixFmts->isStencilFormat(msaaView->getMTLPixelFormat()) &&
+		       pixFmts->isStencilFormat(rslvView->getMTLPixelFormat());
+	}
+	return pixFmts->isDepthFormat(msaaView->getMTLPixelFormat()) &&
+	       pixFmts->isDepthFormat(rslvView->getMTLPixelFormat());
+}
+
+bool MVKRenderSubpass::isShaderDSResolveRequired(MVKImageView* msaaView, MVKImageView* rslvView, bool isStencil,
+												 uint32_t passIdx, uint32_t fbLayerCount,
+												 const MVKCommandEncoder* cmdEncoder) const {
+	if (!canUseShaderDSResolve(msaaView, rslvView, isStencil, cmdEncoder)) { return false; }
+
+	// Trigger A: AGXMetal executes MTLStoreAction*MultisampleResolve on Untracked
+	// MSAA/resolve depth/stencil attachments via an un-fenced post-pass.
+	if (!false &&
+		_renderPass->getDevice()->barriersUseFences() &&
+		(msaaView->getImage()->getMTLHazardTrackingMode() == MTLHazardTrackingModeUntracked ||
+		 rslvView->getImage()->getMTLHazardTrackingMode() == MTLHazardTrackingModeUntracked)) {
+		return true;
+	}
+
+	// Trigger B (Apple9 Metal HW layered DS resolve bug): active on both Tracked and Untracked
+	// whenever layered rendering resolves depth/stencil into a non-zero starting slice.
+	uint32_t totalLayers = isMultiview() ? getViewCountInMetalPass(passIdx) : fbLayerCount;
+	if (totalLayers > 1u && _renderPass->getMetalFeatures().layeredRendering) {
+		uint32_t startView = isMultiview() ? getFirstViewIndexInMetalPass(passIdx) : 0u;
+		if (startView > 0u || (rslvView ? rslvView->getBaseArrayLayer() : 0u) > 0u || (msaaView ? msaaView->getBaseArrayLayer() : 0u) > 0u) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool MVKRenderSubpass::needsShaderDepthResolve(bool isRenderingEntireAttachment, MVKArrayRef<MVKImageView*const> attachments,
+											   uint32_t passIdx, uint32_t fbLayerCount, bool forceIfCandidate,
+											   const MVKCommandEncoder* cmdEncoder) {
+	if (_depthAttachment.attachment == VK_ATTACHMENT_UNUSED ||
+		_depthResolveAttachment.attachment == VK_ATTACHMENT_UNUSED ||
+		_depthResolveMode == VK_RESOLVE_MODE_NONE) {
+		return false;
+	}
+	if (_depthAttachment.attachment >= attachments.size() ||
+		_depthResolveAttachment.attachment >= attachments.size()) {
+		return false;
+	}
+	if (cmdEncoder && cmdEncoder->isBoundRenderPassAttachmentResolvable(MVKCommandEncoder::kMVKDepthAttachmentMaskBit) && !forceIfCandidate) {
+		return false;
+	}
+	MVKImageView* msaaView = attachments[_depthAttachment.attachment];
+	MVKImageView* rslvView = attachments[_depthResolveAttachment.attachment];
+	if (!isShaderDSResolveRequired(msaaView, rslvView, false, passIdx, fbLayerCount, cmdEncoder)) { return false; }
+	if (forceIfCandidate) { return true; }
+	bool isMemoryless = cmdEncoder
+		? cmdEncoder->isBoundRenderPassAttachmentMemoryless(MVKCommandEncoder::kMVKDepthAttachmentMaskBit)
+		: msaaView->getImage()->hasMemorylessAttachmentBacking();
+	MTLStoreAction sa = _renderPass->_attachments[_depthAttachment.attachment].getMTLStoreAction(
+		this, isRenderingEntireAttachment, isMemoryless, true, true, false, false);
+	return sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionMultisampleResolve;
+}
+
+bool MVKRenderSubpass::needsShaderStencilResolve(bool isRenderingEntireAttachment, MVKArrayRef<MVKImageView*const> attachments,
+												 uint32_t passIdx, uint32_t fbLayerCount, bool forceIfCandidate,
+												 const MVKCommandEncoder* cmdEncoder) {
+	if (_stencilAttachment.attachment == VK_ATTACHMENT_UNUSED ||
+		_stencilResolveAttachment.attachment == VK_ATTACHMENT_UNUSED ||
+		_stencilResolveMode == VK_RESOLVE_MODE_NONE) {
+		return false;
+	}
+	if (_stencilAttachment.attachment >= attachments.size() ||
+		_stencilResolveAttachment.attachment >= attachments.size()) {
+		return false;
+	}
+	if (cmdEncoder && cmdEncoder->isBoundRenderPassAttachmentResolvable(MVKCommandEncoder::kMVKStencilAttachmentMaskBit) && !forceIfCandidate) {
+		return false;
+	}
+	MVKImageView* msaaView = attachments[_stencilAttachment.attachment];
+	MVKImageView* rslvView = attachments[_stencilResolveAttachment.attachment];
+	if (!isShaderDSResolveRequired(msaaView, rslvView, true, passIdx, fbLayerCount, cmdEncoder)) { return false; }
+	if (forceIfCandidate) { return true; }
+	bool isMemoryless = cmdEncoder
+		? cmdEncoder->isBoundRenderPassAttachmentMemoryless(MVKCommandEncoder::kMVKStencilAttachmentMaskBit)
+		: msaaView->getImage()->hasMemorylessAttachmentBacking();
+	MTLStoreAction sa = _renderPass->_attachments[_stencilAttachment.attachment].getMTLStoreAction(
+		this, isRenderingEntireAttachment, isMemoryless, true, true, true, false);
+	return sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionMultisampleResolve;
+}
+
+bool MVKRenderSubpass::hasUnresolvableAttachments(MVKCommandEncoder* cmdEncoder, MVKArrayRef<MVKImageView*const> attachments) {
+	MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
+	if (!mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT)) {
+		size_t raCnt = _resolveAttachments.size();
+		for (uint32_t raIdx = 0; raIdx < raCnt; raIdx++) {
+			auto& ra = _resolveAttachments[raIdx];
+			auto& ca = _colorAttachments[raIdx];
+			if (ra.attachment != VK_ATTACHMENT_UNUSED && ca.attachment != VK_ATTACHMENT_UNUSED) {
+				MVKImageView* raImgView = attachments[ra.attachment];
+				if (!mvkAreAllFlagsEnabled(pixFmts->getCapabilities(raImgView->getMTLPixelFormat()), kMVKMTLFmtCapsResolve)) {
+					return true;
+				}
+			}
+		}
+	}
+	const bool deferredDS = cmdEncoder->hasDeferredUntrackedDSResolve();
+	const bool isEntire = cmdEncoder->isRenderingEntireAttachment();
+	const uint32_t passIdx = cmdEncoder->getMultiviewPassIndex();
+	const uint32_t fbLayerCount = cmdEncoder->getFramebufferLayerCount();
+	if (needsShaderDepthResolve(isEntire, attachments, passIdx, fbLayerCount, deferredDS, cmdEncoder) ||
+		needsShaderStencilResolve(isEntire, attachments, passIdx, fbLayerCount, deferredDS, cmdEncoder)) {
+		return true;
+	}
+	return false;
 }
 
 
@@ -1071,18 +1253,27 @@ bool MVKAttachmentDescription::populateMTLRenderPassAttachmentDescriptor(MTLRend
 																		 bool hasResolveAttachment,
 																		 bool canResolveFormat,
 																		 bool isStencil,
-																		 bool loadOverride) {
+																		 bool loadOverride,
+																		 bool useUnifiedGroup) {
+	if (attachment && attachment->getImage() &&
+		attachment->getImage()->hasMemorylessAttachmentBacking() &&
+		((hasResolveAttachment && !canResolveFormat) || requiresPersistentAttachmentBacking(subpass, attachment, isRenderingEntireAttachment, loadOverride, useUnifiedGroup))) {
+		attachment->getImage()->materializeMemorylessBacking();
+	}
+
 	// Populate from the attachment image view
 	attachment->populateMTLRenderPassAttachmentDescriptor(mtlAttDesc);
 
-	bool isMemorylessAttachment = attachment->getImage()->getMTLStorageMode() == MTLStorageModeMemoryless;
+	bool isMemorylessAttachment = mtlAttDesc.texture
+		? (mtlAttDesc.texture.storageMode == MTLStorageModeMemoryless)
+		: (attachment && attachment->getImage() && attachment->getImage()->hasMemorylessAttachmentBacking());
 	bool isResuming = mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_RESUMING_BIT);
 
 	// Only allow clearing of entire attachment if we're actually
 	// rendering to the entire attachment AND we're in the first subpass.
 	// If the renderpass was suspended, and is now being resumed, load the contents.
 	MTLLoadAction mtlLA;
-	if (loadOverride || isResuming || !isRenderingEntireAttachment || !isFirstUseOfAttachment(subpass)) {
+	if (loadOverride || isResuming || !isRenderingEntireAttachment || !isFirstUseOfAttachment(subpass, useUnifiedGroup)) {
 		mtlLA = MTLLoadActionLoad;
     } else {
         VkAttachmentLoadOp loadOp = isStencil ? _info.stencilLoadOp : _info.loadOp;
@@ -1108,8 +1299,10 @@ void MVKAttachmentDescription::encodeStoreAction(MVKCommandEncoder* cmdEncoder,
 												 bool hasResolveAttachment,
 												 bool canResolveFormat,
 												 uint32_t caIdx,
+												 uint32_t boundAttMaskBit,
 												 bool isStencil,
-												 bool storeOverride) {
+												 bool storeOverride,
+												 bool useUnifiedGroup) {
 	// For a combined depth-stencil format in an attachment with VK_IMAGE_ASPECT_STENCIL_BIT,
 	// the attachment format may have been swizzled to a stencil-only format. In this case,
 	// we must avoid either storing, or leaving unknown, the non-existent depth component.
@@ -1125,9 +1318,12 @@ void MVKAttachmentDescription::encodeStoreAction(MVKCommandEncoder* cmdEncoder,
 	}
 	bool isColorFormat = !(isDepthFormat || isStencilFormat);
 
-	bool isMemorylessAttachment = attachment->getImage()->getMTLStorageMode() == MTLStorageModeMemoryless;
+	bool isMemorylessAttachment = (boundAttMaskBit <= MVKCommandEncoder::kMVKStencilAttachmentMaskBit)
+		? cmdEncoder->isBoundRenderPassAttachmentMemoryless(boundAttMaskBit)
+		: (attachment && attachment->getImage() && attachment->getImage()->hasMemorylessAttachmentBacking());
 	MTLStoreAction storeAction = getMTLStoreAction(subpass, isRenderingEntireAttachment, isMemorylessAttachment,
-												   hasResolveAttachment, canResolveFormat, isStencil, storeOverride);
+												   hasResolveAttachment, canResolveFormat, isStencil, storeOverride,
+												   cmdEncoder, attachment, useUnifiedGroup);
 	if (isColorFormat) {
 		[cmdEncoder->_mtlRenderEncoder setColorStoreAction: storeAction atIndex: caIdx];
 	} else if (isDepthFormat && !isStencil) {

@@ -791,6 +791,7 @@ public:
 
 	MVKCommand* getHeadCommand() const { return _head; }
 	inline MVKCmdBeginRenderingBase* getActiveDynamicRenderingCmd() const { return _activeDynamicRenderingCmd; }
+	bool hasHoistStopper() const { return _hasHoistStopper; }
 	bool mayBindObjectMeshPipeline() const { return _hasObjectMeshPipelineBind; }
 	bool hasSecondaryInheritanceRenderingRemap() const {
 		return _hasSecondaryInheritanceColorAttachmentLocations ||
@@ -906,6 +907,9 @@ protected:
 typedef MVKSmallVector<MVKActivatedQuery, kMVKDefaultQueryCount> MVKActivatedQueryList;
 typedef std::unordered_map<MVKQueryPool*, MVKActivatedQueryList> MVKActivatedQueries;
 
+/** Census hook for pipeline creation. Called from MVKGraphicsPipeline. */
+void mvkDepthBoundsObsNotePipeline(bool staticEnable, bool dynEnable, bool dynRange);
+
 /** Indirect draw count & chunked multi-ICB capacity limits (Wave E ). */
 static constexpr uint32_t kMVKMaxIndirectDrawCount = 1u << 20;
 static constexpr uint32_t kMVKICBMinDrawCount = 64;
@@ -965,13 +969,29 @@ public:
 	MVKAttachmentlessPassDrawInfo analyzeSubpassDrawsForAttachmentlessPass(MVKCommandUse cmdUse);
 
 	/** Begins a Metal render pass for the current render subpass. */
-	void beginMetalRenderPass(MVKCommandUse cmdUse);
+	void beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEndTimestampLookAhead = true);
 
 	/** 
 	 * If a Metal render pass has started, and it needs to be restarted,
 	 * then end the existing Metal render pass, and start a new one.
+	 * When syncBoundPipelineMode is true, synchronizes fused/unfused and local-read encoder modes
+	 * with the currently bound graphics pipeline before opening/restarting the encoder.
 	 */
-	void restartMetalRenderPassIfNeeded();
+	void restartMetalRenderPassIfNeeded(bool syncBoundPipelineMode = true);
+
+	/**
+	 * Synchronizes active fused/unfused subpass and dynamic local-read encoder modes with the
+	 * currently bound graphics pipeline (early-returning on OOM/failed render pass).
+	 */
+	void syncSubpassEncoderModeForBoundPipeline();
+
+	/**
+	 * Closes the active internal Metal encoder (render, compute, or blit),
+	 * orders active helper stages against V/OM/F and prior Fragment store
+	 * against restarted Fragment load (without serializing Vertex/ObjectMesh
+	 * behind Fragment), and restarts the Metal render subpass.
+	 */
+	void restartInternalMetalRenderPass();
 
 	/**
 	 * Records fence barriers after closing an internal helper/render encoder
@@ -1100,7 +1120,7 @@ public:
 	void endCurrentMetalEncoding();
 
 	/** Ends encoding operations on the current Metal command encoder if it is a rendering encoder. */
-	void endMetalRenderEncoding();
+	void endMetalRenderEncoding(bool isSubpassEnd = false);
 
 	/**
 	 * Tracks a completion handler attached to the active Metal command buffer, deferring
@@ -1228,6 +1248,18 @@ public:
 	 */
 	void noteEncodingOutOfMemory();
 
+	/** pooled draw MTLIndirectCommandBuffers, returned to the pool when this command buffer completes. */
+	id<MTLIndirectCommandBuffer> getTempMeshDrawsICB(uint32_t cmdCount);
+	id<MTLIndirectCommandBuffer> getTempPlainDrawsICB(uint32_t cmdCount);
+
+	/**
+	 * Acquires pooled draw ICBs covering maxDrawCount in <= kMVKICBChunkCapacity chunks (K = 1..16).
+	 * All-or-nothing: on failure at any chunk, previously acquired chunks are returned synchronously
+	 * to _commandEncodingPool without queuing completion handlers.
+	 */
+	bool getTempDrawsICBs(uint32_t maxDrawCount, bool isMesh,
+						  id<MTLIndirectCommandBuffer>* outICBs, uint32_t& outChunkCount);
+
 	/**
 	 * Count-observation instrument (MVK_COUNT_OBS_FILE, disappearing-objects triage):
 	 * piggybacks a 4-byte GPU copy of an indirect-count draw's count word into a
@@ -1248,6 +1280,34 @@ public:
 	bool isCountObsArmed() const;
 	void observeZeroMaxIndirectCount(id<MTLBuffer> countBuf, VkDeviceSize countOfst);
 	bool ensureCountObsBuffer(const char* obsPath);
+
+	/**
+	 * Argument-content observation instrument (MVK_ARG_OBS_FILE, disappearing-objects triage):
+	 * for indirect-count draws at or above MVK_ARG_OBS_THRESHOLD, piggybacks a GPU snapshot of
+	 * the count word plus the leading MVK_ARG_OBS_MAXBYTES of the app's argument buffer into a
+	 * per-draw shared buffer, inside the caller's current compute encoder — the same data the
+	 * clamp/ICB-encode kernel consumes. On completion, the first `count` argument blocks are
+	 * XOR-folded per field lane (order-independent, so GPU compaction reorder does not alias
+	 * as churn) and logged one line per command buffer. No-op unless the env var names a file.
+	 */
+	void observeIndirectArgs(id<MTLComputeCommandEncoder> mtlEncoder,
+							 id<MTLBuffer> srcBuf, VkDeviceSize srcOfst,
+							 uint32_t srcStride, uint32_t argWords,
+							 id<MTLBuffer> countBuf, VkDeviceSize countOfst,
+							 uint32_t maxDrawCount, bool viaICB);
+
+	/**
+	 * MVK_ARG_OBS_LATE late re-read arm: re-samples every armed indirect-count draw's count
+	 * word and argument range from a fresh compute encoder that waits on — and then updates
+	 * — every barrier stage's current fence, so the read is ordered after all producer work
+	 * AND nothing encoded afterwards can race it.
+	 *
+	 * Called at every Metal encoder boundary (`atSessionEnd` false), which fills each armed
+	 * slot's lateBuf once, at the earliest point that is provably after the producer; and
+	 * again at the end of the encode session (`atSessionEnd` true), which fills endBuf, the
+	 * contamination probe. No-op unless the arm is enabled and a slot is armed.
+	 */
+	void flushLateArgObservations(bool atSessionEnd);
 
 	/**
 	 * writes the temp-allocation size census block (MVK_TEMPALLOC_OBS_FILE) and does NOT
@@ -1692,6 +1752,8 @@ public:
 
     /** Flushes any pending stage-timestamp samples whose start could not attach to a following Metal pass. */
     void flushPendingStageTimestamps();
+    void attachStageTimestampsToRenderPassDescriptor(MTLRenderPassDescriptor* mtlRPDesc, bool canLookAheadEnd);
+	void planSubpassMemorylessMaterialization(MVKCommand* subpassCmd, VkSubpassContents subpassContents);
 	bool initialRenderStateMayRestartMetalRenderPass(VkSampleCountFlagBits rpSamples, bool subpassStartsWithBindGfxPipe);
 	bool commandMayRestartMetalRenderPass(const MVKCommand* cmd, VkSampleCountFlagBits rpSamples,
 										  bool subpassHasInputOverlap, bool forTimestampLookAhead);
@@ -1861,7 +1923,17 @@ protected:
     void addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t query, uint32_t queryCount);
     void finishQueries();
 	inline void flushPendingQueryHostCopies();
+	uint32_t planCoalescedDynamicRenderingChain(const MVKCmdBeginRenderingBase* p1,
+												VkRenderingInfo& mergedInfo,
+												VkRenderingAttachmentInfo mergedColorAtts[kMVKMaxColorAttachmentCount],
+												VkRenderingAttachmentInfo& mergedDepthAtt,
+												VkRenderingAttachmentInfo& mergedStencilAtt,
+												MVKCommand*& outCoalescedEndCmd,
+												bool& outAnyHoistCandidate,
+												bool& outDisableEndTimestampLookAhead);
 	void setSubpass(MVKCommand* passCmd, VkSubpassContents subpassContents, uint32_t subpassIndex, MVKCommandUse cmdUse);
+	void syncSubpassEncoderModeFast();
+	void syncSubpassEncoderModeForBoundPipelineSlow(MVKGraphicsPipeline* gp);
 	void clearRenderArea(MVKCommandUse cmdUse);
 	bool hasMoreMultiviewPasses();
 	void beginNextMultiviewPass();

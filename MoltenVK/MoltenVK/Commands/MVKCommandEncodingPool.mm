@@ -31,28 +31,7 @@ using namespace std;
 
 MVKVulkanAPIObject* MVKCommandEncodingPool::getVulkanAPIObject() { return _commandPool->getVulkanAPIObject(); };
 
-
-// In order to provide thread-safety with minimal performance impact, each of these access
-// functions follows a 3-step pattern:
-//
-// 1) Retrieve resource without locking, and if it exists, return it.
-// 2) If it doesn't exist, lock, then test again if it exists, and if it does, return it.
-// 3) If it still does not exist, create and cache the resource, and return it.
-//
-// Step 1 handles the common case where the resource exists, without the expense of a lock.
-// Step 2 guards against a potential race condition where two threads get past Step 1 at
-// the same time, and then both barrel ahead onto Step 3.
-#define MVK_ENC_REZ_ACCESS(rezAccess, rezFactoryFunc)								\
-	auto rez = rezAccess;															\
-	if (rez) { return rez; }														\
-																					\
-	lock_guard<mutex> lock(_lock);													\
-	rez = rezAccess;																\
-	if (rez) { return rez; }														\
-																					\
-	rez = _commandPool->getDevice()->getCommandResourceFactory()->rezFactoryFunc;	\
-	rezAccess = rez;																\
-	return rez
+MVKDevice* MVKCommandEncodingPool::getDevice() const { return _commandPool ? _commandPool->getDevice() : nullptr; }
 id<MTLDevice> MVKCommandEncodingPool::getMTLDevice() const { return _commandPool ? _commandPool->getMTLDevice() : nil; }
 
 void MVKCommandEncodingPool::releaseMetalObject(id<NSObject> obj) const {
@@ -62,30 +41,36 @@ void MVKCommandEncodingPool::releaseMetalObject(id<NSObject> obj) const {
 	}
 }
 
-
 id<MTLRenderPipelineState> MVKCommandEncodingPool::getCmdClearMTLRenderPipelineState(MVKRPSKeyClearAtt& attKey) {
-	MVK_ENC_REZ_ACCESS(_cmdClearMTLRenderPipelineStates[attKey], newCmdClearMTLRenderPipelineState(attKey, _commandPool));
+	return getOrCreateMetalMapEntry(&MVKCommandEncodingPool::_cmdClearMTLRenderPipelineStates, attKey, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdClearMTLRenderPipelineState(attKey, _commandPool);
+	});
+}
+
+id<MTLRenderPipelineState> MVKCommandEncodingPool::getCmdResolveDSAttachmentMTLRenderPipelineState(const MVKRPSKeyResolveDSAtt& rpsKey) {
+	return getOrCreateMetalMapEntry(&MVKCommandEncodingPool::_cmdResolveDSMTLRenderPipelineStates, rpsKey, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdResolveDSAttachmentMTLRenderPipelineState(rpsKey, _commandPool);
+	});
 }
 
 id<MTLRenderPipelineState> MVKCommandEncodingPool::getCmdBlitImageMTLRenderPipelineState(MVKRPSKeyBlitImg& blitKey) {
-	MVK_ENC_REZ_ACCESS(_cmdBlitImageMTLRenderPipelineStates[blitKey], newCmdBlitImageMTLRenderPipelineState(blitKey, _commandPool));
+	return getOrCreateMetalMapEntry(&MVKCommandEncodingPool::_cmdBlitImageMTLRenderPipelineStates, blitKey, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdBlitImageMTLRenderPipelineState(blitKey, _commandPool);
+	});
 }
 
 id<MTLDepthStencilState> MVKCommandEncodingPool::getMTLDepthStencilState(bool useDepth, bool useStencil) {
-
-    if (useDepth && useStencil) {
-		MVK_ENC_REZ_ACCESS(_cmdClearDepthAndStencilDepthStencilState, newMTLDepthStencilState(useDepth, useStencil));
-    }
-
-    if (useDepth) {
-		MVK_ENC_REZ_ACCESS(_cmdClearDepthOnlyDepthStencilState, newMTLDepthStencilState(useDepth, useStencil));
-    }
-
-    if (useStencil) {
-		MVK_ENC_REZ_ACCESS(_cmdClearStencilOnlyDepthStencilState, newMTLDepthStencilState(useDepth, useStencil));
-    }
-
-	MVK_ENC_REZ_ACCESS(_cmdClearDefaultDepthStencilState, newMTLDepthStencilState(useDepth, useStencil));
+	id<MTLDepthStencilState> MVKCommandEncodingPool::* slot = &MVKCommandEncodingPool::_cmdClearDefaultDepthStencilState;
+	if (useDepth && useStencil) {
+		slot = &MVKCommandEncodingPool::_cmdClearDepthAndStencilDepthStencilState;
+	} else if (useDepth) {
+		slot = &MVKCommandEncodingPool::_cmdClearDepthOnlyDepthStencilState;
+	} else if (useStencil) {
+		slot = &MVKCommandEncodingPool::_cmdClearStencilOnlyDepthStencilState;
+	}
+	return getOrCreateMetalSlot(slot, [&]() {
+		return getDevice()->getCommandResourceFactory()->newMTLDepthStencilState(useDepth, useStencil);
+	});
 }
 
 MVKMTLBufferAllocation* MVKCommandEncodingPool::acquireMTLBufferAllocation(NSUInteger length, bool isPrivate, bool isDedicated) {
@@ -101,23 +86,109 @@ MVKMTLBufferAllocation* MVKCommandEncodingPool::acquireMTLBufferAllocation(NSUIn
 
 
 id<MTLDepthStencilState> MVKCommandEncodingPool::getMTLDepthStencilState(MVKMTLDepthStencilDescriptorData& dsData) {
-	MVK_ENC_REZ_ACCESS(_mtlDepthStencilStates[dsData], newMTLDepthStencilState(dsData));
+	return getOrCreateMetalMapEntry(&MVKCommandEncodingPool::_mtlDepthStencilStates, dsData, [&]() {
+		return getDevice()->getCommandResourceFactory()->newMTLDepthStencilState(dsData);
+	});
 }
 
 MVKImage* MVKCommandEncodingPool::getTransferMVKImage(MVKImageDescriptorData& imgData) {
-	MVK_ENC_REZ_ACCESS(_transferImages[imgData], newMVKImage(imgData));
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		auto it = _transferImages.find(imgData);
+		if (it != _transferImages.end() && it->second) {
+			return it->second;
+		}
+	}
+
+	MVKDevice* mvkDev = getDevice();
+	MVKImage* createdImg = mvkDev ? mvkDev->getCommandResourceFactory()->newMVKImage(imgData) : nullptr;
+	if (!createdImg) { return nullptr; }
+
+	MVKImage* duplicateImg = nullptr;
+	MVKImage* retImg = nullptr;
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		auto [it, inserted] = _transferImages.emplace(imgData, createdImg);
+		if (inserted || !it->second) {
+			it->second = createdImg;
+			retImg = createdImg;
+		} else {
+			duplicateImg = createdImg;
+			retImg = it->second;
+		}
+	}
+	if (duplicateImg) { mvkDev->destroyImage(duplicateImg, nullptr); }
+	return retImg;
 }
 
 MVKBuffer* MVKCommandEncodingPool::getTransferMVKBuffer(MVKBufferDescriptorData& buffData) {
-	MVK_ENC_REZ_ACCESS(_transferBuffers[buffData], newMVKBuffer(buffData, _transferBufferMemory[buffData]));
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		auto it = _transferBuffers.find(buffData);
+		if (it != _transferBuffers.end() && it->second) {
+			return it->second;
+		}
+	}
+
+	MVKDevice* mvkDev = getDevice();
+	MVKDeviceMemory* createdMem = nullptr;
+	MVKBuffer* createdBuff = mvkDev ? mvkDev->getCommandResourceFactory()->newMVKBuffer(buffData, createdMem) : nullptr;
+	if (!createdBuff) {
+		if (mvkDev && createdMem) { mvkDev->freeMemory(createdMem, nullptr); }
+		return nullptr;
+	}
+
+	MVKBuffer* duplicateBuff = nullptr;
+	MVKDeviceMemory* duplicateMem = nullptr;
+	MVKBuffer* retBuff = nullptr;
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		auto [it, inserted] = _transferBuffers.emplace(buffData, createdBuff);
+		if (inserted || !it->second) {
+			it->second = createdBuff;
+			auto [memIt, memInserted] = _transferBufferMemory.emplace(buffData, createdMem);
+			if (!memInserted && memIt->second && memIt->second != createdMem) {
+				duplicateMem = memIt->second;
+			}
+			memIt->second = createdMem;
+			retBuff = createdBuff;
+		} else {
+			duplicateBuff = createdBuff;
+			duplicateMem = createdMem;
+			retBuff = it->second;
+		}
+	}
+	if (duplicateBuff) { mvkDev->destroyBuffer(duplicateBuff, nullptr); }
+	if (duplicateMem) { mvkDev->freeMemory(duplicateMem, nullptr); }
+	return retBuff;
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdCopyBufferBytesMTLComputePipelineState() {
-	MVK_ENC_REZ_ACCESS(_mtlCopyBufferBytesComputePipelineState, newCmdCopyBufferBytesMTLComputePipelineState(_commandPool));
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlCopyBufferBytesComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdCopyBufferBytesMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdCopyBufferWordsMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlCopyBufferWordsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdCopyBufferWordsMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdObsCopyWordsMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlObsCopyWordsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdObsCopyWordsMTLComputePipelineState(_commandPool);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdFillBufferMTLComputePipelineState() {
-	MVK_ENC_REZ_ACCESS(_mtlFillBufferComputePipelineState, newCmdFillBufferMTLComputePipelineState(_commandPool));
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlFillBufferComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdFillBufferMTLComputePipelineState(_commandPool);
+	});
 }
 
 static constexpr uint32_t getRenderpassLoadStoreStateIndex(MVKFormatType type, bool isTextureArray) {
@@ -141,19 +212,61 @@ static constexpr uint32_t getRenderpassLoadStoreStateIndex(MVKFormatType type, b
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdClearColorImageMTLComputePipelineState(MVKFormatType type, bool isTextureArray) {
-	MVK_ENC_REZ_ACCESS(_mtlClearColorImageComputePipelineState[getRenderpassLoadStoreStateIndex(type, isTextureArray)], newCmdClearColorImageMTLComputePipelineState(type, _commandPool, isTextureArray));
+	uint32_t idx = getRenderpassLoadStoreStateIndex(type, isTextureArray);
+	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlClearColorImageComputePipelineState, idx, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdClearColorImageMTLComputePipelineState(type, _commandPool, isTextureArray);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdResolveColorImageMTLComputePipelineState(MVKFormatType type, bool isTextureArray) {
-	MVK_ENC_REZ_ACCESS(_mtlResolveColorImageComputePipelineState[getRenderpassLoadStoreStateIndex(type, isTextureArray)], newCmdResolveColorImageMTLComputePipelineState(type, _commandPool, isTextureArray));
+	uint32_t idx = getRenderpassLoadStoreStateIndex(type, isTextureArray);
+	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlResolveColorImageComputePipelineState, idx, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdResolveColorImageMTLComputePipelineState(type, _commandPool, isTextureArray);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectPopulateIndexesMTLComputePipelineState() {
-	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectPopulateIndexesComputePipelineState, newCmdDrawIndirectPopulateIndexesMTLComputePipelineState(_commandPool));
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlDrawIndirectPopulateIndexesComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdDrawIndirectPopulateIndexesMTLComputePipelineState(_commandPool);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed) {
-	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectConvertBuffersComputePipelineState[indexed ? 1 : 0], newCmdDrawIndirectConvertBuffersMTLComputePipelineState(indexed, _commandPool));
+	size_t idx = indexed ? 1u : 0u;
+	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlDrawIndirectConvertBuffersComputePipelineState, idx, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdDrawIndirectConvertBuffersMTLComputePipelineState(indexed, _commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdClampIndirectDrawCountMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlClampIndirectDrawCountComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdClampIndirectDrawCountMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdEncodeMeshDrawsICBMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlEncodeMeshDrawsICBComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdEncodeMeshDrawsICBMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdFinalizeMeshICBDualRangesMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlFinalizeMeshICBDualRangesComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdFinalizeMeshICBDualRangesMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdEncodeDrawsICBMTLComputePipelineState() {
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlEncodeDrawsICBComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdEncodeDrawsICBMTLComputePipelineState(_commandPool);
+	});
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdEncodeDrawsIndexedICBMTLComputePipelineState(MTLIndexType type) {
+	size_t idx = (type == MTLIndexTypeUInt16) ? 1u : 0u;
+	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlEncodeDrawsIndexedICBComputePipelineState, idx, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdEncodeDrawsIndexedICBMTLComputePipelineState(type, _commandPool);
+	});
 }
 
 // pow2-bucketed free-lists of draw ICBs — one pool per command-type set
@@ -226,30 +339,297 @@ static void mvkICBPoolStatNote(uint32_t bucket, bool hit, bool contended) {
 
 static_assert(MVKDeviceDrawICBPool::kBucketCount == MVKPooledDrawICBs::kBucketCount,
 			  "L1 and L2 draw ICB pools must agree on bucket count");
+static_assert(MVKDeviceDrawICBPool::kPlainICBBytesPerCommand == MVKPooledDrawICBs::kPlainICBBytesPerCommand,
+			  "L1 and L2 plain draw ICB pools must agree on per-command byte size");
+static_assert(MVKDeviceDrawICBPool::kMeshICBBytesPerCommand == MVKPooledDrawICBs::kMeshICBBytesPerCommand,
+			  "L1 and L2 mesh draw ICB pools must agree on per-command byte size");
+
+id<MTLIndirectCommandBuffer> MVKCommandEncodingPool::acquirePooledICB(MVKPooledDrawICBs MVKCommandEncodingPool::* poolMember,
+																			  uint32_t cmdCount,
+																			  MTLIndirectCommandType types,
+																			  bool isMesh) {
+	MVKCommandPool* commandPool = _commandPool;
+	uint32_t cap = mvkEnsurePowerOfTwo(cmdCount);	// 0 → 1, so bucket ≤ 31 for any uint32 count
+	uint32_t bucket = mvkPowerOfTwoExponent(cap);
+	MVKDevice* mvkDev = commandPool->getDevice();
+	const bool useDevPool = !false && (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) > 0);
+	if (useDevPool) { _usedDeviceDrawICBPool.store(true, std::memory_order_release); }
+	bool contended = false;
+	{
+		id<MTLIndirectCommandBuffer> hit = nil;
+		if (useDevPool && MVKDeviceDrawICBPool::usesDirectDevicePool(bucket)) {
+			hit = mvkDev->acquirePooledDrawICB(isMesh, bucket, contended);
+		} else {
+			{
+				// try_lock-first is the contention probe: `cont` counts acquires that would have
+				// blocked. The fallback lock() keeps behavior identical.
+				if (!_lock.try_lock()) {
+					contended = true;
+					_lock.lock();
+				}
+				std::lock_guard<std::mutex> adoptLock(_lock, std::adopt_lock);
+				assertLockHeld();
+				MVKPooledDrawICBs& pool = this->*poolMember;
+				uint8_t& n = pool.counts[bucket];
+				if (n > 0) {
+					hit = pool.icbs[bucket][--n];
+					pool.icbs[bucket][n] = nil;
+				}
+			}
+			if (!hit && useDevPool) {
+				bool l2Contended = false;
+				hit = mvkDev->acquirePooledDrawICB(isMesh, bucket, l2Contended);
+				contended = contended || l2Contended;
+			}
+		}
+		if (hit) {
+			mvkICBPoolStatNote(bucket, true, contended);
+			return hit;
+		}
+	}
+	MTLIndirectCommandBufferDescriptor* icbDesc = [MTLIndirectCommandBufferDescriptor new];	// temp retain
+	icbDesc.commandTypes = types;
+	// ⚠ TOTAL INHERIT is load-bearing (state audit earlier, edge case): with
+	// these two YES and every macOS-26 inherit* flag defaulting true, the ICB's commands
+	// cannot touch ANY encoder state, so executeCommandsInBuffer needs no post-execute
+	// state invalidation anywhere. If you flip an inherit flag (or set
+	// maxVertex/FragmentBufferBindCount to bake per-draw binds), you own adding that
+	// invalidation at the execute site (MVKCmdDraw.mm, mvkEncode*DrawsICB) — and it must
+	// be a forced pass restart, NOT a mirror reset: bindStateData value-compares against
+	// the mirror, so a mid-encoder mirror reset claims Metal defaults the live encoder
+	// does not hold and skips exactly the states the ICB just clobbered (profiling lesson,
+	// internal architecture).
+	icbDesc.inheritPipelineState = YES;
+	icbDesc.inheritBuffers = YES;
+	// Permit inherited pipelines with MTLBufferLayoutStrideDynamic
+	// (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE). Confirmed 0 B command-size overhead
+	// (720,896 B at N=1024 both ways, preserving kICBBytesPerCommand = 692).
+	// Mesh ICBs have no vertex descriptor so the flag stays NO when isMesh == true.
+	bool setDynStride = false;
+	if (!isMesh && commandPool->getMetalFeatures().dynamicVertexStride && !false) {
+		if (@available(macOS 14.0, iOS 17.0, tvOS 17.0, visionOS 1.0, *)) {
+			icbDesc.supportDynamicAttributeStride = YES;
+			setDynStride = true;
+		}
+	}
+	// Permit inherited graphics/mesh pipelines reaching OpRayQueryInitializeKHR to execute
+	// on pooled ICBs. Confirmed
+	// 0 B command-size overhead for both plain (720,896 B) and mesh (1,310,720 B) ICBs at N=1024.
+	bool setRayTracing = false;
+#if !MVK_TVOS
+	if (commandPool->getMetalFeatures().accelerationStructures && !false) {
+		if (@available(macOS 13.0, iOS 16.0, visionOS 1.0, *)) {
+			icbDesc.supportRayTracing = YES;
+			setRayTracing = true;
+		}
+	}
+#endif
+	id<MTLIndirectCommandBuffer> icb = nil;
+	@synchronized (getMTLDevice()) {
+		icb = [getMTLDevice() newIndirectCommandBufferWithDescriptor: icbDesc
+													 maxCommandCount: cap
+															 options: MTLResourceStorageModePrivate];	// retained
+		[icbDesc release];
+	}
+	if (icb && setDynStride) {
+		_icbStatDynStride.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (icb && setRayTracing) {
+		_icbStatRayTracing.fetch_add(1, std::memory_order_relaxed);
+	}
+	mvkICBPoolStatNote(bucket, false, contended);
+	return icb;
+}
+
+void MVKCommandEncodingPool::returnPooledICB(MVKPooledDrawICBs MVKCommandEncodingPool::* poolMember,
+											 id<MTLIndirectCommandBuffer> icb,
+											 bool isMesh) {
+	if ( !icb ) { return; }
+	uint32_t cap = (uint32_t)icb.size;
+	uint64_t statPeriod;
+	bool stats = mvkICBPoolStatsPeriod(statPeriod);
+	if (mvkIsPowerOfTwo(cap)) {		// always true for ICBs the acquire above created
+		uint32_t bucket = mvkPowerOfTwoExponent(cap);
+		MVKDevice* mvkDev = getDevice();
+		const bool useDevPool = mvkDev && !false && (MVKDeviceDrawICBPool::slotCapForBucket(bucket, isMesh) > 0);
+		if (useDevPool) { _usedDeviceDrawICBPool.store(true, std::memory_order_release); }
+		if (useDevPool && MVKDeviceDrawICBPool::usesDirectDevicePool(bucket)) {
+			if (mvkDev->returnPooledDrawICB(isMesh, bucket, icb)) {
+				if (stats) { _icbStatRet.fetch_add(1, std::memory_order_relaxed); }
+				return;
+			}
+		} else {
+			{
+				lock_guard<mutex> lock(_lock);
+				assertLockHeld();
+				MVKPooledDrawICBs& pool = this->*poolMember;
+				uint8_t& n = pool.counts[bucket];
+				if (n < MVKPooledDrawICBs::slotCapForBucket(bucket, isMesh)) {
+					pool.icbs[bucket][n++] = icb;
+					if (stats) { _icbStatRet.fetch_add(1, std::memory_order_relaxed); }
+					return;
+				}
+			}
+			if (useDevPool && mvkDev->returnPooledDrawICB(isMesh, bucket, icb)) {
+				if (stats) { _icbStatRet.fetch_add(1, std::memory_order_relaxed); }
+				return;
+			}
+		}
+	}
+	if (stats) { _icbStatDrop.fetch_add(1, std::memory_order_relaxed); }
+	releaseMetalObject(icb);	// over the bucket cap: free the memory rather than pin it
+}
+
+id<MTLIndirectCommandBuffer> MVKCommandEncodingPool::acquireMeshDrawsICB(uint32_t cmdCount) {
+	return acquirePooledICB(&MVKCommandEncodingPool::_meshDrawsICBs, cmdCount, MTLIndirectCommandTypeDrawMeshThreadgroups, true);
+}
+
+void MVKCommandEncodingPool::returnMeshDrawsICB(id<MTLIndirectCommandBuffer> icb) {
+	returnPooledICB(&MVKCommandEncodingPool::_meshDrawsICBs, icb, true);
+}
+
+id<MTLIndirectCommandBuffer> MVKCommandEncodingPool::acquirePlainDrawsICB(uint32_t cmdCount) {
+	return acquirePooledICB(&MVKCommandEncodingPool::_plainDrawsICBs, cmdCount,
+							MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed, false);
+}
+
+void MVKCommandEncodingPool::returnPlainDrawsICB(id<MTLIndirectCommandBuffer> icb) {
+	returnPooledICB(&MVKCommandEncodingPool::_plainDrawsICBs, icb, false);
+}
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(bool indexed) {
-	MVK_ENC_REZ_ACCESS(_mtlDrawIndirectTessConvertBuffersComputePipelineState[indexed ? 1 : 0], newCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(indexed, _commandPool));
+	size_t idx = indexed ? 1u : 0u;
+	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlDrawIndirectTessConvertBuffersComputePipelineState, idx, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(indexed, _commandPool);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndexedCopyIndexBufferMTLComputePipelineState(MTLIndexType type) {
-	MVK_ENC_REZ_ACCESS(_mtlDrawIndexedCopyIndexBufferComputePipelineState[type == MTLIndexTypeUInt16 ? 1 : 0], newCmdDrawIndexedCopyIndexBufferMTLComputePipelineState(type, _commandPool));
+	size_t idx = (type == MTLIndexTypeUInt16) ? 1u : 0u;
+	return getOrCreateMetalArraySlot(&MVKCommandEncodingPool::_mtlDrawIndexedCopyIndexBufferComputePipelineState, idx, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdDrawIndexedCopyIndexBufferMTLComputePipelineState(type, _commandPool);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdCopyQueryPoolResultsMTLComputePipelineState() {
-	MVK_ENC_REZ_ACCESS(_mtlCopyQueryPoolResultsComputePipelineState, newCmdCopyQueryPoolResultsMTLComputePipelineState(_commandPool));
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlCopyQueryPoolResultsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newCmdCopyQueryPoolResultsMTLComputePipelineState(_commandPool);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getAccumulateOcclusionQueryResultsMTLComputePipelineState() {
-	MVK_ENC_REZ_ACCESS(_mtlAccumOcclusionQueryResultsComputePipelineState, newAccumulateOcclusionQueryResultsMTLComputePipelineState(_commandPool));
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlAccumOcclusionQueryResultsComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newAccumulateOcclusionQueryResultsMTLComputePipelineState(_commandPool);
+	});
 }
 
 id<MTLComputePipelineState> MVKCommandEncodingPool::getConvertUint8IndicesMTLComputePipelineState() {
-	MVK_ENC_REZ_ACCESS(_mtlConvertUint8IndicesComputePipelineState, newConvertUint8IndicesMTLComputePipelineState(_commandPool));
+	return getOrCreateMetalSlot(&MVKCommandEncodingPool::_mtlConvertUint8IndicesComputePipelineState, [&]() {
+		return getDevice()->getCommandResourceFactory()->newConvertUint8IndicesMTLComputePipelineState(_commandPool);
+	});
 }
 
 void MVKCommandEncodingPool::clear() {
-	lock_guard<mutex> lock(_lock);
-	destroyMetalResources();
+	MVKDetachedEncodingPoolResources detached;
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		detachAllResourcesLocked(detached);
+	}
+	destroyDetachedResources(detached);
+	if (!false && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
+		if (MVKDevice* mvkDev = getDevice()) { mvkDev->releaseFreeDrawICBs(); }
+	}
+}
+
+void MVKCommandEncodingPool::releaseMemoryBearingResources() {
+	MVKDetachedEncodingPoolResources detached;
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		detachMemoryBearingResourcesLocked(detached);
+	}
+	destroyDetachedResources(detached);
+	if (!false && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
+		if (MVKDevice* mvkDev = getDevice()) { mvkDev->releaseFreeDrawICBs(); }
+	}
+}
+
+// the members that hold MEMORY rather than compiled code. detachAllResourcesLocked calls this
+// too, so the two lists cannot drift apart: a member is released here or there, never in neither.
+void MVKCommandEncodingPool::detachMemoryBearingResourcesLocked(MVKDetachedEncodingPoolResources& out) {
+	assertLockHeld();
+
+	for (auto& pair : _transferImages) {
+		if (pair.second) { out.images.push_back(pair.second); }
+	}
+	_transferImages.clear();
+
+	for (auto& pair : _transferBuffers) {
+		if (pair.second) { out.buffers.push_back(pair.second); }
+	}
+	_transferBuffers.clear();
+
+	for (auto& pair : _transferBufferMemory) {
+		if (pair.second) { out.memories.push_back(pair.second); }
+	}
+	_transferBufferMemory.clear();
+
+	detachFreeDrawICBsLocked(out);
+	out.trimBuffers = true;
+}
+
+void MVKCommandEncodingPool::releaseFreeDrawICBs() {
+	MVKDetachedEncodingPoolResources detached;
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		detachFreeDrawICBsLocked(detached);
+	}
+	destroyDetachedResources(detached);
+	if (!false && _usedDeviceDrawICBPool.exchange(false, std::memory_order_acq_rel)) {
+		if (MVKDevice* mvkDev = getDevice()) { mvkDev->releaseFreeDrawICBs(); }
+	}
+}
+
+void MVKCommandEncodingPool::trimUnusedBuffers() {
+	_mtlBufferAllocator.trimUnused();
+	_privateMtlBufferAllocator.trimUnused();
+	_dedicatedMtlBufferAllocator.trimUnused();
+}
+
+void MVKCommandEncodingPool::detachFreeDrawICBsLocked(MVKDetachedEncodingPoolResources& out) {
+	assertLockHeld();
+	for (MVKPooledDrawICBs* pool : { &_meshDrawsICBs, &_plainDrawsICBs }) {
+		for (uint32_t b = 0; b < MVKPooledDrawICBs::kBucketCount; b++) {
+			for (uint32_t i = 0; i < pool->counts[b]; i++) {
+				if (pool->icbs[b][i]) {
+					out.metalObjects.push_back(pool->icbs[b][i]);
+					pool->icbs[b][i] = nil;
+				}
+			}
+			pool->counts[b] = 0;
+		}
+	}
+}
+
+void MVKCommandEncodingPool::destroyDetachedResources(MVKDetachedEncodingPoolResources& detached) {
+	MVKDevice* mvkDev = getDevice();
+	releaseMetalObjects(detached.metalObjects);
+
+	if (mvkDev) {
+		for (MVKImage* img : detached.images) { mvkDev->destroyImage(img, nullptr); }
+		for (MVKBuffer* buff : detached.buffers) { mvkDev->destroyBuffer(buff, nullptr); }
+		for (MVKDeviceMemory* mem : detached.memories) { mvkDev->freeMemory(mem, nullptr); }
+	}
+	detached.images.clear();
+	detached.buffers.clear();
+	detached.memories.clear();
+
+	if (detached.trimBuffers) {
+		detached.trimBuffers = false;
+		trimUnusedBuffers();
+	}
 }
 
 #pragma mark Construction
@@ -261,82 +641,113 @@ MVKCommandEncodingPool::MVKCommandEncodingPool(MVKCommandPool* commandPool) : _c
 }
 
 MVKCommandEncodingPool::~MVKCommandEncodingPool() {
-	destroyMetalResources();
+	MVKDetachedEncodingPoolResources detached;
+	{
+		lock_guard<mutex> lock(_lock);
+		assertLockHeld();
+		detachAllResourcesLocked(detached);
+	}
+	destroyDetachedResources(detached);
 }
 
-/**  Ensure all cached Metal components are released. */
-void MVKCommandEncodingPool::destroyMetalResources() {
-	MVKDevice* mvkDev = _commandPool->getDevice();
+/** Detach all cached Metal components under _lock so callers release them outside _lock. */
+void MVKCommandEncodingPool::detachAllResourcesLocked(MVKDetachedEncodingPoolResources& out) {
+	assertLockHeld();
+	auto queueRelease = [&](auto& objRef) {
+		if (objRef) {
+			out.metalObjects.push_back(objRef);
+			objRef = nil;
+		}
+	};
 
-    for (auto& pair : _cmdBlitImageMTLRenderPipelineStates) { [pair.second release]; }
+    for (auto& pair : _cmdBlitImageMTLRenderPipelineStates) { queueRelease(pair.second); }
     _cmdBlitImageMTLRenderPipelineStates.clear();
 
-    for (auto& pair : _cmdClearMTLRenderPipelineStates) { [pair.second release]; }
+    for (auto& pair : _cmdClearMTLRenderPipelineStates) { queueRelease(pair.second); }
     _cmdClearMTLRenderPipelineStates.clear();
 
-    for (auto& pair : _mtlDepthStencilStates) { [pair.second release]; }
+    for (auto& pair : _cmdResolveDSMTLRenderPipelineStates) { queueRelease(pair.second); }
+    _cmdResolveDSMTLRenderPipelineStates.clear();
+
+    for (auto& pair : _mtlDepthStencilStates) { queueRelease(pair.second); }
     _mtlDepthStencilStates.clear();
 
-    for (auto& pair : _transferImages) { mvkDev->destroyImage(pair.second, nullptr); }
-    _transferImages.clear();
+	detachMemoryBearingResourcesLocked(out);	// transfer images, buffers, memory, free draw ICBs
 
-    for (auto& pair : _transferBuffers) { mvkDev->destroyBuffer(pair.second, nullptr); }
-    _transferBuffers.clear();
+    queueRelease(_cmdClearDepthAndStencilDepthStencilState);
+    queueRelease(_cmdClearDepthOnlyDepthStencilState);
+    queueRelease(_cmdClearStencilOnlyDepthStencilState);
+    queueRelease(_cmdClearDefaultDepthStencilState);
 
-    for (auto& pair : _transferBufferMemory) { mvkDev->freeMemory(pair.second, nullptr); }
-    _transferBufferMemory.clear();
+    queueRelease(_mtlCopyBufferBytesComputePipelineState);
+    queueRelease(_mtlCopyBufferWordsComputePipelineState);
+    queueRelease(_mtlObsCopyWordsComputePipelineState);
+    queueRelease(_mtlFillBufferComputePipelineState);
 
-    [_cmdClearDepthAndStencilDepthStencilState release];
-    _cmdClearDepthAndStencilDepthStencilState = nil;
+	queueRelease(_mtlDrawIndirectPopulateIndexesComputePipelineState);
+	queueRelease(_mtlClampIndirectDrawCountComputePipelineState);
 
-    [_cmdClearDepthOnlyDepthStencilState release];
-    _cmdClearDepthOnlyDepthStencilState = nil;
+	queueRelease(_mtlEncodeMeshDrawsICBComputePipelineState);
+	queueRelease(_mtlFinalizeMeshICBDualRangesComputePipelineState);
+	queueRelease(_mtlEncodeDrawsICBComputePipelineState);
+	queueRelease(_mtlEncodeDrawsIndexedICBComputePipelineState[0]);
+	queueRelease(_mtlEncodeDrawsIndexedICBComputePipelineState[1]);
 
-    [_cmdClearStencilOnlyDepthStencilState release];
-    _cmdClearStencilOnlyDepthStencilState = nil;
-
-    [_cmdClearDefaultDepthStencilState release];
-    _cmdClearDefaultDepthStencilState = nil;
-
-    [_mtlCopyBufferBytesComputePipelineState release];
-    _mtlCopyBufferBytesComputePipelineState = nil;
-
-    [_mtlFillBufferComputePipelineState release];
-    _mtlFillBufferComputePipelineState = nil;
-
-	[_mtlDrawIndirectPopulateIndexesComputePipelineState release];
-	_mtlDrawIndirectPopulateIndexesComputePipelineState = nil;
-
-	for (uint32_t i = 0; i < kColorImageCount; i++)
-	{
-		[_mtlClearColorImageComputePipelineState[i] release];
-		_mtlClearColorImageComputePipelineState[i] = nil;
-		[_mtlResolveColorImageComputePipelineState[i] release];
-		_mtlResolveColorImageComputePipelineState[i] = nil;
+	for (uint32_t i = 0; i < kColorImageCount; i++) {
+		queueRelease(_mtlClearColorImageComputePipelineState[i]);
+		queueRelease(_mtlResolveColorImageComputePipelineState[i]);
 	}
 
-    [_mtlDrawIndirectConvertBuffersComputePipelineState[0] release];
-    [_mtlDrawIndirectConvertBuffersComputePipelineState[1] release];
-    _mtlDrawIndirectConvertBuffersComputePipelineState[0] = nil;
-    _mtlDrawIndirectConvertBuffersComputePipelineState[1] = nil;
+    queueRelease(_mtlDrawIndirectConvertBuffersComputePipelineState[0]);
+    queueRelease(_mtlDrawIndirectConvertBuffersComputePipelineState[1]);
 
-    [_mtlDrawIndirectTessConvertBuffersComputePipelineState[0] release];
-    [_mtlDrawIndirectTessConvertBuffersComputePipelineState[1] release];
-    _mtlDrawIndirectTessConvertBuffersComputePipelineState[0] = nil;
-    _mtlDrawIndirectTessConvertBuffersComputePipelineState[1] = nil;
+    queueRelease(_mtlDrawIndirectTessConvertBuffersComputePipelineState[0]);
+    queueRelease(_mtlDrawIndirectTessConvertBuffersComputePipelineState[1]);
 
-    [_mtlDrawIndexedCopyIndexBufferComputePipelineState[0] release];
-    [_mtlDrawIndexedCopyIndexBufferComputePipelineState[1] release];
-    _mtlDrawIndexedCopyIndexBufferComputePipelineState[0] = nil;
-    _mtlDrawIndexedCopyIndexBufferComputePipelineState[1] = nil;
+    queueRelease(_mtlDrawIndexedCopyIndexBufferComputePipelineState[0]);
+    queueRelease(_mtlDrawIndexedCopyIndexBufferComputePipelineState[1]);
 
-    [_mtlCopyQueryPoolResultsComputePipelineState release];
-    _mtlCopyQueryPoolResultsComputePipelineState = nil;
+    queueRelease(_mtlCopyQueryPoolResultsComputePipelineState);
+    queueRelease(_mtlAccumOcclusionQueryResultsComputePipelineState);
+    queueRelease(_mtlConvertUint8IndicesComputePipelineState);
+    queueRelease(_mtlDrawGSGatherStripToListComputePipelineState);
 
-    [_mtlAccumOcclusionQueryResultsComputePipelineState release];
-    _mtlAccumOcclusionQueryResultsComputePipelineState = nil;
+    for (uint32_t i = 0; i < 2; i++) {
+        queueRelease(_mtlDrawGSRestartSanitizeIndicesComputePipelineState[i]);
+    }
 
-    [_mtlConvertUint8IndicesComputePipelineState release];
-    _mtlConvertUint8IndicesComputePipelineState = nil;
+    queueRelease(_mtlDrawGSRestartScanComputePipelineState);
+    queueRelease(_mtlDrawGSGatherRestartToListComputePipelineState);
+    queueRelease(_mtlGSRestartBlockCountAndLocalWinComputePipelineState);
+    queueRelease(_mtlGSRestartFusedDualSpineComputePipelineState);
+    queueRelease(_mtlGSRestartModWinBlockComputePipelineState);
+    queueRelease(_mtlGSRestartModWinSpineComputePipelineState);
+    queueRelease(_mtlGSRestartModCountBlockComputePipelineState);
+    queueRelease(_mtlGSRestartModSumSpineComputePipelineState);
+    queueRelease(_mtlGSRestartScatterComputePipelineState);
+
+    queueRelease(_mtlXfbBuildParamsComputePipelineState);
+    queueRelease(_mtlXfbStoreCountersComputePipelineState);
+    queueRelease(_mtlXfbGSDynScanComputePipelineState);
+    queueRelease(_mtlXfbGSDynBlockScanComputePipelineState);
+    queueRelease(_mtlXfbGSDynSpineComputePipelineState);
+    queueRelease(_mtlXfbGSDynAddBlockOffsetsComputePipelineState);
+    queueRelease(_mtlXfbGSDynCompactComputePipelineState);
+
+    queueRelease(_mtlXfbExpandIndicesComputePipelineState);
+
+    queueRelease(_mtlDrawIndirectByteCountConvertComputePipelineState);
+    queueRelease(_mtlXfbByteCountBuildParamsComputePipelineState);
+    queueRelease(_mtlXfbIndirectBuildParamsComputePipelineState);
+    queueRelease(_mtlXfbGSIndirectBuildParamsComputePipelineState);
+    queueRelease(_mtlXfbRestartEmitIndicesComputePipelineState);
+
+    for (uint32_t i = 0; i < 2; i++) {
+        queueRelease(_mtlDrawIndirectGSConvertBuffersComputePipelineState[i]);
+        queueRelease(_mtlDrawGSCopyIndexBufferComputePipelineState[i]);
+        queueRelease(_mtlDrawGSCopySanitizeIndexBufferComputePipelineState[i]);
+    }
+    queueRelease(_mtlDrawIndirectGSGatherZeroDivisorComputePipelineState);
+    queueRelease(_mtlDrawIndexedIndirectGSConvertBuffersRestartComputePipelineState);
 }
 

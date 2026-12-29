@@ -155,6 +155,60 @@ struct MVKVertexBinder {
 	}
 };
 
+// The mesh stage of an emulated geometry pipeline (Emulated geometry shader). Metal has no
+// setMeshAccelerationStructure; the supported GS class can never bind one, so that selector is
+// registered by name only — hitting it would raise a clearly-named unrecognized-selector error.
+struct MVKMeshBinder {
+	static SEL selSetBytes()   { return @selector(setMeshBytes:length:atIndex:); }
+	static SEL selSetBuffer()  { return @selector(setMeshBuffer:offset:atIndex:); }
+	static SEL selSetOffset()  { return @selector(setMeshBufferOffset:atIndex:); }
+	static SEL selSetTexture() { return @selector(setMeshTexture:atIndex:); }
+	static SEL selSetSampler() { return @selector(setMeshSamplerState:atIndex:); }
+	static MVKResourceBinder::UseResource useResource() { return useResourceGraphics; }
+	static void setBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+		[encoder setMeshBuffer:buffer offset:offset atIndex:index];
+	}
+	static void setBufferOffset(id<MTLRenderCommandEncoder> encoder, NSUInteger offset, NSUInteger index) {
+		[encoder setMeshBufferOffset:offset atIndex:index];
+	}
+	static void setBytes(id<MTLRenderCommandEncoder> encoder, const void* bytes, NSUInteger length, NSUInteger index) {
+		[encoder setMeshBytes:bytes length:length atIndex:index];
+	}
+	static void setTexture(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> texture, NSUInteger index) {
+		[encoder setMeshTexture:texture atIndex:index];
+	}
+	static void setSampler(id<MTLRenderCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index) {
+		[encoder setMeshSamplerState:sampler atIndex:index];
+	}
+};
+
+// The object (task) stage of an app VK_EXT_mesh_shader pipeline (VK_EXT_mesh_shader). Mirrors
+// MVKMeshBinder on the Metal object encoder selectors. As with the mesh stage, Metal has no
+// setObjectAccelerationStructure documented for all SDKs, so that selector is registered by name.
+struct MVKObjectBinder {
+	static SEL selSetBytes()   { return @selector(setObjectBytes:length:atIndex:); }
+	static SEL selSetBuffer()  { return @selector(setObjectBuffer:offset:atIndex:); }
+	static SEL selSetOffset()  { return @selector(setObjectBufferOffset:atIndex:); }
+	static SEL selSetTexture() { return @selector(setObjectTexture:atIndex:); }
+	static SEL selSetSampler() { return @selector(setObjectSamplerState:atIndex:); }
+	static MVKResourceBinder::UseResource useResource() { return useResourceGraphics; }
+	static void setBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+		[encoder setObjectBuffer:buffer offset:offset atIndex:index];
+	}
+	static void setBufferOffset(id<MTLRenderCommandEncoder> encoder, NSUInteger offset, NSUInteger index) {
+		[encoder setObjectBufferOffset:offset atIndex:index];
+	}
+	static void setBytes(id<MTLRenderCommandEncoder> encoder, const void* bytes, NSUInteger length, NSUInteger index) {
+		[encoder setObjectBytes:bytes length:length atIndex:index];
+	}
+	static void setTexture(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> texture, NSUInteger index) {
+		[encoder setObjectTexture:texture atIndex:index];
+	}
+	static void setSampler(id<MTLRenderCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index) {
+		[encoder setObjectSamplerState:sampler atIndex:index];
+	}
+};
+
 struct MVKComputeBinder {
 	static SEL selSetBytes()   { return @selector(setBytes:length:atIndex:); }
 	static SEL selSetBuffer()  { return @selector(setBuffer:offset:atIndex:); }
@@ -681,6 +735,12 @@ static MVKResourceUsageStages combineStages(MVKResourceUsageStages a, MVKResourc
 	return MVKResourceUsageStages::All;
 }
 
+static inline void mvkInvalidateOverwrittenDescSetSlot(MVKStageResourceBits& exists, NSUInteger index) {
+	if (__builtin_expect(index < kMVKMaxDescriptorSetCount, 0)) {
+		exists.descriptorSetData.clear(index);
+	}
+}
+
 static void bindMetalResources(id<MTLCommandEncoder> encoder,
                                MVKCommandEncoder& mvkEncoder,
                                const MVKVulkanCommonEncoderState& common,
@@ -1153,6 +1213,22 @@ void MVKMetalGraphicsCommandEncoderState::bindVertexTexture(id<MTLRenderCommandE
 }
 void MVKMetalGraphicsCommandEncoderState::bindVertexSampler(id<MTLRenderCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index) {
 	bindSampler(encoder, sampler, index, _exists.vertex(), _bindings.vertex(), MVKVertexBinder());
+}
+void MVKMetalGraphicsCommandEncoderState::bindObjectBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, VkDeviceSize offset, NSUInteger index) {
+	mvkInvalidateOverwrittenDescSetSlot(_exists.object(), index);
+	bindBuffer(encoder, buffer, offset, index, _exists.object(), _bindings.object(), MVKObjectBinder());
+}
+void MVKMetalGraphicsCommandEncoderState::bindObjectBytes(id<MTLRenderCommandEncoder> encoder, const void* data, size_t size, NSUInteger index) {
+	mvkInvalidateOverwrittenDescSetSlot(_exists.object(), index);
+	bindBytes(encoder, data, size, index, _exists.object(), _bindings.object(), MVKObjectBinder());
+}
+void MVKMetalGraphicsCommandEncoderState::bindMeshBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, VkDeviceSize offset, NSUInteger index) {
+	mvkInvalidateOverwrittenDescSetSlot(_exists.mesh(), index);
+	bindBuffer(encoder, buffer, offset, index, _exists.mesh(), _bindings.mesh(), MVKMeshBinder());
+}
+void MVKMetalGraphicsCommandEncoderState::bindMeshBytes(id<MTLRenderCommandEncoder> encoder, const void* data, size_t size, NSUInteger index) {
+	mvkInvalidateOverwrittenDescSetSlot(_exists.mesh(), index);
+	bindBytes(encoder, data, size, index, _exists.mesh(), _bindings.mesh(), MVKMeshBinder());
 }
 
 void MVKMetalGraphicsCommandEncoderState::changePipeline(MVKGraphicsPipeline* from, MVKGraphicsPipeline* to) {
@@ -1881,22 +1957,92 @@ void MVKCommandEncoderState::bindIndexBuffer(const MVKIndexMTLBufferBinding& buf
 #endif
 }
 
-void MVKCommandEncoderState::offsetZeroDivisorVertexBuffers(MVKCommandEncoder& mvkEncoder, MVKGraphicsStage stage, MVKGraphicsPipeline* pipeline, uint32_t firstInstance) {
+void MVKCommandEncoderState::offsetZeroDivisorVertexBuffersForCompute(id<MTLComputeCommandEncoder> enc,
+																	  const MVKVulkanGraphicsCommandEncoderState& vkGraphics,
+																	  MVKMetalComputeCommandEncoderState& mtlCompute,
+																	  MVKGraphicsPipeline* pipeline,
+																	  uint32_t firstInstance) {
+	bool dynStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
 	for (const auto& binding : pipeline->getZeroDivisorVertexBindings()) {
-		uint32_t mtlBuffIdx = pipeline->getMetalBufferIndexForVertexAttributeBinding(binding.first);
-		auto& buffer = _vkGraphics._vertexBuffers[binding.first];
-		switch (stage) {
-			case kMVKGraphicsStageVertex:
-				[mvkEncoder.getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl) setBufferOffset: buffer.offset + firstInstance * binding.second
-				                                                                                  atIndex: mtlBuffIdx];
-				break;
-			case kMVKGraphicsStageRasterization:
-				[mvkEncoder._mtlRenderEncoder setVertexBufferOffset:buffer.offset + firstInstance * binding.second
-				                                            atIndex:mtlBuffIdx];
-				break;
-			default:
-				assert(false); // If we hit this, something went wrong.
-				break;
+		if (binding.srcBinding >= kMVKMaxBufferCount) { continue; }
+		uint32_t mtlBuffIdx = pipeline->getMetalBufferIndexForVertexAttributeBinding(binding.binding);
+		const auto& buffer = vkGraphics._vertexBuffers[binding.srcBinding];
+		if (!buffer.mtlBuffer) { continue; }
+		const NSUInteger bufLen = buffer.mtlBuffer.length;
+		const uint32_t effStride = dynStride ? buffer.stride : binding.stride;
+		const uint64_t baseOffset = static_cast<uint64_t>(buffer.offset) + static_cast<uint64_t>(binding.translationOffset);
+		const uint64_t instOffset = static_cast<uint64_t>(firstInstance) * static_cast<uint64_t>(effStride);
+		if (baseOffset >= bufLen || instOffset >= bufLen || baseOffset >= bufLen - instOffset) {
+			if (baseOffset < bufLen &&
+				mtlCompute._bindings.buffers[mtlBuffIdx] == MVKStageResourceBindings::InvalidBuffer()) {
+				if (dynStride) {
+					[enc setBufferOffset: baseOffset attributeStride: buffer.stride atIndex: mtlBuffIdx];
+				} else {
+					[enc setBufferOffset: baseOffset atIndex: mtlBuffIdx];
+				}
+			}
+			continue;
+		}
+		VkDeviceSize offset = baseOffset + instOffset;
+		if (dynStride) {
+			[enc setBufferOffset: offset attributeStride: buffer.stride atIndex: mtlBuffIdx];
+		} else {
+			[enc setBufferOffset: offset atIndex: mtlBuffIdx];
+		}
+		mtlCompute._bindings.buffers[mtlBuffIdx] = MVKStageResourceBindings::InvalidBuffer();
+	}
+}
+
+void MVKCommandEncoderState::offsetZeroDivisorVertexBuffers(MVKCommandEncoder& mvkEncoder, MVKGraphicsStage stage, MVKGraphicsPipeline* pipeline, uint32_t firstInstance) {
+	if (stage == kMVKGraphicsStageVertex) {
+		if (pipeline->getZeroDivisorVertexBindings().size() == 0) { return; }
+		id<MTLComputeCommandEncoder> enc = mvkEncoder.getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+		offsetZeroDivisorVertexBuffersForCompute(enc, _vkGraphics, _mtlCompute, pipeline, firstInstance);
+		return;
+	}
+	// These pokes go straight to the encoder, past the mirror's skip-if-equal compare, so each
+	// one must invalidate the mirror record for its index (the bindBytes pattern): a later
+	// mirror-tracked bind of the same buffer+offset would otherwise compare equal against the
+	// UN-poked record, skip the re-issue, and leave the encoder on the poked offset. Invalidate
+	// rather than store the poked offset — under dynamic vertex stride the mirror's offset field
+	// is a stride-encoded lookup, not a raw offset, and this path has no reason to know that.
+	// The stride-variant selector is likewise required whenever the buffer was bound with one
+	// (Metal pairs the plain and attributeStride: setters into separate contracts).
+	bool dynStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+	for (const auto& binding : pipeline->getZeroDivisorVertexBindings()) {
+		if (binding.srcBinding >= kMVKMaxBufferCount) { continue; }
+		uint32_t mtlBuffIdx = pipeline->getMetalBufferIndexForVertexAttributeBinding(binding.binding);
+		auto& buffer = _vkGraphics._vertexBuffers[binding.srcBinding];
+		if (!buffer.mtlBuffer) { continue; }
+		const NSUInteger bufLen = buffer.mtlBuffer.length;
+		const uint32_t effStride = dynStride ? buffer.stride : binding.stride;
+		const uint64_t baseOffset = static_cast<uint64_t>(buffer.offset) + static_cast<uint64_t>(binding.translationOffset);
+		const uint64_t instOffset = static_cast<uint64_t>(firstInstance) * static_cast<uint64_t>(effStride);
+		if (baseOffset >= bufLen || instOffset >= bufLen || baseOffset >= bufLen - instOffset) {
+			// Hoisted encodeLoop skips per-iteration finalizeDrawState -> bindVertexBuffers. If an
+			// earlier iteration poked this slot (InvalidBuffer()), restore baseOffset on OOB
+			// instead of leaving Metal holding the prior draw's poked offset.
+			if (baseOffset < bufLen &&
+				stage == kMVKGraphicsStageRasterization &&
+				_mtlGraphics._bindings.vertex().buffers[mtlBuffIdx] == MVKStageResourceBindings::InvalidBuffer()) {
+				if (dynStride) {
+					[mvkEncoder._mtlRenderEncoder setVertexBufferOffset: baseOffset attributeStride: buffer.stride atIndex: mtlBuffIdx];
+				} else {
+					[mvkEncoder._mtlRenderEncoder setVertexBufferOffset: baseOffset atIndex: mtlBuffIdx];
+				}
+			}
+			continue;
+		}
+		VkDeviceSize offset = baseOffset + instOffset;
+		if (stage == kMVKGraphicsStageRasterization) {
+			if (dynStride) {
+				[mvkEncoder._mtlRenderEncoder setVertexBufferOffset: offset attributeStride: buffer.stride atIndex: mtlBuffIdx];
+			} else {
+				[mvkEncoder._mtlRenderEncoder setVertexBufferOffset: offset atIndex: mtlBuffIdx];
+			}
+			_mtlGraphics._bindings.vertex().buffers[mtlBuffIdx] = MVKStageResourceBindings::InvalidBuffer();
+		} else {
+			assert(false); // If we hit this, something went wrong.
 		}
 	}
 }

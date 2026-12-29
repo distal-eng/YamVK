@@ -93,6 +93,13 @@ public:
 	/** Release any held but unused memory back to the system. */
 	void trim();
 
+	/**
+	 * vkTrimCommandPool: trim(), plus the encoding pool's unused pooled ICBs. It must NOT clear the
+	 * whole encoding pool: vkTrimCommandPool has no pending-state VU, so its cached resources may
+	 * still be referenced by pending or executable command buffers..
+	 */
+	void trimUnused();
+
 
 #pragma mark Construction
 

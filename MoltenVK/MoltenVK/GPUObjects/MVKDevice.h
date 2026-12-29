@@ -1063,7 +1063,8 @@ public:
 							const VkAllocationCallbacks* pAllocator);
 
 	MVKDeviceMemory* allocateMemory(const VkMemoryAllocateInfo* pAllocateInfo,
-									const VkAllocationCallbacks* pAllocator);
+									const VkAllocationCallbacks* pAllocator,
+									bool forceTracked = false);
 	void freeMemory(MVKDeviceMemory* mvkDevMem,
 					const VkAllocationCallbacks* pAllocator);
 

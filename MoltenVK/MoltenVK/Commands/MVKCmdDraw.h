@@ -341,6 +341,111 @@ protected:
 
 
 #pragma mark -
+#pragma mark MVKCmdDrawMeshTasks
+
+/**
+ * Vulkan command for vkCmdDrawMeshTasksEXT (VK_EXT_mesh_shader, Mesh shader). Dispatches a mesh
+ * pipeline as one drawMeshThreadgroups on the open render encoder: the (x,y,z) group count is the
+ * Metal object grid when a task stage exists, else the mesh grid directly.
+ */
+class MVKCmdDrawMeshTasks : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						uint32_t groupCountX,
+						uint32_t groupCountY,
+						uint32_t groupCountZ);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool encodesMetalRenderDraw() const override { return _groupCountX > 0 && _groupCountY > 0 && _groupCountZ > 0; }
+	bool encodesMetalMeshDraw() const override { return encodesMetalRenderDraw(); }
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	uint32_t _groupCountX;
+	uint32_t _groupCountY;
+	uint32_t _groupCountZ;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdDrawMeshTasksIndirect
+
+/**
+ * Vulkan command for vkCmdDrawMeshTasksIndirectEXT (VK_EXT_mesh_shader, Mesh shader). Loops
+ * drawMeshThreadgroupsWithIndirectBuffer at 12 B stride (the VkDrawMeshTasksIndirectCommandEXT
+ * layout is bit-identical to MTLDispatchThreadgroupsIndirectArguments).
+ */
+class MVKCmdDrawMeshTasksIndirect : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						VkBuffer buffer,
+						VkDeviceSize offset,
+						uint32_t drawCount,
+						uint32_t stride);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindDrawMeshTasksIndirectCount; }
+	bool mayRestartMetalRenderPass() const override { return true; }
+	bool encodesMetalRenderDraw() const override { return _drawCount > 0; }
+	bool encodesMetalMeshDraw() const override { return encodesMetalRenderDraw(); }
+	virtual bool hasIndirectCountBuffer() const { return false; }
+	virtual MVKIndirectCountDrawParams getIndirectCountParams() const {
+		return { _mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+				 nil, 0, _drawCount };
+	}
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	id<MTLBuffer> _mtlIndirectBuffer;
+	VkDeviceSize _mtlIndirectBufferOffset;
+	uint32_t _mtlIndirectBufferStride;
+	uint32_t _drawCount;
+	bool _hasSparseAliasedBuffer = false;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdDrawMeshTasksIndirectCount
+
+/**
+ * Vulkan command for vkCmdDrawMeshTasksIndirectCountEXT (VK_EXT_mesh_shader, Mesh shader). A shared
+ * clamp kernel (cmdClampIndirectDrawCount) compacts min(count,maxDrawCount) 12 B arg blocks, then
+ * the multi-draw loop dispatches them. Requires the drawIndirectCount feature.
+ */
+class MVKCmdDrawMeshTasksIndirectCount : public MVKCmdDrawMeshTasksIndirect {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						VkBuffer buffer,
+						VkDeviceSize offset,
+						VkBuffer countBuffer,
+						VkDeviceSize countBufferOffset,
+						uint32_t maxDrawCount,
+						uint32_t stride);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool encodesMetalRenderDraw() const override { return _maxDrawCount > 0; }
+	bool encodesMetalMeshDraw() const override { return encodesMetalRenderDraw(); }
+	bool hasIndirectCountBuffer() const override { return true; }
+	MVKIndirectCountDrawParams getIndirectCountParams() const override {
+		return { _mtlIndirectBuffer, _mtlIndirectBufferOffset, _mtlIndirectBufferStride,
+				 _mtlCountBuffer, _mtlCountBufferOffset, _maxDrawCount };
+	}
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	id<MTLBuffer> _mtlCountBuffer;
+	VkDeviceSize _mtlCountBufferOffset;
+	uint32_t _maxDrawCount;
+};
+
+
+#pragma mark -
 #pragma mark Indirect-count draw prep hoist
 
 /**

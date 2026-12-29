@@ -845,57 +845,617 @@ void MVKCommandEncoder::resetCoalescedRenderPassState() {
 	}
 }
 
-void MVKCommandEncoder::beginRendering(MVKCommand* rendCmd, const VkRenderingInfo* pRenderingInfo) {
+uint32_t MVKCommandEncoder::planCoalescedDynamicRenderingChain(const MVKCmdBeginRenderingBase* p1,
+															   VkRenderingInfo& mergedInfo,
+															   VkRenderingAttachmentInfo mergedColorAtts[kMVKMaxColorAttachmentCount],
+															   VkRenderingAttachmentInfo& mergedDepthAtt,
+															   VkRenderingAttachmentInfo& mergedStencilAtt,
+															   MVKCommand*& outCoalescedEndCmd,
+															   bool& outAnyHoistCandidate,
+															   bool& outDisableEndTimestampLookAhead) {
+	static constexpr uint32_t kMVKMaxCoalescedRenderPasses             = 8u;
+	static constexpr uint32_t kMVKMaxCoalescedPassCommands             = 4096u;
+	static constexpr uint32_t kMVKMaxCoalescedHoistedDraws             = 24u;
+	static constexpr uint64_t kMVKCoalesceHighBWTrafficBytes           = 24ull * 1024ull * 1024ull;
+	static constexpr uint32_t kMVKMaxCoalescedPassCommandsLowBWIndirect = 256u;
 
-	VkSubpassContents contents = (mvkIsAnyFlagEnabled(pRenderingInfo->flags, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)
+	if (false ||
+		!getMetalFeatures().tileBasedDeferredRendering ||
+		_cmdBuffer->_immediateCmdEncoder != nullptr ||
+		_isEncodingSecondary ||
+		_device->getEncoderSerialFence() != nullptr ||
+		mvkForceFullStateReissueEvery() != 0 ||
+		shouldSkipOOMPass() ||
+		_renderPassFailed ||
+		!p1 ||
+		(p1->getPassRecordFlags() & kMVKDynamicPassRecGapHasNextBeginRendering) == 0u ||
+		p1->getEndRenderingCmd() == nullptr ||
+		p1->getEndRenderingCmd()->_next == nullptr ||
+		p1->getEndRenderingCmd()->_next->getRenderPassCoalesceGapRole() == MVKCoalesceGapRole::Stop) {
+		return 1u;
+	}
+
+	auto isDisallowedCoalesceLayout = [](VkImageLayout layout) -> bool {
+		return layout == VK_IMAGE_LAYOUT_GENERAL ||
+			   layout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ ||
+			   layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+	};
+
+	if ((p1->getPassRecordFlags() & kMVKDynamicPassRecHasDisqualifyingCmd) != 0u) { return 1u; }
+	const VkRenderingInfo& r1 = p1->getRenderingInfo();
+	if ((r1.flags & ~VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) != 0u) { return 1u; }
+	if (r1.viewMask != 0u || r1.colorAttachmentCount > kMVKMaxColorAttachmentCount) { return 1u; }
+
+	// Fast pre-scan for the first gap BEFORE validating P1 attachments, checking initial restart state,
+	// or computing fence-slot masks: if the gap ends in Stop / unsafe Barrier / cap without reaching a
+	// BeginRendering candidate, exit immediately with zero wasted P1 validation or CheckRestart work.
+	bool firstGapHasCheckRestart = false;
+	MVKCommand* firstCandCmd = nullptr;
+	{
+		MVKCommand* pre = p1->getEndRenderingCmd()->_next;
+		uint32_t preSteps = 0u;
+		while (pre && preSteps < kMVKMaxCoalesceGapCommands) {
+			preSteps++;
+			const MVKCoalesceGapRole role = pre->getRenderPassCoalesceGapRole();
+			if (role == MVKCoalesceGapRole::Safe) {
+				pre = pre->_next;
+				continue;
+			}
+			if (role == MVKCoalesceGapRole::CheckRestart) {
+				firstGapHasCheckRestart = true;
+				pre = pre->_next;
+				continue;
+			}
+			if (role == MVKCoalesceGapRole::Barrier) {
+				if (!static_cast<const MVKCmdPipelineBarrierBase*>(pre)->canAbsorbZeroSourceGapBarrier(this, p1)) {
+					return 1u;
+				}
+				pre = pre->_next;
+				continue;
+			}
+			if (role == MVKCoalesceGapRole::BeginRendering) {
+				firstCandCmd = pre;
+			}
+			break;
+		}
+		if (!firstCandCmd) { return 1u; }
+	}
+
+	// Reject attachmentless passes, resolves, and GENERAL/LOCAL_READ/FEEDBACK_LOOP, and extract rpSamples.
+	VkSampleCountFlagBits rpSamples = VK_SAMPLE_COUNT_1_BIT;
+	bool hasAnyAtt = false;
+	auto validateP1Att = [&](const VkRenderingAttachmentInfo* att) -> bool {
+		if (!att || att->imageView == VK_NULL_HANDLE) { return true; }
+		if (att->resolveMode != VK_RESOLVE_MODE_NONE || att->resolveImageView != VK_NULL_HANDLE) { return false; }
+		if (isDisallowedCoalesceLayout(att->imageLayout)) { return false; }
+		auto* iv = (MVKImageView*)att->imageView;
+		if (!iv || !iv->getImage()) { return false; }
+		if (!hasAnyAtt) {
+			rpSamples = iv->getSampleCount();
+			hasAnyAtt = true;
+		}
+		return true;
+	};
+	for (uint32_t i = 0; i < r1.colorAttachmentCount; ++i) {
+		if (!validateP1Att(&r1.pColorAttachments[i])) { return 1u; }
+	}
+	if (!validateP1Att(r1.pDepthAttachment) || !validateP1Att(r1.pStencilAttachment)) { return 1u; }
+	if (!hasAnyAtt) { return 1u; }
+
+	if (rpSamples > VK_SAMPLE_COUNT_1_BIT &&
+		(p1->getPassRecordFlags() & kMVKDynamicPassRecHasLineRaster) != 0u) {
+		return 1u;
+	}
+	if (initialRenderStateMayRestartMetalRenderPass(rpSamples, false)) { return 1u; }
+	MVKGraphicsPipeline* curGP = getGraphicsPipeline();
+	if (curGP && curGP->hasRemappedAttachmentLocations()) { return 1u; }
+
+	// Test 7.1a combined D32S8 per-pass guard (including detached stencil):
+	const bool p1HasDepth = (r1.pDepthAttachment && r1.pDepthAttachment->imageView != VK_NULL_HANDLE);
+	const bool p1HasStencil = (r1.pStencilAttachment && r1.pStencilAttachment->imageView != VK_NULL_HANDLE);
+	MVKImage* depthImg = p1HasDepth ? ((MVKImageView*)r1.pDepthAttachment->imageView)->getImage() : nullptr;
+	const bool depthHasCombinedStencil = depthImg && getPixelFormats()->isStencilFormat(depthImg->getMTLPixelFormat());
+	const bool p1DepthRO = p1HasDepth ? mvkIsReadOnlyAttachmentLayout(r1.pDepthAttachment->imageLayout, false) : false;
+	if (depthHasCombinedStencil && !p1DepthRO &&
+		(!p1HasStencil || mvkIsReadOnlyAttachmentLayout(r1.pStencilAttachment->imageLayout, true))) {
+		return 1u;
+	}
+
+	const bool hoistAvail = mvkIsIndirectCountHoistAvailable();
+	if (p1->hasHoistCandidate() && !hoistAvail) { return 1u; }
+
+	// Precompute exact 64-bit closed-encoder fence-slot wait guards AND live open-compute
+	// consolidated barrier guards (METAL-CR1-M1: covers rotated slots in wait/waitExtra!).
+	bool hasExclusiveObjMeshNonRenderWait = false;
+	bool hasExclusiveVertNonRenderWait = false;
+	const bool checkAsyncGuards = getDevice()->barriersUseFences() && !false;
+	if (checkAsyncGuards && _pEncodingContext) {
+		static constexpr MVKBarrierStage kNonRenderProds[3] = {
+			kMVKBarrierStageCompute,
+			kMVKBarrierStageCopy,
+			kMVKBarrierStageAccelerationStructure,
+		};
+		const auto& fs = _pEncodingContext->fenceSlots;
+		auto closedSlots = [&](MVKBarrierStage dst, MVKBarrierStage prod) -> uint64_t {
+			return fs.waitExtra[dst][prod] | ((fs.wait[dst][prod] >= 0) ? (1ull << fs.wait[dst][prod]) : 0ull);
+		};
+		for (MVKBarrierStage prod : kNonRenderProds) {
+			const uint64_t omSlots = closedSlots(kMVKBarrierStageObjectMesh, prod);
+			const uint64_t vSlots  = closedSlots(kMVKBarrierStageVertex, prod);
+			const uint64_t fSlots  = closedSlots(kMVKBarrierStageFragment, prod);
+			if ((omSlots & ~(vSlots | fSlots)) != 0ull) { hasExclusiveObjMeshNonRenderWait = true; }
+			if ((vSlots & ~fSlots) != 0ull)             { hasExclusiveVertNonRenderWait = true; }
+		}
+		if (hasPendingBarriers()) {
+			const uint32_t omOpen = pendingBarrierNonRenderSrcMaskForDst(kMVKBarrierStageObjectMesh);
+			const uint32_t vOpen  = pendingBarrierNonRenderSrcMaskForDst(kMVKBarrierStageVertex);
+			const uint32_t fOpen  = pendingBarrierNonRenderSrcMaskForDst(kMVKBarrierStageFragment);
+			if ((omOpen & ~(vOpen | fOpen)) != 0u) { hasExclusiveObjMeshNonRenderWait = true; }
+			if ((vOpen & ~fOpen) != 0u)            { hasExclusiveVertNonRenderWait = true; }
+		}
+	}
+
+	// Working merged attachment state initialized lazily on first scalar-passing candidate (PERF-CR1-M1).
+	const MVKCmdBeginRenderingBase* passes[kMVKMaxCoalescedRenderPasses];
+	passes[0] = p1;
+	uint32_t passCount = 1u;
+	uint32_t cumCmdCount = p1->getPassCommandCount();
+	const uint8_t p1Flags = p1->getPassRecordFlags();
+	bool chainHasDraw = (p1Flags & kMVKDynamicPassRecHasDraw) != 0u;
+	bool chainHasIndirectGeo = (p1Flags & kMVKDynamicPassRecHasIndirectGeo) != 0u;
+	bool chainHasClearAtts = (p1Flags & kMVKDynamicPassRecHasClearAttachments) != 0u;
+	uint64_t cumVerts = p1->getPassVertexEstimate();
+	const uint64_t maxLowBWVerts = _device->getMaxCoalescedLowBWVertices();
+	const bool bypassLowBWCap = false;
+	const uint64_t areaPixels =
+		std::min<uint64_t>(r1.renderArea.extent.width, 65536u) *
+		std::min<uint64_t>(r1.renderArea.extent.height, 65536u) *
+		(uint64_t)rpSamples *
+		std::clamp<uint64_t>(r1.layerCount, 1u, 4096u);
+	bool chainHasObjectMesh = (curGP && curGP->isAnyMeshRasterPipeline()) ||
+							  ((p1Flags & kMVKDynamicPassRecHasObjectMeshPipe) != 0u);
+	bool mergedInitialized = false;
+
+	auto initMergedFromP1 = [&]() {
+		mergedInfo = r1;
+		mergedInfo.pNext = nullptr;
+		for (uint32_t i = 0; i < r1.colorAttachmentCount; ++i) {
+			mergedColorAtts[i] = r1.pColorAttachments[i];
+		}
+		mergedInfo.pColorAttachments = (r1.colorAttachmentCount > 0u) ? mergedColorAtts : nullptr;
+		if (p1HasDepth) {
+			mergedDepthAtt = *r1.pDepthAttachment;
+			mergedInfo.pDepthAttachment = &mergedDepthAtt;
+		} else {
+			mergedInfo.pDepthAttachment = nullptr;
+		}
+		if (p1HasStencil) {
+			mergedStencilAtt = *r1.pStencilAttachment;
+			mergedInfo.pStencilAttachment = &mergedStencilAtt;
+		} else {
+			mergedInfo.pStencilAttachment = nullptr;
+		}
+		mergedInitialized = true;
+	};
+
+	auto validateAndMergeAtt = [&](VkRenderingAttachmentInfo& dstAtt,
+								   const VkRenderingAttachmentInfo* a2,
+								   bool isDepthOrStencil,
+								   bool isStencil) -> bool {
+		const bool has1 = (dstAtt.imageView != VK_NULL_HANDLE);
+		const bool has2 = (a2 && a2->imageView != VK_NULL_HANDLE);
+		if (has1 != has2) { return false; }
+		if (!has1) { return true; }
+		auto* iv1 = (MVKImageView*)dstAtt.imageView;
+		auto* iv2 = (const MVKImageView*)a2->imageView;
+		if (!iv1->isAttachmentCompatibleWith(iv2)) { return false; }
+		if (a2->resolveMode != VK_RESOLVE_MODE_NONE || a2->resolveImageView != VK_NULL_HANDLE) { return false; }
+		if (isDisallowedCoalesceLayout(a2->imageLayout)) { return false; }
+		if (a2->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+			a2->loadOp != VK_ATTACHMENT_LOAD_OP_NONE &&
+			a2->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+			return false;
+		}
+		const VkAttachmentStoreOp nextStoreOp = mvkMergeCoalescedStoreOp(dstAtt.storeOp, a2->storeOp);
+		MVKImage* img1 = iv1->getImage();
+		if (img1 && img1->hasMemorylessAttachmentBacking() &&
+			dstAtt.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+			dstAtt.loadOp != VK_ATTACHMENT_LOAD_OP_NONE &&
+			(dstAtt.storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
+			 a2->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+			 a2->loadOp == VK_ATTACHMENT_LOAD_OP_NONE) &&
+			nextStoreOp != VK_ATTACHMENT_STORE_OP_STORE) {
+			return false;
+		}
+		dstAtt.storeOp = nextStoreOp;
+		if (isDepthOrStencil &&
+			mvkIsReadOnlyAttachmentLayout(dstAtt.imageLayout, isStencil) &&
+			!mvkIsReadOnlyAttachmentLayout(a2->imageLayout, isStencil)) {
+			dstAtt.imageLayout = a2->imageLayout;
+		}
+		return true;
+	};
+
+	// plane-accurate Proposal A1/A2 store predicate matching MVKRenderPass.mm:1789-1826,
+	// used to price conservation-law saved DRAM Store+Load traffic for a candidate merge step.
+	auto attPerformsRealStore = [&](const VkRenderingAttachmentInfo& att,
+									MVKImage* img,
+									MVKImageView* iv,
+									bool isDS,
+									bool isStencil,
+									bool encoderHasClearAtts) -> bool {
+		if (att.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) { return false; }
+		const bool canElide = (rpSamples == VK_SAMPLE_COUNT_1_BIT &&
+							   !img->getIsSwapchainImage() &&
+							   !iv->mayHaveIOSurface() &&
+							   !img->importsMetalTexture() &&
+							   img->getMTLStorageMode() == MTLStorageModePrivate &&
+							   att.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR);
+		if (att.storeOp == VK_ATTACHMENT_STORE_OP_NONE) {
+			return !(canElide && !false);
+		}
+		if (att.storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+			return !(isDS && canElide && !encoderHasClearAtts &&
+					 !false &&
+					 mvkIsReadOnlyAttachmentLayout(att.imageLayout, isStencil));
+		}
+		return true;
+	};
+
+	auto calcPlaneSavedBytes = [&](const VkRenderingAttachmentInfo& prevAtt,
+								   const VkRenderingAttachmentInfo& candAtt,
+								   const VkRenderingAttachmentInfo& nextAtt,
+								   bool isDS,
+								   bool isStencil,
+								   bool candHasClearAtts,
+								   bool mergedHasClearAtts) -> uint64_t {
+		if (prevAtt.imageView == VK_NULL_HANDLE || candAtt.imageView == VK_NULL_HANDLE) { return 0ull; }
+		auto* iv = (MVKImageView*)prevAtt.imageView;
+		MVKImage* img = iv ? iv->getImage() : nullptr;
+		if (!img || img->hasMemorylessAttachmentBacking()) { return 0ull; }
+		MVKPixelFormats* pixFmts = getPixelFormats();
+		const MTLPixelFormat imgFmt = img->getMTLPixelFormat();
+		uint32_t bpp = 0u;
+		if (!isDS) {
+			bpp = pixFmts->getBytesPerBlock(imgFmt);
+		} else if (isStencil) {
+			bpp = 1u;
+		} else {
+			bpp = pixFmts->getBytesPerBlock(imgFmt);
+			if (pixFmts->isStencilFormat(imgFmt) && bpp > 1u) { bpp -= 1u; }
+		}
+		if (bpp == 0u) { return 0ull; }
+		const int32_t sPrev   = attPerformsRealStore(prevAtt, img, iv, isDS, isStencil, chainHasClearAtts)  ? 1 : 0;
+		const int32_t sCand   = attPerformsRealStore(candAtt, img, iv, isDS, isStencil, candHasClearAtts)   ? 1 : 0;
+		const int32_t sMerged = attPerformsRealStore(nextAtt, img, iv, isDS, isStencil, mergedHasClearAtts) ? 1 : 0;
+		const uint32_t storeSaved = (uint32_t)std::max<int32_t>(0, sPrev + sCand - sMerged);
+		const uint32_t loadSaved  = (candAtt.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+									 candAtt.loadOp == VK_ATTACHMENT_LOAD_OP_NONE) ? 1u : 0u;
+		return areaPixels * (uint64_t)bpp * (uint64_t)(storeSaved + loadSaved);
+	};
+
+	const MVKCmdBeginRenderingBase* curPass = p1;
+	while (passCount < kMVKMaxCoalescedRenderPasses) {
+		if ((curPass->getPassRecordFlags() & kMVKDynamicPassRecGapHasNextBeginRendering) == 0u) {
+			break;
+		}
+		MVKCommand* scan = curPass->getEndRenderingCmd()->_next;
+		uint32_t gapSteps = 0u;
+		bool gapHasObjectMeshPipe = false;
+		bool admittedNext = false;
+
+		// For the first gap (passCount == 1), the pre-scan above already reached firstCandCmd and
+		// verified every Barrier in [scan, firstCandCmd). Skip directly to firstCandCmd when no
+		// CheckRestart commands intervened, or verify ONLY CheckRestart commands before firstCandCmd.
+		if (passCount == 1u) {
+			if (firstGapHasCheckRestart) {
+				for (MVKCommand* g = scan; g && g != firstCandCmd; g = g->_next) {
+					if (g->getRenderPassCoalesceGapRole() == MVKCoalesceGapRole::CheckRestart) {
+						if (commandMayRestartMetalRenderPass(g, rpSamples, false, false)) {
+							firstCandCmd = nullptr;
+							break;
+						}
+						if (g->getKind() == kMVKCommandKindBindGraphicsPipeline) {
+							auto* gp = static_cast<MVKGraphicsPipeline*>(static_cast<MVKCmdBindGraphicsPipeline*>(g)->getPipeline());
+							if (!gp || gp->hasRemappedAttachmentLocations()) {
+								firstCandCmd = nullptr;
+								break;
+							}
+							if (gp->isAnyMeshRasterPipeline()) { gapHasObjectMeshPipe = true; }
+						}
+					}
+				}
+			}
+			scan = firstCandCmd;
+		}
+
+		while (scan && gapSteps < kMVKMaxCoalesceGapCommands) {
+			gapSteps++;
+			switch (scan->getRenderPassCoalesceGapRole()) {
+				case MVKCoalesceGapRole::Safe:
+					scan = scan->_next;
+					continue;
+				case MVKCoalesceGapRole::CheckRestart:
+					if (commandMayRestartMetalRenderPass(scan, rpSamples, false, false)) {
+						scan = nullptr;
+						break;
+					}
+					if (scan->getKind() == kMVKCommandKindBindGraphicsPipeline) {
+						auto* gp = static_cast<MVKGraphicsPipeline*>(static_cast<MVKCmdBindGraphicsPipeline*>(scan)->getPipeline());
+						if (!gp || gp->hasRemappedAttachmentLocations()) {
+							scan = nullptr;
+							break;
+						}
+						if (gp->isAnyMeshRasterPipeline()) { gapHasObjectMeshPipe = true; }
+					}
+					scan = scan->_next;
+					continue;
+				case MVKCoalesceGapRole::Barrier:
+					if (!static_cast<const MVKCmdPipelineBarrierBase*>(scan)->canAbsorbZeroSourceGapBarrier(this, p1)) {
+						scan = nullptr;
+						break;
+					}
+					scan = scan->_next;
+					continue;
+				case MVKCoalesceGapRole::BeginRendering: {
+					auto* cand = static_cast<const MVKCmdBeginRenderingBase*>(scan);
+					const VkRenderingInfo& r2 = cand->getRenderingInfo();
+					bool ok = (cand->getEndRenderingCmd() != nullptr) &&
+							  ((cand->getPassRecordFlags() & kMVKDynamicPassRecHasDisqualifyingCmd) == 0u) &&
+							  !(rpSamples > VK_SAMPLE_COUNT_1_BIT && (cand->getPassRecordFlags() & kMVKDynamicPassRecHasLineRaster) != 0u) &&
+							  (cumCmdCount + cand->getPassCommandCount() <= kMVKMaxCoalescedPassCommands) &&
+							  (r2.flags == r1.flags) &&
+							  (r2.viewMask == 0u) &&
+							  (r2.layerCount == r1.layerCount) &&
+							  mvkVkOffset2DsAreEqual(r1.renderArea.offset, r2.renderArea.offset) &&
+							  mvkVkExtent2DsAreEqual(r1.renderArea.extent, r2.renderArea.extent) &&
+							  (r2.colorAttachmentCount <= kMVKMaxColorAttachmentCount) &&
+							  !(cand->hasHoistCandidate() && !hoistAvail);
+
+					if (ok && checkAsyncGuards) {
+						const bool candIntroducesObjMesh =
+							!chainHasObjectMesh &&
+							(gapHasObjectMeshPipe || ((cand->getPassRecordFlags() & kMVKDynamicPassRecHasObjectMeshPipe) != 0u));
+						if (candIntroducesObjMesh && hasExclusiveObjMeshNonRenderWait) {
+							ok = false;
+						}
+						if (ok && !p1->hasHoistCandidate() && cand->hasHoistCandidate() &&
+							hasExclusiveVertNonRenderWait) {
+							ok = false;
+						}
+					}
+
+					if (ok && depthHasCombinedStencil) {
+						const bool p2HasDepth = (r2.pDepthAttachment && r2.pDepthAttachment->imageView != VK_NULL_HANDLE);
+						const bool p2HasStencil = (r2.pStencilAttachment && r2.pStencilAttachment->imageView != VK_NULL_HANDLE);
+						if (!p2HasDepth) {
+							ok = false;
+						} else {
+							const bool p2DepthRO = mvkIsReadOnlyAttachmentLayout(r2.pDepthAttachment->imageLayout, false);
+							if ((!p2DepthRO && (!p2HasStencil || mvkIsReadOnlyAttachmentLayout(r2.pStencilAttachment->imageLayout, true))) ||
+								(p1DepthRO != p2DepthRO)) {
+								ok = false;
+							}
+						}
+					}
+
+					if (ok) {
+						if (!mergedInitialized) { initMergedFromP1(); }
+						// Stage tentative merged copies so rejection leaves mergedInfo untouched.
+						const uint32_t maxColorCnt = std::max(mergedInfo.colorAttachmentCount, r2.colorAttachmentCount);
+						VkRenderingAttachmentInfo tmpColors[kMVKMaxColorAttachmentCount];
+						for (uint32_t i = 0; i < maxColorCnt; ++i) {
+							if (i < mergedInfo.colorAttachmentCount) {
+								tmpColors[i] = mergedColorAtts[i];
+							} else {
+								tmpColors[i] = {};
+								tmpColors[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+								tmpColors[i].imageView = VK_NULL_HANDLE;
+							}
+							const VkRenderingAttachmentInfo* a2 = (i < r2.colorAttachmentCount) ? &r2.pColorAttachments[i] : nullptr;
+							if (!validateAndMergeAtt(tmpColors[i], a2, false, false)) { ok = false; break; }
+						}
+						VkRenderingAttachmentInfo tmpDepth = p1HasDepth ? mergedDepthAtt : VkRenderingAttachmentInfo{};
+						if (!p1HasDepth) { tmpDepth.imageView = VK_NULL_HANDLE; }
+						if (ok && !validateAndMergeAtt(tmpDepth, r2.pDepthAttachment, true, false)) { ok = false; }
+
+						VkRenderingAttachmentInfo tmpStencil = p1HasStencil ? mergedStencilAtt : VkRenderingAttachmentInfo{};
+						if (!p1HasStencil) { tmpStencil.imageView = VK_NULL_HANDLE; }
+						if (ok && !validateAndMergeAtt(tmpStencil, r2.pStencilAttachment, true, true)) { ok = false; }
+
+						const uint8_t candFlags = cand->getPassRecordFlags();
+						const bool candHasDraw = (candFlags & kMVKDynamicPassRecHasDraw) != 0u;
+						const bool candHasIndirectGeo = (candFlags & kMVKDynamicPassRecHasIndirectGeo) != 0u;
+						const bool candHasClearAtts = (candFlags & kMVKDynamicPassRecHasClearAttachments) != 0u;
+						const bool mergedHasIndirectGeo = chainHasIndirectGeo || candHasIndirectGeo;
+						const uint64_t nextCumVerts = cumVerts + (uint64_t)cand->getPassVertexEstimate();
+						const bool exceedsLowBWBudget =
+							(nextCumVerts > maxLowBWVerts) ||
+							(mergedHasIndirectGeo && ((cumCmdCount + cand->getPassCommandCount()) > kMVKMaxCoalescedPassCommandsLowBWIndirect));
+
+						if (ok && !bypassLowBWCap && chainHasDraw && candHasDraw && exceedsLowBWBudget) {
+							const bool mergedHasClearAtts = chainHasClearAtts || candHasClearAtts;
+							uint64_t stepSavedTrafficBytes = 0ull;
+							const uint32_t minColorCnt = std::min(mergedInfo.colorAttachmentCount, r2.colorAttachmentCount);
+							for (uint32_t i = 0; i < minColorCnt; ++i) {
+								stepSavedTrafficBytes += calcPlaneSavedBytes(
+									mergedColorAtts[i], r2.pColorAttachments[i], tmpColors[i],
+									false, false, candHasClearAtts, mergedHasClearAtts);
+							}
+							if (p1HasDepth && r2.pDepthAttachment) {
+								stepSavedTrafficBytes += calcPlaneSavedBytes(
+									mergedDepthAtt, *r2.pDepthAttachment, tmpDepth,
+									true, false, candHasClearAtts, mergedHasClearAtts);
+							}
+							if (p1HasStencil && r2.pStencilAttachment) {
+								stepSavedTrafficBytes += calcPlaneSavedBytes(
+									mergedStencilAtt, *r2.pStencilAttachment, tmpStencil,
+									true, true, candHasClearAtts, mergedHasClearAtts);
+							}
+							if (stepSavedTrafficBytes < kMVKCoalesceHighBWTrafficBytes) {
+								ok = false;
+							}
+						}
+
+						if (ok) {
+							for (uint32_t i = 0; i < maxColorCnt; ++i) { mergedColorAtts[i] = tmpColors[i]; }
+							mergedInfo.colorAttachmentCount = maxColorCnt;
+							mergedInfo.pColorAttachments = (maxColorCnt > 0u) ? mergedColorAtts : nullptr;
+							if (p1HasDepth) { mergedDepthAtt = tmpDepth; }
+							if (p1HasStencil) { mergedStencilAtt = tmpStencil; }
+							passes[passCount++] = cand;
+							cumCmdCount += cand->getPassCommandCount();
+							cumVerts = nextCumVerts;
+							if (candHasDraw)        { chainHasDraw = true; }
+							if (candHasIndirectGeo) { chainHasIndirectGeo = true; }
+							if (candHasClearAtts)   { chainHasClearAtts = true; }
+							if (gapHasObjectMeshPipe || ((candFlags & kMVKDynamicPassRecHasObjectMeshPipe) != 0u)) {
+								chainHasObjectMesh = true;
+							}
+							curPass = cand;
+							admittedNext = true;
+						}
+					}
+					scan = nullptr;
+					break;
+				}
+				case MVKCoalesceGapRole::Stop:
+				default:
+					scan = nullptr;
+					break;
+			}
+		}
+		if (!admittedNext) { break; }
+	}
+
+	if (passCount <= 1u) { return 1u; }
+
+	bool anyHoist = false;
+	for (uint32_t i = 0; i < passCount; ++i) {
+		if (passes[i]->hasHoistCandidate()) { anyHoist = true; break; }
+	}
+	if (anyHoist) {
+		const uint32_t trimmedCount = mvkTrimCoalescedChainForIndirectCountPrep(this, passes, passCount, kMVKMaxCoalescedHoistedDraws);
+		if (trimmedCount <= 1u) { return 1u; }
+		if (trimmedCount < passCount) {
+			passCount = trimmedCount;
+			// Re-merge mergedInfo strictly over passes[0..passCount-1] before creating MVKRenderPass.
+			initMergedFromP1();
+			anyHoist = passes[0]->hasHoistCandidate();
+			for (uint32_t m = 1u; m < passCount; ++m) {
+				const VkRenderingInfo& rm = passes[m]->getRenderingInfo();
+				const uint32_t maxColorCnt = std::max(mergedInfo.colorAttachmentCount, rm.colorAttachmentCount);
+				for (uint32_t i = mergedInfo.colorAttachmentCount; i < maxColorCnt; ++i) {
+					mergedColorAtts[i] = {};
+					mergedColorAtts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+					mergedColorAtts[i].imageView = VK_NULL_HANDLE;
+				}
+				for (uint32_t i = 0; i < maxColorCnt; ++i) {
+					const VkRenderingAttachmentInfo* a2 = (i < rm.colorAttachmentCount) ? &rm.pColorAttachments[i] : nullptr;
+					validateAndMergeAtt(mergedColorAtts[i], a2, false, false);
+				}
+				mergedInfo.colorAttachmentCount = maxColorCnt;
+				mergedInfo.pColorAttachments = (maxColorCnt > 0u) ? mergedColorAtts : nullptr;
+				if (p1HasDepth) { validateAndMergeAtt(mergedDepthAtt, rm.pDepthAttachment, true, false); }
+				if (p1HasStencil) { validateAndMergeAtt(mergedStencilAtt, rm.pStencilAttachment, true, true); }
+				if (passes[m]->hasHoistCandidate()) { anyHoist = true; }
+			}
+		}
+	}
+
+	bool anyClearAtts = false;
+	for (uint32_t i = 0; i < passCount; ++i) {
+		if ((passes[i]->getPassRecordFlags() & kMVKDynamicPassRecHasClearAttachments) != 0u) {
+			anyClearAtts = true;
+			break;
+		}
+	}
+
+	outCoalescedEndCmd = passes[passCount - 1u]->getEndRenderingCmd();
+	outAnyHoistCandidate = anyHoist;
+	outDisableEndTimestampLookAhead = (anyHoist || anyClearAtts);
+	return passCount;
+}
+
+void MVKCommandEncoder::beginRendering(MVKCommand* rendCmd, const VkRenderingInfo* pRenderingInfo) {
+	if (_inCoalescedRenderGap) {
+		_inCoalescedRenderGap = false;
+		if (_coalescedPassRemaining > 0u) { _coalescedPassRemaining--; }
+		if (_device->hasSparseAliasedResources() &&
+			(((_boundDescSetSparseAliasMask[0] | _boundVBSparseAliasMask | _boundXfbAndIBSparseAliasMask) != 0u) ||
+			 false)) {
+			noteSparseAliasResourceTouched();
+			if (_pEncodingContext) { _pEncodingContext->activeCBHasUnsplitSparseAliasWrite = true; }
+		}
+		return;
+	}
+
+	VkRenderingInfo mergedInfo;
+	VkRenderingAttachmentInfo mergedColorAtts[kMVKMaxColorAttachmentCount];
+	VkRenderingAttachmentInfo mergedDepthAtt;
+	VkRenderingAttachmentInfo mergedStencilAtt;
+	MVKCommand* coalescedEndCmd = nullptr;
+	bool anyHoistCandidate = false;
+	bool disableEndTS = false;
+	const VkRenderingInfo* effectiveInfo = pRenderingInfo;
+
+	if (rendCmd && rendCmd->getKind() == kMVKCommandKindBeginRendering) {
+		const uint32_t coalescedCount = planCoalescedDynamicRenderingChain(
+			static_cast<const MVKCmdBeginRenderingBase*>(rendCmd),
+			mergedInfo, mergedColorAtts, mergedDepthAtt, mergedStencilAtt,
+			coalescedEndCmd, anyHoistCandidate, disableEndTS);
+		if (coalescedCount > 1u) {
+			effectiveInfo = &mergedInfo;
+			_coalescedPassRemaining = static_cast<uint8_t>(coalescedCount - 1u);
+			_inCoalescedRenderGap = false;
+			_coalescedChainAbortedNeedsStore = false;
+			if (_pEncodingContext) {
+				_pEncodingContext->rpCoalesce.coalescedEndCmd = coalescedEndCmd;
+				_pEncodingContext->rpCoalesce.anyHoistCandidate = anyHoistCandidate;
+				_pEncodingContext->rpCoalesce.disableEndTimestampLookAhead = disableEndTS;
+			}
+			if (__builtin_expect(false, 0)) {
+				fprintf(stderr, "TBDR_RP_COALESCE count=%u\n", coalescedCount);
+				fflush(stderr);
+			}
+		}
+	}
+
+	VkSubpassContents contents = (mvkIsAnyFlagEnabled(effectiveInfo->flags, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)
 								  ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS
 								  : VK_SUBPASS_CONTENTS_INLINE);
 
 	// Track both rendering and resolve attachments, alternating a rendering attachment, then its corresponding resolve attachment.
-	uint32_t maxAttCnt = (pRenderingInfo->colorAttachmentCount + 2) * 2;
+	uint32_t maxAttCnt = (effectiveInfo->colorAttachmentCount + 2) * 2;
 	MVKImageView* imageViews[maxAttCnt];
 	VkClearValue clearValues[maxAttCnt];
 
 	// Assemble the list of attachments and clear values. This must be done identically to how the dynamic renderpass assembles attachments.
 	uint32_t attCnt = 0;
-	MVKRenderingAttachmentIterator attIter(pRenderingInfo);
+	MVKRenderingAttachmentIterator attIter(effectiveInfo);
 	attIter.iterate([&](const VkRenderingAttachmentInfo* pAttInfo, VkImageAspectFlagBits aspect, MVKImageView* imgView, bool isResolveAttachment)->void {
 		imageViews[attCnt] = imgView;
 		clearValues[attCnt] = pAttInfo->clearValue;
 		attCnt++;
 	});
 
-	// If we're resuming a suspended renderpass, continue to use the existing renderpass
-	// (with updated rendering flags) and framebuffer. Otherwise, create new transient
-	// renderpass and framebuffer objects from the pRenderingInfo, and retain them until
-	// the renderpass is completely finished, which may span multiple command encoders.
-	MVKRenderPass* mvkRP;
-	MVKFramebuffer* mvkFB;
-	bool isResumingSuspended = (mvkIsAnyFlagEnabled(_pEncodingContext->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT) &&
-								mvkIsAnyFlagEnabled(pRenderingInfo->flags, VK_RENDERING_RESUMING_BIT));
-	if (isResumingSuspended) {
-		mvkRP = _pEncodingContext->getRenderPass();
-		mvkRP->setRenderingFlags(pRenderingInfo->flags);
-		mvkFB = _pEncodingContext->getFramebuffer();
-	} else {
-		auto* mvkDev = getDevice();
-		mvkRP = mvkDev->createRenderPass(pRenderingInfo, nullptr);
-		mvkFB = mvkDev->createFramebuffer(pRenderingInfo, nullptr);
-	}
+	// Create fresh transient renderpass and framebuffer objects from each effectiveInfo
+	// (including when resuming a suspended pass, whose storeOp/resolve attachments may differ)
+	// and retain them until the renderpass finishes.
+	auto* mvkDev = getDevice();
+	MVKRenderPass* mvkRP = mvkDev->createRenderPass(effectiveInfo, nullptr);
+	MVKFramebuffer* mvkFB = mvkDev->createFramebuffer(effectiveInfo, nullptr);
 	beginRenderpass(rendCmd, contents, mvkRP, mvkFB,
-					pRenderingInfo->renderArea,
+					effectiveInfo->renderArea,
 					MVKArrayRef(clearValues, attCnt),
 					MVKArrayRef(imageViews, attCnt),
 					kMVKCommandUseBeginRendering);
 
-	// If we've just created new transient objects, once retained by this encoder,
-	// mark the objects as transient by releasing them from their initial creation
-	// retain, so they will be destroyed when released at the end of the renderpass,
-	// which may span multiple command encoders.
-	if ( !isResumingSuspended ) {
-		mvkRP->release();
-		mvkFB->release();
-	}
+	// Once retained by this encoder, mark the objects as transient by releasing them
+	// from their initial creation retain, so they will be destroyed when released at the
+	// end of the renderpass, which may span multiple command encoders.
+	mvkRP->release();
+	mvkFB->release();
 }
 
 bool MVKCommandEncoder::isDynamicRendering() {
@@ -963,7 +1523,13 @@ bool MVKCommandEncoder::hasMoreMultiviewPasses() { return _multiviewPassIndex + 
 
 void MVKCommandEncoder::beginNextMultiviewPass() {
 	encodeStoreActions();
+	endMetalRenderEncoding(true);
+	_hasDeferredSubpassResolve = false;
+	_hasDeferredUntrackedDSResolve = false;
+	clearBoundRenderPassAttachmentMasks();
+	clearDeferredInPassBarrierPairs();
 	_multiviewPassIndex++;
+	_renderPassFailed = false;
 	beginMetalRenderPass(kMVKCommandUseNextSubpass);
 }
 
@@ -1586,19 +2152,56 @@ void MVKCommandEncoder::handleFailedAuxRenderPass(MVKCommandUse cmdUse, const ch
 
 
 // Creates _mtlRenderEncoder and marks cached render state as dirty so it will be set into the _mtlRenderEncoder.
-void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
+void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse, bool allowEndTimestampLookAhead) {
 
     endCurrentMetalEncoding();
+	clearRODSPassState();
+	if (cmdUse == kMVKCommandUseRestartSubpass && shouldSkipOOMPass()) { return; }
+	if (!_mtlCmdBuffer) {
+		handleFailedMetalRenderPass(cmdUse, "nil MTLCommandBuffer", 0, 0, 0, 0, 0, 0, 0, _consumedLookAheadTimestamps.size());
+		return;
+	}
 
 	bool isRestart = cmdUse == kMVKCommandUseRestartSubpass;
+	if (!isRestart) { _hasDeferredUntrackedDSResolve = false; }
+	_passClearedDSAspectMask = 0;
+	MVKRenderSubpass* subpass = getSubpass();
+	const bool useUnifiedRP = subpass->usesUnifiedGroupLayout(isInUnfusedSubpassEncoder());
     MTLRenderPassDescriptor* mtlRPDesc = [MTLRenderPassDescriptor renderPassDescriptor];
-	getSubpass()->populateMTLRenderPassDescriptor(mtlRPDesc,
-												  _multiviewPassIndex,
-												  _pEncodingContext->getFramebuffer(),
-												  _attachments.contents(),
-												  _clearValues.contents(),
-												  _isRenderingEntireAttachment,
-												  isRestart);
+	subpass->populateMTLRenderPassDescriptor(mtlRPDesc,
+											 _multiviewPassIndex,
+											 _pEncodingContext->getFramebuffer(),
+											 _attachments.contents(),
+											 _clearValues.contents(),
+											 _isRenderingEntireAttachment,
+											 isRestart,
+											 isInUnfusedSubpassEncoder());
+	_boundRenderPassMemorylessAttachmentMask = 0;
+	_boundRenderPassResolveAttachmentMask = 0;
+	uint32_t snapCaCnt = std::min(useUnifiedRP ? subpass->getUnifiedColorSlotCount() : subpass->getColorAttachmentCount(), kMVKMaxColorAttachmentMaskBits);
+	for (uint32_t caIdx = 0; caIdx < snapCaCnt; ++caIdx) {
+		MTLRenderPassColorAttachmentDescriptor* caDesc = mtlRPDesc.colorAttachments[caIdx];
+		if (caDesc.texture && caDesc.texture.storageMode == MTLStorageModeMemoryless) {
+			_boundRenderPassMemorylessAttachmentMask |= uint16_t(1u << caIdx);
+		}
+		if (caDesc.resolveTexture) {
+			_boundRenderPassResolveAttachmentMask |= uint16_t(1u << caIdx);
+		}
+	}
+	if (mtlRPDesc.depthAttachment.texture &&
+		mtlRPDesc.depthAttachment.texture.storageMode == MTLStorageModeMemoryless) {
+		_boundRenderPassMemorylessAttachmentMask |= uint16_t(1u << kMVKDepthAttachmentMaskBit);
+	}
+	if (mtlRPDesc.depthAttachment.resolveTexture) {
+		_boundRenderPassResolveAttachmentMask |= uint16_t(1u << kMVKDepthAttachmentMaskBit);
+	}
+	if (mtlRPDesc.stencilAttachment.texture &&
+		mtlRPDesc.stencilAttachment.texture.storageMode == MTLStorageModeMemoryless) {
+		_boundRenderPassMemorylessAttachmentMask |= uint16_t(1u << kMVKStencilAttachmentMaskBit);
+	}
+	if (mtlRPDesc.stencilAttachment.resolveTexture) {
+		_boundRenderPassResolveAttachmentMask |= uint16_t(1u << kMVKStencilAttachmentMaskBit);
+	}
 	if (_cmdBuffer->_needsVisibilityResultMTLBuffer) {
 		if (!_pEncodingContext->visibilityResultBuffer.buffer()) {
 			_pEncodingContext->visibilityResultBuffer = _device->getVisibilityBuffer();
@@ -1618,35 +2221,98 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
 	// On the other hand, if the framebuffer has no attachments and has zero extent,
 	// we just set the render target extent to cover the render area.
 	VkExtent2D fbExtent = getFramebufferExtent();
-	VkExtent2D raFullExtent = { _renderArea.offset.x + _renderArea.extent.width, _renderArea.offset.y + _renderArea.extent.height };
-    mtlRPDesc.renderTargetWidth = max(min(raFullExtent.width, (fbExtent.width ? fbExtent.width : raFullExtent.width)), 1u);
-    mtlRPDesc.renderTargetHeight = max(min(raFullExtent.height, (fbExtent.height ? fbExtent.height : raFullExtent.height)), 1u);
-    if (_canUseLayeredRendering) {
-        uint32_t renderTargetArrayLength;
-        bool found3D = false, found2D = false;
-        for (uint32_t i = 0; i < 8; i++) {
-            id<MTLTexture> mtlTex = mtlRPDesc.colorAttachments[i].texture;
-            if (mtlTex == nil) { continue; }
-            switch (mtlTex.textureType) {
-                case MTLTextureType3D:
-                    found3D = true;
-                default:
-                    found2D = true;
-            }
-        }
-
-        if (getSubpass()->isMultiview()) {
-            // In the case of a multiview pass, the framebuffer layer count will be one.
-            // We need to use the view count for this multiview pass.
-			renderTargetArrayLength = getSubpass()->getViewCountInMetalPass(_multiviewPassIndex);
-        } else {
-			renderTargetArrayLength = getFramebufferLayerCount();
-        }
-        // Metal does not allow layered render passes where some RTs are 3D and others are 2D.
-        if (!(found3D && found2D) || renderTargetArrayLength > 1) {
-            mtlRPDesc.renderTargetArrayLength = renderTargetArrayLength;
-        }
-    }
+	const uint64_t raFullW = uint64_t(std::max(_renderArea.offset.x, 0)) + uint64_t(_renderArea.extent.width);
+	const uint64_t raFullH = uint64_t(std::max(_renderArea.offset.y, 0)) + uint64_t(_renderArea.extent.height);
+	uint32_t rtW = (uint32_t)std::clamp<uint64_t>(fbExtent.width ? std::min<uint64_t>(raFullW, fbExtent.width) : raFullW, 1ull, UINT32_MAX);
+	uint32_t rtH = (uint32_t)std::clamp<uint64_t>(fbExtent.height ? std::min<uint64_t>(raFullH, fbExtent.height) : raFullH, 1ull, UINT32_MAX);
+	mtlRPDesc.renderTargetWidth = rtW;
+	mtlRPDesc.renderTargetHeight = rtH;
+	uint32_t fbLayers = subpass->isMultiview()
+		? subpass->getViewCountInMetalPass(_multiviewPassIndex)
+		: getFramebufferLayerCount();
+	uint32_t rtLayers = 0;
+	if (_canUseLayeredRendering) {
+		uint32_t renderTargetArrayLength = fbLayers;
+		bool has3DColorAttachment = false;
+		if (renderTargetArrayLength <= 1) {
+			uint32_t caCnt = std::min(useUnifiedRP ? subpass->getUnifiedColorSlotCount() : subpass->getColorAttachmentCount(), 8u);
+			for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
+				uint32_t clrRPAttIdx = useUnifiedRP ? subpass->getUnifiedColorAttachmentIndex(caIdx) : subpass->getColorAttachmentIndex(caIdx);
+				if (clrRPAttIdx == VK_ATTACHMENT_UNUSED || clrRPAttIdx >= _attachments.size()) { continue; }
+				MVKImageView* attView = _attachments[clrRPAttIdx];
+				if (attView && (attView->getMTLTextureType() == MTLTextureType3D ||
+								(attView->getImage() && attView->getImage()->getImageType() == VK_IMAGE_TYPE_3D))) {
+					id<MTLTexture> mtlTex = mtlRPDesc.colorAttachments[caIdx].texture;
+					if (mtlTex && mtlTex.textureType == MTLTextureType3D) {
+						has3DColorAttachment = true;
+						break;
+					}
+				}
+			}
+		}
+		// Metal does not allow layered render passes where a 3D color RT is bound with renderTargetArrayLength <= 1.
+		if (!has3DColorAttachment || renderTargetArrayLength > 1) {
+			mtlRPDesc.renderTargetArrayLength = renderTargetArrayLength;
+			rtLayers = renderTargetArrayLength;
+		}
+	}
+	const bool hasAttachments = mvkMTLRenderPassHasAttachments(mtlRPDesc, useUnifiedRP ? subpass->getUnifiedColorSlotCount() : subpass->getColorAttachmentCount());
+	const uint32_t samples = hasAttachments
+		? (uint32_t)mvkSampleCountFromVkSampleCountFlagBits(subpass->getSampleCount())
+		: (uint32_t)std::max<NSUInteger>(mtlRPDesc.defaultRasterSampleCount, 1u);
+	uint8_t rpFlags = 0;
+	if (!hasAttachments) {
+		rpFlags |= kMVKPeakRPAttachmentless;
+		const MVKAttachmentlessPassDrawInfo drawInfo = analyzeSubpassDrawsForAttachmentlessPass(cmdUse);
+		if (!drawInfo.hasDraws) {
+			rtW = 1u;
+			rtH = 1u;
+			mtlRPDesc.renderTargetWidth = 1u;
+			mtlRPDesc.renderTargetHeight = 1u;
+			if (rtLayers > 0u) {
+				mtlRPDesc.renderTargetArrayLength = 0u;
+				rtLayers = 0u;
+				rpFlags |= kMVKPeakRPElidedLayers;
+			}
+			rpFlags |= kMVKPeakRPEmptyCollapsed;
+		} else if (!drawInfo.mayWriteLayer && rtLayers > 0u) {
+			mtlRPDesc.renderTargetArrayLength = 0u;
+			rtLayers = 0u;
+			rpFlags |= kMVKPeakRPElidedLayers;
+		}
+	}
+	if (subpass->isMultiview()) { rpFlags |= kMVKPeakRPMultiview; }
+	const uint64_t effectiveLayers = std::max<uint64_t>(rtLayers, 1ull);
+	const uint64_t tiles32 = ((uint64_t(rtW) + 31ull) >> 5) * ((uint64_t(rtH) + 31ull) >> 5) * effectiveLayers;
+	static constexpr uint64_t kMVKWarnTBDRRenderPassTiles = 16ull * 1024ull * 1024ull;
+	static constexpr uint64_t kMVKMaxTBDRRenderPassTiles  = 64ull * 1024ull * 1024ull;
+	if (getMetalFeatures().tileBasedDeferredRendering && effectiveLayers > 1ull && !false) {
+		if (tiles32 > kMVKMaxTBDRRenderPassTiles) {
+			rpFlags |= kMVKPeakRPFailClosedTBDR;
+			handleFailedMetalRenderPass(cmdUse, "TBDR tile volume exceeds Apple Silicon limit",
+										rtW, rtH, rtLayers, fbLayers, samples, tiles32, rpFlags,
+										_consumedLookAheadTimestamps.size());
+			return;
+		}
+		if (tiles32 > kMVKWarnTBDRRenderPassTiles && !_device->exchangeWarnedLargeTBDRRenderPass()) {
+			reportWarning(VK_SUCCESS, "Large TBDR render pass %ux%u (rt_array_len=%u, fb_layers=%u, tiles32=%llu, attless=%u, use=%s) may exhaust GPU tile/parameter memory.",
+						  rtW, rtH, rtLayers, fbLayers, (unsigned long long)tiles32,
+						  hasAttachments ? 0u : 1u, mvkVkCommandName(cmdUse));
+		}
+	}
+	if (_pEncodingContext) {
+		auto& fs = _pEncodingContext->faultSummary;
+		if (tiles32 >= fs.peakRPTiles32) {
+			fs.peakRPTiles32 = tiles32;
+			fs.peakRPWidth = rtW;
+			fs.peakRPHeight = rtH;
+			fs.peakRPLayers = rtLayers;
+			fs.peakRPFBLayers = fbLayers;
+			fs.peakRPSamples = samples;
+			fs.peakRPFlags = rpFlags;
+			fs.peakRPCommandUse = (uint8_t)cmdUse;
+		}
+	}
 
 	// If programmable sample positions are supported, set them into the render pass descriptor.
 	// If no custom sample positions are established, size will be zero,
@@ -1656,11 +2322,122 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
 		[mtlRPDesc setSamplePositions: sampPosns.data() count: sampPosns.size()];
 	}
 
-    _mtlRenderEncoder = [_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
+	_mtlRenderEncoderHasVertexWork = false;
+	_mtlRenderEncoderHasObjectMeshWork = false;
+	// Note (Fence-2): elide ObjectMesh waitForFence when neither this
+	// subpass nor the device can execute Object/Mesh or GS->Mesh draws.
+	{
+		bool mayHaveObjectMesh = false;
+		if (false || _cmdBuffer->_immediateCmdEncoder) {
+			mayHaveObjectMesh = true;
+		} else if (getDevice()->hasObjectMeshPipelines()) {
+			auto scanChainForObjectMesh = [&](MVKCommand* start, MVKCommand* coalescedEndCmd, uint32_t remInGroupNextSp = 0u) -> bool {
+				const bool noSecWalk = false;
+				for (MVKCommand* scan = start; scan; scan = scan->_next) {
+					MVKCommandKind k = scan->getKind();
+					if (k == kMVKCommandKindNextSubpass) {
+						if (remInGroupNextSp > 0u) {
+							remInGroupNextSp--;
+							continue;
+						}
+						return false;
+					}
+					if (k == kMVKCommandKindEndRenderPass ||
+						(k == kMVKCommandKindEndRendering && (!coalescedEndCmd || scan == coalescedEndCmd))) {
+						return false;
+					}
+					if (k == kMVKCommandKindExecuteCommands) {
+						if (noSecWalk) { return true; }
+						for (const MVKCommandBuffer* sb : scan->getSecondaryCommandBuffers()) {
+							if (!sb || sb->mayBindObjectMeshPipeline()) { return true; }
+						}
+						continue;
+					}
+					if (k == kMVKCommandKindBindGraphicsPipeline) {
+						auto* bp = static_cast<MVKCmdBindGraphicsPipeline*>(scan);
+						auto* gp = static_cast<MVKGraphicsPipeline*>(bp->getPipeline());
+						if (!gp || gp->isAnyMeshRasterPipeline()) { return true; }
+					}
+				}
+				return false;
+			};
+			const MVKFusedSubpassGroup& omGrp = subpass->getFusedSubpassGroup();
+			const uint32_t remInGroupNextSp = (useUnifiedRP && omGrp.usesFramebufferFetch && omGrp.lastSubpass > _renderSubpassIndex)
+				? (omGrp.lastSubpass - _renderSubpassIndex)
+				: 0u;
+			MVKGraphicsPipeline* curGP = getGraphicsPipeline();
+			if (curGP && curGP->isAnyMeshRasterPipeline()) {
+				mayHaveObjectMesh = true;
+			} else if (_isEncodingSecondary) {
+				if (false || _remainingSecondaryCBsMayHaveObjectMesh) {
+					mayHaveObjectMesh = true;
+				} else {
+					MVKCommand* outer = getOuterPrimaryEncodeCmd();
+					mayHaveObjectMesh = (!_currentEncodeCmd) || scanChainForObjectMesh(_currentEncodeCmd->_next, nullptr) ||
+										(!outer) || scanChainForObjectMesh(outer->_next, nullptr, remInGroupNextSp);
+				}
+			} else {
+				MVKCommand* anchor = (cmdUse == kMVKCommandUseNextSubpass && _multiviewPassIndex > 0)
+					? _lastMultiviewPassCmd
+					: _currentEncodeCmd;
+				mayHaveObjectMesh = (!anchor) || scanChainForObjectMesh(anchor->_next, getCoalescedEndCmd(), remInGroupNextSp);
+			}
+		}
+		_subpassMayHaveObjectMeshWork = mayHaveObjectMesh;
+		if (_subpassMayHaveObjectMeshWork && _pEncodingContext->fenceSlots.objectMeshWaitsOmitted) {
+			// Dynamic 0->1 / 1->0->1 / IMMEDIATE_ENCODING safety: barriers/subpasses/events recorded
+			// while _objectMeshPipelineCount == 0 omitted kMVKBarrierStageObjectMesh from broad flags,
+			// whereas kMVKBarrierStageVertex always carried those flags. Seed ObjectMesh waits from
+			// Vertex before journaling/waiting and clear stale subsumedByUpdate bits on any merged slot.
+			auto& fs = _pEncodingContext->fenceSlots;
+			for (int p = 0; p < kMVKBarrierStageCount; ++p) {
+				uint64_t vMask = fs.waitExtra[kMVKBarrierStageVertex][p] |
+								 ((fs.wait[kMVKBarrierStageVertex][p] >= 0) ? (1ull << fs.wait[kMVKBarrierStageVertex][p]) : 0ull);
+				if (!vMask) { continue; }
+				uint64_t omMask = fs.waitExtra[kMVKBarrierStageObjectMesh][p] |
+								  ((fs.wait[kMVKBarrierStageObjectMesh][p] >= 0) ? (1ull << fs.wait[kMVKBarrierStageObjectMesh][p]) : 0ull);
+				uint64_t merged = omMask | vMask;
+				int chosen = (fs.wait[kMVKBarrierStageObjectMesh][p] >= 0)
+					? fs.wait[kMVKBarrierStageObjectMesh][p]
+					: ((fs.wait[kMVKBarrierStageVertex][p] >= 0) ? fs.wait[kMVKBarrierStageVertex][p] : __builtin_ctzll(merged));
+				fs.wait[kMVKBarrierStageObjectMesh][p] = chosen;
+				fs.waitExtra[kMVKBarrierStageObjectMesh][p] = (chosen >= 0) ? (merged & ~(1ull << chosen)) : 0ull;
+				if (merged != omMask) {
+					fs.subsumedByUpdate[kMVKBarrierStageObjectMesh] &= ~(1u << p);
+				}
+			}
+			fs.objectMeshWaitsOmitted = false;
+		}
+		if (mvkOccupancyObsArmed()) {
+			mvkLogOccupancyObs("OMWAIT elided=%d\n", _subpassMayHaveObjectMeshWork ? 0 : 1);
+		}
+	}
+	const size_t prevConsumedTS = _consumedLookAheadTimestamps.size();
+	if (_pEncodingContext && _pEncodingContext->rpCoalesce.coalescedEndCmd) {
+		_pEncodingContext->rpCoalesce.prevConsumedTimestampCount = prevConsumedTS;
+	}
+	const bool hadOOMBeforeTS = _oomSkipRestOfPass;
+	const bool allowCoalescedEndTS = !(_pEncodingContext && _pEncodingContext->rpCoalesce.disableEndTimestampLookAhead);
+	attachStageTimestampsToRenderPassDescriptor(mtlRPDesc, allowEndTimestampLookAhead && allowCoalescedEndTS && !getSubpass()->isMultiview());
+	if (!hadOOMBeforeTS && shouldSkipOOMPass()) {
+		rollbackConsumedLookAheadTimestamps(prevConsumedTS);
+		abortCoalescedRenderPassChain(false);
+		return;
+	}
+
+	if (false) {
+		_mtlRenderEncoder = nil;
+	} else {
+		_mtlRenderEncoder = [_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
+	}
+	if (!_mtlRenderEncoder) { handleFailedMetalRenderPass(cmdUse, "renderCommandEncoderWithDescriptor returned nil", rtW, rtH, rtLayers, fbLayers, samples, tiles32, rpFlags, prevConsumedTS); return; }
+	noteMTLEncoderOpened(kMVKEncoderCountRender);
+	waitPendingStageCountersFence(_mtlRenderEncoder);
 	retainIfImmediatelyEncoding(_mtlRenderEncoder);
 	_cmdBuffer->setMetalObjectLabel(_mtlRenderEncoder, getMTLRenderCommandEncoderName(cmdUse));
 	getState().beginGraphicsEncoding(getSampleCount());
 
+	journalEncoder('R', cmdUse);
 	encodeBarrierWaits(cmdUse);
 
 	// We shouldn't clear the render area if we are restarting the Metal renderpass
@@ -1688,10 +2465,118 @@ void MVKCommandEncoder::setInternalRestartBarriers(uint64_t helperSrcMask) {
 	}
 }
 
-void MVKCommandEncoder::restartMetalRenderPassIfNeeded() {
+void MVKCommandEncoder::restartInternalMetalRenderPass() {
+	if (shouldSkipOOMPass()) {
+		endCurrentMetalEncoding();
+		if (_coalescedPassRemaining > 0 || getCoalescedEndCmd() != nullptr) { abortCoalescedRenderPassChain(true); }
+		flushDeferredCmdBufDebugOps();
+		return;
+	}
+	if (getDevice()->barriersUseFences()) {
+		uint64_t helperSrcMask = 0;
+		if (_mtlComputeEncoder) {
+			helperSrcMask |= false ? commandUseToBarrierStageBit(_mtlComputeEncoderUse) : _mtlComputeEncoderStageMask;
+		}
+		if (_mtlBlitEncoder) {
+			helperSrcMask |= (1ull << kMVKBarrierStageCopy) |
+			                 (false ? commandUseToBarrierStageBit(_mtlBlitEncoderUse) : _mtlBlitEncoderStageMask);
+		}
+		endCurrentMetalEncoding();
+		setInternalRestartBarriers(helperSrcMask);
+	} else {
+		clearDeferredInPassBarrierPairs();
+	}
+	// Placed unconditionally OUTSIDE barriersUseFences() so UNTRACKED=0 and UNTRACKED=1 behave
+	// identically on mid-chain and P_N restarts (sticky store override, timestamp rollback, debug flush).
+	if (_coalescedPassRemaining > 0 || getCoalescedEndCmd() != nullptr) { abortCoalescedRenderPassChain(true); }
+	flushDeferredCmdBufDebugOps();
+	beginMetalRenderPass(kMVKCommandUseRestartSubpass, false);
+}
+
+__attribute__((always_inline))
+inline void MVKCommandEncoder::syncSubpassEncoderModeFast() {
+	if (__builtin_expect((_subpassModeFlags & kMVKSubpassModeNeedsSync) == 0u, 1)) { return; }
+	if (__builtin_expect(shouldSkipOOMOrFailedRenderPass(), 0)) { return; }
+	MVKGraphicsPipeline* gp = getGraphicsPipeline();
+	if (__builtin_expect(!gp, 0)) { return; }
+	_subpassModeFlags &= uint8_t(~kMVKSubpassModeNeedsSync);
+	if (__builtin_expect((_subpassModeFlags & kMVKSubpassModePendingRODSChain) == 0u ||
+						 !gp->fragmentMayWriteNonAttachmentMemory(), 1)) {
+		if (isInDynamicLocalReadAttIdxMode()) {
+			if (__builtin_expect(gp->usesLocalReadAttIdxOrder(), 1)) { return; }
+		} else if (isInUnfusedSubpassEncoder()) {
+			if (__builtin_expect(gp->requiresUnfusedSubpassSplit(), 1)) { return; }
+		} else {
+			if (__builtin_expect(!gp->requiresUnfusedSubpassSplit() &&
+								 (!gp->usesLocalReadAttIdxOrder() || _coalescedPassRemaining > 0u || getCoalescedEndCmd() != nullptr), 1)) {
+				return;
+			}
+		}
+	}
+	syncSubpassEncoderModeForBoundPipelineSlow(gp);
+}
+
+void MVKCommandEncoder::syncSubpassEncoderModeForBoundPipeline() {
+	syncSubpassEncoderModeFast();
+}
+
+__attribute__((noinline))
+void MVKCommandEncoder::syncSubpassEncoderModeForBoundPipelineSlow(MVKGraphicsPipeline* gp) {
+	MVKRenderSubpass* subpass = getSubpass();
+	if (!subpass) { return; }
+	const bool needsRODSChainRestart = hasPendingRODSChainGuard() && gp->fragmentMayWriteNonAttachmentMemory();
+	bool didRestart = false;
+	if (!subpass->isDynamicRendering()) {
+		if (subpass->getFusedSubpassGroup().usesFramebufferFetch &&
+			gp->requiresUnfusedSubpassSplit() != isInUnfusedSubpassEncoder()) {
+			if (_mtlRenderEncoder) { encodeStoreActions(true); }
+			setInUnfusedSubpassEncoder(gp->requiresUnfusedSubpassSplit());
+			if (_mtlRenderEncoder) {
+				restartInternalMetalRenderPass();
+				didRestart = true;
+			}
+		}
+	} else if (_coalescedPassRemaining == 0u && getCoalescedEndCmd() == nullptr) {
+		// Keep coalesced dynamic rendering chains cleanly disjoint from local-read mode switching.
+		const bool wantAttIdx = gp->usesLocalReadAttIdxOrder() && subpass->canUseDynamicLocalReadAttIdxMode();
+		if (wantAttIdx != isInDynamicLocalReadAttIdxMode()) {
+			// When transitioning false -> true with no remapped dynamic color attachment locations,
+			// the live Metal render encoder already matches exact identity attIdx order (e.g. after a
+			// mid-chain coalesced abort or legacy dualSrc draw on identity slots), so flip in place.
+			if (wantAttIdx && !subpass->hasSavedDynamicColorAttachmentLocations()) {
+				setInDynamicLocalReadAttIdxMode(true);
+			} else {
+				if (_mtlRenderEncoder) { encodeStoreActions(true); }
+				setInDynamicLocalReadAttIdxMode(wantAttIdx);
+				if (!wantAttIdx) {
+					// Always sync saved dynamic locations from the drawn pipeline (VUID-vkCmdDraw-None-09548)
+					// so a prior speculative bind of a remapped pipeline cannot leave stale locations.
+					subpass->recordDynamicColorAttachmentLocations(gp->getColorAttachmentLocations());
+				}
+				auto atts = _pEncodingContext->getFramebuffer()->getAttachments();
+				subpass->applyDynamicColorAttachmentSlotMode(wantAttIdx, atts);
+				if (_mtlRenderEncoder) {
+					restartInternalMetalRenderPass();
+					didRestart = true;
+				}
+			}
+		}
+	}
+	if (needsRODSChainRestart && !didRestart && _mtlRenderEncoder) {
+		encodeStoreActions(true);
+		restartInternalMetalRenderPass();
+	}
+}
+
+void MVKCommandEncoder::restartMetalRenderPassIfNeeded(bool syncBoundPipelineMode) {
+	if (shouldSkipOOMOrFailedRenderPass()) { return; }
+	if (syncBoundPipelineMode) {
+		syncSubpassEncoderModeFast();
+		if (shouldSkipOOMOrFailedRenderPass()) { return; }
+	}
 	if ( !_mtlRenderEncoder || _state.needsMetalRenderPassRestart() ) {
 		encodeStoreActions(true);
-		beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+		restartInternalMetalRenderPass();
 	}
 }
 
@@ -1699,7 +2584,8 @@ void MVKCommandEncoder::encodeStoreActions(bool storeOverride) {
 	getSubpass()->encodeStoreActions(this,
 									 _isRenderingEntireAttachment,
 									 _attachments.contents(),
-									 storeOverride);
+									 storeOverride,
+									 isInUnfusedSubpassEncoder());
 }
 
 MVKRenderSubpass* MVKCommandEncoder::getSubpass() {
@@ -1951,32 +2837,128 @@ void MVKCommandEncoder::endRenderpass() {
 	_renderSubpassIndex = 0;
 }
 
-void MVKCommandEncoder::endMetalRenderEncoding() {
-    if (_mtlRenderEncoder == nil) { return; }
+void MVKCommandEncoder::endMetalRenderEncoding(bool isSubpassEnd) {
+    if (_mtlRenderEncoder == nil) {
+        if (isSubpassEnd && _hasDeferredSubpassResolve) {
+            _hasDeferredSubpassResolve = false;
+            getSubpass()->resolveUnresolvableAttachments(this, _attachments.contents());
+            endCurrentMetalEncoding();
+        }
+        return;
+    }
 
-	if (_cmdBuffer->_hasStageCounterTimestampCommand) { [_mtlRenderEncoder updateFence: getStageCountersMTLFence() afterStages: MTLRenderStageFragment]; }
+	clearRODSPassState();
+
+	if (_cmdBuffer->_hasStageCounterTimestampCommand && false) {
+		if (id<MTLFence> f = getStageCountersMTLFence()) {
+			[_mtlRenderEncoder updateFence: f afterStages: MTLRenderStageFragment];
+			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
+		} else {
+			_stageCountersSignaler = kMVKStageCountersSignalerNone;
+		}
+	}
 	encodeBarrierUpdates();
 	endMetalEncoding(_mtlRenderEncoder);
 
-	getSubpass()->resolveUnresolvableAttachments(this, _attachments.contents());
-	endCurrentMetalEncoding();
+	if (isSubpassEnd) {
+		_hasDeferredSubpassResolve = false;
+		clearDeferredInPassBarrierPairs();
+		getSubpass()->resolveUnresolvableAttachments(this, _attachments.contents());
+		endCurrentMetalEncoding();
+	} else {
+		// Drain deferred unsplit in-pass barrier pairs right after encodeBarrierUpdates
+		// closes the render encoder so mid-pass compute/blit helpers, vkCmdWaitEvents, barrier
+		// restarts, and restartInternalMetalRenderPass() all see the exact wait matrix.
+		if (getDevice()->barriersUseFences() && !false) {
+			drainDeferredInPassBarrierPairs();
+		} else {
+			clearDeferredInPassBarrierPairs();
+		}
+		if (getSubpass() && getSubpass()->hasUnresolvableAttachments(this, _attachments.contents())) {
+			_hasDeferredSubpassResolve = true;
+		}
+	}
 
     _occlusionQueryState.endMetalRenderPass(this);
 }
 
 void MVKCommandEncoder::endCurrentMetalEncoding() {
+	// Deferred acceleration-structure inline-header copies have to reach the command buffer
+	// before every encoder is closed. flushPendingASHeaderCopies() opens a compute encoder,
+	// which calls back into here; it carries its own re-entrancy guard, so that is a no-op.
+
 	endMetalRenderEncoding();
 	encodeBarrierUpdates();
 
-	if (_mtlComputeEncoder && _cmdBuffer->_hasStageCounterTimestampCommand) { [_mtlComputeEncoder updateFence: getStageCountersMTLFence()]; }
+	// Compute-barrier consolidation: synthesize the setBarrier that the
+	// consolidated barriers stood in for. MUST run after encodeBarrierUpdates() — that
+	// call's updateFence: targeted the PRE-rotation slot, and the synthesized setBarrier()
+	// must record that same slot, exactly the ordering the legacy `endCurrentMetalEncoding();
+	// setBarrier();` pair produces. Any consumer that is not a later dispatch in the folded
+	// encoder necessarily reaches this close first (Metal: one active encoder per CB), so no
+	// path to a consumer skips the synthesis. endCurrentMetalEncoding() and
+	// endMetalRenderEncoding() are mutually re-entrant; clearing the pending masks as they
+	// are applied makes the synthesis idempotent under that re-entry.
+	if (flushPendingBarriers()) {
+	} else if (false && _mtlComputeEncoder &&
+			   commandUseToBarrierStage(_mtlComputeEncoderUse) == kMVKBarrierStageCompute) {
+	}
+
+	if (_mtlComputeEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && false) {
+		if (id<MTLFence> f = getStageCountersMTLFence()) {
+			[_mtlComputeEncoder updateFence: f];
+			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
+		} else {
+			_stageCountersSignaler = kMVKStageCountersSignalerNone;
+		}
+	}
+	if (_mtlComputeEncoder && _mtlComputeEncoder == _rtCompactIFBLastEncoder) {
+		_rtCompactIFBLastEncoder = nil;
+		_rtCompactIFBRingCursor = 0;
+	}
+	if (_mtlComputeEncoder && _mtlComputeEncoder == _rtShadowHitSBTInd2LastEncoder) {
+		_rtShadowHitSBTInd2LastEncoder = nil;
+	}
 	endMetalEncoding(_mtlComputeEncoder);
 	_mtlComputeEncoderUse = kMVKCommandUseNone;
+	_mtlComputeEncoderStageMask = 0;
+	_mtlComputeEncoderIsConcurrent = false;
+	_computeEncoderHasInlinedQueryReset = false;
+	_computeEncoderHasInlinedCopy = false;
+	_computeEncoderRelabeledForInlineReset = false;
+	_pendingInEncoderCopyBarrierScope = 0;
 
-	if (_mtlBlitEncoder && _cmdBuffer->_hasStageCounterTimestampCommand) { [_mtlBlitEncoder updateFence: getStageCountersMTLFence()]; }
+	if (_mtlBlitEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && false) {
+		if (id<MTLFence> f = getStageCountersMTLFence()) {
+			[_mtlBlitEncoder updateFence: f];
+			_stageCountersSignaler = kMVKStageCountersSignalerBlit;
+		} else {
+			_stageCountersSignaler = kMVKStageCountersSignalerNone;
+		}
+	}
 	endMetalEncoding(_mtlBlitEncoder);
     _mtlBlitEncoderUse = kMVKCommandUseNone;
+	_mtlBlitEncoderStageMask = 0;
+    
+	if (_mtlAccelerationStructureEncoder && _cmdBuffer->_hasStageCounterTimestampCommand && false) {
+		if (id<MTLFence> f = getStageCountersMTLFence()) {
+			[_mtlAccelerationStructureEncoder updateFence: f];
+			_stageCountersSignaler = kMVKStageCountersSignalerRenderOrCompute;
+		} else {
+			_stageCountersSignaler = kMVKStageCountersSignalerNone;
+		}
+	}
+	endMetalEncoding(_mtlAccelerationStructureEncoder);
+    _mtlAccelerationStructureEncoderUse = kMVKCommandUseNone;
 
 	encodeTimestampStageCounterSamples();
+
+	// Every encoder is closed here, and this runs before whoever called us opens the next
+	// one — the earliest point at which an armed slot's arena can be re-read strictly after
+	// its producer and strictly before anything the app encodes next. Re-entrant (this
+	// function and endMetalRenderEncoding() call each other), which the per-slot done flags
+	// absorb. No-op unless a slot is armed and still pending.
+	flushLateArgObservations(false);
 }
 
 
@@ -2820,6 +3802,451 @@ void MVKCommandEncoder::observeProducerDispatch(id<MTLComputeCommandEncoder> mtl
 	_prodObsDispatchOrdinal++;
 }
 
+void MVKCommandEncoder::observeIndirectArgs(id<MTLComputeCommandEncoder> mtlEncoder,
+											id<MTLBuffer> srcBuf, VkDeviceSize srcOfst,
+											uint32_t srcStride, uint32_t argWords,
+											id<MTLBuffer> countBuf, VkDeviceSize countOfst,
+											uint32_t maxDrawCount, bool viaICB) {
+	static const char* obsPath = getenv("MVK_ARG_OBS_FILE");
+	if ( !obsPath || !*obsPath ) { return; }
+	static const bool cmpEnabled = [] {
+		const char* s = getenv("MVK_ARG_CMP");
+		return s && *s && strcmp(s, "0") != 0;
+	}();
+	static constexpr bool cmpPoison = false;
+	// MVK_ARG_OBS_RAW=<N>: slots whose copiedBlocks <= N additionally log every copied
+	// block's raw words (argraw= lines). Fold granularity cannot separate a rare
+	// substituted record from legitimate per-frame churn; raw records name the victim
+	// record, the wrong value, and (searched against other batches) the donor.
+	static const uint32_t rawCap = [] {
+		const char* s = getenv("MVK_ARG_OBS_RAW");
+		return s ? (uint32_t)strtoul(s, nullptr, 0) : 0u;
+	}();
+	static const uint32_t obsThreshold = [] {
+		const char* s = getenv("MVK_ARG_OBS_THRESHOLD");
+		return s ? (uint32_t)strtoul(s, nullptr, 0) : 1024u;
+	}();
+	static const uint32_t obsMaxBytes = [] {
+		const char* s = getenv("MVK_ARG_OBS_MAXBYTES");
+		return s ? (uint32_t)strtoul(s, nullptr, 0) : (256u * 1024u);
+	}();
+	// MVK_ARG_OBS_LATE=1: arm the late re-read bank (see MVKArgObsSlot::lateBuf). The
+	// draw-time bank samples in the consumer's own serial encoder — the driver's
+	// consumption instant — so it cannot distinguish "the record was never written" from
+	// "the record had not landed YET". The late bank looks at a time no producer can
+	// still be in flight, which makes that distinction binary.
+	static const bool lateEnabled = [] {
+		const char* s = getenv("MVK_ARG_OBS_LATE");
+		return s && *s && strcmp(s, "0") != 0;
+	}();
+	if (maxDrawCount < obsThreshold) { return; }
+	if (srcStride % 4 || argWords == 0 || argWords > 8 || srcStride < argWords * 4) { return; }
+
+	static const uint32_t kArgObsSlotCap = 8;
+	if (_argObs && _argObs->size() >= kArgObsSlotCap) { return; }
+
+	// The copy region covers whole strided blocks but stops at the last block's real
+	// argument words, so it never reads past the app buffer's final record.
+	uint32_t strideWords = srcStride / 4;
+	uint32_t maxBlocks = (obsMaxBytes / 4 < argWords) ? 0
+						 : 1 + (obsMaxBytes / 4 - argWords) / strideWords;
+	uint32_t blocks = std::min(maxDrawCount, maxBlocks);
+	if (blocks == 0) { return; }
+	uint32_t copyWords = (blocks - 1) * strideWords + argWords;
+
+	// Fetched BEFORE anything is allocated or recorded: without the copy kernel no bank can
+	// be filled, and a recorded-but-unfilled slot would publish uninitialised MTLBuffer
+	// contents as the app's count word on the argrawcount= line, whose whole purpose is to
+	// treat an out-of-range word as evidence.
+	id<MTLComputePipelineState> cps = getCommandEncodingPool()->getCmdObsCopyWordsMTLComputePipelineState();
+	if ( !cps ) { return; }
+
+	id<MTLBuffer> obsBuf = [getMTLDevice() newBufferWithLength: (1 + copyWords) * sizeof(uint32_t)
+													   options: MTLResourceStorageModeShared];	// retained; handler releases
+	if ( !obsBuf ) { return; }
+	// Same layout as obsBuf (word 0 = count, then the argument prefix). A failed allocation
+	// leaves the slot late-unarmed rather than dropping it; the readout marks it.
+	NSUInteger bankLen = (1 + copyWords) * sizeof(uint32_t);
+	id<MTLBuffer> lateBuf = lateEnabled ? [getMTLDevice() newBufferWithLength: bankLen
+																	 options: MTLResourceStorageModeShared] : nil;
+	id<MTLBuffer> endBuf  = lateBuf ? [getMTLDevice() newBufferWithLength: bankLen
+																 options: MTLResourceStorageModeShared] : nil;
+	if (lateBuf && !endBuf) { [lateBuf release]; lateBuf = nil; }	// both banks or neither
+
+	if ( !_argObs ) {
+		_argObs = new std::vector<MVKArgObsSlot>();
+		std::vector<MVKArgObsSlot>* slots = _argObs;
+		if (cmpEnabled) {
+			// S fold: runs on Metal's scheduled callback — the command buffer is
+			// committed, dependencies resolved, execution imminent. The app can no
+			// longer legally write the argument range, so this is the CPU-timeline
+			// ground truth of "what was there when the GPU started".
+			[_mtlCmdBuffer addScheduledHandler: ^(id<MTLCommandBuffer> mcb) {
+				for (MVKArgObsSlot& slot : *slots) {
+					slot.schedCount = mvkArgCmpReadCount(slot.countBuf, slot.countOfst);
+					uint32_t foldBlocks = std::min(std::min(slot.schedCount, slot.maxDrawCount),
+												   slot.copiedBlocks);
+					if (mvkArgCmpFoldCPU(slot.srcBuf, slot.srcOfst, slot.stride,
+										 slot.argWords, foldBlocks, slot.schedFold)) {
+						slot.peek |= 2;
+					}
+					if (cmpPoison) { slot.schedFold[0] ^= 1; }
+				}
+			}];
+		}
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+			if (FILE* f = fopen(obsPath, "a")) {
+				uint64_t nowMs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull;
+				uint32_t gAcc[8][8] = {};
+				uint32_t gCount[8] = {};
+				fprintf(f, "t=%llu an=%zu args=", (unsigned long long)nowMs, slots->size());
+				for (size_t s = 0; s < slots->size(); s++) {
+					const MVKArgObsSlot& slot = (*slots)[s];
+					const uint32_t* words = (const uint32_t*)slot.buf.contents;
+					uint32_t count = std::min(words[0], slot.maxDrawCount);
+					uint32_t foldBlocks = std::min(count, slot.copiedBlocks);
+					uint32_t sw = slot.stride / 4;
+					uint32_t* acc = gAcc[s];
+					for (uint32_t b = 0; b < foldBlocks; b++)
+						for (uint32_t w = 0; w < slot.argWords; w++)
+							acc[w] ^= words[1 + b * sw + w];
+					gCount[s] = count;
+					fprintf(f, "%s%u:%u:%c:%u:%u:", s ? "," : "", count, slot.maxDrawCount,
+							slot.viaICB ? 'i' : 'c', slot.stride, slot.copiedBlocks);
+					for (uint32_t w = 0; w < slot.argWords; w++)
+						fprintf(f, "%s%08x", w ? "." : "", acc[w]);
+				}
+				fputc('\n', f);
+				// De-censored count word. Every other line reports min(raw, maxDrawCount);
+				// 3,648 raw2 slot-samples logged count == max, so the clamp was hiding
+				// whatever the app's count word actually held — including every whole-arena
+				// event the misroute reading rests on. A raw word far above max, or
+				// non-monotone garbage, is count-word corruption or aliasing, which no
+				// record-writer defect explains and which the driver exoneration (no DIRECT
+				// driver writes to these buffers) does not cover.
+				// argrawcount=<raw>:<max>:<c|i> per slot, one line per command buffer.
+				fprintf(f, "t=%llu argrawcount=", (unsigned long long)nowMs);
+				for (size_t s = 0; s < slots->size(); s++) {
+					const MVKArgObsSlot& slot = (*slots)[s];
+					const uint32_t* words = (const uint32_t*)slot.buf.contents;
+					fprintf(f, "%s%u:%u:%c", s ? "," : "", words[0], slot.maxDrawCount,
+							slot.viaICB ? 'i' : 'c');
+				}
+				fputc('\n', f);
+				// argaddr=<max>:<c|i>:<countWordGPUAddr>:<argBaseGPUAddr> per slot. Producer
+				// attribution: the count word is written by an engine compute kernel we cannot
+				// name from the draw side, and every arena is MTLStorageModePrivate, so the
+				// only durable identity these buffers have is their GPU address. Logging it
+				// lets a dispatch-side probe (MVK_PRODUCER_OBS_FILE) be pointed at the exact
+				// word, and lets arenas be matched across frames and across runs.
+				fprintf(f, "t=%llu argaddr=", (unsigned long long)nowMs);
+				for (size_t s = 0; s < slots->size(); s++) {
+					const MVKArgObsSlot& slot = (*slots)[s];
+					fprintf(f, "%s%u:%c:%llx:%llx", s ? "," : "", slot.maxDrawCount,
+							slot.viaICB ? 'i' : 'c',
+							(unsigned long long)slot.countAddr, (unsigned long long)slot.srcAddr);
+				}
+				fputc('\n', f);
+				if (rawCap) {
+					// argraw=<count>:<max>:<c|i>:<b0w0.b0w1...>;<b1w0...>;... per qualifying
+					// slot — raw dumps cover ALL copiedBlocks (including the never-drawn
+					// tail), unlike the fold, so stale tail records are visible too.
+					bool first = true;
+					for (size_t s = 0; s < slots->size(); s++) {
+						const MVKArgObsSlot& slot = (*slots)[s];
+						if (slot.copiedBlocks > rawCap) { continue; }
+						if (first) { fprintf(f, "t=%llu argraw=", (unsigned long long)nowMs); }
+						const uint32_t* words = (const uint32_t*)slot.buf.contents;
+						uint32_t sw = slot.stride / 4;
+						fprintf(f, "%s%u:%u:%c:", first ? "" : ",", gCount[s],
+								slot.maxDrawCount, slot.viaICB ? 'i' : 'c');
+						first = false;
+						for (uint32_t b = 0; b < slot.copiedBlocks; b++) {
+							if (b) { fputc(';', f); }
+							for (uint32_t w = 0; w < slot.argWords; w++)
+								fprintf(f, "%s%x", w ? "." : "", words[1 + b * sw + w]);
+						}
+					}
+					if (!first) { fputc('\n', f); }
+				}
+				// MVK_ARG_OBS_LATE readout — two banks, emitted with the same shape:
+				//   arglate= / argraw_late=  the SOUND sample, taken at the first encoder
+				//        boundary after the draw. The verdict is read from this one.
+				//   argend= / argraw_end=    the same read repeated at end of encode
+				//        session. Its only job is to catch contamination: if it differs
+				//        from the late sample, something later in this command buffer wrote
+				//        the arena, and an end-of-buffer-only instrument would have
+				//        reported that write as a record landing late.
+				// Every field is prefixed by the SLOT INDEX, so the k-th field of these
+				// lines is not silently a different slot from the k-th field of args= when
+				// a bank allocation failed.
+				// ⚠ A slot whose dispatch never ran prints `<slot>:x` and nothing else.
+				// It must NOT be inferred from the payload: an unfilled bank is stamped
+				// 0xFF, and XOR-folding an EVEN number of 0xffffffff words yields exactly
+				// 00000000 — the "this position holds nothing" signature the whole
+				// investigation keys on.
+				for (int bank = 0; bank < 2; bank++) {
+					bool anyBank = false;
+					for (size_t s = 0; s < slots->size(); s++)
+						if ((*slots)[s].lateBuf) { anyBank = true; break; }
+					if ( !anyBank ) { break; }
+					const char* foldTag = bank ? "argend=" : "arglate=";
+					const char* rawTag  = bank ? "argraw_end=" : "argraw_late=";
+					// <slot>:<rawCount>:<clampedCount>:<max>:<c|i>:<stride>:<blocks>:<lanes>
+					fprintf(f, "t=%llu %s", (unsigned long long)nowMs, foldTag);
+					bool first = true;
+					for (size_t s = 0; s < slots->size(); s++) {
+						const MVKArgObsSlot& slot = (*slots)[s];
+						if ( !slot.lateBuf ) { continue; }
+						if ( !first ) { fputc(',', f); }
+						first = false;
+						if ( !(bank ? slot.endDone : slot.lateDone) ) { fprintf(f, "%zu:x", s); continue; }
+						const uint32_t* lw = (const uint32_t*)(bank ? slot.endBuf : slot.lateBuf).contents;
+						uint32_t lateCount = std::min(lw[0], slot.maxDrawCount);
+						uint32_t foldBlocks = std::min(lateCount, slot.copiedBlocks);
+						uint32_t sw = slot.stride / 4;
+						uint32_t acc[8] = {};
+						for (uint32_t b = 0; b < foldBlocks; b++)
+							for (uint32_t w = 0; w < slot.argWords; w++)
+								acc[w] ^= lw[1 + b * sw + w];
+						fprintf(f, "%zu:%u:%u:%u:%c:%u:%u:", s, lw[0], lateCount,
+								slot.maxDrawCount, slot.viaICB ? 'i' : 'c',
+								slot.stride, slot.copiedBlocks);
+						for (uint32_t w = 0; w < slot.argWords; w++)
+							fprintf(f, "%s%08x", w ? "." : "", acc[w]);
+					}
+					fputc('\n', f);
+					if (rawCap) {
+						// <slot>:<rawCount>:<clampedCount>:<max>:<c|i>:<records> — the raw
+						// count is carried here too, so a record verdict never needs a
+						// second line to know whether its bank was filled.
+						bool firstRaw = true;
+						for (size_t s = 0; s < slots->size(); s++) {
+							const MVKArgObsSlot& slot = (*slots)[s];
+							if ( !slot.lateBuf || slot.copiedBlocks > rawCap ) { continue; }
+							if (firstRaw) { fprintf(f, "t=%llu %s", (unsigned long long)nowMs, rawTag); }
+							else { fputc(',', f); }
+							firstRaw = false;
+							if ( !(bank ? slot.endDone : slot.lateDone) ) { fprintf(f, "%zu:x", s); continue; }
+							const uint32_t* lw = (const uint32_t*)(bank ? slot.endBuf : slot.lateBuf).contents;
+							uint32_t sw = slot.stride / 4;
+							fprintf(f, "%zu:%u:%u:%u:%c:", s, lw[0],
+									std::min(lw[0], slot.maxDrawCount), slot.maxDrawCount,
+									slot.viaICB ? 'i' : 'c');
+							for (uint32_t b = 0; b < slot.copiedBlocks; b++) {
+								if (b) { fputc(';', f); }
+								for (uint32_t w = 0; w < slot.argWords; w++)
+									fprintf(f, "%s%x", w ? "." : "", lw[1 + b * sw + w]);
+							}
+						}
+						if (!firstRaw) { fputc('\n', f); }
+					}
+				}
+				if (cmpEnabled) {
+					// Second line, same timestamp: per slot
+					// <count>:<max>:<c|i>:<peek>:<encCount>:<E lanes>/<schedCount>:<S lanes>/<G lanes>
+					// E folds over encode-time count, S and G over their own counts —
+					// lanes compare directly whenever the counts agree.
+					fprintf(f, "t=%llu argcmp=", (unsigned long long)nowMs);
+					for (size_t s = 0; s < slots->size(); s++) {
+						const MVKArgObsSlot& slot = (*slots)[s];
+						fprintf(f, "%s%u:%u:%c:%u:%u:", s ? "," : "", gCount[s],
+								slot.maxDrawCount, slot.viaICB ? 'i' : 'c',
+								slot.peek, slot.encCount);
+						for (uint32_t w = 0; w < slot.argWords; w++)
+							fprintf(f, "%s%08x", w ? "." : "", slot.encFold[w]);
+						fprintf(f, "/%u:", slot.schedCount);
+						for (uint32_t w = 0; w < slot.argWords; w++)
+							fprintf(f, "%s%08x", w ? "." : "", slot.schedFold[w]);
+						fputc('/', f);
+						for (uint32_t w = 0; w < slot.argWords; w++)
+							fprintf(f, "%s%08x", w ? "." : "", gAcc[s][w]);
+					}
+					fputc('\n', f);
+				}
+				fclose(f);
+			}
+			for (const MVKArgObsSlot& slot : *slots) {
+				[slot.buf release];
+				[slot.lateBuf release];
+				[slot.endBuf release];
+				[slot.srcBuf release];
+				[slot.countBuf release];
+			}
+			delete slots;
+		}];
+	}
+	MVKArgObsSlot slot{};
+	slot.buf = obsBuf;
+	slot.maxDrawCount = maxDrawCount;
+	slot.stride = srcStride;
+	slot.argWords = argWords;
+	slot.copiedBlocks = blocks;
+	slot.viaICB = viaICB;
+	slot.lateBuf = lateBuf;
+	slot.endBuf = endBuf;
+	slot.copyWords = copyWords;
+	// Captured here, not in the completed handler: the buffers are only retained by the slot
+	// in the compare/late configurations, and gpuAddress on a released buffer is undefined.
+	slot.countAddr = countBuf ? ([countBuf gpuAddress] + countOfst) : 0;
+	slot.srcAddr = srcBuf ? ([srcBuf gpuAddress] + srcOfst) : 0;
+	// Arm producer attribution for this arena. Harmless when MVK_PRODUCER_OBS_FILE is unset
+	// (observeProducerDispatch returns immediately), and the list is deduplicated, so the
+	// steady state is a handful of entries no matter how many frames run.
+	mvkProducerWatchAdd(countBuf, countOfst, maxDrawCount);
+	if (cmpEnabled || lateBuf) {
+		// The late re-dispatch happens after this command's encoding has returned, so the
+		// app's buffers must be kept alive by the slot, exactly as the compare arm does.
+		// ⚠ This is a lifetime change relative to a plain MVK_ARG_OBS_FILE run — though not
+		// in configurations where the runtime requires
+		// MVK_CONFIG_RETAIN_CB_REFERENCES=1 and Metal already retains every bound resource
+		// for the command buffer's life.
+		slot.srcBuf = [srcBuf retain];
+		slot.srcOfst = srcOfst;
+		slot.countBuf = [countBuf retain];
+		slot.countOfst = countOfst;
+	}
+	if (cmpEnabled) {
+		slot.encCount = mvkArgCmpReadCount(countBuf, countOfst);
+		uint32_t encBlocks = std::min(std::min(slot.encCount, maxDrawCount), blocks);
+		if (mvkArgCmpFoldCPU(srcBuf, srcOfst, srcStride, argWords, encBlocks, slot.encFold)) {
+			slot.peek |= 1;
+		}
+	}
+	_argObs->push_back(slot);
+
+	MVKMetalComputeCommandEncoderState& state = getMtlCompute();
+	state.bindPipeline(mtlEncoder, cps);
+	uint32_t oneWord = 1;
+	state.bindBuffer(mtlEncoder, countBuf, countOfst, 0);
+	state.bindBuffer(mtlEncoder, obsBuf, 0, 1);
+	state.bindStructBytes(mtlEncoder, &oneWord, 2);
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+	state.bindBuffer(mtlEncoder, srcBuf, srcOfst, 0);
+	state.bindBuffer(mtlEncoder, obsBuf, sizeof(uint32_t), 1);
+	state.bindStructBytes(mtlEncoder, &copyWords, 2);
+	NSUInteger tew = cps.threadExecutionWidth;
+	if (getMetalFeatures().nonUniformThreadgroups) {
+		[mtlEncoder dispatchThreads: MTLSizeMake(copyWords, 1, 1)
+			  threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+	} else {
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(copyWords, tew), 1, 1)
+				   threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+	}
+}
+
+// MVK_ARG_OBS_LATE: the late re-read arm. Every record in the disappearing-objects
+// evidence was sampled by observeIndirectArgs from inside the consumer's own serial
+// compute encoder — the driver's consumption instant — so "the intended record is never
+// in memory" was not independent of the hypothesis it was meant to exclude: a GPU-side
+// race in which the engine's record stores land after its count becomes visible produces
+// exactly that log on every frame, because the instrument never looks later.
+//
+// Verdict is read from the lateBuf sample:
+//   intended record present late at a counted-but-unwritten position -> the draw-time read
+//     was early: a memory-visibility defect, and it is OURS;
+//   donor still there late -> the record truly was never written: engine-side.
+//
+// ⚠ Two properties this has to hold at once, and they pull in opposite directions.
+// SOUND: the sample must not fold in anything the app legitimately writes to the same
+// arena after the observed draw — a later culling pass refilling the ring produces
+// byte-for-byte the same evidence as a record landing late, and would indict the driver
+// on the engine's own writes. LATE: the sample must be strictly after the producer.
+// Sampling at the first encoder boundary after the draw satisfies both; sampling at the
+// end of the encode session satisfies only the second, so endBuf exists purely as a
+// contamination probe (lateBuf != endBuf => something later wrote the arena).
+void MVKCommandEncoder::flushLateArgObservations(bool atSessionEnd) {
+	if ( !_argObs ) { return; }
+	bool anyPending = false;
+	for (const MVKArgObsSlot& slot : *_argObs) {
+		if (slot.lateBuf && !(atSessionEnd ? slot.endDone : slot.lateDone)) { anyPending = true; break; }
+	}
+	if ( !anyPending ) { return; }
+
+	id<MTLComputePipelineState> cps = getCommandEncodingPool()->getCmdObsCopyWordsMTLComputePipelineState();
+	if ( !cps ) { return; }		// slots stay marked not-done; the readout prints them as unfilled
+
+	// Called once every encoder is closed, so this encoder executes after all of them.
+	// Ordering is not visibility on its own: the barrier fence matrix is what carries a
+	// producer's stores across an encoder boundary for resources reached by raw GPU address
+	// through argument buffers, which Metal's hazard tracking cannot see. Wait on the
+	// current fence of EVERY stage — the same set syncFences() waits on to hand this
+	// command buffer's state to the next one, and a strict superset of the stage-scoped
+	// wait any real consumer performs. Skipping index 0 mirrors syncFences(): index 0 is
+	// the cross-command-buffer handoff fence and a zero index means this context has
+	// nothing outstanding for that stage.
+	id<MTLComputeCommandEncoder> enc = [_mtlCmdBuffer computeCommandEncoderWithDispatchType: MTLDispatchTypeSerial];
+	if ( !enc ) { return; }
+	noteMTLEncoderOpened(kMVKEncoderCountCompute);
+	_cmdBuffer->setMetalObjectLabel(enc, atSessionEnd ? @"ArgObs end re-read" : @"ArgObs late re-read");
+	bool useFences = getDevice()->barriersUseFences();
+	MVKQueue* mvkQueue = _pEncodingContext->mvkQueue;
+	auto& fenceSlots = _pEncodingContext->fenceSlots;
+	if (useFences && mvkQueue) {
+		for (int i = 0; i < kMVKBarrierStageCount; i++) {
+			uint64_t waitMask = fenceSlots.unionPendingForProducer(i);
+			if (fenceSlots.update[i] >= 0) { waitMask |= (1ull << fenceSlots.update[i]); }
+			while (waitMask) {
+				int slot = __builtin_ctzll(waitMask);
+				waitMask &= (waitMask - 1);
+				[enc waitForFence: mvkQueue->getFence((MVKBarrierStage)i, slot)];
+				if (i == kMVKBarrierStageCompute) {
+					_pEncodingContext->crossStageWaitedComputeSlots |= (1ull << slot);
+				}
+			}
+		}
+	}
+	id<MTLFence> serialFence = _device->getEncoderSerialFence();
+	if (serialFence) { [enc waitForFence: serialFence]; }
+
+	// Bound directly rather than through MVKMetalComputeCommandEncoderState: that cache is
+	// keyed to the encoder the encode session owns, and this one is created and ended
+	// entirely inside this function. The two dispatches are ordered by MTLDispatchTypeSerial.
+	NSUInteger tew = cps.threadExecutionWidth;
+	bool nonUniform = getMetalFeatures().nonUniformThreadgroups;
+	[enc setComputePipelineState: cps];
+	for (MVKArgObsSlot& slot : *_argObs) {
+		if ( !slot.lateBuf ) { continue; }
+		if (atSessionEnd ? slot.endDone : slot.lateDone) { continue; }
+		id<MTLBuffer> dst = atSessionEnd ? slot.endBuf : slot.lateBuf;
+		uint32_t oneWord = 1;
+		[enc setBuffer: slot.countBuf offset: slot.countOfst atIndex: 0];
+		[enc setBuffer: dst offset: 0 atIndex: 1];
+		[enc setBytes: &oneWord length: sizeof(oneWord) atIndex: 2];
+		[enc dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
+		[enc setBuffer: slot.srcBuf offset: slot.srcOfst atIndex: 0];
+		[enc setBuffer: dst offset: sizeof(uint32_t) atIndex: 1];
+		[enc setBytes: &slot.copyWords length: sizeof(uint32_t) atIndex: 2];
+		if (nonUniform) {
+			[enc dispatchThreads: MTLSizeMake(slot.copyWords, 1, 1)
+			   threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+		} else {
+			[enc dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(slot.copyWords, tew), 1, 1)
+					threadsPerThreadgroup: MTLSizeMake(tew, 1, 1)];
+		}
+		(atSessionEnd ? slot.endDone : slot.lateDone) = true;
+	}
+
+	// ⚠ The edge that makes the read sound, and the one the first cut of this function
+	// omitted. Waiting without updating leaves this encoder a sink with no outgoing
+	// dependency: anything encoded after it — including the next VkCommandBuffer of the
+	// same submit, since MVKQueueFullCommandBufferSubmission puts them all in ONE
+	// MTLCommandBuffer — could write the arena concurrently with the read, and a
+	// next-frame fill landing in the sampled slot would read back as "the intended record
+	// IS present late", i.e. as a false indictment of the driver in exactly the direction
+	// this experiment exists to decide. Re-signalling the same indices (without bumping
+	// them, so the bookkeeping is untouched) puts the read ahead of any consumer that a
+	// later setBarrier() points at those fences, and ahead of syncFences()'s handoff.
+	if (useFences && mvkQueue) {
+		for (int i = 0; i < kMVKBarrierStageCount; i++) {
+			if (fenceSlots.update[i] < 0) { continue; }
+			[enc updateFence: mvkQueue->getFence((MVKBarrierStage)i, fenceSlots.update[i])];
+		}
+	}
+	if (serialFence) { [enc updateFence: serialFence]; }	// keep FORCE_ENCODER_SERIALIZATION honest
+	[enc endEncoding];
+}
+
 #pragma mark -
 #pragma mark Temp-allocation size tracking (MVK_TEMPALLOC_OBS_FILE)
 
@@ -3145,6 +4572,109 @@ void MVKCommandEncoder::noteEncodingOutOfMemory() {
 	}
 	if (_pEncodingContext) { _pEncodingContext->faultSummary.cbFlags |= kMVKCBSummaryHadOOM; }
 	if (isInRenderPass()) { _oomSkipRestOfPass = true; }
+}
+
+// pooled draw ICBs with the getTempMTLBuffer lifecycle — returned to the
+// encoding pool when this command buffer completes (until then their commands are in flight).
+// Retain MVKCommandPool across async completion handlers so vkWaitSemaphores + vkDestroyCommandPool()
+// cannot free the encoding pool before Metal invokes addCompletedHandler.
+id<MTLIndirectCommandBuffer> MVKCommandEncoder::getTempMeshDrawsICB(uint32_t cmdCount) {
+	if ( !_mtlCmdBuffer ) { return nil; }
+	MVKCommandEncodingPool* pool = getCommandEncodingPool();
+	id<MTLIndirectCommandBuffer> icb = pool->acquireMeshDrawsICB(cmdCount);
+	if (icb) {
+		MVKCommandPool* cmdPool = _cmdBuffer->getCommandPool();
+		MVKDevice* mvkDev = getDevice();
+		cmdPool->retain();
+		beginAsyncCompletion();
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+			pool->returnMeshDrawsICB(icb);
+			cmdPool->release();
+			mvkDev->endAsyncCompletion();
+		}];
+	}
+	return icb;
+}
+
+id<MTLIndirectCommandBuffer> MVKCommandEncoder::getTempPlainDrawsICB(uint32_t cmdCount) {
+	if ( !_mtlCmdBuffer ) { return nil; }
+	MVKCommandEncodingPool* pool = getCommandEncodingPool();
+	id<MTLIndirectCommandBuffer> icb = pool->acquirePlainDrawsICB(cmdCount);
+	if (icb) {
+		MVKCommandPool* cmdPool = _cmdBuffer->getCommandPool();
+		MVKDevice* mvkDev = getDevice();
+		cmdPool->retain();
+		beginAsyncCompletion();
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+			pool->returnPlainDrawsICB(icb);
+			cmdPool->release();
+			mvkDev->endAsyncCompletion();
+		}];
+	}
+	return icb;
+}
+
+bool MVKCommandEncoder::getTempDrawsICBs(uint32_t maxDrawCount, bool isMesh,
+										 id<MTLIndirectCommandBuffer>* outICBs,
+										 uint32_t& outChunkCount) {
+	outChunkCount = 0;
+	if ( !_mtlCmdBuffer || !outICBs || maxDrawCount == 0 || maxDrawCount > kMVKICBMaxDrawCount ) { return false; }
+	uint32_t chunkCount = mvkCeilingDivide(maxDrawCount, kMVKICBChunkCapacity);
+	if (chunkCount == 0 || chunkCount > kMVKICBMaxChunks) { return false; }
+
+	MVKCommandEncodingPool* pool = getCommandEncodingPool();
+	const bool failChunk1 = false;
+	uint32_t acquired = 0;
+	for (uint32_t c = 0; c < chunkCount; c++) {
+		uint32_t chunkOffset = c * kMVKICBChunkCapacity;
+		uint32_t rem = maxDrawCount - chunkOffset;
+		uint32_t chunkMaxDraws = std::min(kMVKICBChunkCapacity, rem);
+		id<MTLIndirectCommandBuffer> icb = nil;
+		if ( !(failChunk1 && c == 1) ) {
+			icb = isMesh ? pool->acquireMeshDrawsICB(chunkMaxDraws)
+						 : pool->acquirePlainDrawsICB(chunkMaxDraws);
+		}
+		if ( !icb ) {
+			for (uint32_t r = 0; r < acquired; r++) {
+				if (isMesh) { pool->returnMeshDrawsICB(outICBs[r]); }
+				else { pool->returnPlainDrawsICB(outICBs[r]); }
+				outICBs[r] = nil;
+			}
+			return false;
+		}
+		outICBs[acquired++] = icb;
+	}
+
+	outChunkCount = chunkCount;
+	MVKCommandPool* cmdPool = _cmdBuffer->getCommandPool();
+	MVKDevice* mvkDev = getDevice();
+	cmdPool->retain();
+	beginAsyncCompletion();
+	if (chunkCount == 1) {
+		id<MTLIndirectCommandBuffer> icb0 = outICBs[0];
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+			if (isMesh) { pool->returnMeshDrawsICB(icb0); }
+			else { pool->returnPlainDrawsICB(icb0); }
+			cmdPool->release();
+			mvkDev->endAsyncCompletion();
+		}];
+	} else {
+		struct MVKChunkedICBsRef {
+			id<MTLIndirectCommandBuffer> icbs[kMVKICBMaxChunks];
+			uint32_t count;
+		} ref = {};
+		for (uint32_t c = 0; c < chunkCount; c++) { ref.icbs[c] = outICBs[c]; }
+		ref.count = chunkCount;
+		[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+			for (uint32_t c = 0; c < ref.count; c++) {
+				if (isMesh) { pool->returnMeshDrawsICB(ref.icbs[c]); }
+				else { pool->returnPlainDrawsICB(ref.icbs[c]); }
+			}
+			cmdPool->release();
+			mvkDev->endAsyncCompletion();
+		}];
+	}
+	return true;
 }
 
 void MVKCommandEncoder::setHoistedOverflowICBs(MVKHoistedCountDraw& h, const id<MTLIndirectCommandBuffer>* icbs, uint32_t chunkCount) {
@@ -3482,6 +5012,268 @@ bool MVKCommandEncoder::doesSubpassRangeMayRestartMetalRenderPass(MVKCommand* st
 		}
 	}
 	return !sawEnd;
+}
+
+void MVKCommandEncoder::planSubpassMemorylessMaterialization(MVKCommand* subpassCmd,
+															 VkSubpassContents subpassContents) {
+	(void)subpassContents;
+	if (false) { return; }
+	MVKRenderPass* renderPass = _pEncodingContext->getRenderPass();
+	MVKRenderSubpass* subpass = getSubpass();
+	if (!renderPass || !subpass) { return; }
+
+	auto materializeResolveIdx = [&](uint32_t rslvAttIdx) {
+		if (rslvAttIdx == VK_ATTACHMENT_UNUSED || rslvAttIdx >= _attachments.size()) { return; }
+		MVKImageView* view = _attachments[rslvAttIdx];
+		if (view && view->getImage() && view->getImage()->hasMemorylessAttachmentBacking()) {
+			view->getImage()->materializeMemorylessBacking();
+		}
+	};
+	const uint32_t rslvCnt = uint32_t(subpass->_resolveAttachments.size());
+	for (uint32_t i = 0; i < rslvCnt; ++i) {
+		materializeResolveIdx(subpass->_resolveAttachments[i].attachment);
+	}
+	if (subpass->_depthResolveMode != VK_RESOLVE_MODE_NONE) {
+		materializeResolveIdx(subpass->_depthResolveAttachment.attachment);
+	}
+	if (subpass->_stencilResolveMode != VK_RESOLVE_MODE_NONE) {
+		materializeResolveIdx(subpass->_stencilResolveAttachment.attachment);
+	}
+
+	MVKSmallVector<MVKImage*, 10> remainingMemoryless;
+	const bool useUnifiedMem = subpass->usesUnifiedGroupLayout(isInUnfusedSubpassEncoder());
+	const MVKFusedSubpassGroup& group = subpass->getFusedSubpassGroup();
+	auto considerAttachment = [&](uint32_t rpAttIdx, bool needsShaderResolve) {
+		if (rpAttIdx == VK_ATTACHMENT_UNUSED || rpAttIdx >= _attachments.size()) { return; }
+		MVKImageView* view = _attachments[rpAttIdx];
+		MVKImage* img = view ? view->getImage() : nullptr;
+		if (!img || !img->hasMemorylessAttachmentBacking()) { return; }
+		if (needsShaderResolve ||
+			renderPass->_attachments[rpAttIdx].requiresPersistentAttachmentBacking(
+				subpass, view, _isRenderingEntireAttachment, false, useUnifiedMem)) {
+			img->materializeMemorylessBacking();
+			return;
+		}
+		for (MVKImage* existing : remainingMemoryless) {
+			if (existing == img) { return; }
+		}
+		remainingMemoryless.push_back(img);
+	};
+	MVKPixelFormats* pixFmts = getPixelFormats();
+	if (useUnifiedMem && group.usesFramebufferFetch && group.lastSubpass > group.firstSubpass) {
+		for (uint32_t u = 0; u < group.unifiedColorSlotCount; ++u) {
+			considerAttachment(group.unifiedColorRPAtts[u], false);
+		}
+		considerAttachment(group.depthRPAtt, false);
+		considerAttachment(group.stencilRPAtt, false);
+	} else {
+		const uint32_t caCnt = subpass->getColorAttachmentCount();
+		for (uint32_t caIdx = 0; caIdx < caCnt; ++caIdx) {
+			uint32_t rslvIdx = (caIdx < rslvCnt) ? subpass->_resolveAttachments[caIdx].attachment : VK_ATTACHMENT_UNUSED;
+			bool needsShaderColorResolve = (rslvIdx != VK_ATTACHMENT_UNUSED && rslvIdx < _attachments.size() &&
+											_attachments[rslvIdx] &&
+											!mvkAreAllFlagsEnabled(pixFmts->getCapabilities(_attachments[rslvIdx]->getMTLPixelFormat()),
+																   kMVKMTLFmtCapsResolve));
+			considerAttachment(subpass->getColorAttachmentIndex(caIdx), needsShaderColorResolve);
+		}
+		considerAttachment(subpass->_depthAttachment.attachment, false);
+		considerAttachment(subpass->_stencilAttachment.attachment, false);
+	}
+
+	if (remainingMemoryless.empty()) { return; } // O(1) zero-traversal fast path
+
+	const VkSampleCountFlagBits rpSamples = getSampleCount();
+	const bool subpassStartsWithBindGfxPipe =
+		(_renderSubpassIndex > 0u) && subpassCmd && subpassCmd->_next &&
+		(subpassCmd->_next->getKind() == kMVKCommandKindBindGraphicsPipeline);
+	const bool hasEffectiveInputOverlap = (useUnifiedMem && group.usesFramebufferFetch)
+		? group.hasDepthOrStencilInputAttachment
+		: subpass->hasAnyInputAttachmentOverlap();
+	const uint32_t inGroupNextSpRem = (useUnifiedMem && group.usesFramebufferFetch && group.lastSubpass > _renderSubpassIndex)
+		? (group.lastSubpass - _renderSubpassIndex)
+		: 0u;
+	const bool maySplit =
+		(_cmdBuffer->_immediateCmdEncoder != nullptr) ||
+		_isEncodingSecondary ||
+		!subpassCmd ||
+		renderPass->hasInternalSparseAliasRiskForGroup(this, group) ||
+		(!_isRenderingEntireAttachment && hasEffectiveInputOverlap) ||
+		initialRenderStateMayRestartMetalRenderPass(rpSamples, subpassStartsWithBindGfxPipe) ||
+		doesSubpassRangeMayRestartMetalRenderPass(subpassCmd->_next,
+												  rpSamples,
+												  hasEffectiveInputOverlap,
+												  0u,
+												  getCoalescedEndCmd(),
+												  inGroupNextSpRem);
+	if (maySplit) {
+		for (MVKImage* img : remainingMemoryless) {
+			img->materializeMemorylessBacking();
+		}
+	}
+}
+
+void MVKCommandEncoder::attachStageTimestampsToRenderPassDescriptor(MTLRenderPassDescriptor* mtlRPDesc, bool canLookAheadEnd) {
+	if (!mvkIsAnyFlagEnabled(getMetalFeatures().counterSamplingPoints, MVK_COUNTER_SAMPLING_AT_PIPELINE_STAGE) ||
+		false) {
+		return;
+	}
+	auto attachStart = [&](const GPUCounterQuery& tsQry) -> bool {
+		id<MTLCounterSampleBuffer> csb = tsQry.queryPool->getMTLCounterBuffer();
+		for (NSUInteger i = 0; i < kMVKTimestampAttachmentSlotCount; ++i) {
+			auto* sb = mtlRPDesc.sampleBufferAttachments[i];
+			if (sb.sampleBuffer == nil || sb.sampleBuffer == csb) {
+				if (sb.sampleBuffer == csb && sb.startOfVertexSampleIndex != MTLCounterDontSample) { return false; }
+				sb.sampleBuffer = csb;
+				sb.startOfVertexSampleIndex = tsQry.query;
+				return true;
+			}
+		}
+		return false;
+	};
+	if (!_timestampStageCounterQueries.empty()) { encodeTimestampStageCounterSamples(); }
+	MVKSmallVector<GPUCounterQuery, 8> leftover;
+	for (const auto& q : _pendingStartTimestamps) {
+		if (!attachStart(q)) { leftover.push_back(q); }
+	}
+	_pendingStartTimestamps.clear();
+	for (const auto& q : leftover) { _timestampStageCounterQueries.push_back(q); }
+	if (!_timestampStageCounterQueries.empty()) { encodeTimestampStageCounterSamples(); }
+
+	if (!canLookAheadEnd || !_currentEncodeCmd || _cmdBuffer->_immediateCmdEncoder || !_cmdBuffer->_hasStageCounterTimestampCommand) { return; }
+	MVKRenderSubpass* subpass = getSubpass();
+	if (!subpass || subpass->hasUnresolvableAttachments(this, _attachments.contents())) { return; }
+	const MVKFusedSubpassGroup& tsGrp = subpass->getFusedSubpassGroup();
+	const bool useUnifiedTS = subpass->usesUnifiedGroupLayout(isInUnfusedSubpassEncoder()) && tsGrp.usesFramebufferFetch;
+	MVKRenderPass* tsRP = _pEncodingContext->getRenderPass();
+	const bool tsInputOverlap = useUnifiedTS ? tsGrp.hasDepthOrStencilInputAttachment : subpass->hasAnyInputAttachmentOverlap();
+	if (!_isRenderingEntireAttachment && tsInputOverlap) { return; }
+	const VkSampleCountFlagBits rpSamples = getSampleCount();
+	if (initialRenderStateMayRestartMetalRenderPass(rpSamples, false)) { return; }
+
+	bool sawMetalDraw = false;
+	bool sawClassicDraw = false;
+	bool sawMeshDraw = false;
+	if (!_isRenderingEntireAttachment) {
+		MVKClearAttachments clearAtts;
+		subpass->populateClearAttachments(clearAtts, _clearValues.contents(), isInUnfusedSubpassEncoder());
+		if (!clearAtts.empty()) { sawMetalDraw = true; sawClassicDraw = true; }
+	}
+	MVKCommand* scan = _currentEncodeCmd->_next;
+	MVKCommand* coalescedEndCmd = getCoalescedEndCmd();
+	uint32_t remInGroupNextSp = (useUnifiedTS && tsGrp.lastSubpass > _renderSubpassIndex)
+		? (tsGrp.lastSubpass - _renderSubpassIndex)
+		: 0u;
+	bool inCoalescedGap = false;
+	bool sawEnd = false;
+	while (scan) {
+		MVKCommandKind k = scan->getKind();
+		if (inCoalescedGap) {
+			if (k == kMVKCommandKindBeginRendering) {
+				inCoalescedGap = false;
+				scan = scan->_next;
+				continue;
+			}
+			if (scan->isPipelineBarrier()) {
+				scan = scan->_next;
+				continue;
+			}
+			if (k == kMVKCommandKindNextSubpass || k == kMVKCommandKindExecuteCommands || k == kMVKCommandKindWriteTimestamp) {
+				return;
+			}
+			if (commandMayRestartMetalRenderPass(scan, rpSamples, tsInputOverlap, true)) {
+				return;
+			}
+			scan = scan->_next;
+			continue;
+		}
+		if (k == kMVKCommandKindNextSubpass) {
+			if (remInGroupNextSp > 0u) {
+				remInGroupNextSp--;
+				scan = scan->_next;
+				continue;
+			}
+			return;
+		}
+		if (k == kMVKCommandKindExecuteCommands || k == kMVKCommandKindWriteTimestamp) {
+			return;
+		}
+		if (commandMayRestartMetalRenderPass(scan, rpSamples, tsInputOverlap, true)) {
+			return;
+		}
+		if (scan->encodesMetalMeshDraw()) { sawMeshDraw = true; sawMetalDraw = true; }
+		else if (scan->encodesMetalRenderDraw()) { sawClassicDraw = true; sawMetalDraw = true; }
+		if (k == kMVKCommandKindEndRenderPass || k == kMVKCommandKindEndRendering) {
+			if (k == kMVKCommandKindEndRendering && coalescedEndCmd && scan != coalescedEndCmd) {
+				inCoalescedGap = true;
+				scan = scan->_next;
+				continue;
+			}
+			sawEnd = true;
+			scan = scan->_next;
+			break;
+		}
+		scan = scan->_next;
+	}
+	if (!sawEnd) { return; }
+
+	const auto& fs = _pEncodingContext->fenceSlots;
+	uint32_t willWaitVertex = 0;
+	uint32_t willWaitFrag = 0;
+	if (getDevice()->barriersUseFences()) {
+		willWaitVertex = mvkBarrierStageWillWaitMask(fs, kMVKBarrierStageVertex);
+		willWaitFrag = mvkBarrierStageWillWaitMask(fs, kMVKBarrierStageFragment);
+		if (sawClassicDraw && !_subpassMayHaveObjectMeshWork) {
+			willWaitFrag |= willWaitVertex;
+		}
+		if (sawMeshDraw) {
+			willWaitFrag |= mvkBarrierStageWillWaitMask(fs, kMVKBarrierStageObjectMesh);
+		}
+	}
+	const uint32_t nonRenderStagesMask = ((1u << kMVKBarrierStageCompute) | (1u << kMVKBarrierStageCopy) | (1u << kMVKBarrierStageAccelerationStructure));
+	const uint32_t unorderedForFragMask = nonRenderStagesMask | (1u << kMVKBarrierStageObjectMesh);
+	const uint32_t unorderedForVertexMask = unorderedForFragMask | (1u << kMVKBarrierStageFragment);
+
+	while (scan && scan->getKind() == kMVKCommandKindWriteTimestamp) {
+		auto* tsCmd = static_cast<MVKCmdWriteTimestamp*>(scan);
+		VkPipelineStageFlags2 st = tsCmd->getStage();
+		if (mvkTimestampIsStartBoundStage(st)) { break; }
+		// MTLRenderPassSampleBufferAttachmentDescriptor exposes only {start,end}OfVertexSampleIndex
+		// and {start,end}OfFragmentSampleIndex. mvkTimestampIsPreFragRenderStage() deliberately excludes
+		// TASK_SHADER_BIT_EXT, MESH_SHADER_BIT_EXT, GEOMETRY_SHADER_BIT, and PRE_RASTERIZATION_SHADERS_BIT,
+		// so whenever sawMetalDraw == true (including sawMeshDraw), isVertexEnd is false and all four attach
+		// conservatively to endOfFragmentSampleIndex.
+		bool isVertexEnd = !sawMetalDraw || mvkTimestampIsPreFragRenderStage(st);
+		uint32_t unorderedMask = isVertexEnd ? unorderedForVertexMask : unorderedForFragMask;
+		uint32_t willWait = isVertexEnd ? willWaitVertex : willWaitFrag;
+		uint64_t bmask = mvkBarrierStagesFromPipelineStageFlags(st, getDevice());
+		if (bmask & nonRenderStagesMask) {
+			if (st != VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT && st != VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) { break; }
+		}
+		uint32_t requiredReadyMask = (st == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT || st == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+			? unorderedMask
+			: ((uint32_t)bmask & unorderedMask);
+		if ((fs.unwaitedStages & requiredReadyMask & ~willWait) != 0) { break; }
+		auto* tsPool = static_cast<MVKTimestampQueryPool*>(tsCmd->getQueryPool());
+		id<MTLCounterSampleBuffer> csb = tsPool ? tsPool->getMTLCounterBuffer() : nil;
+		if (!csb) { break; }
+
+		bool attached = false;
+		for (NSUInteger i = 0; i < kMVKTimestampAttachmentSlotCount; ++i) {
+			auto* sb = mtlRPDesc.sampleBufferAttachments[i];
+			if (sb.sampleBuffer == nil || sb.sampleBuffer == csb) {
+				NSUInteger cur = isVertexEnd ? sb.endOfVertexSampleIndex : sb.endOfFragmentSampleIndex;
+				if (sb.sampleBuffer == csb && cur != MTLCounterDontSample) { break; }
+				sb.sampleBuffer = csb;
+				if (isVertexEnd) { sb.endOfVertexSampleIndex = tsCmd->getQuery(); }
+				else { sb.endOfFragmentSampleIndex = tsCmd->getQuery(); }
+				attached = true;
+				break;
+			}
+		}
+		if (!attached) { break; }
+		_consumedLookAheadTimestamps.push_back({ tsCmd, tsCmd->getQuery() });
+		scan = scan->_next;
+	}
 }
 
 template <typename TPassDesc>

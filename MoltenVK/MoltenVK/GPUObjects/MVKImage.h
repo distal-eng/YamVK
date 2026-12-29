@@ -74,13 +74,19 @@ public:
     /** Returns a Metal texture that interprets the pixels in the specified format. */
     id<MTLTexture> getMTLTexture(MTLPixelFormat mtlPixFmt);
 
+    /** Returns the cached Metal GPU resource ID of the underlying texture. */
+    MTLResourceID getMTLResourceID();
+
+    /** Returns the cached Metal GPU address (including offset) when backed by a texel buffer, or 0. */
+    uint64_t getMTLTexelBufferGPUAddress();
+
     struct MVKDetachedPlaneTextures {
         id<MTLTexture> baseTex = nil;
         id<MTLTexture> retiredMemorylessTex = nil;
         MVKSmallVector<id<MTLTexture>, 4> views;
     };
+    void detachMTLTextureLocked(MVKDetachedPlaneTextures& out);
     void releaseDetachedMTLTextures(MVKDevice* dev, MVKDetachedPlaneTextures& out);
-
     void releaseMTLTexture();
 
     ~MVKImagePlane();
@@ -96,6 +102,7 @@ protected:
     void updateMTLTextureContent(MVKImageSubresource& subresource, VkDeviceSize offset, VkDeviceSize size);
     void getMTLTextureContent(MVKImageSubresource& subresource, VkDeviceSize offset, VkDeviceSize size);
 	bool overlaps(VkSubresourceLayout& imgLayout, VkDeviceSize offset, VkDeviceSize size);
+	bool isTextureAliasedOverOwnMemory();
     void propagateDebugName();
     MVKImageMemoryBinding* getMemoryBinding() const;
 	void applyImageMemoryBarrier(MVKPipelineBarrier& barrier,
@@ -119,7 +126,7 @@ protected:
     VkExtent2D _blockTexelSize;
     uint32_t _bytesPerBlock;
     MTLPixelFormat _mtlPixFmt;
-    id<MTLTexture> _mtlTexture;
+    std::atomic<id<MTLTexture>> _mtlTexture{nil};
     id<MTLTexture> _retiredMemorylessMTLTexture = nil;
     /**
      * The format view CURRENTLY in use for each foreign pixel format.
@@ -464,6 +471,15 @@ public:
 		return false;
 	}
 
+	/** Returns whether this image's backing memory may alias a buffer (heap, shared buffer, sparse, or external). */
+	bool mayAliasBufferMemory() {
+		if (_isSparse || _isSparseAliased || useOpaqueBufferSparse()) { return true; }
+		for (auto* mb : _memoryBindings) {
+			if (mb && mb->getDeviceMemory() && mb->getDeviceMemory()->mayAliasBufferAndImage()) { return true; }
+		}
+		return false;
+	}
+
 	/** Returns whether this image or any plane's bound device memory imports an external Metal texture. */
 	bool importsMetalTexture() const {
 		if (_importsMetalTexture) { return true; }
@@ -477,8 +493,20 @@ public:
 	/** Returns whether an image memory barrier requires a host blit sync or completion pull. */
 	bool needsHostSyncOrPull(const MVKPipelineBarrier& barrier);
 
+	/** Returns true when this image or plane must retain MTLHazardTrackingModeTracked. */
+	bool requiresTrackedMetalResource(uint8_t planeIndex = 0) const;
+
+	/** Returns the Metal hazard tracking mode for the specified image plane. */
+	MTLHazardTrackingMode getMTLHazardTrackingMode(uint8_t planeIndex = 0);
+
 	/** Returns the Metal resource options for this image. */
     MTLStorageMode getMTLStorageMode();
+
+	/** Returns true when this image or any plane currently holds unpromoted Memoryless backing. */
+	bool hasMemorylessAttachmentBacking() const;
+
+	/** Promotes a lazily-allocated (Memoryless) image to Private backing before split/resume/store/load reuse. */
+	void materializeMemorylessBacking() MVK_EXCLUDES(_lock);
 
 	/** Returns the Metal CPU cache mode used by this image. */
 	MTLCPUCacheMode getMTLCPUCacheMode();
@@ -512,7 +540,8 @@ protected:
 	void unregisterSparseAliasedResource();
 	bool getIsValidViewFormat(VkFormat viewFormat);
 	VkImageUsageFlags getCombinedUsage() { return _usage | _stencilUsage; }
-	MTLTextureUsage getMTLTextureUsage(MTLPixelFormat mtlPixFmt);
+	MTLTextureUsage getMTLTextureUsage(MTLPixelFormat mtlPixFmt, uint8_t planeIndex = 0);
+	id<MTLTexture> newDedicatedExportMTLTexture(MVKDeviceMemory* dvcMem, bool wantsHeap);
 	bool needsPixelFormatReinterpretation(MTLPixelFormat mtlPixFmt);
 	uint8_t getMemoryBindingCount() const { return (uint8_t)_memoryBindings.size(); }
 	uint8_t getMemoryBindingIndex(uint8_t planeIndex) const;
@@ -752,7 +781,11 @@ public:
     /** Returns the Metal texture underlying this image view. */
     id<MTLTexture> getMTLTexture();
 
-    void releaseMTLTexture();
+    /** Returns the cached Metal GPU resource ID of the view texture. */
+    MTLResourceID getMTLResourceID();
+
+    /** Returns the cached Metal GPU texel buffer address of the view texture, or 0. */
+    uint64_t getMTLTexelBufferGPUAddress();
 
 	/** Returns the packed component swizzle of this image view. */
 	uint32_t getPackedSwizzle() { return _useShaderSwizzle ? mvkPackSwizzle(_componentSwizzle) : 0; }
@@ -760,19 +793,32 @@ public:
     ~MVKImageViewPlane();
 
 protected:
+    /** Drops the alias to the current view. Does NOT free it — _rotatedViews owns every view
+     *  this plane derives, so a view the GPU may still be reading is never freed underneath it;
+     *  entries are released by sweepRotatedViews() (non-swapchain, at base-change detection,
+     *  under the caller-synchronization contract) or at destruction. See MVKImage.mm.
+     *
+     *  ⚠ PROTECTED ON PURPOSE. Both callers are members (getMTLTexture() and the destructor), and
+     *  the whole correctness argument — that nothing frees a view an in-flight command buffer may
+     *  still read — holds only while that stays true. A future external caller now fails to
+     *  COMPILE, which is strictly stronger than a grep or a review comment. Contrast
+     *  MVKImagePlane::releaseMTLTexture(), which is public because MVKSwapchainImage::destroy()
+     *  must call it from outside. */
+    void releaseMTLTexture();
     void propagateDebugName();
     void initializeMTLTexture(id<MTLTexture> mtlTexture);
-    id<MTLTexture> newMTLTexture();
-    id<MTLTexture> newMTLTextureFromBaseMTLTexture(id<MTLTexture> baseMTLTexture);
+    id<MTLTexture> newMTLTextureFromBaseMTLTexture(id<MTLTexture> baseMTLTexture,
+                                                   MVKDeferredPlaneWarning* pDeferredWarning);
     bool usesHeapAliasView(bool* pIs2dViewOf3d = nullptr, bool* pIsBlockTexelView = nullptr);
     bool matchesMTLTextureViewBase(id<MTLTexture> mtlTexture);
     void sweepRotatedViews(id<MTLTexture> keepView);
+    void resolveMTLTexture(id<MTLTexture>* outTex, MTLResourceID* outResID, uint64_t* outBufAddr);
     VkResult initSwizzledMTLPixelFormat(const VkImageViewCreateInfo* pCreateInfo);
     MVKImageViewPlane(MVKImageView* imageView, uint8_t planeIndex, MTLPixelFormat mtlPixFmt, const VkImageViewCreateInfo* pCreateInfo);
 
     friend MVKImageView;
     MVKImageView* _imageView;
-	id<MTLTexture> _mtlTexture;
+	std::atomic<id<MTLTexture>> _mtlTexture;
 	std::atomic<id<MTLTexture>> _mtlTextureBase;
 	std::atomic<uint64_t> _mtlTextureResourceID{0};
 	std::atomic<uint64_t> _mtlTexelBufferGPUAddress{0};
@@ -892,6 +938,12 @@ public:
 
 	/** Returns the Metal texture underlying this image view.  */
 	id<MTLTexture> getMTLTexture(uint8_t planeIndex = 0) { return planeIndex < _planes.size() ? _planes[planeIndex]->getMTLTexture() : nil; }	// Guard against destroyed instance retained in a descriptor.
+
+	/** Returns the cached Metal GPU resource ID of this image view. */
+	MTLResourceID getMTLResourceID(uint8_t planeIndex = 0) { return planeIndex < _planes.size() ? _planes[planeIndex]->getMTLResourceID() : MTLResourceID{0}; }
+
+	/** Returns the cached Metal GPU texel buffer address of this image view, or 0. */
+	uint64_t getMTLTexelBufferGPUAddress(uint8_t planeIndex = 0) { return planeIndex < _planes.size() ? _planes[planeIndex]->getMTLTexelBufferGPUAddress() : 0; }
 
 	/** Returns the Metal pixel format of this image view. */
 	MTLPixelFormat getMTLPixelFormat(uint8_t planeIndex = 0) { return planeIndex < _planes.size() ? _planes[planeIndex]->_mtlPixFmt : MTLPixelFormatInvalid; }	// Guard against destroyed instance retained in a descriptor.
@@ -1015,6 +1067,9 @@ public:
 
 	/** Returns the Metal sampler state. */
 	id<MTLSamplerState> getMTLSamplerState() { return _mtlSamplerState; }
+
+	/** Returns the cached Metal GPU resource ID of the sampler state. */
+	inline MTLResourceID getMTLResourceID() const { return _gpuResourceID; }
     
     /** Returns the number of planes if this is a ycbcr conversion or 0 otherwise. */
     uint8_t getPlaneCount() { return (_ycbcrConversion) ? _ycbcrConversion->getPlaneCount() : 0; }

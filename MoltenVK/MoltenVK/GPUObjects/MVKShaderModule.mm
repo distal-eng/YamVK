@@ -20,6 +20,7 @@
 #include "MVKShaderModule.h"
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
+#include <MoltenVKShaderConverter/SPIRVReflection.h>
 #include <atomic>
 #include <sys/stat.h>
 
@@ -700,6 +701,21 @@ static bool mvkWriteDumpFileAtomic(const char* finalPath,
 		return false;
 	}
 	return true;
+}
+
+void MVKShaderModule::prepareShaderConfig(SPIRVToMSLConversionConfiguration* pShaderConfig,
+										  const VkSpecializationInfo* pSpecializationInfo) {
+	// the memory-model fences are the converter's default and stay on; the one funnel every
+	// conversion passes through (graphics, compute, ray tracing, and the geometry / mesh paths) sets
+	// the option explicitly BEFORE the cache lookups below, so the knob that turns it off reaches every
+	// stage and is part of every cache key.
+	pShaderConfig->options.mslOptions.memory_model_fences = !false;
+
+	// Spec constants that size IO-interface arrays bake the flattened stage-in/out struct's
+	// member COUNT into the MSL text, so their values are part of conversion identity
+	// (fixedSpecConstants; see SPIRVToMSLConverter.h). Always overwrite — one shaderConfig
+	// object serves every stage of a pipeline, so a previous stage's list must not leak in.
+	populateCanonicalFixedSpecConstants(pSpecializationInfo, false, pShaderConfig);
 }
 
 

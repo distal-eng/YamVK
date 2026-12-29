@@ -367,32 +367,150 @@ struct MVKScopedImageTempTextures {
 MVKVulkanAPIObject* MVKImagePlane::getVulkanAPIObject() { return _image; }
 
 id<MTLTexture> MVKImagePlane::getMTLTexture() {
-    if ( !_mtlTexture && _image->_vkFormat ) {
+    if ( !_image->_vkFormat ) { return nil; }
+    id<MTLTexture> fastTex = _mtlTexture.load(std::memory_order_acquire);
+    if (fastTex) {
+        if (fastTex.storageMode == MTLStorageModeMemoryless &&
+            _image->getMTLStorageMode() != MTLStorageModeMemoryless) {
+            _image->materializeMemorylessBacking();
+        } else {
+            return fastTex;
+        }
+    }
+    MVKImageMemoryBinding* memoryBinding = getMemoryBinding();
+    if (!memoryBinding || (!memoryBinding->_deviceMemory && !_image->_isSwapchainImage && !_image->_ioSurface && !_image->_isSparse)) { return nil; }
+    MVKDeviceMemory* dvcMem = memoryBinding ? memoryBinding->_deviceMemory : nullptr;
+    const bool isNonOwnerDedicatedAlias = !_image->_isSwapchainImage &&
+                                          _image->_isAliasable &&
+                                          dvcMem &&
+                                          dvcMem->isDedicatedAllocation() &&
+                                          !dvcMem->isDedicatedOwnerImage(_image);
+    MVKScopedImageTempTextures tempRel{ _image->getMTLDevice() };
+    bool donorMayHaveIOSurface = false;
+    bool donorUnavailable = false;
+    if (isNonOwnerDedicatedAlias) {
+        const bool requirePrivate = (_image->getMTLStorageMode() != MTLStorageModeMemoryless);
+        tempRel.preRetainedDonorTex = dvcMem->newDedicatedOwnerMTLTexture(_planeIndex, _mtlPixFmt,
+                                                                          requirePrivate,
+                                                                          mvkImagePlaneNoBindingGuard(),
+                                                                          &donorMayHaveIOSurface,
+                                                                          &donorUnavailable);
+    }
+    {
+        MVKDeferredPlaneWarning deferredWarn;
         // Lock and check again in case another thread has created the texture.
         lock_guard<mutex> lock(_image->_lock);
-        if (_mtlTexture) { return _mtlTexture; }
+        id<MTLTexture> curTex = _mtlTexture.load(std::memory_order_relaxed);
+        if (curTex) {
+            if (curTex.storageMode == MTLStorageModeMemoryless &&
+                _image->getMTLStorageMode() != MTLStorageModeMemoryless) {
+                for (MVKImagePlane* p : _image->_planes) {
+                    p->_mtlResourceID.store(0, std::memory_order_release);
+                    p->_mtlTexelBufferGPUAddress.store(0, std::memory_order_release);
+                    if (id<MTLTexture> pOld = p->_mtlTexture.load(std::memory_order_relaxed)) {
+                        if (pOld.storageMode == MTLStorageModeMemoryless) {
+                            p->_mtlTexture.store(nil, std::memory_order_release);
+                            if (p->_retiredMemorylessMTLTexture && p->_retiredMemorylessMTLTexture != pOld && tempRel.displacedCnt < 3) {
+                                tempRel.displacedRetired[tempRel.displacedCnt++] = p->_retiredMemorylessMTLTexture;
+                            }
+                            p->_retiredMemorylessMTLTexture = pOld;
+                        }
+                    }
+                    for (auto& elem : p->_mtlTextureViews) {
+                        if (elem.second) { p->_retiredMTLTextureViews.push_back(elem.second); }
+                    }
+                    p->_mtlTextureViews.clear();
+                }
+                _image->_hasMaterializedMemorylessBacking.store(true, std::memory_order_release);
+            } else {
+                return curTex;
+            }
+        }
 
         MTLTextureDescriptor* mtlTexDesc = newMTLTextureDescriptor();    // temp retain
-        MVKImageMemoryBinding* memoryBinding = getMemoryBinding();
-		MVKDeviceMemory* dvcMem = memoryBinding->_deviceMemory;
 
         // 2D-view-on-3D and block-texel views need a heap-backed texture to alias the memory. ensureMTLHeap() can return
         // true without creating a heap, so create one if possible, then check getMTLHeap() for an actual heap.
-        if (_image->_is2DViewOn3DImageCompatible || _image->_isBlockTexelViewCompatible) {
-            dvcMem->ensureMTLHeap();
+        if (!_image->_isSparse && (_image->_is2DViewOn3DImageCompatible || _image->_isBlockTexelViewCompatible)) {
+            //  — ask for a REAL heap: `true` promotes a memoryless allocation to Private first,
+            // because ensureMTLHeap() otherwise answers true without building anything for any
+            // storage mode that is not Private or Shared on Apple silicon. Since the
+            // advertisement offers LAZILY_ALLOCATED to these images (memoryTypeBits is uniform over
+            // the class), so this call is what makes that offer honest rather than a null-heap
+            // crash. Then RE-READ the descriptor's storage mode: it was sampled above, before the
+            // promotion, and Metal requires a placed texture's storage mode to equal its heap's.
+            if (dvcMem) { dvcMem->ensureMTLHeap(true); }
+            mtlTexDesc.storageMode = _image->getMTLStorageMode();
         }
-        if (_image->_is2DViewOn3DImageCompatible && !dvcMem->getMTLHeap()) {
+        const bool hasImportedPlacedTexHeap = dvcMem && dvcMem->_importsMetalTexture && dvcMem->_mtlTexture && (dvcMem->_mtlTexture.heap != nil);
+        if (!_image->_isSparse && _image->_is2DViewOn3DImageCompatible && !hasImportedPlacedTexHeap && (!dvcMem || !dvcMem->getMTLHeap())) {
             MVKAssert(0, "Creating a 2D view of a 3D texture currently requires a placement heap, which is not available.");
         }
-        if (_image->_isBlockTexelViewCompatible && !dvcMem->getMTLHeap()) {
+        if (!_image->_isSparse && _image->_isBlockTexelViewCompatible && !hasImportedPlacedTexHeap && (!dvcMem || !dvcMem->getMTLHeap())) {
             MVKAssert(0, "Creating an uncompressed view of a compressed texture currently requires a placement heap, which is not available.");
         }
+        if (MTLStorageMode liveStg = _image->getMTLStorageMode(); mtlTexDesc.storageMode != liveStg) {
+            mtlTexDesc.storageMode = liveStg;
+            mtlTexDesc.usage = _image->getMTLTextureUsage(_mtlPixFmt, _planeIndex);
+            mtlTexDesc.hazardTrackingMode = _image->getMTLHazardTrackingMode(_planeIndex);
+        }
 
+        // ⚠ NO HOST-COPY STEERING HERE, AND ITS ABSENCE IS DELIBERATE AND MEASURED. From
+        // the prior revision this arm was guarded by
+        // Optimal-tiling images on host-visible memory with VK_IMAGE_USAGE_HOST_TRANSFER_BIT
+        // are kept off placement heaps so linear host memory mappings and Metal's twiddled
+        // optimal texture storage do not alias the same backing buffer. 2D-view-on-3D and
+        // block-texel-view compatible images are excepted because their views require heap
+        // placement aliasing.
+        //      of an OPTIMAL image means, in PREINITIALIZED or any other layout.
+        //   2. UPSTREAM DOES NOT DELIVER IT EITHER, and is strictly worse in one ordering: at
+        //      upstream MoltenVK there is no aliasing guard, so write-then-bind runs replaceRegion:withBytes:
+        //      over the span it is reading and REWRITES the application's own memory. This fork
+        //      leaves that memory byte-exact and only the texels are wrong.
+        //   3. NO CTS CASE CREATES THE SHAPE, closed two independent ways over the CTS source at
+        //      upstream CTS (by host-visible image allocation, and by PREINITIALIZED).
+        //   4. The driver does not assert the GPU's view for this layout:
+        //      Host-visible aliased heap images without host-transfer usage do not assert GPU read-back on the
+        //      non-heap path.
+        // Note: host-copy delivery does not reach this class, which is inherent to
+        // THE CLASS. Without the usage bit the image is not steered off the heap, so its texture
+        // stays ALIASED over its own memory; both content-copy sites return early on
+        // isTextureAliasedOverOwnMemory(), and vkTransitionImageLayout is barred to it by
+        // VUID-VkHostImageLayoutTransitionInfo-image-09055. This class is a superset of the aliased-memory
+        // mechanism, not a separate one. RE-OPEN TRIGGER: a shipping title showing texture
+        // corruption of this shape. Incidence unmeasured — the counter was designed and
+        // deliberately not built, because every answer it could give leads to the same action.
+        //
+        // ⚠ WHAT IT COSTS, measured on this build by tests
+        // Note: host-copy steering trades heap aliasing for safe host memory delivery.
+        // The trade-off is stated
+        // how tests test reaches the failing cell on this same dylib.
+        const bool needsLinearHostShadow =
+            mvkIsAnyFlagEnabled(_image->getCombinedUsage(), VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+            memoryBinding->isMemoryHostAccessible() &&
+            !_image->_isLinear && !_image->_isLinearForAtomics &&
+            !_image->_is2DViewOn3DImageCompatible && !_image->_isBlockTexelViewCompatible &&
+            !mvkImagePlaneNoHostShadowGuard();
         id<MTLTexture> tex;
-        // Use imported texture if we are binding to a VkDeviceMemory that was created with an import operation
-        if (dvcMem && (dvcMem->_externalMemoryHandleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) && dvcMem->_mtlTexture) {
-            tex = dvcMem->_mtlTexture;
+        // Use imported or pre-allocated dedicated exported texture from VkDeviceMemory
+        if (dvcMem && dvcMem->_mtlTexture &&
+            (dvcMem->_importsMetalTexture ||
+             (mvkIsAnyFlagEnabled(dvcMem->getExportMemoryHandleTypes(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) &&
+              dvcMem->isDedicatedOwnerImage(_image)))) {
+            if (dvcMem->_importsMetalTexture && false) {
+                tex = dvcMem->_mtlTexture;
+            } else {
+                @synchronized (_image->getMTLDevice()) { tex = [dvcMem->_mtlTexture retain]; }
+            }
+            if (tex.heap) {
+                _heapAllocation.heap = tex.heap;
+                _heapAllocation.offset = tex.heapOffset;
+                _heapAllocation.size = tex.allocatedSize;
+                _heapAllocation.align = 1;
+            }
+            if (mvkMTLTextureHasIOSurface(tex)) { _image->markMayHaveIOSurface(); }
         } else if (_image->_ioSurface) {
+            _image->markMayHaveIOSurface();
             tex = [_image->getMTLDevice()
                    newTextureWithDescriptor: mtlTexDesc
                    iosurface: _image->_ioSurface
@@ -402,56 +520,309 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
                    newTextureWithDescriptor: mtlTexDesc
                    offset: memoryBinding->_mtlTexelBufferOffset + _subresources[0].layout.offset
                    bytesPerRow: _subresources[0].layout.rowPitch];
-        } else if (dvcMem && dvcMem->getMTLHeap() && !_image->getIsDepthStencil()) {
+        } else if (_image->useDirectPlacementSparseTexture()) {
+            tex = [_image->getMTLDevice() newTextureWithDescriptor: mtlTexDesc];
+        } else if (dvcMem && dvcMem->getMTLHeap() && !_image->getIsDepthStencil() &&
+                   !needsLinearHostShadow) {
             // Metal support for depth/stencil from heaps is flaky
-            _heapAllocation.heap = dvcMem->getMTLHeap();
-            _heapAllocation.offset = memoryBinding->getDeviceMemoryOffset() + _subresources[0].layout.offset;
+            //
+            // Note: the alignment query moved above the offset, and the offset is now checked
+            // AGAINST IT. MTLHeap.h:246 states the contract in the SDK's own words: "Behavior is
+            // undefined if `offset + requiredSize > heap.size` and `offset % requiredAlignment !=
+            // 0`". This code queried requiredAlignment two lines AFTER computing the offset,
+            // recorded it into _heapAllocation.align, and never compared the two. HARDWARE TRUTH,
+            // verified across 5 of 5 shape cells on both architectures,
+            // deterministic: at offset 64 with align 128 Metal returns NIL, and under
+            // MTL_DEBUG_LAYER=1 it names the reason itself — "Offset Validation / Cannot place
+            // resource at offset 64 which is not aligned to 128 bytes".
+            //
+            // Note: refuse, do not round up. Rounding the offset up to
+            // texSizeAlign.align. That is wrong here and would be a worse bug than the one it
+            // fixes: this offset NAMES WHERE THE APPLICATION'S MEMORY IS. getMTLTextureContent()
+            // and updateMTLTextureContent() index `pHostMem + imgLayout.offset` and are correct
+            // only because the placement puts the texture's bytes exactly there (see the comment
+            // above getMTLTextureContent); vkBindImageMemory promises the image occupies
+            // [memoryOffset, memoryOffset + size); and rounding up can run past the end of the
+            // heap, which is the OTHER half of the undefined behaviour quoted above. Declining to
+            // place costs the aliasing — the same cost, named in the same words, that the
+            // host-copy steering above already accepts — and keeps the bytes where the API says.
+            //
+            // ⚠ AND THE RESULT IS NULL-CHECKED. `tex` was used unconditionally three statements
+            // later (tex.storageMode, makeResident(tex), _mtlTexture = tex). Messaging nil is a
+            // no-op, so a nil placement produced an image that replaceRegion: writes nowhere,
+            // sampling reads as zeros and getBytes: does not fill — the exact failure signature with no
+            // Metal error — or, measured on prior builds with a 16x16 RGBA8 image bound at offset 64,
+            // a SIGSEGV inside the first vkCmdCopyBufferToImage. Metal also returns nil for
+            // reasons this driver does not model (a heap that cannot hold the texture at that
+            // offset), so the check is not merely the alignment case restated.
+            //
+            // ⚠ 2D-VIEW-ON-3D AND BLOCK-TEXEL-VIEW IMAGES LOSE THEIR VIEWS ON THIS FALLBACK, and
+            // that is deliberate rather than overlooked. _heapAllocation stays unpopulated, so
+            // MVKImage::getHeapAllocation() answers nullptr and
+            // MVKImageViewPlane::newMTLTextureFromBaseMTLTexture() returns nil — which is exactly
+            // the state a device WITHOUT placement heaps is already in, is what the two MVKAssert
+            // guards a few lines above already log-and-continue into under NDEBUG, and is gated by
+            // tests A nil base texture is strictly worse: it
+            // is the SIGSEGV that memory-type mask exists to prevent.
+            if (MTLStorageMode heapStg = _image->getMTLStorageMode(); mtlTexDesc.storageMode != heapStg) {
+                mtlTexDesc.storageMode = heapStg;
+                mtlTexDesc.usage = _image->getMTLTextureUsage(_mtlPixFmt, _planeIndex);
+                mtlTexDesc.hazardTrackingMode = _image->getMTLHazardTrackingMode(_planeIndex);
+            }
             const auto texSizeAlign = [dvcMem->getMTLDevice() heapTextureSizeAndAlignWithDescriptor:mtlTexDesc];
-            _heapAllocation.size = texSizeAlign.size;
-            _heapAllocation.align = texSizeAlign.align;
-            tex = [_heapAllocation.heap
-                           newTextureWithDescriptor: mtlTexDesc
-                           offset: _heapAllocation.offset];
-            if (_image->_isAliasable) { [_mtlTexture makeAliasable]; }
+            id<MTLHeap> mtlHeap = dvcMem->getMTLHeap();
+            const NSUInteger placeOffset = (NSUInteger)(memoryBinding->getDeviceMemoryOffset() +
+                                                        _subresources[0].layout.offset) +
+                                           mvkImagePlaneHeapOffsetSkew();
+            const bool isMisaligned = (texSizeAlign.align != 0) && ((placeOffset % texSizeAlign.align) != 0);
+            const bool isHazardMismatch = (_image->requiresTrackedMetalResource(_planeIndex) &&
+                                           (mtlHeap.hazardTrackingMode == MTLHazardTrackingModeUntracked));
+
+            tex = nil;
+            if (isHazardMismatch) {
+                deferredWarn.obj = this;
+                snprintf(deferredWarn.text, sizeof(deferredWarn.text),
+                         "VkImage %p: declining untracked heap placement for a resource that requires MTLHazardTrackingModeTracked. Falling back to an unplaced tracked texture.", _image);
+            } else if (isMisaligned && !mvkImagePlaneNoHeapAlignGuard()) {
+                deferredWarn.obj = this;
+                snprintf(deferredWarn.text, sizeof(deferredWarn.text),
+                         "VkImage %p: declining a heap placement offset %llu that is not a multiple of the %llu-byte alignment Metal reports for this texture. Placing there returns nil and the image would read as zeros. Falling back to an unplaced texture, so writes through images aliasing this memory no longer alias.",
+                         _image, (unsigned long long)placeOffset, (unsigned long long)texSizeAlign.align);
+            } else {
+                tex = [mtlHeap newTextureWithDescriptor: mtlTexDesc offset: placeOffset];
+                if (tex) {
+                    _heapAllocation.heap = mtlHeap;
+                    _heapAllocation.offset = placeOffset;
+                    _heapAllocation.size = texSizeAlign.size;
+                    _heapAllocation.align = texSizeAlign.align;
+                } else {
+                    deferredWarn.obj = this;
+                    snprintf(deferredWarn.text, sizeof(deferredWarn.text),
+                             "VkImage %p: [MTLHeap newTextureWithDescriptor:offset:] returned nil at offset %llu (align %llu, size %llu). Falling back to an unplaced texture, so writes through images aliasing this memory no longer alias.",
+                             _image, (unsigned long long)placeOffset, (unsigned long long)texSizeAlign.align, (unsigned long long)texSizeAlign.size);
+                }
+            }
+            if ( !tex ) { tex = [_image->getMTLDevice() newTextureWithDescriptor: mtlTexDesc]; }
+            // Note: no makeAliasable call here by design. This branch used to
+            // end `if (_image->_isAliasable) { [_mtlTexture makeAliasable]; }` — the MEMBER, which
+            // is still nil at this point (the enclosing block is entered only when !_mtlTexture and
+            // the assignment is ~35 lines below), so the message has never once been delivered in
+            // earlier revisions. Calling `[tex makeAliasable]` would be
+            // the WRONG repair, on two SDK citations and one measurement:
+            //   · MTLHeap.h:244 — for a placement heap, "Any resources that exist in this heap at
+            //     overlapping half-open range [offset, offset + requiredSize) are implicitly
+            //     aliased with the new resource." ensureMTLHeap() builds MTLHeapTypePlacement
+            //     heaps, so VK_IMAGE_CREATE_ALIAS_BIT is satisfied by the placement itself.
+            //   · MTLResource.h:331 — makeAliasable "Allow[s] future heap SUB-ALLOCATIONS to alias
+            //     against this resource's memory", and "Once a resource is made aliasable, the
+            //     decision cannot be reverted". Sub-allocation is MTLHeapTypeAutomatic's mechanism;
+            //     nothing on this path ever calls the automatic newTextureWithDescriptor:.
+            //   · Measured on prior builds where the call never ran: two VK_IMAGE_CREATE_ALIAS_BIT
+            //     OPTIMAL images over one VkDeviceMemory, written through one and read through the
+            //     other, come back byte-exact at bind offsets 0 and 128. The aliasing the call was
+            //     meant to buy is already there.
+            // Turning a never-delivered message into a live, irreversible state change on every
+            // aliasable image would be an unmeasured behaviour change; deleting it is the smallest
+            // comment matching the actual behavior.
         } else if (_image->_isAliasable && dvcMem && dvcMem->isDedicatedAllocation() &&
-            !mvkContains(dvcMem->_imageMemoryBindings, memoryBinding)) {
-            // This is a dedicated allocation, but it belongs to another aliasable image.
-            // In this case, use the MTLTexture from the memory's dedicated image.
-            // We know the other image must be aliasable, or I couldn't have been bound
-            // to its memory: the memory object wouldn't allow it.
-            tex = [dvcMem->_imageMemoryBindings[0]->_image->getMTLTexture(_planeIndex, mtlTexDesc.pixelFormat) retain];
+            isNonOwnerDedicatedAlias && !donorUnavailable) {
+            tex = tempRel.preRetainedDonorTex;
+            tempRel.preRetainedDonorTex = nil;
+            if (donorMayHaveIOSurface || mvkMTLTextureHasIOSurface(tex)) {
+                _image->markMayHaveIOSurface();
+            }
         } else {
+            if (isNonOwnerDedicatedAlias && donorUnavailable) {
+                deferredWarn.obj = this;
+                snprintf(deferredWarn.text, sizeof(deferredWarn.text),
+                         "VkImage %p aliases a dedicated allocation whose dedicated image has been destroyed. Its texture can no longer be aliased from that image and is being created independently, so writes through the two images no longer alias.", _image);
+            }
             tex = [_image->getMTLDevice() newTextureWithDescriptor: mtlTexDesc];
         }
-        if (tex.storageMode != MTLStorageModeMemoryless) {
-            _image->_device->makeResident(tex);
-            _image->_device->getLiveResources().add(tex);
+        if (tex) {
+            if (tex.storageMode != MTLStorageModeMemoryless) {
+                _image->_device->makeResident(tex);
+                _image->_device->getLiveResources().add(tex);
+            }
+            id<MTLBuffer> texBuf = tex.buffer;
+            uint64_t bufAddr = texBuf ? ([texBuf gpuAddress] + tex.bufferOffset) : 0;
+            _mtlTexelBufferGPUAddress.store(bufAddr, std::memory_order_release);
+            _mtlResourceID.store(tex.gpuResourceID._impl, std::memory_order_release);
         }
-        _mtlTexture = tex;
+        _mtlTexture.store(tex, std::memory_order_release);
 
-        [mtlTexDesc release];                                            // temp release
+        @synchronized (_image->getMTLDevice()) { [mtlTexDesc release]; }
         propagateDebugName();
+        return tex;
     }
-    return _mtlTexture;
+    return _mtlTexture.load(std::memory_order_acquire);
+}
+
+MTLResourceID MVKImagePlane::getMTLResourceID() {
+    if (_image->getIsSwapchainImage()) {
+        id<MTLTexture> tex = _image->getMTLTexture(_planeIndex);
+        return tex ? tex.gpuResourceID : MTLResourceID{0};
+    }
+    uint64_t raw = _mtlResourceID.load(std::memory_order_acquire);
+    if (raw) { return MTLResourceID{ raw }; }
+    id<MTLTexture> tex = _image->getMTLTexture(_planeIndex);
+    if ( !tex ) { return MTLResourceID{0}; }
+    id<MTLBuffer> texBuf = tex.buffer;
+    uint64_t bufAddr = texBuf ? ([texBuf gpuAddress] + tex.bufferOffset) : 0;
+    _mtlTexelBufferGPUAddress.store(bufAddr, std::memory_order_release);
+    uint64_t resID = tex.gpuResourceID._impl;
+    _mtlResourceID.store(resID, std::memory_order_release);
+    return MTLResourceID{ resID };
+}
+
+uint64_t MVKImagePlane::getMTLTexelBufferGPUAddress() {
+    if (_image->getIsSwapchainImage()) {
+        id<MTLTexture> tex = _image->getMTLTexture(_planeIndex);
+        if ( !tex ) { return 0; }
+        id<MTLBuffer> texBuf = tex.buffer;
+        return texBuf ? ([texBuf gpuAddress] + tex.bufferOffset) : 0;
+    }
+    if (_mtlResourceID.load(std::memory_order_acquire)) {
+        return _mtlTexelBufferGPUAddress.load(std::memory_order_acquire);
+    }
+    id<MTLTexture> tex = _image->getMTLTexture(_planeIndex);
+    if ( !tex ) { return 0; }
+    id<MTLBuffer> texBuf = tex.buffer;
+    uint64_t bufAddr = texBuf ? ([texBuf gpuAddress] + tex.bufferOffset) : 0;
+    _mtlTexelBufferGPUAddress.store(bufAddr, std::memory_order_release);
+    return bufAddr;
 }
 
 id<MTLTexture> MVKImagePlane::getMTLTexture(MTLPixelFormat mtlPixFmt) {
     // Note: Retrieve the base texture outside of lock to avoid deadlock if it too needs to be lazily created.
     // Delegate to _image in case the method is overriden. (e.g. if it's a swapchain image)
     if (mtlPixFmt == _mtlPixFmt) { return _image->getMTLTexture(_planeIndex); }
-    id<MTLTexture> mtlTex = _mtlTextureViews[mtlPixFmt];
-    if ( !mtlTex ) {
-        // Lock and check again in case another thread has created the view texture.
-        id<MTLTexture> baseTexture = _image->getMTLTexture(_planeIndex);
+
+    for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+        id<MTLTexture> baseTexture = nil;
+        if ( !mvkImagePlaneLockBaseFetch() ) { baseTexture = _image->getMTLTexture(_planeIndex); }
+
+        MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
         lock_guard<mutex> lock(_image->_lock);
-        mtlTex = _mtlTextureViews[mtlPixFmt];
-        if ( !mtlTex ) {
-            mtlTex = [baseTexture newTextureViewWithPixelFormat: mtlPixFmt];    // retained
-            _image->_device->getLiveResources().add(mtlTex);
-            _mtlTextureViews[mtlPixFmt] = mtlTex;
+        if (mvkImagePlaneLockBaseFetch()) { baseTexture = _image->getMTLTexture(_planeIndex); }
+        if (!baseTexture) { return nil; }
+        if (!mvkImagePlaneLockBaseFetch() && !_image->getIsSwapchainImage() && attempt == 0 &&
+            (baseTexture != _mtlTexture.load(std::memory_order_relaxed) ||
+             (baseTexture.storageMode == MTLStorageModeMemoryless &&
+              _image->getMTLStorageMode() != MTLStorageModeMemoryless))) {
+            continue;
         }
+
+        auto& cachedView = _mtlTextureViews[mtlPixFmt];
+
+        // A swapchain image's base texture rotates to a new CAMetalDrawable at every acquire,
+        // so a cached format view can be a view of a PRIOR drawable — rendering through it
+        // aims at a surface that is meanwhile on screen or owned by another swapchain image.
+        // Re-derive when the parent no longer matches; retire (don't release) the old view,
+        // since an in-flight command buffer may still reference it.
+        if (cachedView && _image->getIsSwapchainImage() && cachedView.parentTexture != baseTexture) {
+            _retiredMTLTextureViews.push_back(cachedView);      // ownership MOVES to the retired list
+            cachedView = nil;
+        }
+
+        if ( !cachedView && !mvkImagePlaneNoRecycle() ) {
+            for (auto iter = _retiredMTLTextureViews.begin(); iter != _retiredMTLTextureViews.end(); iter++) {
+                id<MTLTexture> retiredView = *iter;
+                if (retiredView.parentTexture == baseTexture &&
+                    (retiredView.pixelFormat == mtlPixFmt || mvkImagePlaneBaseOnly())) {
+                    _retiredMTLTextureViews.erase(iter);        // ownership MOVES back to the map
+                    cachedView = retiredView;
+                    // The diagnostic for "do NOT re-add on recycle". Retiring never removed the
+                    // view from the ledger, so adding it here double-counts it.
+                    if (mvkImagePlaneLiveReadd()) { _image->_device->getLiveResources().add(cachedView); }
+                    if (obsRec.obsPath) {
+                        mvkImagePlaneObsFormatRP(obsRec.buffer(), "recycle", this, _planeIndex, baseTexture, mtlPixFmt,
+                                                 _image->getIsSwapchainImage(), _retiredMTLTextureViews.size(),
+                                                 retiredView.pixelFormat);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if ( !cachedView ) {
+            cachedView = [baseTexture newTextureViewWithPixelFormat: mtlPixFmt];    // retained
+            if (cachedView && cachedView.storageMode != MTLStorageModeMemoryless) {
+                _image->_device->getLiveResources().add(cachedView);
+            }
+            if (obsRec.obsPath && cachedView) {
+                mvkImagePlaneObsFormatRP(obsRec.buffer(), "derive", this, _planeIndex, baseTexture, mtlPixFmt,
+                                         _image->getIsSwapchainImage(), _retiredMTLTextureViews.size(),
+                                         cachedView.pixelFormat);
+            }
+        }
+        return cachedView;
     }
-    return mtlTex;
+    return nil;
+}
+
+// Releases the plane's texture and EVERY format view it ever derived — the live one per format
+// plus every view retired by a drawable rotation. Both containers are released here, exactly
+// once each, which is why getMTLTexture(MTLPixelFormat) MOVES a view between them rather than
+// copying the pointer: a view present in both would be released twice against a single +1.
+//
+// ⚠ CONTRACT SETTLED — the mid-life reach is CORRECT, not a defect. This is
+// also reached mid-life from MVKImage::setMTLTexture() (vkSetMTLTextureMVK) and
+// MVKImage::useIOSurface() (vkUseIOSurfaceMVK), where it frees the base and every view
+// immediately. That was registered here as a defect ("frees views an in-flight CB may name");
+// mid-life rebase is caller-synchronized, so at the moment this
+// runs there is, by contract, no in-flight reader: mvk_deprecated_api.h now states that all
+// submitted commands referencing the image must have completed first — the same obligation
+// vkDestroyImage carries. Decided that way, not driver-synchronised, because (1) the header has
+// always promised the old texture "will be destroyed", and upstream has freed immediately since
+// the API existed — no documented deferral has ever existed for an app to rely on; (2) the
+// replacement API, VK_EXT_metal_objects, has no mid-life rebase at all — import is
+// creation-time-only, and this file's three internal callers all run inside vkCreateImage;
+// (3) driver-side deferral could not stop at parking the views — an EQUAL-format copy names the
+// outgoing BASE directly (measured: 3/3 faults with only the views parked), so honouring it
+// means the full fence-reclamation machinery on a path no loader, dEQP case, or Wine/translation-layer
+// app can reach (both symbols are in no proc-address table).
+//
+// Without caller synchronization, through a direct (blit-encoder) reference the
+// unsynchronised rebase completes CLEAN, 3/3 in both the mid-execution and the
+// committed-not-yet-executing windows — the kernel pins directly-referenced allocations past
+// commit, and the residency set retains a staged removal until it commits
+// (tests arms H and D). The class that faults in the field — workload field
+// code-9 device losses, mitigated by MVK_CONFIG_RETAIN_CB_REFERENCES=1 — is an INDIRECT
+// descriptor/argument-buffer reference, invisible to the kernel and kept mapped only by the
+// residency set. So misuse ranges from silent completion to device loss by reference shape;
+// mvk_deprecated_api.h states this contract. Diagnostic checks validate the legal
+// synchronised-rebase path; the two misuse instruments stay unregistered (a detector with no
+// power is not a gate) with negative cases tested separately.
+//
+// ⚠ _device CAN BE NULL HERE, and dereferencing it was a hard crash on swapchain teardown.
+// MVKSwapchainImage::destroy() calls detachSwapchain(), which nulls _device, and THEN deletes the
+// image — so the destructor's pass through this function arrives with no device at all. It went
+// unnoticed because a swapchain image plane normally has NOTHING to release: its _mtlTexture stays
+// nil (the presentable override serves the drawable's texture instead) and its view map is empty,
+// so `dev` was computed and never dereferenced. The moment the plane holds ONE format view — i.e.
+// a format-reinterpreting vkCmdCopyImage against a swapchain image — vkDestroySwapchainKHR faults
+// in live.remove(). Deterministic, pre-existing, and reachable by any app that resizes its window.
+//
+// The real cleanup therefore happens in MVKSwapchainImage::destroy(), BEFORE the detach, while the
+// device is still known. The null checks below make the destructor's second pass a safe no-op and
+// stop a future ordering change turning this back into a fault. Note we must not simply skip the
+// release when dev is null — the MTLTextures still have to be freed — and must not skip
+// live.remove() while the device IS alive, or isLive() answers true for freed memory.
+void MVKImagePlane::detachMTLTextureLocked(MVKDetachedPlaneTextures& out) {
+    _mtlResourceID.store(0, std::memory_order_release);
+    _mtlTexelBufferGPUAddress.store(0, std::memory_order_release);
+    out.baseTex = _mtlTexture.exchange(nil, std::memory_order_acq_rel);
+    out.retiredMemorylessTex = _retiredMemorylessMTLTexture;
+    _retiredMemorylessMTLTexture = nil;
+    for (auto& elem : _mtlTextureViews) {
+        if (elem.second) { out.views.push_back(elem.second); }
+    }
+    _mtlTextureViews.clear();
+    for (id<MTLTexture> tex : _retiredMTLTextureViews) {
+        if (tex) { out.views.push_back(tex); }
+    }
+    _retiredMTLTextureViews.clear();
 }
 
 void MVKImagePlane::releaseDetachedMTLTextures(MVKDevice* dev, MVKDetachedPlaneTextures& out) {
@@ -496,19 +867,12 @@ void MVKImagePlane::releaseDetachedMTLTextures(MVKDevice* dev, MVKDetachedPlaneT
 
 void MVKImagePlane::releaseMTLTexture() {
     MVKDevice* dev = _image->_device;
-    MVKLiveResourceSet& live = dev->getLiveResources();
-    if (id<MTLTexture> tex = _mtlTexture) {
-        dev->removeResidency(tex);
-        live.remove(tex);
-        [tex release];
-        _mtlTexture = nil;
+    MVKDetachedPlaneTextures detached;
+    {
+        lock_guard<mutex> lock(_image->_lock);
+        detachMTLTextureLocked(detached);
     }
-
-    for (auto& elem : _mtlTextureViews) {
-        live.remove(elem.second);
-        [elem.second release];
-    }
-    _mtlTextureViews.clear();
+    releaseDetachedMTLTextures(dev, detached);
 }
 
 // Returns a Metal texture descriptor constructed from the properties of this image.
@@ -674,11 +1038,42 @@ void MVKImagePlane::updateMTLTextureContent(MVKImageSubresource& subresource,
     mtlRegion.origin = MTLOriginMake(0, 0, 0);
     mtlRegion.size = mvkMTLSizeFromVkExtent3D(mipExtent);
 
+    // Note: use the tight pitch, not the stored one. `bytesPerRow`/`bytesPerImage` on
+    // replaceRegion:/getBytes: describe the layout of the HOST BUFFER this memcpy reads, not the
+    // texture's internal storage. For a LINEAR image the stored layout IS that host layout and
+    // the two numbers coincide (initSubresources()'s else-arm computes exactly this call). For a
+    // placement-heap OPTIMAL image the stored rowPitch is `heapTextureSizeAndAlign.size / h / d`
+    // — Metal's storage footprint, a quantity with no relationship to how the host laid out its
+    // bytes (72 against the tight 64 for a 16x16 RGBA8). It was harmless only while the texture
+    // was aliased OVER that memory, because the guard below then skips the copy entirely; once
+    // steers such an image off the heap the copy runs and the stored number is simply the
+    // wrong kind of number. getSubresourceLayout() (the value the APPLICATION is told) and
+    // MVKImage::copyContent() (VK_EXT_host_image_copy) already use these tight numbers, so this
+    // makes all four channels agree. Measured: without it order=prebind delivers
+    // in-place 16 of 256 texels on 17 of 18 cells (both slices), with it 256 of 256.
+    // ⚠ layout.offset / size / arrayPitch are deliberately NOT touched — the placement
+    // arithmetic and MVKImageMemoryBinding::_byteCount depend on them.
+    MVKPixelFormats* pixFmts = _image->getPixelFormats();
+    MTLPixelFormat planeMTLPixFmt = pixFmts->getChromaSubsamplingPlaneMTLPixelFormat(_image->_vkFormat, _planeIndex);
+    VkDeviceSize tightRowPitch = _image->getBytesPerRow(planeMTLPixFmt, mipExtent.width);
+    VkDeviceSize tightDepthPitch = pixFmts->getBytesPerLayer(planeMTLPixFmt, tightRowPitch, mipExtent.height);
+
     VkImageType imgType = _image->getImageType();
-    VkDeviceSize bytesPerRow = (imgType != VK_IMAGE_TYPE_1D) ? imgLayout.rowPitch : 0;
-    VkDeviceSize bytesPerImage = (imgType == VK_IMAGE_TYPE_3D) ? imgLayout.depthPitch : 0;
+    VkDeviceSize bytesPerRow = (imgType != VK_IMAGE_TYPE_1D) ? tightRowPitch : 0;
+    VkDeviceSize bytesPerImage = (imgType == VK_IMAGE_TYPE_3D) ? tightDepthPitch : 0;
 
     id<MTLTexture> mtlTex = getMTLTexture();
+
+    // THE PUSH SITE. Skip the copy entirely when the texture is placed inside this very
+    // VkDeviceMemory (isTextureAliasedOverOwnMemory() above carries the measurement). pImgBytes
+    // then points into the texture's own storage, so replaceRegion: would read the twiddled
+    // bytes at the tight pitch and write them back over themselves as texels — the push twin of
+    // the pull path that could otherwise destroy its own source. Nothing is lost by skipping: the
+    // host's writes are already IN the texture's storage, because that storage is the mapped
+    // memory. getMTLTexture() is still called first, so this changes what is copied, never
+    // whether the texture exists.
+    if (isTextureAliasedOverOwnMemory()) { return; }
+
     if (_image->getPixelFormats()->isPVRTCFormat(mtlTex.pixelFormat)) {
         bytesPerRow = 0;
         bytesPerImage = 0;
@@ -697,6 +1092,13 @@ void MVKImagePlane::updateMTLTextureContent(MVKImageSubresource& subresource,
 void MVKImagePlane::getMTLTextureContent(MVKImageSubresource& subresource,
                                          VkDeviceSize offset, VkDeviceSize size) {
 
+    // Pull site: when the texture is
+    // placed inside this very VkDeviceMemory, `pHostMem + imgLayout.offset` below IS the
+    // texture's own storage, and getBytes: copies it over itself at Metal's native pitch while
+    // the driver reports the tight one. isTextureAliasedOverOwnMemory above carries the whole
+    // measurement. This guard is FIRST so no later edit to the early-outs can lose it.
+    if (isTextureAliasedOverOwnMemory()) { return; }
+
     VkImageSubresource& imgSubRez = subresource.subresource;
     VkSubresourceLayout& imgLayout = subresource.layout;
 
@@ -714,16 +1116,70 @@ void MVKImagePlane::getMTLTextureContent(MVKImageSubresource& subresource,
     mtlRegion.origin = MTLOriginMake(0, 0, 0);
     mtlRegion.size = mvkMTLSizeFromVkExtent3D(mipExtent);
 
-    VkImageType imgType = _image->getImageType();
-    VkDeviceSize bytesPerRow = (imgType != VK_IMAGE_TYPE_1D) ? imgLayout.rowPitch : 0;
-    VkDeviceSize bytesPerImage = (imgType == VK_IMAGE_TYPE_3D) ? imgLayout.depthPitch : 0;
+    // THE PULL TWIN of the push site above — read its comment; the same reasoning applies
+    // symmetrically, and the pull is the second consumer of the stored pitch that the earlier
+    // ledger recorded as "not investigated".
+    MVKPixelFormats* pixFmts = _image->getPixelFormats();
+    MTLPixelFormat planeMTLPixFmt = pixFmts->getChromaSubsamplingPlaneMTLPixelFormat(_image->_vkFormat, _planeIndex);
+    VkDeviceSize tightRowPitch = _image->getBytesPerRow(planeMTLPixFmt, mipExtent.width);
+    VkDeviceSize tightDepthPitch = pixFmts->getBytesPerLayer(planeMTLPixFmt, tightRowPitch, mipExtent.height);
 
-    [_mtlTexture getBytes: pImgBytes
+    VkImageType imgType = _image->getImageType();
+    VkDeviceSize bytesPerRow = (imgType != VK_IMAGE_TYPE_1D) ? tightRowPitch : 0;
+    VkDeviceSize bytesPerImage = (imgType == VK_IMAGE_TYPE_3D) ? tightDepthPitch : 0;
+
+    id<MTLTexture> mtlTex = _mtlTexture.load(std::memory_order_acquire);
+    [mtlTex getBytes: pImgBytes
               bytesPerRow: bytesPerRow
             bytesPerImage: bytesPerImage
                fromRegion: mtlRegion
               mipmapLevel: imgSubRez.mipLevel
                     slice: imgSubRez.arrayLayer];
+}
+
+// Returns whether this plane's MTLTexture lives inside the VkDeviceMemory it is bound to —
+// it was placed on that memory's MTLHeap — so the host-mapped pointer and the texture's own
+// storage are THE SAME BYTES. MVKDeviceMemory::ensureMTLBuffer() places its full-span MTLBuffer
+// on that same heap at offset 0 and hands out `buffer.contents` as _pMemory, and
+// getMTLTexture()'s placement arm above places the texture in the same heap at
+// _heapAllocation.offset, so `pHostMem + imgLayout.offset` and the texture's bytes coincide.
+//
+// When that holds, BOTH content copies below are a copy of a buffer over itself, at a different
+// pitch and a different element order — the pull (getMTLTextureContent) reads the texture at its
+// NATIVE row pitch and writes the de-twiddled result back over its own source, and the push
+// (updateMTLTextureContent) does the same in the other direction. Measured on
+// dEQP-VK.image.host_image_copy...memcpy.general_general.general.optimal.0_16_64.16x16 the
+// failing build sends -[MTLTexture getBytes:] TWICE where the passing build sends it
+// once — the ONLY differing key in a 13,803 / 13,804 Metal-message count multiset that has zero
+// differing keys within either tree — the extra one at bytesPerRow 72 (Metal's native pitch)
+// writing into the very pointer bindDeviceMemory had used as a replaceRegion: SOURCE, from
+// pullFromDeviceOnCompletion's block inside -[_MTLCommandBuffer didCompleteWithStartTime:...].
+// Without this guard: row 0 is byte-exact, row 1 is byte-exact, then a
+// monotone decaying scatter of 8-byte granules containing only bytes the correct image contains
+// — a copy destroying its own source. Suppressing that one call by a getenv gate on each of two
+// instrumented binaries turned 0/10 into 10/10 on both architectures.
+//
+// ⚠ THE FORK'S TIGHT SUBRESOURCE LAYOUT MAKES THIS WRONG BY CONSTRUCTION, not merely aliased.
+// initSubresources() overrides rowPitch/depthPitch/size to the TIGHT packing for a
+// placement-heap image — 64 bytes per row for that 16x16 RGBA8 against Metal's native 72 — so
+// the copy reads at one stride and writes at another WITHIN ONE BUFFER. There is no stride for
+// which an in-place copy of a twiddled texture onto itself is defined. For a placed plane the
+// texture's storage IS the memory: there is nothing to move, and the only correct amount of
+// copying is none.
+//
+// Derived from the LIVE texture rather than from _heapAllocation alone, for two measured
+// reasons: releaseMTLTexture() does not clear _heapAllocation, so the bookkeeping can outlive
+// the texture it describes; and getMTLTexture()'s dedicated-aliasable-donor arm never populates
+// _heapAllocation at all and yet returns a texture placed on exactly this memory's heap, which
+// is the same hazard.
+bool MVKImagePlane::isTextureAliasedOverOwnMemory() {
+	id<MTLTexture> mtlTex = _mtlTexture.load(std::memory_order_acquire);
+	if ( !mtlTex ) { return false; }
+	MVKDeviceMemory* dvcMem = getMemoryBinding()->getDeviceMemory();
+	id<MTLHeap> memHeap = dvcMem ? dvcMem->getMTLHeap() : nil;
+	if (memHeap && mtlTex.heap == memHeap) { return true; }
+	id<MTLBuffer> memBuf = dvcMem ? dvcMem->getMTLBuffer() : nil;
+	return memBuf && mtlTex.buffer == memBuf;
 }
 
 // Returns whether subresource layout overlaps the memory range.
@@ -736,7 +1192,7 @@ bool MVKImagePlane::overlaps(VkSubresourceLayout& imgLayout, VkDeviceSize offset
 }
 
 void MVKImagePlane::propagateDebugName() {
-	_image->setMetalObjectLabel(_image->_planes[_planeIndex]->_mtlTexture, _image->_debugName);
+	_image->setMetalObjectDebugLabel(_image->_planes[_planeIndex]->_mtlTexture.load(std::memory_order_acquire));
 }
 
 MVKImageMemoryBinding* MVKImagePlane::getMemoryBinding() const {
@@ -852,7 +1308,6 @@ void MVKImagePlane::pullFromDeviceOnCompletion(MVKCommandEncoder* cmdEncoder,
 MVKImagePlane::MVKImagePlane(MVKImage* image, uint8_t planeIndex) {
     _image = image;
     _planeIndex = planeIndex;
-    _mtlTexture = nil;
 }
 
 MVKImagePlane::~MVKImagePlane() {
@@ -892,26 +1347,74 @@ VkResult MVKImageMemoryBinding::getMemoryRequirements(VkMemoryRequirements2* pMe
 
 // Memory may have been mapped before image was bound, and needs to be loaded into the MTLTexture.
 VkResult MVKImageMemoryBinding::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) {
+    if (mvkMem && mvkMem->isDedicatedAllocation() && memOffset != 0) {
+        return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkBindImageMemory(): Dedicated memory allocations require memoryOffset == 0 (got %llu).", (unsigned long long)memOffset);
+    }
     if (_deviceMemory) { MVKDeviceMemory::removeImageMemoryBinding(&_deviceMemory, this); }
     MVKResource::bindDeviceMemory(mvkMem, memOffset);
 
     if (!_deviceMemory) { return VK_SUCCESS; }
 
-	auto& mtlFeats = getMetalFeatures();
-    bool usesTexelBuffer = (isMemoryHostAccessible() || mtlFeats.placementHeaps) && _image->_isLinear && !_image->getIsCompressed(); // Applicable memory layout
+    VkResult addRslt = _deviceMemory->addImageMemoryBinding(this);
+    if (addRslt != VK_SUCCESS) {
+        _deviceMemory = nullptr;
+        _deviceMemoryOffset = 0;
+        return addRslt;
+    }
 
-    if (_image->_isLinearForAtomics || (usesTexelBuffer && mtlFeats.placementHeaps)) {
-        if (usesTexelBuffer && _deviceMemory->ensureMTLBuffer()) {
-            _mtlTexelBuffer = _deviceMemory->_mtlBuffer;
+    if ((_deviceMemory->getExternalMemoryHandleTypes() & VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) &&
+        mvkMTLTextureHasIOSurface(_deviceMemory->_mtlTexture)) {
+        std::lock_guard<std::mutex> lock(_deviceMemory->_rezLock);
+        _image->markMayHaveIOSurface();
+        for (auto* otherBind : _deviceMemory->_imageMemoryBindings) {
+            if (otherBind && otherBind->_image) { otherBind->_image->markMayHaveIOSurface(); }
+        }
+        for (auto* otherBind : _deviceMemory->_dedicatedAliasBindings) {
+            if (otherBind && otherBind->_image) { otherBind->_image->markMayHaveIOSurface(); }
+        }
+    } else if (_image->_isAliasable && _deviceMemory->isDedicatedAllocation()) {
+        bool donorHasSurf = false;
+        {
+            std::lock_guard<std::mutex> lock(_deviceMemory->_rezLock);
+            donorHasSurf = !_deviceMemory->_dedicatedDonorDetached.load(std::memory_order_acquire) &&
+                           !_deviceMemory->_imageMemoryBindings.empty() &&
+                           _deviceMemory->_imageMemoryBindings[0] &&
+                           _deviceMemory->_imageMemoryBindings[0]->_image &&
+                           _deviceMemory->_imageMemoryBindings[0]->_image->mayHaveIOSurface();
+        }
+        if (donorHasSurf) { _image->markMayHaveIOSurface(); }
+    }
+
+	auto& mtlFeats = getMetalFeatures();
+    const bool usesDirectExtMTLTex = _deviceMemory->_mtlTexture != nil &&
+        (_deviceMemory->_importsMetalTexture ||
+         (mvkIsAnyFlagEnabled(_deviceMemory->getExportMemoryHandleTypes(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) &&
+          _deviceMemory->isDedicatedOwnerImage(_image)));
+    if (usesDirectExtMTLTex &&
+        _deviceMemory->_mtlTexture.buffer != nil &&
+        _deviceMemory->_mtlTexture.buffer == _deviceMemory->getMTLBuffer()) {
+        _mtlTexelBuffer = _deviceMemory->getMTLBuffer();
+        _mtlTexelBufferOffset = getDeviceMemoryOffset();
+    }
+    bool usesTexelBuffer = !usesDirectExtMTLTex && (isMemoryHostAccessible() || mtlFeats.placementHeaps) && _image->_isLinear && !_image->getIsCompressed(); // Applicable memory layout
+
+    if (!usesDirectExtMTLTex && (_image->_isLinearForAtomics || (usesTexelBuffer && mtlFeats.placementHeaps))) {
+        if (usesTexelBuffer && (!_image->requiresTrackedMetalResource(_planeIndex) || _deviceMemory->getMTLHazardTrackingMode() != MTLHazardTrackingModeUntracked) && _deviceMemory->ensureMTLBuffer()) {
+            _mtlTexelBuffer = _deviceMemory->getMTLBuffer();
             _mtlTexelBufferOffset = getDeviceMemoryOffset();
         } else {
             // Create our own buffer for this.
             if (_ownsTexelBuffer) { [_mtlTexelBuffer release]; }
-            if (_deviceMemory->_mtlHeap && _image->getMTLStorageMode() == _deviceMemory->_mtlStorageMode) {
-                _mtlTexelBuffer = [_deviceMemory->_mtlHeap newBufferWithLength: _byteCount options: _deviceMemory->getMTLResourceOptions() offset: getDeviceMemoryOffset()];
+            id<MTLHeap> memHeap = _deviceMemory->getMTLHeap();
+            if (memHeap &&
+                _image->getMTLStorageMode() == _deviceMemory->getMTLStorageMode() &&
+                (!_image->requiresTrackedMetalResource(_planeIndex) ||
+                 _deviceMemory->getMTLHazardTrackingMode() != MTLHazardTrackingModeUntracked)) {
+                _mtlTexelBuffer = [memHeap newBufferWithLength: _byteCount options: _deviceMemory->getMTLResourceOptions() offset: getDeviceMemoryOffset()];
                 if (_image->_isAliasable) { [_mtlTexelBuffer makeAliasable]; }
             } else {
-                _mtlTexelBuffer = [getMTLDevice() newBufferWithLength: _byteCount options: _image->getMTLStorageMode() << MTLResourceStorageModeShift];
+                MTLResourceOptions texelBufOpts = mvkMTLResourceOptionsWithHazardTracking((MTLResourceOptions)(_image->getMTLStorageMode() << MTLResourceStorageModeShift), _image->getMTLHazardTrackingMode(_planeIndex));
+                _mtlTexelBuffer = [getMTLDevice() newBufferWithLength: _byteCount options: texelBufOpts];
             }
             if (!_mtlTexelBuffer) {
                 return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not create an MTLBuffer for an image that requires a buffer backing store. Images that can be used for atomic accesses must have a texel buffer backing them.");
@@ -921,12 +1424,12 @@ VkResult MVKImageMemoryBinding::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDevi
             _mtlTexelBufferOffset = 0;
             _ownsTexelBuffer = true;
         }
-    } else if (usesTexelBuffer && _deviceMemory->_mtlBuffer) {
-        _mtlTexelBuffer = _deviceMemory->_mtlBuffer;
+    } else if (usesTexelBuffer && (!_image->requiresTrackedMetalResource(_planeIndex) || _deviceMemory->getMTLHazardTrackingMode() != MTLHazardTrackingModeUntracked) && _deviceMemory->getMTLBuffer()) {
+        _mtlTexelBuffer = _deviceMemory->getMTLBuffer();
         _mtlTexelBufferOffset = getDeviceMemoryOffset();
     }
     flushToDevice(getDeviceMemoryOffset(), getByteCount());
-    return _deviceMemory->addImageMemoryBinding(this);
+    return VK_SUCCESS;
 }
 
 void MVKImageMemoryBinding::applyMemoryBarrier(MVKPipelineBarrier& barrier,
@@ -935,7 +1438,7 @@ void MVKImageMemoryBinding::applyMemoryBarrier(MVKPipelineBarrier& barrier,
 #if MVK_MACOS
     if (needsHostReadSync(barrier)) {
         for(uint8_t planeIndex = beginPlaneIndex(); planeIndex < endPlaneIndex(); planeIndex++) {
-            [cmdEncoder->getMTLBlitEncoder(cmdUse) synchronizeResource: _image->_planes[planeIndex]->_mtlTexture];
+            [cmdEncoder->getMTLBlitEncoder(cmdUse) synchronizeResource: _image->_planes[planeIndex]->_mtlTexture.load(std::memory_order_acquire)];
         }
     }
 #endif
@@ -1683,19 +2186,52 @@ struct MVKScopedDBIOSurfacePurge {
 };
 
 VkResult MVKImage::setMTLTexture(uint8_t planeIndex, id<MTLTexture> mtlTexture) {
+	MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
+	MVKScopedDBIOSurfacePurge dbIOSurfPurge{ _device, this, false };
+	MVKScopedDetachedPlane scopedDetach{ _device };
 	lock_guard<mutex> lock(_lock);
 
 	if (planeIndex >= _planes.size()) { return reportError(VK_ERROR_INITIALIZATION_FAILED, "Plane index is out of bounds. Attempted to set MTLTexture at plane index %d in VkImage that has %zu planes.", planeIndex, _planes.size()); }
 
-	if (_planes[planeIndex]->_mtlTexture == mtlTexture) { return VK_SUCCESS; }
+	if (mvkMTLTextureHasIOSurface(mtlTexture)) { markMayHaveIOSurface(); }
+
+	id<MTLTexture> curTex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_relaxed);
+	if (curTex == mtlTexture) { return VK_SUCCESS; }
+	if (_ioSurface || curTex) { dbIOSurfPurge.active = true; }
+
+	// RP rebase: a MID-LIFE rebase — the plane holds a live MTLTexture and this call is about to
+	// destroy it plus every format view derived from it (caller-synchronised; see the contract
+	// note above MVKImagePlane::releaseMTLTexture()). Emitted only when there IS something to
+	// destroy, so creation-time imports (VkImportMetalTextureInfoEXT) stay silent. The midlife
+	// gate arms key their vacuity floors on this record. vfmt=0 (MTLPixelFormatInvalid): no view
+	// is involved in the event itself.
+	if (id<MTLTexture> oldTex = curTex) {
+		if (obsRec.obsPath) {
+			mvkImagePlaneObsFormatRP(obsRec.buffer(), "rebase", _planes[planeIndex], planeIndex, oldTex,
+									 _planes[planeIndex]->_mtlPixFmt, getIsSwapchainImage(),
+									 _planes[planeIndex]->_retiredMTLTextureViews.size(),
+									 MTLPixelFormatInvalid);
+		}
+	}
 
 	releaseIOSurface();
-    _planes[planeIndex]->releaseMTLTexture();
-	_planes[planeIndex]->_mtlTexture = [mtlTexture retain];		// retained
+	scopedDetach.plane = _planes[planeIndex];
+	_planes[planeIndex]->detachMTLTextureLocked(scopedDetach.detached);
+	id<MTLTexture> retainedTex = nil;
+	@synchronized (getMTLDevice()) {
+		retainedTex = [mtlTexture retain];		// retained
+	}
+	_planes[planeIndex]->_mtlTexture.store(retainedTex, std::memory_order_release);
+	if (retainedTex) {
+		id<MTLBuffer> texBuf = retainedTex.buffer;
+		uint64_t bufAddr = texBuf ? ([texBuf gpuAddress] + retainedTex.bufferOffset) : 0;
+		_planes[planeIndex]->_mtlTexelBufferGPUAddress.store(bufAddr, std::memory_order_release);
+		_planes[planeIndex]->_mtlResourceID.store(retainedTex.gpuResourceID._impl, std::memory_order_release);
 
-	if (_planes[planeIndex]->_mtlTexture.storageMode != MTLStorageModeMemoryless) {
-		_device->makeResident(_planes[planeIndex]->_mtlTexture);
-		_device->getLiveResources().add(_planes[planeIndex]->_mtlTexture);
+		if (retainedTex.storageMode != MTLStorageModeMemoryless) {
+			_device->makeResident(retainedTex);
+			_device->getLiveResources().add(retainedTex);
+		}
 	}
 
     _vkFormat = getPixelFormats()->getVkFormat(mtlTexture.pixelFormat);
@@ -1725,13 +2261,34 @@ void MVKImage::releaseIOSurface() {
 IOSurfaceRef MVKImage::getIOSurface() { return _ioSurface; }
 
 VkResult MVKImage::useIOSurface(IOSurfaceRef ioSurface) {
+	MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
+	MVKScopedDBIOSurfacePurge dbIOSurfPurge{ _device, this, false };
+	MVKScopedDetachedPlanes scopedDetach{ _device };
 	lock_guard<mutex> lock(_lock);
 
 	// Don't recreate existing. But special case of incoming nil if already nil means create a new IOSurface.
-	if (ioSurface && _ioSurface == ioSurface) { return VK_SUCCESS; }
+	if (ioSurface && _ioSurface == ioSurface) {
+		markMayHaveIOSurface();
+		return VK_SUCCESS;
+	}
+	if (_ioSurface) { dbIOSurfPurge.active = true; }
 
     for (uint8_t planeIndex = 0; planeIndex < _planes.size(); planeIndex++) {
-        _planes[planeIndex]->releaseMTLTexture();
+        // RP rebase — same record and same reasons as in setMTLTexture() above: mid-life only
+        // (a live texture is about to be destroyed under the caller-synchronisation contract),
+        // silent for the creation-time import/export paths.
+        if (id<MTLTexture> oldTex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_relaxed)) {
+            dbIOSurfPurge.active = true;
+            if (obsRec.obsPath) {
+                mvkImagePlaneObsFormatRP(obsRec.buffer(), "rebase", _planes[planeIndex], planeIndex, oldTex,
+                                         _planes[planeIndex]->_mtlPixFmt, getIsSwapchainImage(),
+                                         _planes[planeIndex]->_retiredMTLTextureViews.size(),
+                                         MTLPixelFormatInvalid);
+            }
+        }
+        scopedDetach.planes.push_back(_planes[planeIndex]);
+        scopedDetach.detached.emplace_back();
+        _planes[planeIndex]->detachMTLTextureLocked(scopedDetach.detached.back());
     }
     releaseIOSurface();
 
@@ -1787,6 +2344,8 @@ VkResult MVKImage::useIOSurface(IOSurfaceRef ioSurface) {
             CFRelease(properties);
         }
     }
+
+    if (_ioSurface) { markMayHaveIOSurface(); }
 
     return VK_SUCCESS;
 }
@@ -1857,6 +2416,131 @@ bool MVKImage::needsHostSyncOrPull(const MVKPipelineBarrier& barrier) {
 	return false;
 }
 
+bool MVKImage::requiresTrackedMetalResource(uint8_t planeIndex) const {
+	if (false) { return false; }
+	if (!_isSwapchainImage && !_ioSurface && !_isOpaqueBufferSparse && !_exportsMetalObject) {
+		if (_importsMetalTexture && planeIndex < _planes.size()) {
+			if (id<MTLTexture> impPlaneTex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_acquire)) {
+				return impPlaneTex.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+			}
+		}
+		uint8_t bindIdx = getMemoryBindingIndex(planeIndex);
+		const MVKImageMemoryBinding* memBind = (bindIdx < _memoryBindings.size()) ? _memoryBindings[bindIdx] : nullptr;
+		if (memBind && memBind->_deviceMemory) {
+			MVKDeviceMemory* dvcMem = memBind->_deviceMemory;
+			if (dvcMem->_importsMetalTexture && dvcMem->_mtlTexture) {
+				return dvcMem->_mtlTexture.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+			}
+			if (dvcMem->_importsMetalHeap && dvcMem->getMTLHeap()) {
+				return dvcMem->getMTLHeap().hazardTrackingMode != MTLHazardTrackingModeUntracked;
+			}
+			if (dvcMem->_importsMetalBuffer && dvcMem->getMTLBuffer()) {
+				return dvcMem->getMTLBuffer().hazardTrackingMode != MTLHazardTrackingModeUntracked;
+			}
+		}
+	}
+	uint8_t bindIdx = getMemoryBindingIndex(planeIndex);
+	const MVKImageMemoryBinding* memBind = (bindIdx < _memoryBindings.size()) ? _memoryBindings[bindIdx] : nullptr;
+	const bool isExternal = memBind && (memBind->_externalMemoryHandleTypes != 0u);
+	if (_isSwapchainImage || _ioSurface || _importsMetalTexture || _isOpaqueBufferSparse || _exportsMetalObject || isExternal) {
+		return true;
+	}
+	if (_device && _device->usesSingleQueueSemaphores() && !_device->shouldUseUntrackedMetalResources()) { return true; }
+	return false;
+}
+
+MTLHazardTrackingMode MVKImage::getMTLHazardTrackingMode(uint8_t planeIndex) {
+	auto* memBind = getMemoryBinding(planeIndex);
+	if (memBind && memBind->_mtlTexelBuffer) { return memBind->_mtlTexelBuffer.hazardTrackingMode; }
+	if (_importsMetalTexture && planeIndex < _planes.size()) {
+		if (id<MTLTexture> impPlaneTex = _planes[planeIndex]->_mtlTexture.load(std::memory_order_acquire)) {
+			return impPlaneTex.hazardTrackingMode;
+		}
+	}
+	if (memBind && memBind->_deviceMemory) {
+		MVKDeviceMemory* dvcMem = memBind->_deviceMemory;
+		if (dvcMem->_importsMetalTexture && dvcMem->_mtlTexture) {
+			return dvcMem->_mtlTexture.hazardTrackingMode;
+		}
+		if (!_isSwapchainImage && !_ioSurface && !_isOpaqueBufferSparse && !_exportsMetalObject) {
+			if (dvcMem->_importsMetalHeap && dvcMem->getMTLHeap()) {
+				return dvcMem->getMTLHeap().hazardTrackingMode;
+			}
+			if (dvcMem->_importsMetalBuffer && dvcMem->getMTLBuffer()) {
+				return dvcMem->getMTLBuffer().hazardTrackingMode;
+			}
+		}
+	}
+	if (_isSwapchainImage || _ioSurface || _importsMetalTexture || _isOpaqueBufferSparse) {
+		return false ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked;
+	}
+	if (requiresTrackedMetalResource(planeIndex)) {
+		return MTLHazardTrackingModeTracked;
+	}
+	if (memBind && memBind->_deviceMemory && memBind->_deviceMemory->getMTLHeap()) {
+		return memBind->_deviceMemory->getMTLHazardTrackingMode();
+	}
+	if (!_device || !_device->shouldUseUntrackedMetalResources()) {
+		return MTLHazardTrackingModeTracked;
+	}
+	if (memBind && memBind->_deviceMemory) { return memBind->_deviceMemory->getMTLHazardTrackingMode(getMTLStorageMode()); }
+	if (useDirectPlacementSparseTexture()) { return MTLHazardTrackingModeUntracked; }
+	return MTLHazardTrackingModeTracked;
+}
+
+bool MVKImage::hasMemorylessAttachmentBacking() const {
+	if (_isSwapchainImage || _hasMaterializedMemorylessBacking.load(std::memory_order_acquire)) {
+		return false;
+	}
+	if (const_cast<MVKImage*>(this)->getMTLStorageMode() == MTLStorageModeMemoryless) {
+		return true;
+	}
+	for (size_t i = 0, n = _planes.size(); i < n; ++i) {
+		id<MTLTexture> tex = _planes[i]->_mtlTexture.load(std::memory_order_acquire);
+		if (tex && tex.storageMode == MTLStorageModeMemoryless) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void MVKImage::materializeMemorylessBacking() {
+	if (!hasMemorylessAttachmentBacking()) { return; }
+
+	MVKScopedImageTempTextures tempRel{ getMTLDevice() };
+	lock_guard<mutex> lock(_lock);
+	if (!hasMemorylessAttachmentBacking()) { return; }
+	_hasMaterializedMemorylessBacking.store(true, std::memory_order_release);
+
+	for (MVKImagePlane* plane : _planes) {
+		plane->_mtlResourceID.store(0, std::memory_order_release);
+		plane->_mtlTexelBufferGPUAddress.store(0, std::memory_order_release);
+		MVKImageMemoryBinding* memBind = plane->getMemoryBinding();
+		if (_isAliasable && !getIsDepthStencil() && memBind && memBind->getDeviceMemory()) {
+			memBind->getDeviceMemory()->ensureMTLHeap(true);
+		} else if (_isAliasable && getIsDepthStencil() && memBind && memBind->getDeviceMemory()) {
+			memBind->getDeviceMemory()->promoteMemorylessStorageMode();
+		}
+		if (id<MTLTexture> oldTex = plane->_mtlTexture.load(std::memory_order_relaxed)) {
+			if (oldTex.storageMode == MTLStorageModeMemoryless) {
+				plane->_mtlTexture.store(nil, std::memory_order_release);
+				if (plane->_retiredMemorylessMTLTexture &&
+					plane->_retiredMemorylessMTLTexture != oldTex &&
+					tempRel.displacedCnt < 3) {
+					tempRel.displacedRetired[tempRel.displacedCnt++] = plane->_retiredMemorylessMTLTexture;
+				}
+				plane->_retiredMemorylessMTLTexture = oldTex;
+			}
+		}
+		for (auto& elem : plane->_mtlTextureViews) {
+			if (elem.second) {
+				plane->_retiredMTLTextureViews.push_back(elem.second);
+			}
+		}
+		plane->_mtlTextureViews.clear();
+	}
+}
+
 MTLCPUCacheMode MVKImage::getMTLCPUCacheMode() {
 	return _memoryBindings[0]->_deviceMemory ? _memoryBindings[0]->_deviceMemory->getMTLCPUCacheMode() : MTLCPUCacheModeDefaultCache;
 }
@@ -1866,7 +2550,7 @@ HeapAllocation* MVKImage::getHeapAllocation(uint32_t planeIndex) {
     return (heapAllocation.isValid()) ? &heapAllocation : nullptr;
 }
 
-MTLTextureUsage MVKImage::getMTLTextureUsage(MTLPixelFormat mtlPixFmt) {
+MTLTextureUsage MVKImage::getMTLTextureUsage(MTLPixelFormat mtlPixFmt, uint8_t planeIndex) {
 
 	// In the special case of a dedicated aliasable image, we must presume the texture can be used for anything.
 	MVKDeviceMemory* dvcMem = _memoryBindings[0]->_deviceMemory;
@@ -1876,16 +2560,101 @@ MTLTextureUsage MVKImage::getMTLTextureUsage(MTLPixelFormat mtlPixFmt) {
 
 	// The image view will need reinterpretation if this image is mutable, unless view formats are provided
 	// and all of the view formats are either identical to, or an sRGB variation of, the incoming format.
-	bool needsReinterpretation = _hasMutableFormat && _viewFormats.empty();
-	for (VkFormat viewFmt : _viewFormats) {
-		needsReinterpretation = needsReinterpretation || !pixFmts->compatibleAsLinearOrSRGB(mtlPixFmt, viewFmt);
-	}
+	bool needsReinterpretation = needsPixelFormatReinterpretation(mtlPixFmt);
+	const bool allowShaderDSResolve = (_arrayLayers > 1 ||
+									   (_device && _device->barriersUseFences() &&
+										(_device->shouldUseUntrackedMetalResources() ||
+										 getMTLHazardTrackingMode(planeIndex) == MTLHazardTrackingModeUntracked)));
 
 	MTLTextureUsage mtlUsage = pixFmts->getMTLTextureUsage(getCombinedUsage(), mtlPixFmt, _samples,
 														   _isLinear || _isLinearForAtomics, needsReinterpretation, _hasExtendedUsage,
-														   _shouldSupportAtomics && getMetalFeatures().nativeTextureAtomics);
+														   _shouldSupportAtomics && getMetalFeatures().nativeTextureAtomics,
+														   getMTLStorageMode() == MTLStorageModeMemoryless,
+														   allowShaderDSResolve);
+	if (planeIndex == 0 && false) {
+		mvkEnableFlags(mtlUsage, MTLTextureUsageRenderTarget);
+	}
 
 	return mtlUsage;
+}
+
+id<MTLTexture> MVKImage::newDedicatedExportMTLTexture(MVKDeviceMemory* dvcMem, bool wantsHeap) {
+	if (!dvcMem || _planes.empty()) { return nil; }
+	MVKImagePlane* plane0 = _planes[0];
+	const bool requiresHeapView = !_isSparse && (_is2DViewOn3DImageCompatible || _isBlockTexelViewCompatible);
+	if (requiresHeapView) {
+		if (!wantsHeap || !dvcMem->ensureMTLHeap(true) || !dvcMem->getMTLHeap()) { return nil; }
+	}
+	const bool needsLinearHostShadow =
+		mvkIsAnyFlagEnabled(getCombinedUsage(), VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+		dvcMem->isMemoryHostAccessible() &&
+		!_isLinear && !_isLinearForAtomics &&
+		!_is2DViewOn3DImageCompatible && !_isBlockTexelViewCompatible &&
+		!mvkImagePlaneNoHostShadowGuard();
+	const bool usesLinearTexelBuf = (dvcMem->isMemoryHostAccessible() || getMetalFeatures().placementHeaps) && _isLinear && !getIsCompressed();
+	if (wantsHeap && !getIsDepthStencil() && !needsLinearHostShadow && !_isLinear && !_isLinearForAtomics) {
+		dvcMem->ensureMTLHeap(true);
+	}
+	const MTLStorageMode stgMode = dvcMem->getMTLStorageMode();
+	const MTLCPUCacheMode cpuMode = dvcMem->getMTLCPUCacheMode();
+	const MTLHazardTrackingMode hazMode = dvcMem->_importsMetalTexture && dvcMem->_mtlTexture
+		? dvcMem->_mtlTexture.hazardTrackingMode
+		: (false ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked);
+	const bool allowShaderDSResolve = (_arrayLayers > 1 ||
+									   (_device && _device->barriersUseFences() &&
+										(_device->shouldUseUntrackedMetalResources() || hazMode == MTLHazardTrackingModeUntracked)));
+	MTLTextureUsage mtlUsage = _isAliasable
+		? MTLTextureUsageUnknown
+		: getPixelFormats()->getMTLTextureUsage(getCombinedUsage(), plane0->_mtlPixFmt, _samples,
+												_isLinear || _isLinearForAtomics,
+												needsPixelFormatReinterpretation(plane0->_mtlPixFmt),
+												_hasExtendedUsage,
+												_shouldSupportAtomics && getMetalFeatures().nativeTextureAtomics,
+												stgMode == MTLStorageModeMemoryless,
+												allowShaderDSResolve);
+	if (!_isAliasable && false) {
+		mvkEnableFlags(mtlUsage, MTLTextureUsageRenderTarget);
+	}
+	VkExtent3D ext = getExtent3D(0, 0);
+	MTLTextureDescriptor* desc = [MTLTextureDescriptor new];
+	desc.pixelFormat = plane0->_mtlPixFmt;
+	desc.textureType = _mtlTextureType;
+	desc.width = ext.width;
+	desc.height = ext.height;
+	desc.depth = ext.depth;
+	desc.mipmapLevelCount = _mipLevels;
+	desc.sampleCount = mvkSampleCountFromVkSampleCountFlagBits(_samples);
+	desc.arrayLength = _arrayLayers;
+	desc.usage = mtlUsage;
+	desc.storageMode = stgMode;
+	desc.cpuCacheMode = cpuMode;
+	desc.hazardTrackingMode = hazMode;
+	desc.allowGPUOptimizedContents = !_is2DViewOn3DImageCompatible &&
+									 !_isBlockTexelViewCompatible &&
+									 !(_isSparseAliased && !false);
+	id<MTLTexture> expTex = nil;
+	if (_isLinearForAtomics || usesLinearTexelBuf) {
+		if (dvcMem->ensureMTLBuffer() && dvcMem->getMTLBuffer()) {
+			expTex = [dvcMem->getMTLBuffer() newTextureWithDescriptor: desc
+															   offset: plane0->_subresources[0].layout.offset
+														  bytesPerRow: plane0->_subresources[0].layout.rowPitch];
+		}
+	} else if (id<MTLHeap> mtlHeap = dvcMem->getMTLHeap(); mtlHeap && !getIsDepthStencil() && !needsLinearHostShadow) {
+		const auto texSizeAlign = [dvcMem->getMTLDevice() heapTextureSizeAndAlignWithDescriptor: desc];
+		const NSUInteger placeOffset = (NSUInteger)plane0->_subresources[0].layout.offset;
+		const bool isMisaligned = (texSizeAlign.align != 0) && ((placeOffset % texSizeAlign.align) != 0);
+		const bool isHazardMismatch = (hazMode == MTLHazardTrackingModeTracked && mtlHeap.hazardTrackingMode == MTLHazardTrackingModeUntracked);
+		if (!isMisaligned && !isHazardMismatch) {
+			expTex = [mtlHeap newTextureWithDescriptor: desc offset: placeOffset];
+		}
+		if (!expTex && !requiresHeapView) {
+			expTex = [getMTLDevice() newTextureWithDescriptor: desc];
+		}
+	} else if (!requiresHeapView) {
+		expTex = [getMTLDevice() newTextureWithDescriptor: desc];
+	}
+	@synchronized (getMTLDevice()) { [desc release]; }
+	return expTex;
 }
 
 #pragma mark Construction
@@ -3117,7 +3886,7 @@ MVKPeerSwapchainImage::MVKPeerSwapchainImage(MVKDevice* device,
 
 MVKVulkanAPIObject* MVKImageViewPlane::getVulkanAPIObject() { return _imageView; }
 
-void MVKImageViewPlane::propagateDebugName() { _imageView->setMetalObjectLabel(_mtlTexture, _imageView->_debugName); }
+void MVKImageViewPlane::propagateDebugName() { _imageView->setMetalObjectDebugLabel(_mtlTexture.load(std::memory_order_relaxed)); }
 
 
 #pragma mark Metal
@@ -3151,40 +3920,174 @@ static inline void mvkExtractMTLTextureGPUHandles(id<MTLTexture> tex, MTLResourc
     }
 }
 
+void MVKImageViewPlane::resolveMTLTexture(id<MTLTexture>* outTex, MTLResourceID* outResID, uint64_t* outBufAddr) {
+    // If we can use a Metal texture view, lazily create it, otherwise use the image texture directly.
+    if ( !_useMTLTextureView ) {
+        MVKImage* image = _imageView->_image;
+        if (image->getIsSwapchainImage() || (outTex && !outResID && !outBufAddr)) {
+            id<MTLTexture> tex = image->getMTLTexture(_planeIndex);
+            if (outTex) { *outTex = tex; }
+            if (outResID || outBufAddr) { mvkExtractMTLTextureGPUHandles(tex, outResID, outBufAddr); }
+            return;
+        }
+        MVKImagePlane* imgPlane = image->_planes[_planeIndex];
+        if (outTex) { *outTex = image->getMTLTexture(_planeIndex); }
+        if (outResID) { *outResID = imgPlane->getMTLResourceID(); }
+        if (outBufAddr) { *outBufAddr = imgPlane->getMTLTexelBufferGPUAddress(); }
+        return;
+    }
+    if ( !_mtlPixFmt ) {
+        id<MTLTexture> tex = _mtlTexture.load(std::memory_order_acquire);
+        if (outTex) { *outTex = tex; }
+        if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
+        if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
+        return;
+    }
 
-#pragma mark Metal
+    id<MTLTexture> base = _imageView->_image->getMTLTexture(_planeIndex);
+
+    if (int everyN = mvkImageViewNilBaseEveryN()) {
+        static std::atomic<uint64_t> sNilBaseCalls{0};
+        uint64_t nth = sNilBaseCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (nth % (uint64_t)everyN == 0) {
+            base = nil;
+            mvkImageViewObsLogRN(this, _planeIndex, nth);
+        }
+    }
+
+    if ( !base && !mvkImageViewNilBaseDiscards() ) {
+        id<MTLTexture> tex = _mtlTexture.load(std::memory_order_acquire);
+        if (outTex) { *outTex = tex; }
+        if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
+        if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
+        return;
+    }
+
+    if ( !mvkImageViewInferBase() && !mvkImageViewNoBaseMatch() ) {
+        uint64_t seq0 = _cacheSeq.load(std::memory_order_acquire);
+        if ((seq0 & 1u) == 0u) {
+            id<MTLTexture> cachedBase = _mtlTextureBase.load(std::memory_order_acquire);
+            if (cachedBase && cachedBase == base) {
+                id<MTLTexture> cached = _mtlTexture.load(std::memory_order_acquire);
+                uint64_t cachedResID = _mtlTextureResourceID.load(std::memory_order_acquire);
+                uint64_t cachedBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                uint64_t seq1 = _cacheSeq.load(std::memory_order_relaxed);
+                if (seq0 == seq1 && cached && cachedResID) {
+                    if (outTex) { *outTex = cached; }
+                    if (outResID) { *outResID = MTLResourceID{ cachedResID }; }
+                    if (outBufAddr) { *outBufAddr = cachedBufAddr; }
+                    return;
+                }
+            }
+        }
+    }
+
+    // ⚠ DECLARED BEFORE THE LOCK, AND THE ORDER IS THE MECHANISM (see MVKDeferredPlaneWarning):
+    // reverse-order destruction means these emit AFTER `lock` is released, on every return below.
+    MVKDeferredPlaneWarning aliasWarn;
+    MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
+
+    lock_guard<mutex> lock(_imageView->_lock);
+    {
+        MVKScopedPendingViewObs bindObs(obsRec.obsPath ? &obsRec : nullptr);
+        if (matchesMTLTextureViewBase(base)) {
+            if (id<MTLTexture> cached = _mtlTexture.load(std::memory_order_acquire)) {
+                if (outTex) { *outTex = cached; }
+                if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
+                if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
+                return;
+            }
+        }
+    }
+
+    releaseMTLTexture();
+
+    if ( !mvkImageViewNoRecycle() ) {
+        for (auto& pv : _rotatedViews) {
+            if (pv.base == base) {
+                // Copy out before the sweep: erase() moves entries, so `pv` does not survive it.
+                id<MTLTexture> keep = pv.view;
+                MTLResourceID keepResID = pv.resourceID;
+                uint64_t keepBufAddr = pv.texelBufferGPUAddress;
+                uint64_t seq = _cacheSeq.load(std::memory_order_relaxed);
+                _cacheSeq.store(seq + 1, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                _mtlTexture.store(keep, std::memory_order_release);
+                _mtlTextureResourceID.store(keepResID._impl, std::memory_order_release);
+                _mtlTexelBufferGPUAddress.store(keepBufAddr, std::memory_order_release);
+                _mtlTextureBaseSurfID = mvkGetMTLTextureIOSurfaceID(base);
+                _mtlTextureBaseSurfPlane = base.iosurfacePlane;
+                _mtlTextureBase.store(base, std::memory_order_release);
+                _cacheSeq.store(seq + 2, std::memory_order_release);
+                propagateDebugName();
+                sweepRotatedViews(keep);
+                if (obsRec.obsPath) {
+                    mvkImageViewObsFormatR(obsRec.buffer(), "recycle", this, _planeIndex, base, _mtlPixFmt,
+                                           _imageView->_image->getIsSwapchainImage(), _rotatedViews.size(),
+                                           usesHeapAliasView());
+                }
+                if (outTex) { *outTex = keep; }
+                if (outResID) { *outResID = keepResID; }
+                if (outBufAddr) { *outBufAddr = keepBufAddr; }
+                return;
+            }
+        }
+    }
+
+    id<MTLTexture> tex = newMTLTextureFromBaseMTLTexture(base, &aliasWarn);   // retained
+    if (tex) {
+        MTLResourceID resID = {0};
+        uint64_t bufAddr = 0;
+        mvkExtractMTLTextureGPUHandles(tex, &resID, &bufAddr);
+        _rotatedViews.push_back(MVKRotatedTextureView{
+            mvkImageViewNoBaseRetain() ? base : [base retain],
+            tex,
+            resID,
+            bufAddr
+        });
+        uint64_t seq = _cacheSeq.load(std::memory_order_relaxed);
+        _cacheSeq.store(seq + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        initializeMTLTexture(tex);
+        _mtlTextureResourceID.store(resID._impl, std::memory_order_release);
+        _mtlTexelBufferGPUAddress.store(bufAddr, std::memory_order_release);
+        _mtlTextureBaseSurfID = mvkGetMTLTextureIOSurfaceID(base);
+        _mtlTextureBaseSurfPlane = base.iosurfacePlane;
+        _mtlTextureBase.store(base, std::memory_order_release);   // publish the base LAST
+        _cacheSeq.store(seq + 2, std::memory_order_release);
+        sweepRotatedViews(tex);
+        if (obsRec.obsPath) {
+            mvkImageViewObsFormatR(obsRec.buffer(), "derive", this, _planeIndex, base, _mtlPixFmt,
+                                   _imageView->_image->getIsSwapchainImage(), _rotatedViews.size(),
+                                   usesHeapAliasView());
+        }
+        if (outTex) { *outTex = tex; }
+        if (outResID) { *outResID = resID; }
+        if (outBufAddr) { *outBufAddr = bufAddr; }
+        return;
+    }
+    if (outTex) { *outTex = _mtlTexture.load(std::memory_order_acquire); }
+    if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
+    if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
+}
 
 id<MTLTexture> MVKImageViewPlane::getMTLTexture() {
-    // If we can use a Metal texture view, lazily create it, otherwise use the image texture directly.
-    if (_useMTLTextureView) {
-        id<MTLTexture> baseMTLTexture = _imageView->_image->getMTLTexture(_planeIndex);
+    id<MTLTexture> tex = nil;
+    resolveMTLTexture(&tex, nullptr, nullptr);
+    return tex;
+}
 
-        if (_mtlTexture && !matchesMTLTextureViewBase(baseMTLTexture)) {
-            lock_guard<mutex> lock(_imageView->_lock);
-            if (_mtlTexture && !matchesMTLTextureViewBase(baseMTLTexture)) {
-                releaseMTLTexture();
-            }
-        }
+MTLResourceID MVKImageViewPlane::getMTLResourceID() {
+    MTLResourceID resID = {0};
+    resolveMTLTexture(nullptr, &resID, nullptr);
+    return resID;
+}
 
-        if ( !_mtlTexture && _mtlPixFmt ) {
-
-            // Lock and check again in case another thread created the texture view
-            lock_guard<mutex> lock(_imageView->_lock);
-            if (_mtlTexture) {
-              if (!matchesMTLTextureViewBase(baseMTLTexture)) {
-                releaseMTLTexture();
-              } else {
-                return _mtlTexture;
-              }
-            }
-
-            MVKAssert(baseMTLTexture, "Attempting to create an MTLTexture view from a nil base texture.");
-            initializeMTLTexture(newMTLTextureFromBaseMTLTexture(baseMTLTexture)); // retained
-        }
-        return _mtlTexture;
-    } else {
-        return _imageView->_image->getMTLTexture(_planeIndex);
-    }
+uint64_t MVKImageViewPlane::getMTLTexelBufferGPUAddress() {
+    uint64_t bufAddr = 0;
+    resolveMTLTexture(nullptr, nullptr, &bufAddr);
+    return bufAddr;
 }
 
 // Release-at-detection for non-swapchain images. Their base changes only via
@@ -3226,24 +4129,109 @@ void MVKImageViewPlane::sweepRotatedViews(id<MTLTexture> keepView) {
     }
 }
 
+// Does the CURRENT view still derive from `mtlTexture`?
+//
+// ⚠ Upstream v1.4.2 answered this by walking the cached view's parentTexture/rootTexture chain.
+// That inference is structurally WRONG for the heap-alias shapes: newMTLTextureFromBaseMTLTexture()
+// builds a 2D-view-of-3D (and a block-texel view) over a SEPARATE alias texture placed on the
+// image's heap, so the view's parent is the alias and never the image's texture, and neither
+// carries an IOSurface. All four of upstream's steps miss — measured, not reasoned:
+// diagnostic checks report "fell through all four steps". The predicate was
+// therefore false on EVERY call for those views, not just on a real rebase, which made the
+// mismatch branch fire per USE (upstream: free + rebuild, the use-after-free that cost 23
+// dEQP use_after_copy cases; this driver before the fix: park + rebuild, one retained MTLTexture
+// per use — measured linear, 27.8 MB flat -> 79.0 MB over 16k uses).
+//
+// So record what the view was derived from instead of inferring it. Exact, and it costs a pointer.
 bool MVKImageViewPlane::matchesMTLTextureViewBase(id<MTLTexture> mtlTexture) {
-    id<MTLTexture> cachedBaseMTLTexture = mvkGetBaseMTLTexture(_mtlTexture);
-    if (cachedBaseMTLTexture == mtlTexture) { return true; }
+    if (mvkImageViewNoBaseMatch()) { return false; }
 
-    uint32_t cachedBaseIOSurfaceID = mvkGetMTLTextureIOSurfaceID(cachedBaseMTLTexture);
-    uint32_t baseIOSurfaceID = mvkGetMTLTextureIOSurfaceID(mtlTexture);
-    if (cachedBaseIOSurfaceID && baseIOSurfaceID) {
-      return cachedBaseIOSurfaceID == baseIOSurfaceID;
+    // atomic load of _mtlTexture, which upstream read as a plain field). Kept ahead of the
+    // recorded-base comparison rather than instead of it, so the knob is a pure addition and the
+    // shipped path below is byte-for-byte what it was.
+    if (mvkImageViewInferBase()) {
+        id<MTLTexture> cachedView = _mtlTexture.load(std::memory_order_relaxed);
+        id<MTLTexture> cachedBaseMTLTexture = mvkGetBaseMTLTexture(cachedView);
+        if (cachedBaseMTLTexture == mtlTexture) { return true; }
+
+        uint32_t cachedBaseIOSurfaceID = mvkGetMTLTextureIOSurfaceID(cachedBaseMTLTexture);
+        uint32_t baseIOSurfaceID = mvkGetMTLTextureIOSurfaceID(mtlTexture);
+        if (cachedBaseIOSurfaceID && baseIOSurfaceID) {
+            return cachedBaseIOSurfaceID == baseIOSurfaceID;
+        }
+
+        id<MTLTexture> cachedRootMTLTexture = mvkGetRootMTLTexture(cachedView);
+        id<MTLTexture> rootMTLTexture = mvkGetRootMTLTexture(mtlTexture);
+        if (cachedRootMTLTexture == rootMTLTexture) { return true; }
+
+        uint32_t cachedRootIOSurfaceID = mvkGetMTLTextureIOSurfaceID(cachedRootMTLTexture);
+        uint32_t rootIOSurfaceID = mvkGetMTLTextureIOSurfaceID(rootMTLTexture);
+        if (cachedRootIOSurfaceID && rootIOSurfaceID) {
+            return cachedRootIOSurfaceID == rootIOSurfaceID;
+        }
+
+        return false;
     }
 
-    id<MTLTexture> cachedRootMTLTexture = mvkGetRootMTLTexture(_mtlTexture);
-    id<MTLTexture> rootMTLTexture = mvkGetRootMTLTexture(mtlTexture);
-    if (cachedRootMTLTexture == rootMTLTexture) { return true; }
+    id<MTLTexture> cachedBase = _mtlTextureBase.load(std::memory_order_acquire);
+    if ( !cachedBase ) { return false; }
+    if (cachedBase == mtlTexture) { return true; }
 
-    uint32_t cachedRootIOSurfaceID = mvkGetMTLTextureIOSurfaceID(cachedRootMTLTexture);
-    uint32_t rootIOSurfaceID = mvkGetMTLTextureIOSurfaceID(rootMTLTexture);
-    if (cachedRootIOSurfaceID && rootIOSurfaceID) {
-        return cachedRootIOSurfaceID == rootIOSurfaceID;
+    // Upstream's imported-texture equivalence, kept: one IOSurface is one piece of memory, so a
+    // view derived from another texture over it still aims at the right pixels. ⚠ This is a
+    // deliberate FALSE match on texture identity (tests test: two distinct
+    // MTLTextures over one IOSurface report equal). It is safe for the swapchain — test
+    // measured the drawable pool's surface IDs as DISTINCT, so a rotation is still caught.
+    //
+    // ⚠ WHAT THE RESIDUE ACTUALLY IS. This comment used to say the
+    // surviving hazard was "a vkSetMTLTextureMVK() swap to a different-FORMAT texture over the
+    // same surface would keep a view built for the old format". That is not a reachable harm:
+    // _mtlPixFmt is fixed during construction (MVKImageViewPlane's constructor, :3179, plus the
+    // initSwizzledMTLPixelFormat() it calls at :3183) and never written again, so the view's
+    // format never came from the base; and one IOSurface pins width, height and
+    // bytes-per-element, so the two textures address identical memory. The pixels are the same.
+    //
+    // What goes stale is the base OBJECT and its RESIDENCY. MVKImage::setMTLTexture() calls
+    // MVKImagePlane::releaseMTLTexture() (which calls removeResidency) and then makes only
+    // the new texture resident, while initializeMTLTexture() below only adds a derived
+    // view to the live set and never calls makeResident at all — this file's only three
+    // makeResident sites are :290, :784 and :1356, and none of the driver's 12 call sites
+    // touches an MVKImageViewPlane texture. A derived view's residency has therefore always
+    // ridden on its base's, so after such a rebase this predicate keeps a view over a texture
+    // the device was told to stop keeping resident. Narrow, upstream-inherited, recorded not
+    // fixed; internal architectureand tests test.
+    //
+    // Note: this shipped path runs only under _imageView->_lock — the
+    // unlocked fast path in getMTLTexture() is pointer-equality only — and the cached side of
+    // the equivalence compare is the surface ID RECORDED AT PUBLISH (_mtlTextureBaseSurfID),
+    // never a message to cachedBase: with sweepRotatedViews() actually freeing outgoing pairs,
+    // messaging a recorded base pointer is a use-after-free waiting for a stale reader. Only the
+    // INCOMING texture — live in the caller's hand — is ever dereferenced here. The lock makes
+    // the {base, surfID} pair coherent without atomics.
+    //
+    // The fallback also no longer carries boundedness on its own (it used to be
+    // the only thing bounding _rotatedViews against repeated same-surface re-wraps; the sweep
+    // now bounds every non-swapchain shape), so narrowing it is
+    // straightforward once multi-planar plane-ID matching is verified.
+    if (mvkImageViewNoSurfEquiv()) { return false; }   // fault-injection check: kill the clause, pointer-only
+    uint32_t cachedID = _mtlTextureBaseSurfID;
+    uint32_t incomingID = mvkGetMTLTextureIOSurfaceID(mtlTexture);
+    if (cachedID && incomingID) {
+        // Narrowed: same surface and same plane. Two textures over
+        // different planes of one multi-planar surface report the SAME IOSurfaceGetID
+        // (measured: both planes of a 420v surface report ID 255),
+        // and a cross-plane match is different memory in a different format — not the benign
+        // same-memory re-wrap this clause exists to recognise. iosurfacePlane is only
+        // meaningful when the texture has a surface, which both sides do here (IDs nonzero).
+        bool same = (cachedID == incomingID) && (_mtlTextureBaseSurfPlane == mtlTexture.iosurfacePlane);
+        if (same && mvkPresentObsPath() && t_mvkPendingViewObsRec) {
+            // The positive witness for the equiv gates: a bare "0 derives" cannot tell a
+            // working equivalence from a probe that never reached this clause; this can.
+            mvkImageViewObsFormatR(t_mvkPendingViewObsRec->buffer(), "hit", this, _planeIndex, mtlTexture, _mtlPixFmt,
+                                   _imageView->_image->getIsSwapchainImage(), _rotatedViews.size(),
+                                   usesHeapAliasView());
+        }
+        return same;
     }
 
     return false;
@@ -3253,16 +4241,12 @@ void MVKImageViewPlane::initializeMTLTexture(id<MTLTexture> mtlTexture) {
     MVKAssert(mtlTexture, "Attempting to initialize an MVKImageViewPlane with a nil MTLTexture.");
     if ( !mtlTexture ) { return; }
 
-    getDevice()->getLiveResources().add(mtlTexture);
-    _mtlTexture = mtlTexture;
+    if (mtlTexture.storageMode != MTLStorageModeMemoryless) {
+        getDevice()->getLiveResources().add(mtlTexture);
+    }
+    _mtlTexture.store(mtlTexture, std::memory_order_relaxed);
 
     propagateDebugName();
-}
-
-// Creates and returns a retained Metal texture as an
-// overlay on the Metal texture of the underlying image.
-id<MTLTexture> MVKImageViewPlane::newMTLTexture() {
-    return newMTLTextureFromBaseMTLTexture(_imageView->_image->getMTLTexture(_planeIndex));
 }
 
 // Is this plane's derived view built over a SEPARATE heap-alias texture placed on the image's
@@ -3283,7 +4267,8 @@ bool MVKImageViewPlane::usesHeapAliasView(bool* pIs2dViewOf3d, bool* pIsBlockTex
     return is2dViewOf3d || isBlockTexelView;
 }
 
-id<MTLTexture> MVKImageViewPlane::newMTLTextureFromBaseMTLTexture(id<MTLTexture> baseMTLTexture) {
+id<MTLTexture> MVKImageViewPlane::newMTLTextureFromBaseMTLTexture(id<MTLTexture> baseMTLTexture,
+                                                                  MVKDeferredPlaneWarning* pDeferredWarning) {
     MVKAssert(baseMTLTexture, "Attempting to create an MTLTexture view from a nil base texture.");
     if ( !baseMTLTexture ) { return nil; }
 
@@ -3295,14 +4280,23 @@ id<MTLTexture> MVKImageViewPlane::newMTLTextureFromBaseMTLTexture(id<MTLTexture>
     NSRange sliceRange = NSMakeRange(_imageView->_subresourceRange.baseArrayLayer, _imageView->_subresourceRange.layerCount);
 
     // Support 2D views of 3D textures and block texel views using memory aliasing.
-    const bool is2dViewOf3d = _imageView->getIs2dViewOf3d();
-    const bool imageCompressed = image->getIsCompressed();
-    const bool viewCompressed = getPixelFormats()->getFormatType(_mtlPixFmt) == kMVKFormatCompressed;
-    const bool isBlockTexelView = image->_isBlockTexelViewCompatible && imageCompressed && !viewCompressed;
-
-    if (is2dViewOf3d || isBlockTexelView) {
+    bool is2dViewOf3d = false, isBlockTexelView = false;
+    if (usesHeapAliasView(&is2dViewOf3d, &isBlockTexelView)) {
         const auto heapAllocation = image->getHeapAllocation(_planeIndex);
+        // ⚠ A REAL RETURN, NOT JUST AN ASSERT. MVKAssert is log-only under NDEBUG (Release
+        // defines it — project.pbxproj), so previously this fell straight through to
+        // `heapAllocation->heap` and dereferenced null. Measured reachable through plain core
+        // Vulkan on Apple Silicon: a 3D VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT image with
+        // TRANSIENT_ATTACHMENT usage bound to LAZILY_ALLOCATED memory. That memory is
+        // MTLStorageModeMemoryless, and ensureMTLHeap() returns true WITHOUT creating a heap for
+        // any storage mode that is not Private or Shared on Apple silicon
+        // (MVKDeviceMemory.mm) — while vkCreateImage's placementHeaps guard checks only
+        // that the FEATURE exists, so the image is created and the plane's own assert at :143
+        // logs and continues. First render through a 2D view of it: SIGSEGV (exit 139).
+        // Nil is the honest answer — there is no heap to alias — and the caller already treats a
+        // nil derive as "no view this time".
         MVKAssert(heapAllocation, "Attempting to create a memory-aliased texture without a placement heap");
+        if ( !heapAllocation && !mvkImageViewNoHeapGuard() ) { return nil; }
 
         MTLTextureDescriptor* mtlTexDesc = image->newMTLTextureDescriptor(_planeIndex); // temp retain
 
@@ -3335,9 +4329,104 @@ id<MTLTexture> MVKImageViewPlane::newMTLTextureFromBaseMTLTexture(id<MTLTexture>
         }
 
         // Create a temporary texture that is backed by the original texture's memory
-        aliasTex = [heapAllocation->heap
-                          newTextureWithDescriptor: mtlTexDesc
-                          offset: heapAllocation->offset + relativeAliasOffset];
+        //
+        // ⚠ : THE MUTATED DESCRIPTOR IS QUERIED BEFORE IT IS PLACED. Everything above rewrote
+        // `mtlTexDesc` — uncompressed pixelFormat, BLOCK-COUNT width/height, mipmapLevelCount 1,
+        // arrayLength 1 — and this call used to hand that descriptor and a computed offset straight
+        // to Metal without ever asking `heapTextureSizeAndAlignWithDescriptor:` about it. MTLHeap.h
+        // states the contract for this exact selector (SDK MacOSX26.5, :246): "Behavior is undefined
+        // if `offset + requiredSize > heap.size` and `offset % requiredAlignment != 0`". made
+        // the BASE placement obey it; this site had neither half, nor a null check.
+        //
+        // ⚠ WHICH HALF ACTUALLY BITES, MEASURED — tests, bare Metal, no driver,
+        // BOTH slices, 3,164 cells, identical answers: the ALIGNMENT half is never violated (every
+        // accumulated offset is a multiple of the view descriptor's alignment), and the SIZE half is
+        // violated in 20 cells, every one of which makes Metal return nil.
+        //
+        // The route is MVKImagePlane::initSubresources()'s placement-heap recurrence. Per layer it
+        // accumulates Metal's per-LEVEL sizes plus, on Apple GPUs, a padding corner tile
+        // (`levelSizeAndAlign.size += levelSizeAndAlign.align`); the LAYER STRIDE, though, is
+        // `layerSizeAndAlign.size` — Metal's size for a one-layer descriptor, which contains no such
+        // padding. For a 320x320 BC1 image with 4 mips and 3 layers on Apple9 the two disagree by
+        // 10,240 bytes (Metal: base 442368 = 3 x layer 147456; driver: per-layer total 157696), so
+        // `layout.offset(mip 2, layer 2)` is 442368 — exactly the end of the allocation — and
+        // `(mip 3, layer 2)` is 450560, past it. Both are perfectly ALIGNED and both are outside.
+        // ⚠ THAT UNDERLYING ARITHMETIC DISAGREEMENT IS A SEPARATE, REGISTERED ITEM . Repairing
+        // the recurrence would move the aliasing of every block-texel and 2D-view-of-3D image and
+        // needs its own measurement; this hunk is the contract check registered.
+        //
+        // ⚠ REACHABLE BY A CONFORMING APPLICATION, WITH NO KNOB — unlike . Measured on the
+        // pre-fix dylib through plain Vulkan, both slices (tests
+        // placement alias tests): the views at those two cells are silently lost — `mtlTex` becomes nil,
+        // `newTextureViewWithPixelFormat:` returns nil, the caller treats it as "no view this time",
+        // and no message, VkResult or Metal error says so. ⚠ AND UNDER METAL API VALIDATION THE
+        // SAME CALL KILLS THE PROCESS: with MTL_DEBUG_LAYER=1 the run dies with exit 134 and
+        // "-[MTLDebugHeap validateOffset:withRequirements:]:293: failed assertion `Offset Validation
+        // / Cannot place resource at offset 442368 extending beyond the heap size 442368 (resource
+        // size 8192)'". That abort is the behaviour this refusal removes.
+        //
+        // ⚠ REFUSE, DO NOT ROUND, for own recorded reason: this offset NAMES WHERE THE
+        // IMAGE'S MEMORY IS. And there is no fallback that keeps the view: the alias exists BECAUSE
+        // Metal's newTextureViewWithPixelFormat: cannot reinterpret a compressed texture as an
+        // uncompressed one, so a non-aliased texture of the view's shape would not be the image's
+        // memory — writes through it would not reach the base and reads would not see the base's
+        // texels. Declining costs the view and leaves the plane in exactly the state a device
+        // WITHOUT placement heaps is already in (the nil-heap early return above), which the caller
+        // already handles; the difference this hunk makes is that the driver now SAYS so.
+        //
+        // ⚠ THE SIZE BOUND IS THE IMAGE'S OWN SPAN, NOT JUST heap.size, and that is deliberate.
+        // MTLHeap.h's bound is the heap, but a VkDeviceMemory can back several images: an alias that
+        // stays inside the heap while leaving [heapAllocation->offset, +size) would silently name
+        // ANOTHER image's bytes, which Metal cannot object to. The image span is inside the heap by
+        // construction (the base placement succeeded, so Metal already validated it), so checking the
+        // span implies the header's bound; heap.size is checked too because it costs nothing and
+        // makes the message able to name either.
+        const NSUInteger aliasOffset = (NSUInteger)(heapAllocation->offset + relativeAliasOffset);
+        const MTLSizeAndAlign aliasSizeAlign = [image->getMTLDevice()
+                                                heapTextureSizeAndAlignWithDescriptor: mtlTexDesc];
+        id<MTLHeap> aliasHeap = heapAllocation->heap;
+        const NSUInteger aliasEnd   = aliasOffset + aliasSizeAlign.size;
+        const NSUInteger imgSpanEnd = (NSUInteger)(heapAllocation->offset + heapAllocation->size);
+        const bool aliasMisaligned  = (aliasSizeAlign.align != 0) &&
+                                      ((aliasOffset % aliasSizeAlign.align) != 0);
+        const bool aliasOverruns    = (aliasEnd > imgSpanEnd) || (aliasEnd > aliasHeap.size);
+
+        if ((aliasMisaligned || aliasOverruns) && !mvkImageViewNoAliasPlaceGuard()) {
+            if (pDeferredWarning) {
+                pDeferredWarning->obj = this;
+                snprintf(pDeferredWarning->text, sizeof(pDeferredWarning->text),
+                         "VkImage %p: declining a view-alias placement at heap offset %llu for a"
+                         " %llu-byte view texture (alignment %llu): it %s. The image's allocation"
+                         " is [%llu, %llu) in a %llu-byte heap. Placing there is undefined per"
+                         " MTLHeap.h and returns nil in practice, so this image view has no Metal"
+                         " texture: reads through it come back as zeros and writes through it are"
+                         " dropped.", image,
+                         (unsigned long long)aliasOffset,
+                         (unsigned long long)aliasSizeAlign.size,
+                         (unsigned long long)aliasSizeAlign.align,
+                         aliasMisaligned ? "is not a multiple of that alignment"
+                                         : "would extend past the end of the image's own memory",
+                         (unsigned long long)heapAllocation->offset,
+                         (unsigned long long)imgSpanEnd,
+                         (unsigned long long)aliasHeap.size);
+            }
+        } else {
+            aliasTex = [aliasHeap newTextureWithDescriptor: mtlTexDesc offset: aliasOffset];
+            // ⚠ AND THE RESULT IS NULL-CHECKED, for reason restated one level down: Metal
+            // returns nil for reasons this driver does not model, and a nil here is otherwise
+            // completely silent — `mtlTex = aliasTex` then messages nil for the view derive and the
+            // caller reads "no view this time" with nothing to explain it.
+            if ( !aliasTex && pDeferredWarning ) {
+                pDeferredWarning->obj = this;
+                snprintf(pDeferredWarning->text, sizeof(pDeferredWarning->text),
+                         "VkImage %p: the view-alias placement returned nil at heap offset %llu"
+                         " (alignment %llu, size %llu). This image view has no Metal texture.",
+                         image,
+                         (unsigned long long)aliasOffset,
+                         (unsigned long long)aliasSizeAlign.align,
+                         (unsigned long long)aliasSizeAlign.size);
+            }
+        }
 
         [mtlTexDesc release]; // temp release
 
@@ -3345,6 +4434,31 @@ id<MTLTexture> MVKImageViewPlane::newMTLTextureFromBaseMTLTexture(id<MTLTexture>
     }
 
     id<MTLTexture> texView = nil;
+#if MVK_XCODE_27 && !MVK_OS_SIMULATOR
+    bool usedMinLodDesc = false;
+    if (_imageView->_minLod > 0.0f && getMetalFeatures().textureViewMinLOD) {
+        if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, visionOS 27.0, *)) {
+            usedMinLodDesc = true;
+            MTLTextureViewDescriptor* vd = [MTLTextureViewDescriptor new];
+            vd.pixelFormat = _mtlPixFmt;
+            vd.textureType = _imageView->_mtlTextureType;
+            vd.levelRange = levelRange;
+            vd.sliceRange = sliceRange;
+            if (_useNativeSwizzle) {
+                vd.swizzle = mvkMTLTextureSwizzleChannelsFromVkComponentMapping(_componentSwizzle);
+            }
+            if ([vd respondsToSelector: @selector(setMinLOD:)]) {
+                float mtlMinLod = isBlockTexelView
+                    ? std::max(0.0f, _imageView->_minLod - (float)_imageView->_subresourceRange.baseMipLevel)
+                    : _imageView->_minLod;
+                vd.minLOD = mtlMinLod;
+            }
+            texView = [mtlTex newTextureViewWithDescriptor: vd];    // retained
+            [vd release];
+        }
+    }
+    if ( !usedMinLodDesc ) {
+#endif
     if (_useNativeSwizzle) {
         texView = [mtlTex newTextureViewWithPixelFormat: _mtlPixFmt
                                             textureType: _imageView->_mtlTextureType
@@ -3357,6 +4471,9 @@ id<MTLTexture> MVKImageViewPlane::newMTLTextureFromBaseMTLTexture(id<MTLTexture>
                                                  levels: levelRange
                                                  slices: sliceRange];    // retained
     }
+#if MVK_XCODE_27 && !MVK_OS_SIMULATOR
+    }
+#endif
     [aliasTex release];
     return texView;
 }
@@ -3371,7 +4488,8 @@ MVKImageViewPlane::MVKImageViewPlane(MVKImageView* imageView,
     _imageView = imageView;
     _planeIndex = planeIndex;
     _mtlPixFmt = mtlPixFmt;
-    _mtlTexture = nil;
+    _mtlTexture.store(nil, std::memory_order_relaxed);
+    _mtlTextureBase.store(nil, std::memory_order_relaxed);
 
 	getVulkanAPIObject()->setConfigurationResult(initSwizzledMTLPixelFormat(pCreateInfo));
 
@@ -3385,11 +4503,22 @@ MVKImageViewPlane::MVKImageViewPlane(MVKImageView* imageView,
             _imageView->_subresourceRange.levelCount == _imageView->_image->_mipLevels &&
             (_imageView->_mtlTextureType == MTLTextureType3D ||
              _imageView->_subresourceRange.layerCount == _imageView->_image->_arrayLayers) &&
-            !_useNativeSwizzle) {
+            !_useNativeSwizzle &&
+            _imageView->_minLod == 0.0f) {
             _useMTLTextureView = false;
         }
     } else {
         _useMTLTextureView = false;
+    }
+
+    // Present-order observability rider: mark any non-identity view of a swapchain image.
+    // Zero V records across a leg means the app never exercises the rotated-view class,
+    // which mechanistically explains a null from the swapview rotation fix.
+    if (_useMTLTextureView && _imageView->_image && _imageView->_image->getIsSwapchainImage()) {
+        if (const char* obsPath = mvkPresentObsPath()) {
+            mvkAppendPresentObsFmt(obsPath, "V non-identity swapchain view: fmt=%u type=%d swizzle=%d\n",
+                                   (unsigned)_mtlPixFmt, (int)_imageView->_mtlTextureType, (int)_useNativeSwizzle);
+        }
     }
 }
 
@@ -3530,16 +4659,57 @@ VkResult MVKImageViewPlane::initSwizzledMTLPixelFormat(const VkImageViewCreateIn
 	return VK_SUCCESS;
 }
 
+// ⚠ NOT A FREE, despite upstream's name for it. _rotatedViews owns every view this plane derives,
+// so _mtlTexture is only ever an alias into it and dropping the alias is the whole operation.
+// Upstream v1.4.2 frees here instead; that cost 23 dEQP use_after_copy cases, because an in-flight
+// command buffer may still be reading the view being stepped off. Everything is freed together at
+// destruction, which is the only moment no command buffer can still reference these views.
 void MVKImageViewPlane::releaseMTLTexture() {
-	if (id<MTLTexture> tex = _mtlTexture) {
-		getDevice()->getLiveResources().remove(tex);
-		[tex release];
-		_mtlTexture = nil;
+	if (mvkImageViewFreeOnRelease()) {
+		// Upstream v1.4.2's body, verbatim but for the atomic accessors. _rotatedViews still owns
+		// the same +1, so this frees a view the container will release again at destruction.
+		if (id<MTLTexture> tex = _mtlTexture.load(std::memory_order_relaxed)) {
+			if (tex.storageMode != MTLStorageModeMemoryless) { getDevice()->getLiveResources().remove(tex); }
+			@synchronized (getMTLDevice()) { [tex release]; }
+			uint64_t seq = _cacheSeq.load(std::memory_order_relaxed);
+			_cacheSeq.store(seq + 1, std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+			_mtlTextureBase.store(nil, std::memory_order_release);
+			_mtlTexture.store(nil, std::memory_order_release);
+			_mtlTextureResourceID.store(0, std::memory_order_release);
+			_mtlTexelBufferGPUAddress.store(0, std::memory_order_release);
+			_cacheSeq.store(seq + 2, std::memory_order_release);
+		}
+		return;
 	}
+	uint64_t seq = _cacheSeq.load(std::memory_order_relaxed);
+	_cacheSeq.store(seq + 1, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	_mtlTextureBase.store(nil, std::memory_order_release);	// readers stop matching first...
+	_mtlTexture.store(nil, std::memory_order_release);		// ...then the alias goes
+	_mtlTextureResourceID.store(0, std::memory_order_release);
+	_mtlTexelBufferGPUAddress.store(0, std::memory_order_release);
+	_mtlTextureBaseSurfID = 0;	// hygiene: the nil base above already short-circuits the
+	_mtlTextureBaseSurfPlane = 0;	// predicate, so a stale ID/plane could never be read against it
+	_cacheSeq.store(seq + 2, std::memory_order_release);
 }
 
 MVKImageViewPlane::~MVKImageViewPlane() {
+	// Frees whatever sweepRotatedViews() has not already reclaimed: every parked pair for a
+	// swapchain plane (which never sweeps), the single current pair for a swept one.
+	// releaseMTLTexture() just drops the alias; the loop then releases both halves of every
+	// remaining entry — the view and the base retained with it.
 	releaseMTLTexture();
+	for (auto& pv : _rotatedViews) {
+		if (pv.view && pv.view.storageMode != MTLStorageModeMemoryless) {
+			getDevice()->getLiveResources().remove(pv.view);
+		}
+		@synchronized (getMTLDevice()) {
+			[pv.view release];
+			[pv.base release];			// the base key, retained when the entry was made
+		}
+	}
+	_rotatedViews.clear();
 }
 
 

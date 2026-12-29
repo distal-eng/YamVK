@@ -324,6 +324,23 @@ id<MTLTexture> MVKBufferView::getMTLTexture() {
 	return _mtlTexture;
 }
 
+MTLResourceID MVKBufferView::getMTLResourceID() {
+	uint64_t raw = _mtlResourceID.load(std::memory_order_acquire);
+	if (raw) { return MTLResourceID{ raw }; }
+	id<MTLTexture> tex = getMTLTexture();
+	return tex ? tex.gpuResourceID : MTLResourceID{0};
+}
+
+uint64_t MVKBufferView::getMTLTexelBufferGPUAddress() {
+	if (_mtlResourceID.load(std::memory_order_acquire)) {
+		return _mtlBufferGPUAddress.load(std::memory_order_acquire);
+	}
+	id<MTLTexture> tex = getMTLTexture();
+	if ( !tex ) { return 0; }
+	id<MTLBuffer> texBuf = tex.buffer;
+	return texBuf ? ([texBuf gpuAddress] + tex.bufferOffset) : 0;
+}
+
 
 #pragma mark Construction
 

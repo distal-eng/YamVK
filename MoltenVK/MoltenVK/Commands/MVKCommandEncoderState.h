@@ -342,6 +342,10 @@ struct MVKOnePerGraphicsStage: public MVKOnePerEnumEntry<T, MVKMetalGraphicsStag
 	const T& vertex()   const { return (*this)[MVKMetalGraphicsStage::Vertex]; }
 	      T& fragment()       { return (*this)[MVKMetalGraphicsStage::Fragment]; }
 	const T& fragment() const { return (*this)[MVKMetalGraphicsStage::Fragment]; }
+	      T& mesh()           { return (*this)[MVKMetalGraphicsStage::Mesh]; }
+	const T& mesh()     const { return (*this)[MVKMetalGraphicsStage::Mesh]; }
+	      T& object()         { return (*this)[MVKMetalGraphicsStage::Object]; }
+	const T& object()   const { return (*this)[MVKMetalGraphicsStage::Object]; }
 };
 
 enum class MVKMetalRenderEncoderStateFlag {
@@ -438,12 +442,31 @@ struct MVKMetalGraphicsCommandEncoderState : public MVKMetalGraphicsCommandEncod
 	void bindVertexBytes(id<MTLRenderCommandEncoder> encoder, const void* data, size_t size, NSUInteger index);
 	void bindVertexTexture(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> texture, NSUInteger index);
 	void bindVertexSampler(id<MTLRenderCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index);
+	void bindObjectBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, VkDeviceSize offset, NSUInteger index);
+	void bindObjectBytes(id<MTLRenderCommandEncoder> encoder, const void* data, size_t size, NSUInteger index);
+	void bindMeshBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, VkDeviceSize offset, NSUInteger index);
+	void bindMeshBytes(id<MTLRenderCommandEncoder> encoder, const void* data, size_t size, NSUInteger index);
 	template <typename T> void bindFragmentStructBytes(id<MTLComputeCommandEncoder> encoder, const T& t, NSUInteger index) { bindFragmentBytes(encoder, &t, sizeof(T), index); }
 	template <typename T> void bindVertexStructBytes(id<MTLComputeCommandEncoder> encoder, const T& t, NSUInteger index) { bindVertexBytes(encoder, &t, sizeof(T), index); }
 	void bindStateData(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKRenderStateData& data, MVKRenderStateFlags flags, const VkViewport* viewports, const VkRect2D* scissors);
 	void bindState(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanGraphicsCommandEncoderState& vkState);
 	void prepareDraw(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKVulkanGraphicsCommandEncoderState& vkState, const MVKVulkanSharedCommandEncoderState& vkShared);
 	void prepareHelperDraw(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder& mvkEncoder, const MVKHelperDrawState& state);
+
+	/**
+	 * Mesh shader slab dispatch: bind an alternate render PSO for the NEXT draw only, keeping every
+	 * other piece of encoder state (unlike prepareHelperDraw, which resets raster state for a
+	 * helper draw). Clearing PipelineReady makes the following prepareDraw re-bind the bound
+	 * pipeline's own PSO. Used for the mesh slab-companion PSO, whose draw is an app draw with
+	 * the app's full raster/depth/stencil/resource state.
+	 */
+	void bindOverridePipeline(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineState> pso) {
+		_flags.remove(MVKMetalRenderEncoderStateFlag::PipelineReady);
+		if (_pipeline != pso) {
+			_pipeline = pso;
+			[encoder setRenderPipelineState: pso];
+		}
+	}
 };
 
 #pragma mark - MVKMetalComputeCommandEncoderState
@@ -571,6 +594,11 @@ public:
 	/** Binds the given index buffer to the Vulkan state, invalidating any necessary resources. */
 	void bindIndexBuffer(const MVKIndexMTLBufferBinding& buffer);
 	void offsetZeroDivisorVertexBuffers(MVKCommandEncoder& mvkEncoder, MVKGraphicsStage stage, MVKGraphicsPipeline* pipeline, uint32_t firstInstance);
+	static void offsetZeroDivisorVertexBuffersForCompute(id<MTLComputeCommandEncoder> enc,
+														 const MVKVulkanGraphicsCommandEncoderState& vkGraphics,
+														 MVKMetalComputeCommandEncoderState& mtlCompute,
+														 MVKGraphicsPipeline* pipeline,
+														 uint32_t firstInstance);
 
 	/** Begins tracking for a fresh MTLRenderCommandEncoder. */
 	void beginGraphicsEncoding(VkSampleCountFlags sampleCount);

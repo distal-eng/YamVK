@@ -1062,19 +1062,163 @@ static_assert(sizeof(MVKInlineCopyBufferInfo) == 16 && alignof(MVKInlineCopyBuff
 
 template <size_t N>
 void MVKCmdCopyBuffer<N>::encode(MVKCommandEncoder* cmdEncoder) {
+	if ((_srcBuffer && _srcBuffer->isSparseAliased()) || (_dstBuffer && _dstBuffer->isSparseAliased())) {
+		cmdEncoder->noteSparseAliasResourceTouched();
+	}
 	id<MTLBuffer> srcMTLBuff = _srcBuffer->getMTLBuffer();
 	NSUInteger srcMTLBuffOffset = _srcBuffer->getMTLBufferOffset();
 
 	id<MTLBuffer> dstMTLBuff = _dstBuffer->getMTLBuffer();
 	NSUInteger dstMTLBuffOffset = _dstBuffer->getMTLBufferOffset();
 
+#if MVK_MACOS
+	const bool dstNeedsDiscreteManagedBlit = !_dstBuffer->isUnifiedMemoryGPU() &&
+		((dstMTLBuff && dstMTLBuff.storageMode == MTLStorageModeManaged) ||
+		 (_dstBuffer->isMemoryHostAccessible() && !_dstBuffer->isMemoryHostCoherent()));
+#else
+	const bool dstNeedsDiscreteManagedBlit = false;
+#endif
+
+	struct ActiveInlineRegion {
+		VkDeviceSize srcByteOff;
+		VkDeviceSize dstByteOff;
+		VkDeviceSize byteCount;
+	};
+	constexpr size_t kMaxInlineCopyRegions = 16;
+	constexpr VkDeviceSize kMaxInlineCopyBytes = 65536;
+	ActiveInlineRegion activeRegions[kMaxInlineCopyRegions];
+	size_t activeCount = 0;
+	VkDeviceSize totalBytes = 0;
+	bool canInline = cmdEncoder->canInlineComputeCopyBuffer() &&
+					 srcMTLBuff != nil && dstMTLBuff != nil &&
+					 !_srcBuffer->isSparseAliased() && !_dstBuffer->isSparseAliased() &&
+					 !dstNeedsDiscreteManagedBlit;
+	if (canInline) {
+		const VkDeviceSize srcLen = (VkDeviceSize)srcMTLBuff.length;
+		const VkDeviceSize dstLen = (VkDeviceSize)dstMTLBuff.length;
+		for (const auto& cpyRgn : _bufferCopyRegions) {
+			if (cpyRgn.size == 0) { continue; }
+			if ((VkDeviceSize)srcMTLBuffOffset >= srcLen || cpyRgn.srcOffset >= srcLen - (VkDeviceSize)srcMTLBuffOffset ||
+				(VkDeviceSize)dstMTLBuffOffset >= dstLen || cpyRgn.dstOffset >= dstLen - (VkDeviceSize)dstMTLBuffOffset) {
+				continue;
+			}
+			const VkDeviceSize srcByteOff = (VkDeviceSize)srcMTLBuffOffset + cpyRgn.srcOffset;
+			const VkDeviceSize dstByteOff = (VkDeviceSize)dstMTLBuffOffset + cpyRgn.dstOffset;
+			const VkDeviceSize byteCount = std::min(cpyRgn.size, std::min(srcLen - srcByteOff, dstLen - dstByteOff));
+			if (byteCount == 0) { continue; }
+			if (activeCount >= kMaxInlineCopyRegions ||
+				byteCount > kMaxInlineCopyBytes - totalBytes ||
+				((srcByteOff | dstByteOff | byteCount) & 3ull) != 0ull) {
+				canInline = false;
+				break;
+			}
+			activeRegions[activeCount++] = { srcByteOff, dstByteOff, byteCount };
+			totalBytes += byteCount;
+		}
+		if (canInline && activeCount == 0) { return; }
+	}
+	if (canInline) {
+		id<MTLHeap> srcHeap = srcMTLBuff.heap;
+		id<MTLHeap> dstHeap = dstMTLBuff.heap;
+		const bool sameBacking = (srcMTLBuff == dstMTLBuff) || (srcHeap != nil && srcHeap == dstHeap);
+		const VkDeviceSize srcHeapBase = (sameBacking && srcMTLBuff != dstMTLBuff) ? (VkDeviceSize)srcMTLBuff.heapOffset : 0ull;
+		const VkDeviceSize dstHeapBase = (sameBacking && srcMTLBuff != dstMTLBuff) ? (VkDeviceSize)dstMTLBuff.heapOffset : 0ull;
+		for (size_t i = 0; i < activeCount && canInline; ++i) {
+			const VkDeviceSize s0 = activeRegions[i].srcByteOff + srcHeapBase;
+			const VkDeviceSize s1 = s0 + activeRegions[i].byteCount;
+			const VkDeviceSize d0 = activeRegions[i].dstByteOff;
+			const VkDeviceSize d1 = d0 + activeRegions[i].byteCount;
+			if (sameBacking) {
+				for (size_t j = 0; j < activeCount; ++j) {
+					const VkDeviceSize od0 = activeRegions[j].dstByteOff + dstHeapBase;
+					const VkDeviceSize od1 = od0 + activeRegions[j].byteCount;
+					if (s0 < od1 && od0 < s1) {
+						canInline = false;
+						break;
+					}
+				}
+			}
+			for (size_t j = i + 1; j < activeCount && canInline; ++j) {
+				const VkDeviceSize od0 = activeRegions[j].dstByteOff;
+				const VkDeviceSize od1 = od0 + activeRegions[j].byteCount;
+				if (d0 < od1 && od0 < d1) {
+					canInline = false;
+					break;
+				}
+			}
+		}
+	}
+	if (canInline) {
+		id<MTLComputePipelineState> cps = cmdEncoder->getCommandEncodingPool()->getCmdCopyBufferWordsMTLComputePipelineState();
+		if (cps) {
+			id<MTLComputeCommandEncoder> mtlComputeEnc = cmdEncoder->prepareInlineComputeCopyBuffer();
+			MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+			state.bindPipeline(mtlComputeEnc, cps);
+			const bool nonUniform = cmdEncoder->getMetalFeatures().nonUniformThreadgroups;
+			const NSUInteger maxTGW = std::min<NSUInteger>(cps.maxTotalThreadsPerThreadgroup,
+														   cmdEncoder->getMTLDevice().maxThreadsPerThreadgroup.width);
+			const NSUInteger execWidth = std::max<NSUInteger>(1u, cps.threadExecutionWidth);
+			// Immune to any raw [mtlComputeEnc setBuffer:...] touch on slots 0..1.
+			state._exists.buffers.clear(0);
+			state._exists.buffers.clear(1);
+			for (size_t i = 0; i < activeCount; ++i) {
+				const VkDeviceSize srcByteOff = activeRegions[i].srcByteOff;
+				const VkDeviceSize dstByteOff = activeRegions[i].dstByteOff;
+				const VkDeviceSize byteCount  = activeRegions[i].byteCount;
+				const NSUInteger srcBaseOfs = (NSUInteger)(srcByteOff & ~(VkDeviceSize)0xFFull);
+				const NSUInteger dstBaseOfs = (NSUInteger)(dstByteOff & ~(VkDeviceSize)0xFFull);
+				const uint32_t wordCount = (uint32_t)(byteCount >> 2);
+				MVKInlineCopyBufferInfo copyInfo;
+				copyInfo.srcWordOffset = (uint32_t)((srcByteOff - srcBaseOfs) >> 2);
+				copyInfo.dstWordOffset = (uint32_t)((dstByteOff - dstBaseOfs) >> 2);
+				copyInfo.vec4Count     = wordCount >> 2;
+				copyInfo.tailWords     = wordCount & 3u;
+				const NSUInteger totalThreads = (NSUInteger)copyInfo.vec4Count + (NSUInteger)copyInfo.tailWords;
+				const NSUInteger tgCap = std::min<NSUInteger>(maxTGW, 256u);
+				const NSUInteger tgWidth = std::min<NSUInteger>(tgCap,
+																std::max<NSUInteger>(execWidth,
+																					 (NSUInteger)mvkEnsurePowerOfTwo((uint32_t)totalThreads)));
+				state.bindBuffer(mtlComputeEnc, srcMTLBuff, srcBaseOfs, 0);
+				state.bindBuffer(mtlComputeEnc, dstMTLBuff, dstBaseOfs, 1);
+				state.bindStructBytes(mtlComputeEnc, &copyInfo, 2);
+				if (nonUniform) {
+					[mtlComputeEnc dispatchThreads: MTLSizeMake(totalThreads, 1, 1)
+							 threadsPerThreadgroup: MTLSizeMake(std::min<NSUInteger>(totalThreads, tgWidth), 1, 1)];
+				} else {
+					[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(totalThreads, tgWidth), 1, 1)
+								  threadsPerThreadgroup: MTLSizeMake(tgWidth, 1, 1)];
+				}
+			}
+			if ( !false ) {
+				state._exists.descriptorSetData.clear(0);
+				state._exists.descriptorSetData.clear(1);
+				state._exists.descriptorSetData.clear(2);
+			}
+			return;
+		}
+	}
+
+	if (cmdEncoder->hasLiveBlitEncoder() && cmdEncoder->hasPendingBarriers()) {
+		uint64_t transferBytes = 0;
+		for (const auto& cpyRgn : _bufferCopyRegions) {
+			transferBytes += (uint64_t)cpyRgn.size;
+			if (transferBytes >= MVKCommandEncoder::kMVKLargeBlitDeferFlushThresholdBytes) { break; }
+		}
+		cmdEncoder->flushBlitEncoderIfPendingBarriersAndLarge(transferBytes);
+	}
+
 	VkDeviceSize buffAlign = cmdEncoder->getMetalFeatures().mtlCopyBufferAlignment;
+	enum { kCopyEncNone = 0, kCopyEncCompute = 1, kCopyEncBlit = 2 } prevEncKind = kCopyEncNone;
 
 	for (const auto& cpyRgn : _bufferCopyRegions) {
 		const bool useComputeCopy = buffAlign > 1 && (cpyRgn.srcOffset % buffAlign != 0 ||
 													  cpyRgn.dstOffset % buffAlign != 0 ||
 													  cpyRgn.size      % buffAlign != 0);
 		if (useComputeCopy) {
+			if (prevEncKind == kCopyEncBlit) {
+				mvkEmitIntraTransferCopyBarrier(cmdEncoder);
+			}
+			prevEncKind = kCopyEncCompute;
 			MVKAssert(mvkFits<uint32_t>(cpyRgn.srcOffset) && mvkFits<uint32_t>(cpyRgn.dstOffset) && mvkFits<uint32_t>(cpyRgn.size),
 					  "Byte-aligned buffer copy region offsets and size must each fit into a 32-bit unsigned integer.");
 
@@ -1093,6 +1237,10 @@ void MVKCmdCopyBuffer<N>::encode(MVKCommandEncoder* cmdEncoder) {
 			[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(1, 1, 1) threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
 			[mtlComputeEnc popDebugGroup];
 		} else {
+			if (prevEncKind == kCopyEncCompute) {
+				mvkEmitIntraTransferCopyBarrier(cmdEncoder);
+			}
+			prevEncKind = kCopyEncBlit;
 			id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
 			[mtlBlitEnc copyFromBuffer: srcMTLBuff
 						  sourceOffset: (srcMTLBuffOffset + cpyRgn.srcOffset)
@@ -1478,37 +1626,116 @@ void MVKCmdClearAttachments<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	}
 
     uint32_t caCnt = subpass->getColorAttachmentCount();
-    for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
-		VkFormat vkAttFmt = subpass->getColorAttachmentFormat(caIdx);
-		rpsKey.attachmentMTLPixelFormats[caIdx] = pixFmts->getMTLPixelFormat(vkAttFmt);
-		uint32_t rpAttIdx = subpass->getClearColorAttachmentIndex(caIdx);
-        if (rpAttIdx != VK_ATTACHMENT_UNUSED && _shouldClearAtt[rpAttIdx]) {
-			rpsKey.enableAttachment(caIdx);
-			MTLClearColor mtlCC = pixFmts->getMTLClearColor(getClearColorValue(rpAttIdx), vkAttFmt);
-			clearColors[caIdx] = { (float)mtlCC.red, (float)mtlCC.green, (float)mtlCC.blue, (float)mtlCC.alpha};
-        }
-    }
-
-	// The depth value is the vertex position Z value.
+	const bool useUnifiedClear = !subpass->isDynamicRendering() &&
+								 subpass->usesUnifiedGroupLayout(cmdEncoder->isInUnfusedSubpassEncoder());
 	auto clrDepthVal = _clearDepthStencilValue.depth;
 	clearColors[kMVKClearAttachmentDepthIndex] = { clrDepthVal, clrDepthVal, clrDepthVal, clrDepthVal };
-	rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentDepthIndex] = pixFmts->getMTLPixelFormat(subpass->getDepthFormat());
-	rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentStencilIndex] = pixFmts->getMTLPixelFormat(subpass->getStencilFormat());
 
-	if (subpass->isDepthAttachmentUsed() && _shouldClearAtt[kMVKClearAttachmentDepthIndex]) {
-		rpsKey.enableAttachment(kMVKClearAttachmentDepthIndex);
-	}
-	if (subpass->isStencilAttachmentUsed() && _shouldClearAtt[kMVKClearAttachmentStencilIndex]) {
-		rpsKey.enableAttachment(kMVKClearAttachmentStencilIndex);
+	if (useUnifiedClear) {
+		const MVKFusedSubpassGroup& group = subpass->getFusedSubpassGroup();
+		const uint32_t unifiedCnt = group.unifiedColorSlotCount;
+		for (uint32_t u = 0; u < unifiedCnt; u++) {
+			rpsKey.attachmentMTLPixelFormats[u] = pixFmts->getMTLPixelFormat(subpass->getUnifiedColorAttachmentFormat(u));
+		}
+		rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentDepthIndex] = pixFmts->getMTLPixelFormat(subpass->getGroupDepthFormat());
+		rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentStencilIndex] = pixFmts->getMTLPixelFormat(subpass->getGroupStencilFormat());
+
+		if (_commandUse == kMVKCommandUseBeginRenderPass || _commandUse == kMVKCommandUseNextSubpass) {
+			// Branch A: partial-renderArea group-entry clear — _shouldClearAtt[] is indexed by unified slot u.
+			for (uint32_t u = 0; u < unifiedCnt; u++) {
+				if (group.unifiedColorRPAtts[u] != VK_ATTACHMENT_UNUSED &&
+					rpsKey.attachmentMTLPixelFormats[u] != MTLPixelFormatInvalid &&
+					_shouldClearAtt[u]) {
+					rpsKey.enableAttachment(u);
+					MTLClearColor mtlCC = pixFmts->getMTLClearColor(getClearColorValue(u), subpass->getUnifiedColorAttachmentFormat(u));
+					clearColors[u] = { (float)mtlCC.red, (float)mtlCC.green, (float)mtlCC.blue, (float)mtlCC.alpha };
+				}
+			}
+			if (group.depthRPAtt != VK_ATTACHMENT_UNUSED &&
+				rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentDepthIndex] != MTLPixelFormatInvalid &&
+				_shouldClearAtt[kMVKClearAttachmentDepthIndex]) {
+				rpsKey.enableAttachment(kMVKClearAttachmentDepthIndex);
+			}
+			if (group.stencilRPAtt != VK_ATTACHMENT_UNUSED &&
+				rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentStencilIndex] != MTLPixelFormatInvalid &&
+				_shouldClearAtt[kMVKClearAttachmentStencilIndex]) {
+				rpsKey.enableAttachment(kMVKClearAttachmentStencilIndex);
+			}
+		} else {
+			// Branch B: app vkCmdClearAttachments inside subpass — _shouldClearAtt[] is indexed by subpass caIdx.
+			for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
+				uint8_t u = subpass->getUnifiedColorSlotForColorAttachment(caIdx);
+				if (subpass->isColorAttachmentUsed(caIdx) &&
+					u < unifiedCnt &&
+					rpsKey.attachmentMTLPixelFormats[u] != MTLPixelFormatInvalid &&
+					caIdx < kMVKClearAttachmentDepthIndex && _shouldClearAtt[caIdx]) {
+					rpsKey.enableAttachment(u);
+					MTLClearColor mtlCC = pixFmts->getMTLClearColor(getClearColorValue(caIdx), subpass->getColorAttachmentFormat(caIdx));
+					clearColors[u] = { (float)mtlCC.red, (float)mtlCC.green, (float)mtlCC.blue, (float)mtlCC.alpha };
+				}
+			}
+			if (subpass->isDepthAttachmentUsed() &&
+				rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentDepthIndex] != MTLPixelFormatInvalid &&
+				_shouldClearAtt[kMVKClearAttachmentDepthIndex]) {
+				rpsKey.enableAttachment(kMVKClearAttachmentDepthIndex);
+			}
+			if (subpass->isStencilAttachmentUsed() &&
+				rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentStencilIndex] != MTLPixelFormatInvalid &&
+				_shouldClearAtt[kMVKClearAttachmentStencilIndex]) {
+				rpsKey.enableAttachment(kMVKClearAttachmentStencilIndex);
+			}
+		}
+	} else {
+		for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
+			VkFormat vkAttFmt = subpass->getColorAttachmentFormat(caIdx);
+			rpsKey.attachmentMTLPixelFormats[caIdx] = pixFmts->getMTLPixelFormat(vkAttFmt);
+			uint32_t rpAttIdx = subpass->getClearColorAttachmentIndex(caIdx);
+			if (subpass->isColorAttachmentUsed(caIdx) &&
+				rpsKey.attachmentMTLPixelFormats[caIdx] != MTLPixelFormatInvalid &&
+				rpAttIdx != VK_ATTACHMENT_UNUSED && _shouldClearAtt[rpAttIdx]) {
+				rpsKey.enableAttachment(caIdx);
+				MTLClearColor mtlCC = pixFmts->getMTLClearColor(getClearColorValue(rpAttIdx), vkAttFmt);
+				clearColors[caIdx] = { (float)mtlCC.red, (float)mtlCC.green, (float)mtlCC.blue, (float)mtlCC.alpha};
+			}
+		}
+
+		// The depth value is the vertex position Z value.
+		rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentDepthIndex] = pixFmts->getMTLPixelFormat(subpass->getDepthFormat());
+		rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentStencilIndex] = pixFmts->getMTLPixelFormat(subpass->getStencilFormat());
+
+		if (subpass->isDepthAttachmentUsed() &&
+			rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentDepthIndex] != MTLPixelFormatInvalid &&
+			_shouldClearAtt[kMVKClearAttachmentDepthIndex]) {
+			rpsKey.enableAttachment(kMVKClearAttachmentDepthIndex);
+		}
+		if (subpass->isStencilAttachmentUsed() &&
+			rpsKey.attachmentMTLPixelFormats[kMVKClearAttachmentStencilIndex] != MTLPixelFormatInvalid &&
+			_shouldClearAtt[kMVKClearAttachmentStencilIndex]) {
+			rpsKey.enableAttachment(kMVKClearAttachmentStencilIndex);
+		}
 	}
 
 	if ( !rpsKey.isAnyAttachmentEnabled() ) { return; }		// Nothing to clear
 
-    // Render the clear colors to the attachments
-	cmdEncoder->restartMetalRenderPassIfNeeded();
+	// If an RO-D/S BY_REGION pure-RAR barrier was elided earlier in this encoder and
+	// this command clears depth or stencil, force a render-pass restart BEFORE the helper draw
+	// so any prior FRAGMENT_SHADER/EARLY_FT read is ordered before LATE_FT/depth-stencil writes.
+	if ((rpsKey.isAttachmentUsed(kMVKClearAttachmentDepthIndex) ||
+		 rpsKey.isAttachmentUsed(kMVKClearAttachmentStencilIndex)) &&
+		cmdEncoder->hasElidedRODSBarrierInPass() &&
+		cmdEncoder->_mtlRenderEncoder) {
+		cmdEncoder->encodeStoreActions(true);
+		cmdEncoder->restartInternalMetalRenderPass();
+	}
+
+    // Render the clear colors to the attachments.
+    // Pass syncBoundPipelineMode=false because the helper clear PSO rpsKey above was
+    // built for the active encoder mode and never invokes the bound graphics pipeline.
+	cmdEncoder->restartMetalRenderPassIfNeeded(/*syncBoundPipelineMode=*/false);
 	MVKCommandEncodingPool* cmdEncPool = cmdEncoder->getCommandEncodingPool();
 
 	id<MTLRenderCommandEncoder> mtlRendEnc = cmdEncoder->_mtlRenderEncoder;
+	if (!mtlRendEnc) { return; }
 
 	[mtlRendEnc pushDebugGroup: getMTLDebugGroupLabel()];
 	MVKHelperDrawState state = {};
@@ -1517,6 +1744,7 @@ void MVKCmdClearAttachments<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	state.stencilReference   = _clearDepthStencilValue.stencil;
 	state.writeDepth         = rpsKey.isAttachmentUsed(kMVKClearAttachmentDepthIndex);
 	state.writeStencil       = rpsKey.isAttachmentUsed(kMVKClearAttachmentStencilIndex);
+	cmdEncoder->noteClearedDSAspectInPass(state.writeDepth, state.writeStencil);
 	cmdEncoder->getMtlGraphics().prepareHelperDraw(mtlRendEnc, *cmdEncoder, state);
 	cmdEncoder->setVertexBytes(mtlRendEnc, clearColors, sizeof(clearColors), 0);
 	cmdEncoder->setFragmentBytes(mtlRendEnc, clearColors, sizeof(clearColors), 0);
@@ -1526,18 +1754,51 @@ void MVKCmdClearAttachments<N>::encode(MVKCommandEncoder* cmdEncoder) {
     [mtlRendEnc popDebugGroup];
 
 	// Apple GPUs do not support rendering/writing to an attachment and then reading from
-	// that attachment within a single Metal renderpass. So, if any of the attachments just
-	// cleared is an input attachment, we need to restart into separate Metal renderpasses.
+	// that attachment via texture2d within a single Metal renderpass. On fused color
+	// framebuffer-fetch passes, color inputs read via [[color(u)]] see in-encoder helper clears
+	// directly, while non-FB-fetched color inputs and D/S inputs still restart.
 	if (cmdEncoder->getMetalFeatures().tileBasedDeferredRendering) {
 		bool needsRenderpassRestart = false;
-		for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
-			if (rpsKey.isAttachmentEnabled(caIdx) && subpass->isColorAttachmentAlsoInputAttachment(caIdx)) {
+		if (useUnifiedClear) {
+			const MVKFusedSubpassGroup& group = subpass->getFusedSubpassGroup();
+			const uint32_t unifiedCnt = group.unifiedColorSlotCount;
+			for (uint32_t u = 0; u < unifiedCnt; u++) {
+				if (rpsKey.isAttachmentEnabled(u)) {
+					if (!group.usesFramebufferFetch && subpass->isColorAttachmentAlsoInputAttachment(u)) {
+						needsRenderpassRestart = true;
+						break;
+					}
+				}
+			}
+			if (!needsRenderpassRestart &&
+			    group.hasDepthOrStencilInputAttachment &&
+			    (rpsKey.isAttachmentUsed(kMVKClearAttachmentDepthIndex) ||
+			     rpsKey.isAttachmentUsed(kMVKClearAttachmentStencilIndex))) {
 				needsRenderpassRestart = true;
-				break;
+			}
+		} else {
+			const bool colorInputsViaFBFetch = subpass->isDynamicRendering() && cmdEncoder->isInDynamicLocalReadAttIdxMode();
+			if (!colorInputsViaFBFetch) {
+				for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
+					if (rpsKey.isAttachmentEnabled(caIdx) && subpass->isColorAttachmentAlsoInputAttachment(caIdx)) {
+						needsRenderpassRestart = true;
+						break;
+					}
+				}
+			}
+			if (!needsRenderpassRestart &&
+			    subpass->isInputAttachmentDepthStencilAttachment() &&
+			    (rpsKey.isAttachmentUsed(kMVKClearAttachmentDepthIndex) ||
+			     rpsKey.isAttachmentUsed(kMVKClearAttachmentStencilIndex))) {
+				needsRenderpassRestart = true;
 			}
 		}
 		if (needsRenderpassRestart) {
 			cmdEncoder->encodeStoreActions(true);
+			cmdEncoder->endCurrentMetalEncoding();
+			if (cmdEncoder->getDevice()->barriersUseFences()) {
+				cmdEncoder->setBarrier(1ull << kMVKBarrierStageFragment, 1ull << kMVKBarrierStageFragment);
+			}
 			cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
 		}
 	}

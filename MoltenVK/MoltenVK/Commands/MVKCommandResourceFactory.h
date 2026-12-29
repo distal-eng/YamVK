@@ -364,6 +364,13 @@ public:
 	id<MTLRenderPipelineState> newCmdClearMTLRenderPipelineState(MVKRPSKeyClearAtt& attKey,
 																 MVKVulkanAPIDeviceObject* owner);
 
+	/**
+	 * Returns a new MTLRenderPipelineState dedicated to resolving MSAA depth/stencil
+	 * attachments via an explicit fenced fragment pass.
+	 */
+	id<MTLRenderPipelineState> newCmdResolveDSAttachmentMTLRenderPipelineState(const MVKRPSKeyResolveDSAtt& rpsKey,
+																			 MVKVulkanAPIDeviceObject* owner);
+
 	/** Returns a new MTLDepthStencilState that always writes to the depth and/or stencil attachments. */
 	id<MTLDepthStencilState> newMTLDepthStencilState(bool useDepth, bool useStencil);
 
@@ -418,6 +425,11 @@ public:
 	/** Returns a new MTLComputePipelineState for converting the contents of an indirect buffer. */
 	id<MTLComputePipelineState> newCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed,
 																						MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState for clamping an indirect-draw buffer against a GPU count (Mesh shader ). */
+	id<MTLComputePipelineState> newCmdClampIndirectDrawCountMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdEncodeMeshDrawsICBMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+	id<MTLComputePipelineState> newCmdFinalizeMeshICBDualRangesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);	// Dual-Range ICB
 	id<MTLComputePipelineState> newCmdEncodeDrawsICBMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newCmdEncodeDrawsIndexedICBMTLComputePipelineState(MTLIndexType type, MVKVulkanAPIDeviceObject* owner);
 
@@ -445,6 +457,32 @@ public:
 	 */
 	id<MTLFunction> newEmbeddedFunctionNamed(const char* funcName);
 
+	/**
+	 * Returns a retained trivial fragment function that writes nothing.
+	 * MTLMeshRenderPipelineDescriptor asserts if its fragmentFunction is nil when
+	 * rasterization is enabled, so a rasterized fragmentless mesh/GS pipeline needs
+	 * this stand-in.
+	 */
+	id<MTLFunction> newNoOpFragmentFunction() MVK_EXCLUDES(_noOpFragmentLock);
+
+	/**
+	 * Returns a retained no-op fragment function applying effectiveSampleMask via [[sample_mask]].
+	 * Delegates to newNoOpFragmentFunction() when effectiveSampleMask == 0xFFFFFFFFu.
+	 * When owner == nullptr (e.g. draw-time lazy twin compile), uses a disposable
+	 * MVKSamplerReductionCompileSink so neither a live pipeline nor MVKDevice is mutated on error.
+	 */
+	id<MTLFunction> newNoOpFragmentFunctionWithSampleMask(uint32_t effectiveSampleMask,
+														  MVKVulkanAPIDeviceObject* owner) MVK_EXCLUDES(_noOpFragmentLock);
+
+	/**
+	 * Returns the retained buffer-free one-thread object stub of the mesh-only ICB
+	 * companion PSO (mvkMeshICBObjectStub in the static command shader source). Cached per device
+	 * under leaf _meshStubLock. Each object threadgroup spawns a (1,1,1) mesh grid and forwards
+	 * (tgPos, fullGrid) via payload so pooled ICBs (`inheritBuffers = YES`) avoid AGX's >= 2^20
+	 * mesh-grid silent-drop cliff.
+	 */
+	id<MTLFunction> newMeshICBObjectStubFunction() MVK_EXCLUDES(_meshStubLock);
+
 
 #pragma mark Construction
 
@@ -463,6 +501,7 @@ protected:
 	NSString* getMTLFormatTypeString(MTLPixelFormat mtlPixFmt);
     id<MTLFunction> newFunctionNamed(const char* funcName);
 	id<MTLFunction> newMTLFunction(NSString* mslSrcCode, NSString* funcName);
+	id<MTLFunction> compileNoOpFragmentFromSource(NSString* src, NSString* funcName, MVKBaseObject* errorReporter);
 	template<typename... Objs>
 	void releaseMetalObjects(Objs... objs) {
 		@synchronized (getMTLDevice()) {
@@ -471,6 +510,10 @@ protected:
 	}
 	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLRenderPipelineDescriptor* plDesc,
 														 MVKVulkanAPIDeviceObject* owner);
+	id<MTLRenderPipelineState> compileAndReleaseMTLRenderPipelineState(MTLRenderPipelineDescriptor* plDesc,
+																		   id<MTLFunction> vtxFunc,
+																		   id<MTLFunction> fragFunc,
+																		   MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> newMTLComputePipelineState(const char* funcName,
 														   MVKVulkanAPIDeviceObject* owner);
 	id<MTLComputePipelineState> compileAndReleaseMTLComputePipelineState(id<MTLFunction> mtlFunc,

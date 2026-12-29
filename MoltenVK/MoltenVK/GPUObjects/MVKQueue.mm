@@ -928,6 +928,18 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 // in the app destroying API objects before this function completes execution. For example,
 // this may occur if a GPU semaphore here triggers another submission that triggers a fence,
 // and the app immediately destroys objects. Rare, but it has been encountered.
+void MVKQueueCommandBufferSubmission::releaseAsyncExecUnreadySignals() {
+	if (!_asyncExecHeldUnreadySignals) { return; }
+	_asyncExecHeldUnreadySignals = false;
+	for (const auto& ss : _signalSemaphores) { ss.releaseUnreadyBinarySignal(); }
+}
+
+void MVKQueueCommandBufferSubmission::releaseTimelineUnreadySignals() {
+	if (!_timelineHeldUnreadySignals) { return; }
+	_timelineHeldUnreadySignals = false;
+	for (const auto& ss : _signalSemaphores) { ss.releaseUnreadyBinarySignal(); }
+}
+
 void MVKQueueCommandBufferSubmission::finish() {
 
 	// Performed here instead of as part of execute() for rare case where app destroys queue
@@ -936,6 +948,9 @@ void MVKQueueCommandBufferSubmission::finish() {
 
 	// If using inline semaphore signaling, do so now.
 	for (auto& ss : _signalSemaphores) { ss.encodeSignal(nil); }
+
+	releaseTimelineUnreadySignals();
+	releaseAsyncExecUnreadySignals();
 
 	// If a fence exists, signal it.
 	if (_fence) { _fence->signal(); }
@@ -1035,6 +1050,12 @@ void MVKQueueCommandBufferSubmission::armRetainTicket() {
 }
 
 MVKQueueCommandBufferSubmission::~MVKQueueCommandBufferSubmission() {
+	if (_retainTicket && _queue) {
+		_queue->releaseRetainTicket(_retainTicket);
+		_retainTicket = 0;
+	}
+	releaseTimelineUnreadySignals();
+	releaseAsyncExecUnreadySignals();
 	if (_fence) { _fence->release(); }
 }
 

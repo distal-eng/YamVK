@@ -27,6 +27,8 @@
 
 using namespace std;
 
+
+
 #pragma mark -
 #pragma mark MVKCommandPool
 
@@ -39,7 +41,26 @@ VkResult MVKCommandPool::reset(VkCommandPoolResetFlags flags) {
 
 	for (auto& cb : _allocatedCommandBuffers) { cb->reset(cmdBuffFlags); }
 
-	if (releaseRez) { trim(); }
+	if (releaseRez) {
+		uint64_t startTime = getPerformanceTimestamp();
+		trim();
+		// the encoding pool (cached pipeline states, transfer images and buffers, pooled draw
+		// ICBs) was cleared by trim() until upstream 6ce5b00a (2020) moved trim() onto the .def
+		// file and dropped that call, so RELEASE_RESOURCES released none of it. It is cleared HERE
+		// and not in trim(), because only vkResetCommandPool guarantees no command buffer from this
+		// pool is pending (VUID-vkResetCommandPool-commandPool-00040) and every one was just reset.
+		//
+		// what it releases is the MEMORY the encoding pool holds. The cached pipeline states
+		// and depth-stencil states stay: they hold compiled code, not memory worth the name, and
+		// Throwing them away made every releasing reset cost the pool's next clear, blit,
+		// resolve and indirect-draw conversion a fresh compile each. A title that resets this way
+		// per frame shows up in the performance statistics as the count of this tracker.
+		if ( !false ) {
+			if (false) { _commandEncodingPool.clear(); }
+			else { _commandEncodingPool.releaseMemoryBearingResources(); }
+		}
+		addPerformanceInterval(getPerformanceStats().device.commandPoolReleasingResets, startTime);
+	}
 
 	return VK_SUCCESS;
 }
@@ -87,6 +108,14 @@ void MVKCommandPool::trim() {
 #	define MVK_CMD_TYPE_POOL(cmdType)       _cmd ##cmdType ##Pool.clear();
 #	define MVK_CMD_TYPE_POOL_TAIL(cmdType)  MVK_CMD_TYPE_POOL(cmdType)
 #	include "MVKCommandTypePools.def"
+}
+
+void MVKCommandPool::trimUnused() {
+	trim();
+	if ( !false ) {
+		_commandEncodingPool.releaseFreeDrawICBs();
+		_commandEncodingPool.trimUnusedBuffers();
+	}
 }
 
 

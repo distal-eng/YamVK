@@ -50,8 +50,8 @@ static bool mvkDeviceMemoryNoHeapPromote() {
 #pragma mark MVKDeviceMemory
 
 void MVKDeviceMemory::propagateDebugName() {
-	setMetalObjectLabel(_mtlHeap, _debugName);
-	setMetalObjectLabel(_mtlBuffer, _debugName);
+	setMetalObjectDebugLabel(_mtlHeap.load(std::memory_order_acquire));
+	setMetalObjectDebugLabel(_mtlBuffer.load(std::memory_order_acquire));
 }
 
 VkResult MVKDeviceMemory::map(const VkMemoryMapInfo* pMemoryMapInfo, void** ppData) {
@@ -103,15 +103,36 @@ VkResult MVKDeviceMemory::flushToDevice(VkDeviceSize offset, VkDeviceSize size) 
 	if (memSize == 0 || !isMemoryHostAccessible()) { return VK_SUCCESS; }
 
 #if MVK_MACOS
-	if ( !isUnifiedMemoryGPU() && _mtlBuffer && _mtlStorageMode == MTLStorageModeManaged) {
-		[_mtlBuffer didModifyRange: NSMakeRange(offset, memSize)];
+	if ( !isUnifiedMemoryGPU() && _mtlStorageMode == MTLStorageModeManaged) {
+		if (id<MTLBuffer> mtlBuf = _mtlBuffer.load(std::memory_order_acquire)) {
+			[mtlBuf didModifyRange: NSMakeRange(offset, memSize)];
+		}
 	}
 #endif
 
-	// If we have an MTLHeap object, there's no need to sync memory manually between resources and the buffer.
-	if ( !_mtlHeap ) {
+	//  — THE PREDICATE MOVED FROM THE MEMORY TO THE BINDING, and it is not a widening for
+	// its own sake. The old gate read `if ( !_mtlHeap )`, with the comment "if we have an MTLHeap
+	// object, there's no need to sync memory manually between resources and the buffer". That is
+	// true exactly when the image's TEXTURE was PLACED on this memory's heap, because then the
+	// texture's storage IS this mapping and there is nothing to move. It is FALSE for a texture
+	// that is not placed there — and creates that class deliberately, steering an OPTIMAL
+	// host-visible image off the heap so its twiddled storage stops being the mapping. The MEMORY
+	// still has a heap in that case (`wantsHeap` and `ensureMTLHeap()` are properties of the
+	// allocation, not of any image), so this gate closed the walk for exactly the images that had
+	// just been given a reason to need it: vkFlushMappedMemoryRanges and the coherent
+	// vkUnmapMemory flush were silent no-ops for EVERY image on heap-backed memory.
+	// Measured with host-mapped flush ordering: 18 of 18
+	// (format x usage x slice) cells FAIL with carries=0/256 — a host write followed by an
+	// explicit flush reaches no byte of the texture.
+	// The per-BINDING predicate that replaces it is MVKImagePlane::isTextureAliasedOverOwnMemory(),
+	// which is already the first statement of both content-copy sites and is derived from the
+	// LIVE texture rather than from bookkeeping — so an aliased plane is still skipped and
+	// Self-copy handling stays closed. This walk therefore adds work only for planes that
+	// are NOT aliased, which is the class the old gate was wrong about.
+	if ( !(getMTLHeap() && mvkDeviceMemoryNoUnaliasedImageFlush()) ) {
 		lock_guard<mutex> lock(_rezLock);
-		for (auto& img : _imageMemoryBindings) { img->flushToDevice(offset, memSize); }
+		for (auto& img : _imageMemoryBindings)    { img->flushToDevice(offset, memSize); }
+		for (auto& img : _dedicatedAliasBindings) { img->flushToDevice(offset, memSize); }
 	}
 
 	return VK_SUCCESS;
@@ -124,17 +145,24 @@ VkResult MVKDeviceMemory::pullFromDevice(VkDeviceSize offset,
 	if (memSize == 0 || !isMemoryHostAccessible()) { return VK_SUCCESS; }
 
 #if MVK_MACOS
-	if ( !isUnifiedMemoryGPU() && pBlitEnc && _mtlBuffer && _mtlStorageMode == MTLStorageModeManaged) {
-		if ( !pBlitEnc->mtlCmdBuffer) { pBlitEnc->mtlCmdBuffer = _device->getAnyQueue()->getMTLCommandBuffer(kMVKCommandUseInvalidateMappedMemoryRanges); }
-		if ( !pBlitEnc->mtlBlitEncoder) { pBlitEnc->mtlBlitEncoder = [pBlitEnc->mtlCmdBuffer blitCommandEncoder]; }
-		[pBlitEnc->mtlBlitEncoder synchronizeResource: _mtlBuffer];
+	if ( !isUnifiedMemoryGPU() && pBlitEnc && _mtlStorageMode == MTLStorageModeManaged) {
+		if (id<MTLBuffer> mtlBuf = _mtlBuffer.load(std::memory_order_acquire)) {
+			if ( !pBlitEnc->mtlCmdBuffer) { pBlitEnc->mtlCmdBuffer = _device->getAnyQueue()->getMTLCommandBuffer(kMVKCommandUseInvalidateMappedMemoryRanges); }
+			if ( !pBlitEnc->mtlBlitEncoder) { pBlitEnc->mtlBlitEncoder = [pBlitEnc->mtlCmdBuffer blitCommandEncoder]; }
+			[pBlitEnc->mtlBlitEncoder synchronizeResource: mtlBuf];
+		}
 	}
 #endif
 
-	// If we have an MTLHeap object, there's no need to sync memory manually between resources and the buffer.
-	if ( !_mtlHeap ) {
+	// THE PULL TWIN of flushToDevice's walk above — read its comment. The same memory-level
+	// gate closed the device->host direction for the same images, so a host READ through the
+	// mapping of an image whose texture is not aliased over it returned whatever the mapping
+	// last held rather than the texture's content. MVKImagePlane::getMTLTextureContent() carries
+	// the aliased-plane skip, so nothing that was previously skipped starts copying.
+	if ( !(getMTLHeap() && mvkDeviceMemoryNoUnaliasedImageFlush()) ) {
 		lock_guard<mutex> lock(_rezLock);
-        for (auto& img : _imageMemoryBindings) { img->pullFromDevice(offset, memSize); }
+        for (auto& img : _imageMemoryBindings)    { img->pullFromDevice(offset, memSize); }
+        for (auto& img : _dedicatedAliasBindings) { img->pullFromDevice(offset, memSize); }
 	}
 
 	return VK_SUCCESS;
@@ -151,16 +179,21 @@ VkResult MVKDeviceMemory::addBuffer(MVKBuffer* mvkBuff) {
 
 	// If a dedicated alloc, ensure this buffer is the one and only buffer
 	// I am dedicated to.
-	if (_isDedicated && (_buffers.empty() || _buffers[0] != mvkBuff) ) {
+	if (_isDedicated && !isDedicatedOwnerBuffer(mvkBuff)) {
 		return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not bind VkBuffer %p to a VkDeviceMemory dedicated to resource %p. A dedicated allocation may only be used with the resource it was dedicated to.", mvkBuff, getDedicatedResource() );
 	}
 
-	if (!ensureMTLBuffer() ) {
+	// On a Private placement MTLHeap, each MVKBuffer places its own MTLBuffer slice at _deviceMemoryOffset
+	// (MVKBuffer::getMTLBuffer), linear images call ensureMTLBuffer() in MVKImageMemoryBinding::bindDeviceMemory,
+	// and Metal buffer exports call ensureMTLBuffer() at vkAllocateMemory time — so skip allocating an unused
+	// whole-heap MTLBuffer here.
+	if (mvkBuff->getByteCount() > getMetalFeatures().maxMTLBufferSize ||
+		((!getMTLHeap() || isMemoryHostAccessible()) && !ensureMTLBufferLocked())) {
 		return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not bind a VkBuffer to a VkDeviceMemory of size %llu bytes. The maximum memory-aligned size of a VkDeviceMemory that supports a VkBuffer is %llu bytes.", _allocationSize, getMetalFeatures().maxMTLBufferSize);
 	}
 
-	// In the dedicated case, we already saved the buffer we're going to use.
-	if (!_isDedicated) { _buffers.push_back(mvkBuff); }
+	if (!mvkContains(_buffers, mvkBuff)) { _buffers.push_back(mvkBuff); }
+	_hasBufferBindings.store(true, std::memory_order_release);
 
 	return VK_SUCCESS;
 }
@@ -228,23 +261,50 @@ void MVKDeviceMemory::detachDedicatedDonor(MVKDeviceMemory* const* pMem, const M
 	os_unfair_lock_unlock(&s_device_memory_destruction_lock);
 }
 
+void MVKDeviceMemory::promoteMemorylessStorageMode() {
+	std::lock_guard<std::mutex> heapGuard(_heapLock);
+	if (_mtlStorageMode == MTLStorageModeMemoryless && !mvkDeviceMemoryNoHeapPromote()) {
+		_mtlStorageMode = MTLStorageModePrivate;
+	}
+}
+
 // Ensures that this instance is backed by a MTLHeap object,
 // creating the MTLHeap if needed, and returns whether it was successful.
-bool MVKDeviceMemory::ensureMTLHeap() {
+bool MVKDeviceMemory::ensureMTLHeap(bool promoteMemoryless) {
+	std::lock_guard<std::mutex> heapGuard(_heapLock);
 
-	if (_mtlHeap) { return true; }
+	if (_mtlHeap.load(std::memory_order_relaxed)) { return true; }
 
 	// Can't create a MTLHeap on imported memory
-	if (_isHostMemImported) { return true; }
+	if (_isHostMemImported || _importsMetalBuffer || _importsMetalTexture) { return true; }
 
 	// Can't create a MTLHeap if we already have a _mtlBuffer
-	if (_mtlBuffer) { return true; }
+	if (_mtlBuffer.load(std::memory_order_acquire)) { return true; }
 
 	// Don't bother if we don't have placement heaps.
 	if (!getMetalFeatures().placementHeaps) { return true; }
 
 	// Can't create MTLHeaps of zero size.
 	if (_allocationSize == 0) { return true; }
+
+	//  — REFUSE MEMORYLESS AT BACKING TIME, and only for a caller that cannot live without a
+	// heap. MVKImage::getMemoryRequirements() now advertises memoryTypeBits UNIFORMLY for a whole
+	// (tiling, sparse, protected, transient) class, because the spec fixes it per class and CTS
+	// asserts exactly that (dEQP-VK.memory.requirements.*.image.transient_tiling_*, "memoryTypeBits
+	// differ from the ones in the previous image configuration"). The narrowings that answer was
+	// built from — the inherited INPUT_ATTACHMENT one and the driver's own view-compatibility one —
+	// were both narrowings by a term that is NOT part of the class, so both were violations. The
+	// refusal they encoded is real, so it moves here, where the image is actually being backed.
+	//
+	// Measured on both architectures before this existed: binding a
+	// 2D_ARRAY_COMPATIBLE 3D TRANSIENT image to LAZILY_ALLOCATED memory — which is what the wider
+	// advertisement legalises — produced a texture with storageMode 3 (Memoryless) and no heap, and
+	// the driver's own assert "Creating a 2D view of a 3D texture currently requires a placement
+	// heap, which is not available." fired. That is the state this promotion removes.
+	if (promoteMemoryless && _mtlStorageMode == MTLStorageModeMemoryless &&
+		!mvkDeviceMemoryNoHeapPromote()) {
+		_mtlStorageMode = MTLStorageModePrivate;
+	}
 
 #if !MVK_OS_SIMULATOR
 	if (getPhysicalDevice()->getMTLDeviceCapabilities().isAppleGPU) {
@@ -264,33 +324,79 @@ bool MVKDeviceMemory::ensureMTLHeap() {
 	heapDesc.cpuCacheMode = _mtlCPUCacheMode;
 	// For now, use tracked resources. Later, we should probably default
 	// to untracked, since Vulkan uses explicit barriers anyway.
-	heapDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
-	heapDesc.size = _allocationSize;
-	_mtlHeap = [getMTLDevice() newHeapWithDescriptor: heapDesc];	// retained
-	[heapDesc release];
-	if (!_mtlHeap) { return false; }
+	heapDesc.hazardTrackingMode = getMTLHazardTrackingMode();
+	// Size the placement heap so ensureMTLBuffer()'s mtlBufferAlignment-rounded span (and Metal's
+	// heapBufferSizeAndAlignWithLength: requiredSize for it) always fits at offset 0, even for small
+	// unaligned VkMemoryAllocateInfo::allocationSize values (e.g. 1 B, 4 B, 24 B).
+	VkDeviceSize heapSize = _allocationSize;
+	if (_allocationSize <= getMetalFeatures().maxMTLBufferSize) {
+		VkDeviceSize alignedBufLen = mvkAlignByteCount(_allocationSize, getMetalFeatures().mtlBufferAlignment);
+		if (alignedBufLen >= _allocationSize && alignedBufLen <= getMetalFeatures().maxMTLBufferSize) {
+			MTLSizeAndAlign bufSizeAlign = [getMTLDevice() heapBufferSizeAndAlignWithLength: (NSUInteger)alignedBufLen
+																					options: getMTLResourceOptions()];
+			heapSize = std::max<VkDeviceSize>(heapSize, std::max<VkDeviceSize>(alignedBufLen, bufSizeAlign.size));
+		}
+	}
+	heapDesc.size = heapSize;
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (getMetalFeatures().placementSparse && _allocationSize >= kMVKSparseBufferBlockSize) {
+		if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+			heapDesc.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+		}
+	}
+#endif
+	id<MTLHeap> newHeap = nil;
+	@synchronized (getMTLDevice()) {
+		newHeap = [getMTLDevice() newHeapWithDescriptor: heapDesc];	// retained
+		[heapDesc release];
+	}
+	if (!newHeap) { return false; }
+	_mtlHeap.store(newHeap, std::memory_order_release);
 
+	_device->makeResident(newHeap);
 	propagateDebugName();
 
 	return true;
 }
 
+id<MTLBuffer> MVKDeviceMemory::exportMTLBuffer() {
+	std::lock_guard<std::mutex> lock(_rezLock);
+	if (mvkIsAnyFlagEnabled(getExternalMemoryHandleTypes(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT)) { return nil; }
+	// Only lazily materialize if whole-heap MTLBuffer creation was deferred for a buffer-bound heap.
+	// Explicit VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT / VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT
+	// allocations already materialized _mtlBuffer eagerly in the constructor.
+	if (!getMTLBuffer() && getMTLHeap() && _hasBufferBindings.load(std::memory_order_acquire)) { ensureMTLBufferLocked(); }
+	return getMTLBuffer();
+}
+
 // Ensures that this instance is backed by a MTLBuffer object,
 // creating the MTLBuffer if needed, and returns whether it was successful.
 bool MVKDeviceMemory::ensureMTLBuffer() {
+	if (_mtlBuffer.load(std::memory_order_acquire)) { return true; }
+	std::lock_guard<std::mutex> lock(_rezLock);
+	return ensureMTLBufferLocked();
+}
 
-	if (_mtlBuffer) { return true; }
+bool MVKDeviceMemory::ensureMTLBufferLocked() {
 
-	NSUInteger memLen = mvkAlignByteCount(_allocationSize, getMetalFeatures().mtlBufferAlignment);
+	if (_mtlBuffer.load(std::memory_order_acquire)) { return true; }
 
-	if (memLen > getMetalFeatures().maxMTLBufferSize) { return false; }
+	if (_allocationSize == 0 || _allocationSize > getMetalFeatures().maxMTLBufferSize) { return false; }
+
+	VkDeviceSize alignedLen = mvkAlignByteCount(_allocationSize, getMetalFeatures().mtlBufferAlignment);
+	if (alignedLen < _allocationSize || alignedLen > getMetalFeatures().maxMTLBufferSize) { return false; }
+	NSUInteger memLen = (NSUInteger)alignedLen;
 
 	id<MTLBuffer> buf;
 	// If host memory was already allocated, it is copied into the new MTLBuffer, and then released.
-	if (_mtlHeap) {
-		buf = [_mtlHeap newBufferWithLength: memLen options: getMTLResourceOptions() offset: 0];	// retained
+	if (id<MTLHeap> mtlHeap = getMTLHeap()) {
+		NSUInteger heapBufLen = (_importsMetalHeap && mtlHeap.size >= _allocationSize && mtlHeap.size < memLen)
+			? mtlHeap.size
+			: memLen;
+		buf = [mtlHeap newBufferWithLength: heapBufLen options: getMTLResourceOptions() offset: 0];	// retained
+		if ( !buf ) { return false; }	// checked here, not 18 lines later, because the memcpy below dereferences it
 		if (_pHostMemory) {
-			memcpy(buf.contents, _pHostMemory, memLen);
+			memcpy(buf.contents, _pHostMemory, (size_t)_allocationSize);
 			freeHostMemory();
 		}
 		[buf makeAliasable];
@@ -301,6 +407,7 @@ bool MVKDeviceMemory::ensureMTLBuffer() {
 		} else {
 			buf = [getMTLDevice() newBufferWithBytes: _pHostMemory length: memLen options: rezOpts];     // retained
 		}
+		if ( !buf ) { return false; }	// keep _pHostMemory/_pMemory valid if MTLDevice buffer creation fails
 		freeHostMemory();
 	} else {
 		buf = [getMTLDevice() newBufferWithLength: memLen options: getMTLResourceOptions()];     // retained
@@ -309,7 +416,7 @@ bool MVKDeviceMemory::ensureMTLBuffer() {
 	_device->makeResident(buf);
 	_device->getLiveResources().add(buf);
 	_pMemory = isMemoryHostAccessible() ? buf.contents : nullptr;
-	_mtlBuffer = buf;
+	_mtlBuffer.store(buf, std::memory_order_release);
 
 	propagateDebugName();
 
@@ -347,120 +454,337 @@ void MVKDeviceMemory::freeHostMemory() {
 	_pHostMemory = nullptr;
 }
 
-MVKResource* MVKDeviceMemory::getDedicatedResource() {
-	MVKAssert(_isDedicated, "This method should only be called on dedicated allocations!");
-	return _buffers.empty() ? (MVKResource*)_imageMemoryBindings[0] : (MVKResource*)_buffers[0];
+id<MTLTexture> MVKDeviceMemory::newDedicatedOwnerMTLTexture(uint8_t planeIndex,
+															MTLPixelFormat mtlPixFmt,
+															bool requirePrivateBacking,
+															bool bypassEmptyBindingGuard,
+															bool* pMayHaveIOSurface,
+															bool* pDonorUnavailable) {
+	std::lock_guard<std::mutex> lock(_rezLock);
+	if ((_imageMemoryBindings.empty() || _dedicatedDonorDetached.load(std::memory_order_acquire)) && !bypassEmptyBindingGuard) {
+		if (pDonorUnavailable) { *pDonorUnavailable = true; }
+		return nil;
+	}
+	MVKImage* donorImg = _imageMemoryBindings[0]->_image;
+	if (requirePrivateBacking && donorImg && donorImg->hasMemorylessAttachmentBacking()) {
+		donorImg->materializeMemorylessBacking();
+	}
+	id<MTLTexture> donorTex = donorImg->getMTLTexture(planeIndex, mtlPixFmt);
+	if (pMayHaveIOSurface) {
+		*pMayHaveIOSurface = (donorImg && donorImg->mayHaveIOSurface()) || (donorTex && donorTex.iosurface != nullptr);
+	}
+	@synchronized (getMTLDevice()) {
+		return [donorTex retain];
+	}
+}
+
+
+
+
+
+bool MVKDeviceMemory::isTrackedMetalResourceRequired(MTLStorageMode effectiveStorageMode) const {
+	id<MTLHeap> mtlHeap = _mtlHeap.load(std::memory_order_acquire);
+	if (_importsMetalHeap && mtlHeap) {
+		return mtlHeap.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+	}
+	id<MTLBuffer> mtlBuf = _mtlBuffer.load(std::memory_order_acquire);
+	if (_importsMetalBuffer && mtlBuf) {
+		return mtlBuf.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+	}
+	if (_importsMetalTexture && _mtlTexture) {
+		return _mtlTexture.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+	}
+	if (!_device || !_device->shouldUseUntrackedMetalResources()) { return true; }
+	if (false) { return false; }
+	if (_forceTracked || _importsMetalBuffer || _importsMetalTexture || _exportsMetalObject || _isHostMemImported || getExternalMemoryHandleTypes() != 0u) { return true; }
+	if (effectiveStorageMode != MTLStorageModePrivate) { return true; }
+	if (!mvkIsAnyFlagEnabled(_vkMemPropFlags, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { return true; }
+	if (mvkIsAnyFlagEnabled(_vkMemPropFlags, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) { return true; }
+	return false;
+}
+
+MTLHazardTrackingMode MVKDeviceMemory::getMTLHazardTrackingMode(MTLStorageMode effectiveStorageMode) const {
+	id<MTLHeap> mtlHeap = _mtlHeap.load(std::memory_order_acquire);
+	if (_importsMetalHeap && mtlHeap) { return mtlHeap.hazardTrackingMode; }
+	id<MTLBuffer> mtlBuf = _mtlBuffer.load(std::memory_order_acquire);
+	if (_importsMetalBuffer && mtlBuf) { return mtlBuf.hazardTrackingMode; }
+	if (_importsMetalTexture && _mtlTexture) { return _mtlTexture.hazardTrackingMode; }
+	return isTrackedMetalResourceRequired(effectiveStorageMode) ? MTLHazardTrackingModeTracked : MTLHazardTrackingModeUntracked;
 }
 
 MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
 								 const VkMemoryAllocateInfo* pAllocateInfo,
-								 const VkAllocationCallbacks* pAllocator) : MVKVulkanAPIDeviceObject(device) {
+								 const VkAllocationCallbacks* pAllocator,
+								 bool forceTracked) : MVKVulkanAPIDeviceObject(device), _forceTracked(forceTracked), _sparseMemoryID(device ? device->nextSparseMemoryID() : 0ull) {
 	// Set Metal memory parameters
 	_vkMemAllocFlags = 0;
 	_vkMemPropFlags = getDeviceMemoryProperties().memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags;
 	_mtlStorageMode = getPhysicalDevice()->getMTLStorageModeFromVkMemoryPropertyFlags(_vkMemPropFlags);
 	_mtlCPUCacheMode = mvkMTLCPUCacheModeFromVkMemoryPropertyFlags(_vkMemPropFlags);
 
-	_allocationSize = pAllocateInfo->allocationSize;
+	const VkDeviceSize requestedAllocSize = pAllocateInfo->allocationSize;
+	_allocationSize = requestedAllocSize;
 
+	const bool noSplit = false;
 	bool willExportMTLBuffer = false;
 	bool wantsHeap = true;
 	MVKImage* dedicatedImage = nullptr;
 	VkBuffer dedicatedBuffer = VK_NULL_HANDLE;
+	const VkImportMemoryHostPointerInfoEXT* pHostPtrInfo = nullptr;
+	const VkImportMemoryMetalHandleInfoEXT* pMetalImportInfo = nullptr;
+	uint32_t importStructCount = 0;
+
 	for (const auto* next = (const VkBaseInStructure*)pAllocateInfo->pNext; next; next = next->pNext) {
 		switch (next->sType) {
 			case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: {
-				auto* pDedicatedInfo = (VkMemoryDedicatedAllocateInfo*)next;
+				auto* pDedicatedInfo = (const VkMemoryDedicatedAllocateInfo*)next;
 				dedicatedImage = reinterpret_cast<MVKImage*>(pDedicatedInfo->image);
 				dedicatedBuffer = pDedicatedInfo->buffer;
-				_isDedicated = dedicatedImage || dedicatedBuffer;
+				_isDedicated = (dedicatedImage != nullptr) || (dedicatedBuffer != VK_NULL_HANDLE);
+				_dedicatedImageTag = static_cast<const void*>(dedicatedImage);
+				_dedicatedBufferTag = static_cast<const void*>(reinterpret_cast<const MVKBuffer*>(dedicatedBuffer));
+				_isDedicatedImageAliasable = dedicatedImage && dedicatedImage->getIsAliasable();
 				break;
 			}
 			case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: {
-				auto* pMemHostPtrInfo = (VkImportMemoryHostPointerInfoEXT*)next;
-				if (mvkIsAnyFlagEnabled(_vkMemPropFlags, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-					switch (pMemHostPtrInfo->handleType) {
-						case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
-						case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
-							_pHostMemory = pMemHostPtrInfo->pHostPointer;
-							_isHostMemImported = true;
-							break;
-						default:
-							break;
-					}
-				} else {
-					setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR, "vkAllocateMemory(): Imported memory must be host-visible."));
+				const auto* pCand = (const VkImportMemoryHostPointerInfoEXT*)next;
+				if (pCand->handleType != 0) {
+					pHostPtrInfo = pCand;
+					importStructCount++;
 				}
 				break;
 			}
 			case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: {
-				auto* pExpMemInfo = (VkExportMemoryAllocateInfo*)next;
-				_externalMemoryHandleType = pExpMemInfo->handleTypes;
+				auto* pExpMemInfo = (const VkExportMemoryAllocateInfo*)next;
+				if (noSplit) {
+					_exportMemoryHandleTypes = pExpMemInfo->handleTypes;
+				} else {
+					_exportMemoryHandleTypes |= pExpMemInfo->handleTypes;
+				}
 				break;
 			}
 			case VK_STRUCTURE_TYPE_IMPORT_METAL_BUFFER_INFO_EXT: {
 				// Setting Metal objects directly will override Vulkan settings.
 				// It is responsibility of app to ensure these are consistent. Not doing so results in undefined behavior.
-				const auto* pMTLBuffInfo = (VkImportMetalBufferInfoEXT*)next;
-				if (_mtlBuffer) {
-					_device->removeResidency(_mtlBuffer);
-					_device->getLiveResources().remove(_mtlBuffer);
+				const auto* pMTLBuffInfo = (const VkImportMetalBufferInfoEXT*)next;
+				if (!pMTLBuffInfo->mtlBuffer || ![((id)pMTLBuffInfo->mtlBuffer) conformsToProtocol: @protocol(MTLBuffer)]) {
+					setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): VkImportMetalBufferInfoEXT::mtlBuffer must be a valid non-nil id<MTLBuffer>."));
+					break;
 				}
-				[_mtlBuffer release];							// guard against dups
-				_device->getLiveResources().add(pMTLBuffInfo->mtlBuffer);
-				_mtlBuffer = [pMTLBuffInfo->mtlBuffer retain];	// retained
-				_device->makeResident(_mtlBuffer);
-				_mtlStorageMode = _mtlBuffer.storageMode;
-				_mtlCPUCacheMode = _mtlBuffer.cpuCacheMode;
-				_allocationSize = _mtlBuffer.length;
+				if (id<MTLBuffer> oldBuf = _mtlBuffer.exchange(nil, std::memory_order_acq_rel)) {
+					_device->removeResidency(oldBuf);
+					_device->getLiveResources().remove(oldBuf);
+					@synchronized (getMTLDevice()) { [oldBuf release]; }
+				}
+				id<MTLBuffer> impBuf = nil;
+				@synchronized (getMTLDevice()) {
+					impBuf = [pMTLBuffInfo->mtlBuffer retain];	// retained
+				}
+				_device->getLiveResources().add(impBuf);
+				_mtlBuffer.store(impBuf, std::memory_order_release);
+				_device->makeResident(impBuf);
+				_mtlStorageMode = impBuf.storageMode;
+				_mtlCPUCacheMode = impBuf.cpuCacheMode;
+				_allocationSize = impBuf.length;
+				_pMemory = isMemoryHostAccessible() ? impBuf.contents : nullptr;
+				_importsMetalBuffer = true;
 				wantsHeap = false;
 				break;
 			}
 			case VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT: {
-				const auto* pExportInfo = (VkExportMetalObjectCreateInfoEXT*)next;
-				willExportMTLBuffer = pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT;
+				const auto* pExportInfo = (const VkExportMetalObjectCreateInfoEXT*)next;
+				willExportMTLBuffer |= (pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT);
+				_exportsMetalObject = true;
+				break;
 			}
 			case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: {
-				auto* pMemAllocFlagsInfo = (VkMemoryAllocateFlagsInfo*)next;
+				auto* pMemAllocFlagsInfo = (const VkMemoryAllocateFlagsInfo*)next;
 				_vkMemAllocFlags = pMemAllocFlagsInfo->flags;
 				break;
 			}
 			case VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT: {
-				const auto* pImportInfo = (VkImportMemoryMetalHandleInfoEXT*)next;
-				_externalMemoryHandleType = pImportInfo->handleType;
-				// This handle type will only be exposed to the user if we actually are supporting heaps
-				if (pImportInfo->handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT) {
-					[_mtlHeap release];
-					_mtlHeap = [((id<MTLHeap>)pImportInfo->handle) retain];
-					_mtlStorageMode = _mtlHeap.storageMode;
-					_mtlCPUCacheMode = _mtlHeap.cpuCacheMode;
-					_allocationSize = _mtlHeap.size;
+				const auto* pCand = (const VkImportMemoryMetalHandleInfoEXT*)next;
+				if (pCand->handleType != 0) {
+					pMetalImportInfo = pCand;
+					importStructCount++;
 				}
-				else if (pImportInfo->handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT) {
-					if (_mtlBuffer) {
-						_device->removeResidency(_mtlBuffer);
-						_device->getLiveResources().remove(_mtlBuffer);
-					}
-					[_mtlBuffer release];							// guard against dups
-					_device->getLiveResources().add(((id<MTLBuffer>)pImportInfo->handle));
-					_mtlBuffer = [((id<MTLBuffer>)pImportInfo->handle) retain];	// retained
-					_device->makeResident(_mtlBuffer);
-					_mtlStorageMode = _mtlBuffer.storageMode;
-					_mtlCPUCacheMode = _mtlBuffer.cpuCacheMode;
-					_allocationSize = _mtlBuffer.length;
-					_pMemory = isMemoryHostAccessible() ? _mtlBuffer.contents : nullptr;
-					wantsHeap = false;
-				} else if (pImportInfo->handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) {
-					[_mtlTexture release];
-					_mtlTexture = [((id<MTLTexture>)pImportInfo->handle) retain];
-				}
+				break;
 			}
 			default:
 				break;
 		}
 	}
 
+	if ( !wasConfigurationSuccessful() ) { return; }
+
+	if (importStructCount > 1) {
+		setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): At most one external memory import operation may be chained in pNext."));
+		return;
+	}
+
+	if (pHostPtrInfo) {
+		const bool validHostType = (pHostPtrInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+									pHostPtrInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT);
+		if (!validHostType || !pHostPtrInfo->pHostPointer) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Invalid host pointer or handleType in VkImportMemoryHostPointerInfoEXT."));
+			return;
+		}
+		if (!mvkIsAnyFlagEnabled(_vkMemPropFlags, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR, "vkAllocateMemory(): Imported memory must be host-visible."));
+			return;
+		}
+		_pHostMemory = pHostPtrInfo->pHostPointer;
+		_isHostMemImported = true;
+		_importMemoryHandleTypes |= pHostPtrInfo->handleType;
+		wantsHeap = false;
+	}
+
+	if (pMetalImportInfo) {
+		const VkExternalMemoryHandleTypeFlagBits hType = pMetalImportInfo->handleType;
+		const bool singleBit = ((hType & (hType - 1)) == 0);
+		if (!singleBit || !pMetalImportInfo->handle) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): VkImportMemoryMetalHandleInfoEXT requires a single valid handleType and non-NULL handle."));
+			return;
+		}
+		id rawObj = (id)pMetalImportInfo->handle;
+		if (noSplit) {
+			_exportMemoryHandleTypes = hType;
+		}
+		_importMemoryHandleTypes |= hType;
+
+		if (hType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT) {
+			if (!getMetalFeatures().placementHeaps || ![rawObj conformsToProtocol: @protocol(MTLHeap)]) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Imported handle is not a valid id<MTLHeap> or placement heaps are disabled."));
+				return;
+			}
+			id<MTLHeap> rawHeap = (id<MTLHeap>)rawObj;
+			if (requestedAllocSize > rawHeap.size) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): allocationSize (%llu) exceeds imported MTLHeap size (%llu).", (unsigned long long)requestedAllocSize, (unsigned long long)rawHeap.size));
+				return;
+			}
+			if (id<MTLHeap> oldHeap = _mtlHeap.exchange(nil, std::memory_order_acq_rel)) {
+				_device->removeResidency(oldHeap);
+				@synchronized (getMTLDevice()) { [oldHeap release]; }
+			}
+			id<MTLHeap> impHeap = nil;
+			@synchronized (getMTLDevice()) {
+				impHeap = [rawHeap retain];
+			}
+			_mtlHeap.store(impHeap, std::memory_order_release);
+			if (impHeap) { _device->makeResident(impHeap); }
+			_mtlStorageMode = impHeap.storageMode;
+			_mtlCPUCacheMode = impHeap.cpuCacheMode;
+			_allocationSize = (requestedAllocSize > 0) ? requestedAllocSize : (VkDeviceSize)impHeap.size;
+			_importsMetalHeap = true;
+		} else if (hType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT) {
+			if (![rawObj conformsToProtocol: @protocol(MTLBuffer)]) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Imported handle is not a valid id<MTLBuffer>."));
+				return;
+			}
+			id<MTLBuffer> rawBuf = (id<MTLBuffer>)rawObj;
+			if (requestedAllocSize > rawBuf.length) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): allocationSize (%llu) exceeds imported MTLBuffer length (%llu).", (unsigned long long)requestedAllocSize, (unsigned long long)rawBuf.length));
+				return;
+			}
+			if (id<MTLBuffer> oldBuf = _mtlBuffer.exchange(nil, std::memory_order_acq_rel)) {
+				_device->removeResidency(oldBuf);
+				_device->getLiveResources().remove(oldBuf);
+				@synchronized (getMTLDevice()) { [oldBuf release]; }
+			}
+			id<MTLBuffer> impBuf = nil;
+			@synchronized (getMTLDevice()) {
+				impBuf = [rawBuf retain];	// retained
+			}
+			_device->getLiveResources().add(impBuf);
+			_mtlBuffer.store(impBuf, std::memory_order_release);
+			_device->makeResident(impBuf);
+			_mtlStorageMode = impBuf.storageMode;
+			_mtlCPUCacheMode = impBuf.cpuCacheMode;
+			_allocationSize = (requestedAllocSize > 0) ? requestedAllocSize : (VkDeviceSize)impBuf.length;
+			_pMemory = isMemoryHostAccessible() ? impBuf.contents : nullptr;
+			_importsMetalBuffer = true;
+			wantsHeap = false;
+		} else if (hType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) {
+			if (![rawObj conformsToProtocol: @protocol(MTLTexture)]) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Imported handle is not a valid id<MTLTexture>."));
+				return;
+			}
+			if (!dedicatedImage) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Importing VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT requires VkMemoryDedicatedAllocateInfo::image (VUID-VkMemoryAllocateInfo-pNext-10395)."));
+				return;
+			}
+			if (dedicatedImage->getPlaneCount() > 1 || dedicatedImage->getMemoryBindingCount() > 1) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Multi-planar or disjoint VkImage cannot import a single id<MTLTexture>."));
+				return;
+			}
+			id<MTLTexture> rawTex = (id<MTLTexture>)rawObj;
+			if ((dedicatedImage->_is2DViewOn3DImageCompatible || dedicatedImage->_isBlockTexelViewCompatible) && rawTex.heap == nil) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): 2D-view-on-3D or block-texel-view compatible VkImage requires a heap-placed id<MTLTexture>."));
+				return;
+			}
+			const VkExtent3D imgExt = dedicatedImage->getExtent3D();
+			const MTLTextureType rawType = rawTex.textureType;
+			const uint32_t rawSlices = (rawType == MTLTextureTypeCube || rawType == MTLTextureTypeCubeArray)
+				? static_cast<uint32_t>(rawTex.arrayLength * 6u)
+				: static_cast<uint32_t>(rawTex.arrayLength);
+			if (rawTex.width != imgExt.width ||
+				rawTex.height != imgExt.height ||
+				rawTex.depth != imgExt.depth ||
+				rawTex.mipmapLevelCount != dedicatedImage->getMipLevelCount() ||
+				rawSlices != dedicatedImage->getLayerCount()) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Imported MTLTexture dimensions (%lux%lux%lu, mips=%lu, slices=%u) do not match dedicated VkImage (%ux%ux%u, mips=%u, layers=%u) (VUID-VkMemoryAllocateInfo-pNext-10396).",
+					(unsigned long)rawTex.width, (unsigned long)rawTex.height, (unsigned long)rawTex.depth, (unsigned long)rawTex.mipmapLevelCount, rawSlices,
+					imgExt.width, imgExt.height, imgExt.depth, dedicatedImage->getMipLevelCount(), dedicatedImage->getLayerCount()));
+				return;
+			}
+			VkMemoryRequirements imgReqs = {};
+			dedicatedImage->getMemoryRequirements(&imgReqs, 0);
+			const VkDeviceSize texCap = (VkDeviceSize)rawTex.allocatedSize;
+			const VkDeviceSize maxAllowedSize = std::max<VkDeviceSize>(texCap, imgReqs.size);
+			if (requestedAllocSize > 0 && maxAllowedSize > 0 && requestedAllocSize > maxAllowedSize) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): allocationSize (%llu) exceeds imported MTLTexture capacity (%llu / reqs %llu).", (unsigned long long)requestedAllocSize, (unsigned long long)texCap, (unsigned long long)imgReqs.size));
+				return;
+			}
+			id<MTLTexture> oldTex = _mtlTexture;
+			_mtlTexture = nil;
+			@synchronized (getMTLDevice()) {
+				[oldTex release];
+				_mtlTexture = [rawTex retain];
+			}
+			_mtlStorageMode = _mtlTexture.storageMode;
+			_mtlCPUCacheMode = _mtlTexture.cpuCacheMode;
+			_allocationSize = (requestedAllocSize == 0)
+				? ((texCap > 0) ? texCap : imgReqs.size)
+				: requestedAllocSize;
+			_importsMetalTexture = true;
+			wantsHeap = false;
+		} else {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Unsupported Metal external memory import handleType 0x%x.", hType));
+			return;
+		}
+	}
+
+	if (dedicatedImage && dedicatedImage->requiresTrackedMetalResource()) { _forceTracked = true; }
+	if (dedicatedBuffer && ((MVKBuffer*)dedicatedBuffer)->requiresTrackedMetalResource()) { _forceTracked = true; }
+
+	const bool isDedicatedSparse = (dedicatedBuffer && ((MVKBuffer*)dedicatedBuffer)->isSparse()) ||
+								   (dedicatedImage && dedicatedImage->isSparse());
+	if (isDedicatedSparse &&
+		(getExternalMemoryHandleTypes() == 0 ||
+		 _isHostMemImported ||
+		 _importsMetalBuffer ||
+		 _importsMetalTexture ||
+		 _importsMetalHeap ||
+		 !false)) {
+		VkResult sparseErr = (getExternalMemoryHandleTypes() != 0 || _isHostMemImported || _importsMetalBuffer || _importsMetalTexture || _importsMetalHeap)
+			? VK_ERROR_INVALID_EXTERNAL_HANDLE
+			: VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		setConfigurationResult(reportError(sparseErr, "vkAllocateMemory(): Sparse resources do not support dedicated or external memory allocations."));
+		return;
+	}
+
 	initExternalMemory(dedicatedImage, wantsHeap);	// After setting _isDedicated
+	if ( !wasConfigurationSuccessful() ) { return; }
 
 	// "Dedicated" means this memory can only be used for this image or buffer.
 	if (dedicatedImage) {
@@ -472,14 +796,24 @@ MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
 				setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkAllocateMemory(): Could not allocate a host-coherent VkDeviceMemory of size %llu bytes. The maximum memory-aligned size of a host-coherent VkDeviceMemory is %llu bytes.", _allocationSize, getMetalFeatures().maxMTLBufferSize));
 			}
 		}
-        for (auto& memoryBinding : dedicatedImage->_memoryBindings) {
-            _imageMemoryBindings.push_back(memoryBinding);
-        }
+		if ( !wasConfigurationSuccessful() ) { return; }
+		_hasImageBindings.store(true, std::memory_order_release);
+		if (mvkIsAnyFlagEnabled(_exportMemoryHandleTypes, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) && !_importsMetalTexture && !_mtlTexture) {
+			if (dedicatedImage->getPlaneCount() > 1 || dedicatedImage->getMemoryBindingCount() > 1) {
+				setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Multi-planar or disjoint VkImage cannot export a single id<MTLTexture>."));
+				return;
+			}
+			_mtlTexture = dedicatedImage->newDedicatedExportMTLTexture(this, wantsHeap);
+			if (!_mtlTexture) {
+				setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkAllocateMemory(): Could not materialize dedicated MTLTexture for external export."));
+				return;
+			}
+		}
 		return;
 	}
 
 	if (dedicatedBuffer) {
-		_buffers.push_back((MVKBuffer*)dedicatedBuffer);
+		_hasBufferBindings.store(true, std::memory_order_release);
 	}
 
 	// If we can, create a MTLHeap. This should happen before creating the buffer, allowing us to map its contents.
@@ -497,79 +831,138 @@ MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
 }
 
 void MVKDeviceMemory::initExternalMemory(MVKImage* dedicatedImage, bool wantsHeap) {
-	if ( !_externalMemoryHandleType ) { return; }
-	
-	if ( !mvkIsOnlyAnyFlagEnabled(_externalMemoryHandleType, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT) ) {
-		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkAllocateMemory(): Only external memory handle types VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT or VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT are supported."));
+	if (dedicatedImage) { _hasImageBindings.store(true, std::memory_order_release); }
+	const VkExternalMemoryHandleTypeFlags allExtTypes = getExternalMemoryHandleTypes();
+	if ( !allExtTypes ) { return; }
+
+	const VkExternalMemoryHandleTypeFlags kSupportedMetalTypes =
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT |
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT |
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+	const VkExternalMemoryHandleTypeFlags kSupportedHostTypes =
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+
+	if (_importMemoryHandleTypes && !mvkIsOnlyAnyFlagEnabled(_importMemoryHandleTypes, kSupportedMetalTypes | kSupportedHostTypes)) {
+		setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Unsupported external memory import handleType 0x%x.", _importMemoryHandleTypes));
+		return;
 	}
+	if (_exportMemoryHandleTypes && !mvkIsOnlyAnyFlagEnabled(_exportMemoryHandleTypes, kSupportedMetalTypes)) {
+		setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Only external memory handle types VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT or VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT are supported for export."));
+		return;
+	}
+	if (mvkAreAllFlagsEnabled(allExtTypes, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT)) {
+		setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): MTLBuffer and MTLTexture external memory handle types cannot be combined."));
+		return;
+	}
+
+	const VkImageCreateFlags imgSparseFlags = (dedicatedImage && dedicatedImage->isSparse()) ? VK_IMAGE_CREATE_SPARSE_BINDING_BIT : 0;
+	auto queryProps = [&](VkExternalMemoryHandleTypeFlagBits bit) -> const VkExternalMemoryProperties& {
+		if (dedicatedImage) {
+			return getPhysicalDevice()->getExternalImageProperties(dedicatedImage->getVkFormat(), bit, imgSparseFlags);
+		}
+		return getPhysicalDevice()->getExternalBufferProperties(bit);
+	};
 
 	bool requiresDedicated = false;
-	if (mvkIsAnyFlagEnabled(_externalMemoryHandleType, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT)) {
-		auto& xmProps = getPhysicalDevice()->getExternalBufferProperties(VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
-		requiresDedicated = requiresDedicated || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
 
-		if (wantsHeap) {
-			// Make sure allocation happens at creation time since we may need to export the memory before usage
-			ensureMTLHeap();
-		} else {
-			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkAllocateMemory(): Cannot export MTLHeap from an imported MTLBuffer."));
-		}
-	}
-	if (mvkIsAnyFlagEnabled(_externalMemoryHandleType, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT)) {
-		auto& xmProps = getPhysicalDevice()->getExternalBufferProperties(VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT);
-		requiresDedicated = requiresDedicated || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
-
-		if (wantsHeap) {
-			// Make sure to initialize heap before buffer if we need one
-			ensureMTLHeap();
-		}
-
-		// Make sure allocation happens at creation time since we may need to export the memory before usage
-		ensureMTLBuffer();
-	}
-	if (mvkIsAnyFlagEnabled(_externalMemoryHandleType, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT)) {
-		// Textures require a dedicated allocation according to the spec
-		if (dedicatedImage == nullptr) {
-			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkAllocateMemory(): External memory requires a dedicated VkImage when a export operation will be done."));
+	for (uint32_t mask = _importMemoryHandleTypes; mask != 0; mask &= (mask - 1)) {
+		auto bit = static_cast<VkExternalMemoryHandleTypeFlagBits>(1u << __builtin_ctz(mask));
+		const auto& xmProps = queryProps(bit);
+		if (!(xmProps.compatibleHandleTypes & bit) ||
+			!(xmProps.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): External handleType 0x%x is not importable for this resource configuration.", bit));
 			return;
 		}
-		auto& xmProps = getPhysicalDevice()->getExternalImageProperties(dedicatedImage->getVkFormat(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT);
-		// Not all texture formats allow to exporting. Vulkan formats that are emulated through the use of multiple MTLTextures
-		// cannot be exported as a single MTLTexture, and therefore will have exporting forbidden.
-		if (!(xmProps.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
-			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkAllocateMemory(): VkImage's VkFormat does not allow exports."));
-		} else {
-			// Make sure allocation happens at creation time since we may need to export the memory before usage
-			_mtlTexture = [dedicatedImage->getMTLTexture() retain];
-		}
-		requiresDedicated = true;
+		requiresDedicated = requiresDedicated || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
 	}
+
+	for (uint32_t mask = _exportMemoryHandleTypes; mask != 0; mask &= (mask - 1)) {
+		auto bit = static_cast<VkExternalMemoryHandleTypeFlagBits>(1u << __builtin_ctz(mask));
+		if (bit == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT && dedicatedImage == nullptr) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): External memory requires a dedicated VkImage when a MTLTexture export operation will be done."));
+			return;
+		}
+		const auto& xmProps = queryProps(bit);
+		if (!(xmProps.compatibleHandleTypes & bit) ||
+			!(xmProps.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): External handleType 0x%x is not exportable for this resource configuration.", bit));
+			return;
+		}
+		if (_importMemoryHandleTypes != 0 && !false &&
+			((xmProps.exportFromImportedHandleTypes & _importMemoryHandleTypes) != _importMemoryHandleTypes)) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Cannot export handleType 0x%x from imported handleType 0x%x.", bit, _importMemoryHandleTypes));
+			return;
+		}
+		requiresDedicated = requiresDedicated || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+	}
+
 	if (requiresDedicated && !_isDedicated) {
-		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkAllocateMemory(): External memory requires a dedicated VkBuffer or VkImage."));
+		setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): External memory requires a dedicated VkBuffer or VkImage."));
+		return;
+	}
+
+	if (mvkIsAnyFlagEnabled(_exportMemoryHandleTypes, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT)) {
+		if (!wantsHeap) {
+			setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "vkAllocateMemory(): Cannot export MTLHeap from non-heap-backed memory."));
+			return;
+		}
+		if (!ensureMTLHeap(true) || !getMTLHeap()) {
+			setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkAllocateMemory(): Could not allocate MTLHeap of size %llu bytes for external export.", _allocationSize));
+			return;
+		}
+	}
+	if (mvkIsAnyFlagEnabled(_exportMemoryHandleTypes, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT)) {
+		if (wantsHeap && !ensureMTLHeap()) {
+			setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkAllocateMemory(): Could not allocate MTLHeap of size %llu bytes for external buffer export.", _allocationSize));
+			return;
+		}
+		if (!ensureMTLBuffer() || !getMTLBuffer()) {
+			setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkAllocateMemory(): Could not allocate exportable MTLBuffer of size %llu bytes.", _allocationSize));
+			return;
+		}
+	}
+	if (mvkIsAnyFlagEnabled(_exportMemoryHandleTypes, VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) && !_importsMetalTexture) {
+		promoteMemorylessStorageMode();
 	}
 }
 
 MVKDeviceMemory::~MVKDeviceMemory() {
 	// Unbind any resources that are using me.
 	// Manually null the binding parameter to prevent them from trying to remove themselves from the array.
-	// This will leave texture buffer pointers dangling, but according to Vulkan, those are not supposed to be used again anyways.
+	// Clear _isAddressTracked and _gpuAddress strictly BEFORE nulling _deviceMemory (never read
+	// buf->_mtlBuffer, allocate, or retain under s_device_memory_destruction_lock).
+	bool hadTrackedAddr = false;
 	os_unfair_lock_lock(&s_device_memory_destruction_lock);
-	for (auto& buf : _buffers)             { buf->_deviceMemory = nullptr; }
-	for (auto& img : _imageMemoryBindings) { img->_deviceMemory = nullptr; }
+	for (auto& buf : _buffers) {
+		if (buf->_deviceMemory == this) {
+			if (buf->_isAddressTracked.exchange(false, std::memory_order_acq_rel) ||
+			    buf->peekCachedGPUAddress() != 0u) {
+				hadTrackedAddr = true;
+			}
+			buf->_gpuAddress.store(0, std::memory_order_release);
+			buf->_deviceMemory = nullptr;
+		}
+	}
+	for (auto& img : _imageMemoryBindings)    { if (img->_deviceMemory == this) { img->_deviceMemory = nullptr; } }
+	for (auto& img : _dedicatedAliasBindings) { if (img->_deviceMemory == this) { img->_deviceMemory = nullptr; } }
 	os_unfair_lock_unlock(&s_device_memory_destruction_lock);
 
-	if (_externalMemoryHandleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) {
-		[_mtlTexture release];
+	if (id<MTLTexture> tex = _mtlTexture) {
 		_mtlTexture = nil;
-	} else if (id<MTLBuffer> buf = _mtlBuffer) {
-		_mtlBuffer = nil;
-		_device->removeResidency(buf);
+		@synchronized (getMTLDevice()) { [tex release]; }
+	}
+	if (id<MTLBuffer> buf = _mtlBuffer.exchange(nil, std::memory_order_acq_rel)) {
+		// Only purge DB texel views if this memory
+		// ever backed a BDA buffer or an externally imported/exported Metal buffer (never flush
+		// L1/L2 on transient non-BDA or VMA staging allocations).
 		_device->getLiveResources().remove(buf);
-		[buf release];
+		_device->releaseResidencyAllocation(buf);
 	}
 
-	[_mtlHeap release];
-	_mtlHeap = nil;
+	if (id<MTLHeap> heap = _mtlHeap.exchange(nil, std::memory_order_acq_rel)) {
+		_device->releaseResidencyAllocation(heap);
+	}
 
 	freeHostMemory();
 }

@@ -755,9 +755,14 @@ MVKShaderStage mvkShaderStageFromVkShaderStageFlagBitsInObj(VkShaderStageFlagBit
 		case VK_SHADER_STAGE_VERTEX_BIT:					return kMVKShaderStageVertex;
 		case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:		return kMVKShaderStageTessCtl;
 		case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:	return kMVKShaderStageTessEval;
-		/* FIXME: VK_SHADER_STAGE_GEOMETRY_BIT */
+		case VK_SHADER_STAGE_GEOMETRY_BIT:					return kMVKShaderStageGeometry;
 		case VK_SHADER_STAGE_FRAGMENT_BIT:					return kMVKShaderStageFragment;
 		case VK_SHADER_STAGE_COMPUTE_BIT:					return kMVKShaderStageCompute;
+		// Mesh shader (VK_EXT_mesh_shader): the mesh stage rides the Geometry slot and the task
+		// stage rides the Vertex slot (both free in a mesh pipeline, API-static). Everything hanging
+		// off those slots (implicit buffers, descriptor-buffer counts, bind scripts) is reused.
+		case VK_SHADER_STAGE_MESH_BIT_EXT:					return kMVKShaderStageGeometry;
+		case VK_SHADER_STAGE_TASK_BIT_EXT:					return kMVKShaderStageVertex;
 		default:
 			MVKBaseObject::reportError(mvkObj, VK_ERROR_FORMAT_NOT_SUPPORTED, "VkShaderStage %x is not supported.", vkStage);
 			return kMVKShaderStageCount;
@@ -777,6 +782,53 @@ MVK_PUBLIC_SYMBOL VkShaderStageFlagBits mvkVkShaderStageFlagBitsFromMVKShaderSta
 			return VK_SHADER_STAGE_ALL;
 	}
 }
+
+// THE MESH-AWARE REVERSE MAP, and why it is a second function.
+//
+// THE DEFECT IT FIXES. MVKShaderStage has six members and no Mesh or Task entry; the forward map
+// above folds VK_SHADER_STAGE_MESH_BIT_EXT onto kMVKShaderStageGeometry and TASK onto Vertex. The
+// reverse map cannot fold back, because it returns a SINGLE VkShaderStageFlagBits. Every descriptor
+// filter in the driver, however, uses the reverse map as a MASK:
+//     mvkIsAnyFlagEnabled(binding.stageFlags, mvkVkShaderStageFlagBitsFromMVKShaderStage(stage))
+// For a binding declared VK_SHADER_STAGE_MESH_BIT_EXT (0x80) ALONE that test is false against
+// GEOMETRY_BIT (0x08), so the binding contributed nothing to
+// MVKDescriptorSetLayout::_totalResourceCount.stages[Geometry]; `stride.dynamicOffsetBufferIndex`
+// stayed 0; and MVKCommandEncoderState.mm's bindDescriptorSets took its `else` branch and advanced
+// past the application's dynamic offsets WITHOUT WRITING THEM — comment and all. That block sits
+// ABOVE the `argBufMode() == Off` guard, so it bit at the shipped default. Measured before the
+// fix, on a MESH-only VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC binding with offset D = 16:
+//     e.g. dynamic offset word got 0x302010 instead of 0xC0A080 (discarded)
+// while the same binding declared MESH|GEOMETRY read correctly.
+// (MESH-only vs. MESH|GEOMETRY control cases).
+//
+// WHY A SECOND FUNCTION RATHER THAN EITHER OBVIOUS ALTERNATIVE.
+//  - NOT by adding Mesh/Task to MVKShaderStage. That grows kMVKShaderStageCount, which sizes
+//    MVKShaderResourceBinding::stages[] and a family of per-stage arrays across the driver, and
+//    upstream owns that enum — a large, rebase-exposed change for a filtering bug.
+//  - NOT by widening mvkVkShaderStageFlagBitsFromMVKShaderStage() itself. It is an
+//    MVK_PUBLIC_SYMBOL declared in the public mvk_datatypes.h and typed VkShaderStageFlagBits;
+//    returning an OR of two bits from a single-bit enum would change a published contract for
+//    every caller, including ones that legitimately want one bit.
+// So the aliasing the PIPELINE already does (MVKPipeline.mm's mesh module populates on the
+// Geometry slot, the task module on the Vertex slot) is made available to the DESCRIPTOR path as
+// its own accessor, and the filters move to it.
+//
+// STRICTLY CONSERVATIVE, by construction: the returned mask is a SUPERSET of the single-bit form,
+// so a binding that was already visible to a slot stays visible. The only behaviour change is that
+// a MESH- or TASK-declared binding becomes visible on the slot that actually executes it — a
+// discarded offset becomes a written one, never the reverse. A layout shared with a real
+// geometry/vertex pipeline sees the same widening MVKPipeline.mm's push-constant fold already
+// applies there, and an unreferenced binding is dropped later by the converter's own usage
+// reflection (outIsUsedByShader), exactly as that fold's comment records.
+MVK_PUBLIC_SYMBOL VkShaderStageFlags mvkVkShaderStageFlagsFromMVKShaderStage(MVKShaderStage mvkStage) {
+	switch (mvkStage) {
+		case kMVKShaderStageVertex:		return VK_SHADER_STAGE_VERTEX_BIT   | VK_SHADER_STAGE_TASK_BIT_EXT;
+		case kMVKShaderStageGeometry:	return VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_MESH_BIT_EXT;
+		default:						return mvkVkShaderStageFlagBitsFromMVKShaderStage(mvkStage);
+	}
+}
+
+
 
 #undef mvkMTLWindingFromSpvExecutionMode
 MVK_PUBLIC_SYMBOL MTLWinding mvkMTLWindingFromSpvExecutionMode(uint32_t spvMode) {

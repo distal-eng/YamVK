@@ -65,7 +65,7 @@ public:
     }
 
 	/** Returns whether the memory is automatically coherent between device and host. */
-    inline bool isMemoryHostCoherent() { return (_mtlStorageMode == MTLStorageModeShared); }
+    inline bool isMemoryHostCoherent() { return (_mtlStorageMode.load(std::memory_order_acquire) == MTLStorageModeShared); }
 
     /** Returns whether this is a dedicated allocation. */
     inline bool isDedicatedAllocation() { return _isDedicated; }
@@ -121,14 +121,17 @@ public:
 	/** Returns the monotonic device-scoped ID of this memory allocation (ABA-immune for sparse aliasing). */
 	uint64_t getSparseMemoryID() const { return _sparseMemoryID; }
 
-
-#pragma mark Metal
-
 	/** Returns the Metal buffer underlying this memory allocation. */
-	id<MTLBuffer> getMTLBuffer() { return _mtlBuffer; }
+	id<MTLBuffer> getMTLBuffer() { return _mtlBuffer.load(std::memory_order_acquire); }
+
+	/**
+	 * Returns the Metal buffer underlying this memory allocation for explicit Metal export,
+	 * materializing it lazily on demand if eager whole-slab creation was skipped on a Private MTLHeap.
+	 */
+	id<MTLBuffer> exportMTLBuffer() MVK_EXCLUDES(_rezLock);
 
 	/** Returns the Metal heap underlying this memory allocation. */
-	id<MTLHeap> getMTLHeap() { return _mtlHeap; }
+	id<MTLHeap> getMTLHeap() { return _mtlHeap.load(std::memory_order_acquire); }
 
 	/** Returns the imported external memory handle types enabled on this allocation. */
 	inline VkExternalMemoryHandleTypeFlags getImportMemoryHandleTypes() const { return _importMemoryHandleTypes; }
@@ -152,16 +155,41 @@ public:
 		       _dedicatedBufferTag != nullptr &&
 		       _dedicatedBufferTag == static_cast<const void*>(buf);
 	}
+
+	/**
+	 * Returns true when this allocation may alias both buffer and image bindings
+	 * (on a placement heap or shared Metal buffer), or wraps an imported/exported Metal object.
+	 */
+	inline bool mayAliasBufferAndImage() const {
+		return (_hasBufferBindings.load(std::memory_order_acquire) &&
+				_hasImageBindings.load(std::memory_order_acquire)) ||
+			   _isHostMemImported || _importsMetalHeap || _importsMetalBuffer || _importsMetalTexture ||
+			   _exportsMetalObject || getExternalMemoryHandleTypes() != 0u;
+	}
+
+	/** Records that a sparse buffer or image has bound tiles against this memory allocation. */
+	inline void noteSparseBufferBinding() { _hasBufferBindings.store(true, std::memory_order_release); }
 	inline void noteSparseImageBinding() { _hasImageBindings.store(true, std::memory_order_release); }
 
 	/** Returns the Metal storage mode used by this memory allocation. */
-	MTLStorageMode getMTLStorageMode() { return _mtlStorageMode; }
+	MTLStorageMode getMTLStorageMode() { return _mtlStorageMode.load(std::memory_order_acquire); }
 
 	/** Returns the Metal CPU cache mode used by this memory allocation. */
 	MTLCPUCacheMode getMTLCPUCacheMode() { return _mtlCPUCacheMode; }
 
+	/** Returns true when this allocation must retain MTLHazardTrackingModeTracked. */
+	bool isTrackedMetalResourceRequired(MTLStorageMode effectiveStorageMode) const;
+	bool isTrackedMetalResourceRequired() const { return isTrackedMetalResourceRequired(_mtlStorageMode.load(std::memory_order_acquire)); }
+
+	/** Returns the Metal hazard tracking mode for this memory and its MTLHeap/MTLBuffer. */
+	MTLHazardTrackingMode getMTLHazardTrackingMode(MTLStorageMode effectiveStorageMode) const;
+	MTLHazardTrackingMode getMTLHazardTrackingMode() const { return getMTLHazardTrackingMode(_mtlStorageMode.load(std::memory_order_acquire)); }
+
 	/** Returns the Metal resource options used by this memory allocation. */
-	MTLResourceOptions getMTLResourceOptions() { return mvkMTLResourceOptions(_mtlStorageMode, _mtlCPUCacheMode); }
+	MTLResourceOptions getMTLResourceOptions() const {
+		MTLStorageMode storageMode = _mtlStorageMode.load(std::memory_order_acquire);
+		return mvkMTLResourceOptionsWithHazardTracking(mvkMTLResourceOptions(storageMode, _mtlCPUCacheMode), getMTLHazardTrackingMode(storageMode));
+	}
 
 	/** Returns the Metal texture underlying this memory allocation. */
 	id<MTLTexture> getMTLTexture() { return _mtlTexture; }
@@ -171,7 +199,8 @@ public:
 	/** Constructs an instance for the specified device. */
 	MVKDeviceMemory(MVKDevice* device,
 					const VkMemoryAllocateInfo* pAllocateInfo,
-					const VkAllocationCallbacks* pAllocator);
+					const VkAllocationCallbacks* pAllocator,
+					bool forceTracked = false);
 
     ~MVKDeviceMemory() override;
 
@@ -188,11 +217,22 @@ protected:
 	VkResult addImageMemoryBinding(MVKImageMemoryBinding* mvkImg);
 	static void removeImageMemoryBinding(MVKDeviceMemory** pMem, MVKImageMemoryBinding* mvkImg);
 	static void detachDedicatedDonor(MVKDeviceMemory* const* pMem, const MVKImage* img);
-	bool ensureMTLHeap();
-	bool ensureMTLBuffer();
+	/*  — `promoteMemoryless` is the caller saying "I need a REAL placement heap, not the
+	 * silent success". ensureMTLHeap() answers true WITHOUT creating a heap for any storage mode
+	 * that is not Private or Shared on Apple silicon, and memoryless is exactly that; the only
+	 * caller that cannot live with that answer is MVKImagePlane::getMTLTexture()'s force-placement
+	 * arm for 2D-view-on-3D and block-texel images, whose views ARE heap aliases. With the flag,
+	 * a memoryless allocation is promoted to Private and a heap is built. LAZILY_ALLOCATED is a
+	 * permission to defer the backing store, never an obligation to have none, so the promotion is
+	 * spec-legal; it is confined to the images that cannot exist without a heap. */
+	bool ensureMTLHeap(bool promoteMemoryless = false) MVK_EXCLUDES(_heapLock);
+	void promoteMemorylessStorageMode() MVK_EXCLUDES(_heapLock);
+	bool ensureMTLBuffer() MVK_EXCLUDES(_rezLock);
+	bool ensureMTLBufferLocked() MVK_REQUIRES(_rezLock);
 	bool ensureHostMemory();
 	void freeHostMemory();
-	MVKResource* getDedicatedResource();
+	const void* getDedicatedResource() const { return _dedicatedBufferTag ? _dedicatedBufferTag : _dedicatedImageTag; }
+	id<MTLTexture> newDedicatedOwnerMTLTexture(uint8_t planeIndex, MTLPixelFormat mtlPixFmt, bool requirePrivateBacking, bool bypassEmptyBindingGuard, bool* pMayHaveIOSurface, bool* pDonorUnavailable) MVK_EXCLUDES(_rezLock);
 	void initExternalMemory(MVKImage* dedicatedImage, bool wantsHeap);
 
 	MVKSmallVector<MVKBuffer*, 4> _buffers;
@@ -212,16 +252,14 @@ protected:
 	// we have no access to that memory unless we store a reference to that MTLTexture.
 	// This allows us to be able to export said texture when the user requests so from a
 	// VkDeviceMemory object.
-	union {
-		id<MTLBuffer> _mtlBuffer = nil;
-		id<MTLTexture> _mtlTexture;
-	};
-	id<MTLHeap> _mtlHeap = nil;
+	std::atomic<id<MTLBuffer>> _mtlBuffer{nil};
+	id<MTLTexture> _mtlTexture = nil;
+	std::atomic<id<MTLHeap>> _mtlHeap{nil};
 	void* _pMemory = nullptr;
 	void* _pHostMemory = nullptr;
 	VkMemoryPropertyFlags _vkMemPropFlags;
 	VkMemoryAllocateFlags _vkMemAllocFlags;
-	MTLStorageMode _mtlStorageMode;
+	std::atomic<MTLStorageMode> _mtlStorageMode;
 	MTLCPUCacheMode _mtlCPUCacheMode;
 	bool _isDedicated = false;
 	bool _forceTracked = false;
@@ -230,7 +268,7 @@ protected:
 	bool _importsMetalTexture = false;
 	bool _exportsMetalObject = false;
 	bool _isHostMemImported = false;
-	VkExternalMemoryHandleTypeFlags _externalMemoryHandleType = 0u;
+	std::atomic<bool> _hasBufferBindings{false};
 	std::atomic<bool> _hasImageBindings{false};
 	VkExternalMemoryHandleTypeFlags _importMemoryHandleTypes = 0u;
 	VkExternalMemoryHandleTypeFlags _exportMemoryHandleTypes = 0u;

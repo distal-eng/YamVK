@@ -325,8 +325,12 @@ protected:
 class MVKSamplerReductionCompileSink : public MVKVulkanAPIDeviceObject {
 
 public:
+	VkObjectType getVkObjectType() override { return VK_OBJECT_TYPE_PIPELINE; }
+	VkDebugReportObjectTypeEXT getVkDebugReportObjectType() override { return VK_DEBUG_REPORT_OBJECT_TYPE_PIPELINE_EXT; }
+	MVKSamplerReductionCompileSink(MVKDevice* device) : MVKVulkanAPIDeviceObject(device) {}
 
 protected:
+	void propagateDebugName() override {}
 };
 
 /** Per-(set, binding) sampler lowering needs reflected from SPIR-V for a specific entry point. */
@@ -377,6 +381,12 @@ public:
 	 * Computed once at creation; immutable thereafter (lock-free, zero LZFSE decompression).
 	 */
 	bool hasSubpassInput() const { return _hasSubpassInput; }
+
+	/** Returns true if this module was created directly from precompiled or source MSL. */
+	bool hasDirectMSLLibrary() const { return _directMSLLibrary != nullptr; }
+
+	void prepareShaderConfig(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+							 const VkSpecializationInfo* pSpecializationInfo) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 
 	/**
 	 * Populates pShaderConfig->fixedSpecConstants with canonicalized first-wins scalar

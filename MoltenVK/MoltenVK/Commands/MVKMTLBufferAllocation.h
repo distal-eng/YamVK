@@ -134,6 +134,9 @@ public:
     /** Returns a new allocation (without mutual exclusion). */
     MVKMTLBufferAllocation* acquireAllocationUnlocked();
 
+	/** Releases all backing MTLBuffers whose allocations are entirely idle (allocationCount == 0). */
+	void trimUnused();
+
 	/** Returns the Vulkan API opaque object controlling this object. */
 	MVKVulkanAPIObject* getVulkanAPIObject() override { return _device->getVulkanAPIObject(); };
 
@@ -190,6 +193,9 @@ public:
      * the returnToPool() function on the returned instance.
      */
     MVKMTLBufferAllocation* acquireMTLBufferRegion(NSUInteger length);
+
+	/** Releases idle bucket MTLBuffers across all region pools while retaining emergency allocations. */
+	void trimUnused();
 
     /**
      * Configures this instance to dispense MVKMTLBufferAllocation up to the specified

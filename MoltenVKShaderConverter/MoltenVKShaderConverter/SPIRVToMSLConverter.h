@@ -147,6 +147,30 @@ namespace mvk {
 	} DescriptorBinding;
 
 	/**
+	 * Identifies a SPIR-V resource binding used by the shader through CompilerMSL's automatic
+	 * fallback index assignment (when no explicit MSLResourceBinding was supplied in the
+	 * configuration). Recorded separately from resourceBindings so identical repeat pre-convert
+	 * queries remain cache hits while conflicting explicit layouts miss cleanly.
+	 *
+	 * THIS STRUCT IS STREAMED OUT AS PART OF THE PIPELINE CACHE.
+	 * CHANGES TO THIS STRUCT SHOULD BE CAPTURED IN THE STREAMING LOGIC OF THE PIPELINE CACHE.
+	 */
+	typedef struct MSLFallbackUsedBinding {
+		spv::ExecutionModel stage = spv::ExecutionModelMax;
+		uint32_t descriptorSet = 0;
+		uint32_t binding = 0;
+
+		bool matchesExplicit(const SPIRV_CROSS_NAMESPACE::MSLResourceBinding& rb) const {
+			return stage == rb.stage && descriptorSet == rb.desc_set && binding == rb.binding;
+		}
+
+		bool operator==(const MSLFallbackUsedBinding& other) const {
+			return stage == other.stage && descriptorSet == other.descriptorSet && binding == other.binding;
+		}
+	} MSLFallbackUsedBinding;
+	static_assert(sizeof(MSLFallbackUsedBinding) == 12, "MSLFallbackUsedBinding layout changed; update Cereal archive padding.");
+
+	/**
 	 * Maps one SPIR-V InputAttachmentIndex (0..254) to a Metal [[color(N)]] slot (0..7)
 	 * for multi-subpass color framebuffer fetch and VK_KHR_dynamic_rendering_local_read.
 	 *
@@ -206,6 +230,7 @@ namespace mvk {
 		 by MVKShaderModule only for modules that HAVE such arrays; empty otherwise, leaving
 		 conversion identity (and cache keys) untouched. Part of conversion identity. */
 		std::vector<std::pair<uint32_t, uint32_t>> fixedSpecConstants;
+		std::vector<MSLFallbackUsedBinding> outFallbackUsedBindings;
 		MSLFramebufferFetchSlotMap fbFetchSlotMap;
 
 
@@ -318,8 +343,18 @@ namespace mvk {
 		bool needsDrawId = false;
 		bool usesPhysicalStorageBufferAddressesCapability = false;
 
+		bool emitsMeshSlabDispatch = false;
+		bool needsMeshSlabSpecConstant = false;
 		bool hasDemotedFramebufferFetchInput = false;
 		std::map<uint32_t, MSLSpecializationMacroInfo> specializationMacros;
+
+		// Mesh shader (VK_EXT_mesh_shader): taskPayloadSize is the reflected reachable
+		// TaskPayloadWorkgroupEXT byte size of a TASK module (0 for a mesh module or a task with
+		// no reachable payload — the PSO's payloadMemoryLength). meshSlabSpecConstantID is the
+		// dynamic [[function_constant]] index in [0..65535] allocated when needsMeshSlabSpecConstant
+		// is true (0 when omitted on zero-grid-builtin mesh-only shaders).
+		uint32_t taskPayloadSize = 0;
+		uint32_t meshSlabSpecConstantID = 0;
 
 	} SPIRVToMSLConversionResultInfo;
 

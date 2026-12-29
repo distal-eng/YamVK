@@ -118,6 +118,9 @@ public:
 	/** Returns whether this buffer is suballocated from a Metal placement heap. */
 	inline bool hasMTLHeap() { return _deviceMemory && _deviceMemory->getMTLHeap() != nil; }
 
+	/** Returns whether this buffer's backing memory may alias an image (heap, shared buffer, sparse, or external). */
+	inline bool mayAliasImageMemory() const { return _isSparse || _isSparseAliased || (_deviceMemory && _deviceMemory->mayAliasBufferAndImage()); }
+
 
 	/** Returns the GPU address for this MTLBuffer, respecting its offset. */
 	uint64_t getMTLBufferGPUAddress();
@@ -174,6 +177,12 @@ public:
 
     /** Returns a Metal texture that overlays this buffer view. */
     id<MTLTexture> getMTLTexture();
+
+    /** Returns the cached Metal GPU resource ID of the buffer-view texture. */
+    MTLResourceID getMTLResourceID();
+
+    /** Returns the cached Metal GPU texel buffer address (including offset) of the buffer-view texture. */
+    uint64_t getMTLTexelBufferGPUAddress();
 
 
 #pragma mark Construction

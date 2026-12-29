@@ -156,11 +156,37 @@ void MVKMTLBufferAllocationPool::trimUnusedUnlocked(MVKSmallVector<id<MTLBuffer>
     _nextOffset = _mtlBufferLength;
 }
 
+void MVKMTLBufferAllocationPool::trimUnused() {
+    MVKSmallVector<id<MTLBuffer>, 8> buffersToRelease;
+    {
+        if (_isThreadSafe) {
+            std::lock_guard<std::mutex> lock(_lock);
+            trimUnusedUnlocked(buffersToRelease);
+        } else {
+            trimUnusedUnlocked(buffersToRelease);
+        }
+    }
+    MVKDevice* mvkDev = getDevice();
+    for (id<MTLBuffer> buf : buffersToRelease) {
+        mvkDev->releaseResidencyAllocation(buf);
+    }
+}
+
 MVKMTLBufferAllocationPool::~MVKMTLBufferAllocationPool() {
     for (uint32_t bufferIndex = 0; bufferIndex < _mtlBuffers.size(); ++bufferIndex) {
 		getDevice()->releaseResidencyAllocation(_mtlBuffers[bufferIndex].mtlBuffer);
     }
     _mtlBuffers.clear();
+}
+
+
+#pragma mark -
+#pragma mark MVKMTLBufferAllocator
+
+void MVKMTLBufferAllocator::trimUnused() {
+    for (MVKMTLBufferAllocationPool* pool : _regionPools) {
+        if (pool) { pool->trimUnused(); }
+    }
 }
 
 MVKMTLBufferAllocation* MVKMTLBufferAllocator::acquireMTLBufferRegion(NSUInteger length) {

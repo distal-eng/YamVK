@@ -261,6 +261,18 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
 			!containsMatching(resourceBindings, rb)) { return false; }
 	}
 
+	auto hasExplicitBinding = [](const vector<MSLResourceBinding>& list, const MSLFallbackUsedBinding& fb) {
+		for (const auto& rb : list) {
+			if (fb.matchesExplicit(rb.resourceBinding)) { return true; }
+		}
+		return false;
+	};
+	for (const auto& fb : outFallbackUsedBindings) {
+		if (fb.stage == srStage && hasExplicitBinding(other.resourceBindings, fb)) { return false; }
+	}
+	for (const auto& fb : other.outFallbackUsedBindings) {
+		if (fb.stage == srStage && hasExplicitBinding(resourceBindings, fb)) { return false; }
+	}
 	if (options.mslOptions.argument_buffers) {
 		for (const auto& db : dynamicBufferDescriptors) {
 			if (db.stage == srStage &&
@@ -311,6 +323,7 @@ MVK_PUBLIC_SYMBOL void SPIRVToMSLConversionConfiguration::alignWith(const SPIRVT
         }
     }
 
+	outFallbackUsedBindings = srcContext.outFallbackUsedBindings;
 }
 
 
@@ -323,6 +336,271 @@ MVK_PUBLIC_SYMBOL void SPIRVToMSLConverter::setSPIRV(const uint32_t* spirvCode, 
 	} else {
 		_spirv.reset();
 	}
+}
+
+// Conservative MSL-natural size/alignment of a SPIR-V type (RT payloads, HitAttributes, and
+// TaskPayloadWorkgroupEXT): 3-component vectors count as 4 (MSL float3 is 16 bytes), matrices as
+// column arrays, arrays peel outermost-last and apply evaluated SpecId/OpSpecConstantOp bounds.
+// When honorExplicitLayout is true, explicit SPIR-V ArrayStride, Offset, and MatrixStride
+// decorations are folded via std::max so undecorated GLSL payload structs and explicit-layout
+// DXIL/Slang structs share one path without throwing. Uses uint64_t arithmetic clamped to
+// UINT32_MAX so huge arrays cannot wrap modulo 2^32 past maxTaskPayloadSize checks.
+static uint32_t mvkNaturalSPIRVTypeSize(const SPIRV_CROSS_NAMESPACE::Compiler& compiler,
+										uint32_t typeID,
+										uint32_t& alignOut,
+										bool honorExplicitLayout,
+										uint64_t leafMatrixFloorBytes = 0,
+										bool inStruct = false,
+										bool rowMajor = false) {
+	using namespace SPIRV_CROSS_NAMESPACE;
+	const auto& type = compiler.get_type(typeID);
+
+	if (!type.array.empty()) {
+		uint32_t dimCount = 1;
+		if (type.array_size_literal.back()) {
+			dimCount = type.array.back();
+		} else if (mvkMaybeGetSPV<SPIRConstant>(compiler, type.array.back()) ||
+		           mvkMaybeGetSPV<SPIRConstantOp>(compiler, type.array.back())) {
+			dimCount = compiler.evaluate_constant_u32(type.array.back());
+		}
+		uint32_t elemAlign = 0;
+		uint64_t elemSize = mvkNaturalSPIRVTypeSize(compiler, type.parent_type, elemAlign, honorExplicitLayout, leafMatrixFloorBytes, inStruct, rowMajor);
+		elemAlign = std::max(elemAlign, 1u);
+		uint64_t stride = (elemSize + elemAlign - 1) / elemAlign * elemAlign;
+		if (honorExplicitLayout && compiler.has_decoration(typeID, spv::DecorationArrayStride)) {
+			stride = std::max<uint64_t>(stride, compiler.get_decoration(typeID, spv::DecorationArrayStride));
+		}
+		alignOut = elemAlign;
+		uint64_t count = std::max(dimCount, 1u);
+		if (stride > 0 && count > UINT32_MAX / stride) { return UINT32_MAX; }
+		return (uint32_t)(stride * count);
+	}
+	if (type.pointer) {
+		alignOut = 8;
+		return 8;
+	}
+	if (type.basetype == SPIRType::Struct) {
+		if (type.member_types.empty()) {
+			alignOut = 1;
+			return 1;
+		}
+		uint64_t endOffset = 0;
+		uint32_t maxAlign = 1;
+		for (uint32_t mbrIdx = 0; mbrIdx < type.member_types.size(); mbrIdx++) {
+			uint32_t mbrTypeID = type.member_types[mbrIdx];
+			bool mbrRowMajor = compiler.has_member_decoration(type.self, mbrIdx, spv::DecorationRowMajor);
+			uint64_t matFloor = 0;
+			if (honorExplicitLayout && compiler.has_member_decoration(type.self, mbrIdx, spv::DecorationMatrixStride)) {
+				const auto& mbrType = compiler.get_type(mbrTypeID);
+				uint64_t matStride = compiler.get_member_decoration(type.self, mbrIdx, spv::DecorationMatrixStride);
+				uint64_t matCols = mbrRowMajor ? mbrType.vecsize : mbrType.columns;
+				matFloor = matStride * std::max<uint64_t>(matCols, 1u);
+			}
+			uint32_t mbrAlign = 0;
+			uint64_t mbrSize = mvkNaturalSPIRVTypeSize(compiler, mbrTypeID, mbrAlign, honorExplicitLayout, matFloor, true, mbrRowMajor);
+			mbrAlign = std::max(mbrAlign, 1u);
+			uint64_t offset = (endOffset + mbrAlign - 1) / mbrAlign * mbrAlign;
+			if (honorExplicitLayout && compiler.has_member_decoration(type.self, mbrIdx, spv::DecorationOffset)) {
+				uint64_t explicitOffset = compiler.get_member_decoration(type.self, mbrIdx, spv::DecorationOffset);
+				offset = std::max(offset, explicitOffset);
+			}
+			endOffset = (offset > UINT32_MAX - mbrSize) ? (uint64_t)UINT32_MAX : std::max(endOffset, offset + mbrSize);
+			maxAlign = std::max(maxAlign, mbrAlign);
+		}
+		alignOut = maxAlign;
+		uint64_t total = (endOffset + maxAlign - 1) / maxAlign * maxAlign;
+		return (uint32_t)std::min<uint64_t>(total, UINT32_MAX);
+	}
+	uint32_t scalarSize = (type.basetype == SPIRType::Boolean && inStruct) ? 2u : std::max(type.width / 8, 1u);
+	uint32_t mslVecSize = (rowMajor && type.columns > 1) ? type.columns : type.vecsize;
+	uint32_t mslCols = (rowMajor && type.columns > 1) ? type.vecsize : std::max(type.columns, 1u);
+	uint32_t comps = mslVecSize == 3 ? 4 : mslVecSize;
+	comps = std::max(comps, 1u);
+	alignOut = scalarSize * comps;
+	uint64_t total = std::max<uint64_t>((uint64_t)alignOut * mslCols, leafMatrixFloorBytes);
+	return (uint32_t)std::min<uint64_t>(total, UINT32_MAX);
+}
+
+// Computes the TaskPayloadWorkgroupEXT byte size of the compiled TaskEXT module after
+// fixedSpecConstants have already been applied to pMSLCompiler's IR. Replaces the broken
+// get_active_interface_variables() + get_declared_struct_size() query: SPIRV-Cross excludes
+// TaskPayloadWorkgroupEXT from storage_class_is_interface(), and get_declared_struct_size()
+// throws on GLSL taskPayloadSharedEXT structs lacking DecorationOffset.
+static uint32_t mvkReflectTaskPayloadByteSize(const SPIRV_CROSS_NAMESPACE::CompilerMSL& compiler,
+											  const mvk::SPIRVToMSLConversionConfiguration& shaderConfig) {
+	using namespace SPIRV_CROSS_NAMESPACE;
+	auto varPayloadSize = [&](uint32_t vid) -> uint32_t {
+		const auto& varType = compiler.get_type_from_variable(vid);
+		uint32_t dataTypeID = (varType.pointer && varType.parent_type)
+			? varType.parent_type
+			: variant_get<SPIRVariable>(compiler.get_ir().ids[vid]).basetype;
+		uint32_t align = 1;
+		return mvkNaturalSPIRVTypeSize(compiler, dataTypeID, align, true);
+	};
+
+	uint32_t payloadSize = 0;
+	if (shaderConfig.options.hasEntryPoint()) {
+		const std::string& epName = shaderConfig.options.entryPointName;
+		const auto& ep = compiler.get_entry_point(epName, shaderConfig.options.entryPointStage);
+		std::unordered_set<uint32_t> epPayloadVars;
+		// Populate epPayloadVars exclusively from instructions statically reachable from
+		// ep.self (not unconditionally from ep.interface_variables) so SPIR-V 1.4+ task shaders that
+		// declare an unreferenced TaskPayloadWorkgroupEXT variable reflect 0 B instead of reserving
+		// up to 16 KiB of AGX object->mesh payload ring memory, while still finding all live
+		// references in pre-1.4 and 1.4+ modules without pulling in sibling entry-point variables.
+		const auto& ir = compiler.get_ir();
+		std::unordered_set<uint32_t> visitedFuncs;
+		std::vector<uint32_t> worklist;
+		if (ep.self && visitedFuncs.insert(ep.self).second) { worklist.push_back(ep.self); }
+		auto recordPayloadVar = [&](uint32_t candID) {
+			if (candID < ir.ids.size()) {
+				if (const auto* pVar = mvkMaybeGetSPV<SPIRVariable>(compiler, candID)) {
+					if (pVar->storage == spv::StorageClassTaskPayloadWorkgroupEXT) {
+						epPayloadVars.insert(candID);
+					}
+				}
+			}
+		};
+		while (!worklist.empty()) {
+			uint32_t fnID = worklist.back();
+			worklist.pop_back();
+			const auto* pFn = mvkMaybeGetSPV<SPIRFunction>(compiler, fnID);
+			if (!pFn) { continue; }
+			for (uint32_t blkID : pFn->blocks) {
+				const auto* pBlk = mvkMaybeGetSPV<SPIRBlock>(compiler, blkID);
+				if (!pBlk) { continue; }
+				// spirv_parser.cpp moves OpEmitMeshTasksEXT and OpPhi out of pBlk->ops into
+				// pBlk->mesh.payload and pBlk->phi_variables, so inspect those fields directly.
+				if (pBlk->terminator == SPIRBlock::EmitMeshTasks && pBlk->mesh.payload) {
+					recordPayloadVar(pBlk->mesh.payload);
+				}
+				for (const auto& phi : pBlk->phi_variables) {
+					recordPayloadVar(phi.local_variable);
+					recordPayloadVar(phi.function_variable);
+				}
+				for (const auto& instr : pBlk->ops) {
+					if (instr.is_embedded()) { continue; }
+					const uint32_t* ops = ir.spirv.data() + instr.offset;
+					switch (instr.op) {
+						case spv::OpFunctionCall:
+							if (instr.length >= 3) {
+								uint32_t callee = ops[2];
+								if (callee && visitedFuncs.insert(callee).second) { worklist.push_back(callee); }
+								for (uint32_t k = 3; k < instr.length; k++) { recordPayloadVar(ops[k]); }
+							}
+							break;
+						case spv::OpStore:
+						case spv::OpAtomicStore:
+						case spv::OpAtomicFlagClear:
+							if (instr.length >= 1) { recordPayloadVar(ops[0]); }
+							break;
+						case spv::OpCopyMemory:
+						case spv::OpCopyMemorySized:
+							if (instr.length >= 2) { recordPayloadVar(ops[0]); recordPayloadVar(ops[1]); }
+							break;
+						case spv::OpSelect:
+							if (instr.length >= 5) { recordPayloadVar(ops[3]); recordPayloadVar(ops[4]); }
+							break;
+						case spv::OpLoad:
+						case spv::OpAccessChain:
+						case spv::OpInBoundsAccessChain:
+						case spv::OpPtrAccessChain:
+						case spv::OpInBoundsPtrAccessChain:
+						case spv::OpCopyObject:
+						case spv::OpArrayLength:
+						case spv::OpAtomicLoad:
+						case spv::OpAtomicExchange:
+						case spv::OpAtomicCompareExchange:
+						case spv::OpAtomicCompareExchangeWeak:
+						case spv::OpAtomicIIncrement:
+						case spv::OpAtomicIDecrement:
+						case spv::OpAtomicIAdd:
+						case spv::OpAtomicISub:
+						case spv::OpAtomicSMin:
+						case spv::OpAtomicUMin:
+						case spv::OpAtomicSMax:
+						case spv::OpAtomicUMax:
+						case spv::OpAtomicAnd:
+						case spv::OpAtomicOr:
+						case spv::OpAtomicXor:
+						case spv::OpAtomicFAddEXT:
+						case spv::OpAtomicFMinEXT:
+						case spv::OpAtomicFMaxEXT:
+						case spv::OpAtomicFlagTestAndSet:
+							if (instr.length >= 3) { recordPayloadVar(ops[2]); }
+							break;
+						default:
+							break;
+					}
+				}
+			}
+		}
+		for (uint32_t vid : epPayloadVars) {
+			payloadSize = std::max(payloadSize, varPayloadSize(vid));
+		}
+	} else {
+		compiler.get_ir().for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable& var) {
+			if (var.storage != spv::StorageClassTaskPayloadWorkgroupEXT) { return; }
+			payloadSize = std::max(payloadSize, varPayloadSize(vid));
+		});
+	}
+	return payloadSize;
+}
+
+// Mesh shader (VK_EXT_mesh_shader): an APP-supplied MeshEXT/TaskEXT module takes the STOCK
+// spirv-cross mesh/object path (no GS transform). Runs the mandatory pre-compile fixups + reflection
+// + structured rejects (never garbage). Must be called AFTER set_entry_point and BEFORE compile().
+// Returns false (with resultLog set) on a structured reject.
+static bool prepareAppMeshModule(CompilerMSL* pMSLCompiler,
+								 SPIRVToMSLConversionConfiguration& shaderConfig,
+								 SPIRVToMSLConversionResult& conversionResult) {
+	const bool isMesh = (shaderConfig.options.entryPointStage == ExecutionModelMeshEXT);
+
+	if (isMesh) {
+		// Declared output caps. Metal mesh<> compiles to <=256 verts / <=512 prims; we advertise the
+		// spec minima 256/256, so a module exceeding either exceeds the advertised limit -> reject.
+		uint32_t outV = pMSLCompiler->get_execution_mode_argument(ExecutionModeOutputVertices);
+		uint32_t outP = pMSLCompiler->get_execution_mode_argument(ExecutionModeOutputPrimitivesEXT);
+		if (outV > 256) {
+			conversionResult.resultLog += "\nMesh shader declares " + std::to_string(outV) +
+				" output vertices, exceeding the maxMeshOutputVertices limit (256).\n";
+			return false;
+		}
+		if (outP > 256) {
+			conversionResult.resultLog += "\nMesh shader declares " + std::to_string(outP) +
+				" output primitives, exceeding the maxMeshOutputPrimitives limit (256).\n";
+			return false;
+		}
+
+		pMSLCompiler->update_active_builtins();
+		// gl_DrawID in the mesh stage: the stock backend's spvDrawIndex emulation works here since
+		// the wrapper's local matches the variable's declared type (an int-vs-uint argument-lift mismatch
+		// was an int-vs-uint arg-lift mismatch, fixed in spirv_msl.cpp); needsDrawId reflection below
+		// makes MoltenVK bind the per-draw index buffer at the mesh stage.
+		// Per-primitive shading rate is not exposed (primitiveFragmentShadingRateMeshShader = 0).
+		if (pMSLCompiler->has_active_builtin(BuiltInPrimitiveShadingRateKHR, StorageClassOutput)) {
+			conversionResult.resultLog += "\nMesh shader writes PrimitiveShadingRate, which is not "
+				"supported (primitiveFragmentShadingRateMeshShader is not enabled).\n";
+			return false;
+		}
+	} else {
+		// TASK (Metal object) stage. Reflect the TaskPayloadWorkgroupEXT
+		// byte size for the PSO's payloadMemoryLength (0 when no payload is declared so Metal does
+		// not reserve 16 KiB per object threadgroup unnecessarily). Metal caps the payload at 16384
+		// (matching maxTaskPayloadSize); reject a larger declared payload rather than
+		// let the PSO fail with Metal's message.
+		uint32_t payloadSize = mvkReflectTaskPayloadByteSize(*pMSLCompiler, shaderConfig);
+		if (payloadSize > 16384) {
+			conversionResult.resultLog += "\nTask shader declares a " + std::to_string(payloadSize) +
+				"-byte payload, exceeding the maxTaskPayloadSize limit (16384).\n";
+			return false;
+		}
+		conversionResult.resultInfo.taskPayloadSize = payloadSize;
+	}
+	// NOTE: arrayed (T x[][N]) / matrix (matN) per-vertex/primitive outputs (composite-IO
+	// upstream FIXME) currently fall through to a clean Metal compile error at PSO creation (a
+	// pipeline failure, not garbage); a dedicated structured reject is a documented refinement.
+	return true;
 }
 
 MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -372,6 +650,10 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 	// Cull-to-clip lowering: the cull->clip pass reports which clip elements are CULL-born; the MSL
 	// backend saturates them at end of main so the hardware slot gets cull, not clip, semantics.
 	uint32_t cullSatFirst = 0xFFFFFFFFu, cullSatEnd = 0;
+	shaderConfig.outFallbackUsedBindings.clear();
+	conversionResult.resultInfo.emitsMeshSlabDispatch = false;
+	conversionResult.resultInfo.needsMeshSlabSpecConstant = false;
+	conversionResult.resultInfo.meshSlabSpecConstantID = 0;
 
 #ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
 	try {
@@ -464,6 +746,66 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 				}
 			}
 		}
+		// Unified LocalSizeId folding: when all three LocalSizeId operands have zero
+		// remaining live DecorationSpecId leaves (literal constants or baked OpSpecConstantOp),
+		// fold ExecutionModeLocalSizeId -> ExecutionModeLocalSize on Mesh/Task or whenever any
+		// dimension is a SPIRConstantOp. Mixed (SpecId0, baked SpecId1 * 2, 1) keeps LocalSizeId
+		// so CompilerMSL's unified wg_size_deferred emits constant uint3 gl_WorkGroupSize.
+		if (pMSLCompiler->get_execution_mode_bitset().get(ExecutionModeLocalSizeId)) {
+			uint32_t idx = pMSLCompiler->get_execution_mode_argument(ExecutionModeLocalSizeId, 0);
+			uint32_t idy = pMSLCompiler->get_execution_mode_argument(ExecutionModeLocalSizeId, 1);
+			uint32_t idz = pMSLCompiler->get_execution_mode_argument(ExecutionModeLocalSizeId, 2);
+			std::unordered_set<uint32_t> visited;
+			std::function<bool(uint32_t)> hasLiveSpecLeaf = [&](uint32_t id) -> bool {
+				if (!id || !visited.insert(id).second) { return false; }
+				if (const auto* sc = mvkMaybeGetSPV<SPIRConstant>(*pMSLCompiler, id)) {
+					return sc->specialization && pMSLCompiler->has_decoration(id, spv::DecorationSpecId);
+				}
+				if (const auto* op = mvkMaybeGetSPV<SPIRConstantOp>(*pMSLCompiler, id)) {
+					for (uint32_t arg : op->arguments) {
+						if (hasLiveSpecLeaf(arg)) { return true; }
+					}
+				}
+				return false;
+			};
+			auto isConstOp = [&](uint32_t id) -> bool {
+				return id && mvkMaybeGetSPV<SPIRConstantOp>(*pMSLCompiler, id) != nullptr;
+			};
+			const bool isMeshOrTask = (shaderConfig.options.entryPointStage == ExecutionModelMeshEXT ||
+									   shaderConfig.options.entryPointStage == ExecutionModelTaskEXT);
+			visited.clear();
+			const bool anyLiveSpec = hasLiveSpecLeaf(idx) || hasLiveSpecLeaf(idy) || hasLiveSpecLeaf(idz);
+			if (!anyLiveSpec && (isMeshOrTask || isConstOp(idx) || isConstOp(idy) || isConstOp(idz))) {
+				uint32_t wgSize[3] = { 1, 1, 1 };
+				if (shaderConfig.options.hasEntryPoint()) {
+					const std::string& epName = shaderConfig.options.entryPointName;
+					const auto& spvEP = pMSLCompiler->get_entry_point(epName, shaderConfig.options.entryPointStage);
+					mvkEvaluateEntryPointWorkgroupSize(*pMSLCompiler, spvEP, wgSize);
+				} else {
+					const auto& eps = pMSLCompiler->get_entry_points_and_stages();
+					if (!eps.empty()) {
+						const auto& spvEP = pMSLCompiler->get_entry_point(eps[0].name, eps[0].execution_model);
+						mvkEvaluateEntryPointWorkgroupSize(*pMSLCompiler, spvEP, wgSize);
+					}
+				}
+				pMSLCompiler->unset_execution_mode(ExecutionModeLocalSizeId);
+				pMSLCompiler->set_execution_mode(ExecutionModeLocalSize,
+												 std::max(wgSize[0], 1u),
+												 std::max(wgSize[1], 1u),
+												 std::max(wgSize[2], 1u));
+			}
+		}
+
+		// Mesh shader: an APP-supplied mesh/task module (NOT a lowered GS — that path sets its own
+		// LocalSize + reflection above) needs the LocalSizeId resolve + reflection + structured rejects.
+		if ((shaderConfig.options.entryPointStage == ExecutionModelMeshEXT ||
+			 shaderConfig.options.entryPointStage == ExecutionModelTaskEXT) && !gsLoweredToMesh) {
+			if ( !prepareAppMeshModule(pMSLCompiler, shaderConfig, conversionResult) ) {
+				delete pMSLCompiler;
+				return false;
+			}
+		}
+
 		// Set up tessellation parameters if needed.
 		if (shaderConfig.options.entryPointStage == ExecutionModelTessellationControl ||
 			shaderConfig.options.entryPointStage == ExecutionModelTessellationEvaluation) {
@@ -554,7 +896,10 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 		}
 
 		conversionResult.msl = pMSLCompiler->compile();
+		conversionResult.resultInfo.emitsMeshSlabDispatch = pMSLCompiler->emits_mesh_slab_dispatch();
+		conversionResult.resultInfo.needsMeshSlabSpecConstant = pMSLCompiler->needs_mesh_slab_spec_constant();
 		conversionResult.resultInfo.hasDemotedFramebufferFetchInput = pMSLCompiler->has_demoted_msl_framebuffer_fetch_subpass_input();
+		conversionResult.resultInfo.meshSlabSpecConstantID = pMSLCompiler->get_mesh_slab_spec_constant_id();
 
         if (shouldLogMSL) { logSource(conversionResult.resultLog, conversionResult.msl, "MSL", "Converted"); }
 
@@ -652,6 +997,54 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			}
 		}
 
+		// Record any active SPIR-V descriptor/push-constant binding that had no explicit
+		// entry in shaderConfig.resourceBindings (and thus took CompilerMSL's fallback index),
+		// without mutating resourceBindings so repeat identical pre-convert queries remain hits.
+		if (wasConverted) {
+			auto hasExplicitRB = [&](uint32_t descSet, uint32_t binding) -> bool {
+				for (const auto& ctxRB : shaderConfig.resourceBindings) {
+					const auto& rbb = ctxRB.resourceBinding;
+					if (rbb.stage == rbMatchStage && rbb.desc_set == descSet && rbb.binding == binding) {
+						return true;
+					}
+				}
+				return false;
+			};
+			auto recordFallback = [&](uint32_t descSet, uint32_t binding) {
+				if (gsLoweredToMesh && descSet == gsSyntheticDescriptorSet) { return; }
+				if (hasExplicitRB(descSet, binding)) { return; }
+				MSLFallbackUsedBinding fb{ rbMatchStage, descSet, binding };
+				if (!contains(shaderConfig.outFallbackUsedBindings, fb)) {
+					shaderConfig.outFallbackUsedBindings.push_back(fb);
+				}
+			};
+			const auto activeVars = pMSLCompiler->get_active_interface_variables();
+			const ShaderResources activeRes = pMSLCompiler->get_shader_resources(activeVars);
+			auto scanResources = [&](const SmallVector<Resource>& list) {
+				for (const auto& res : list) {
+					uint32_t descSet = pMSLCompiler->get_decoration(res.id, spv::DecorationDescriptorSet);
+					uint32_t binding = pMSLCompiler->get_decoration(res.id, spv::DecorationBinding);
+					recordFallback(descSet, binding);
+				}
+			};
+			scanResources(activeRes.uniform_buffers);
+			scanResources(activeRes.storage_buffers);
+			scanResources(activeRes.sampled_images);
+			scanResources(activeRes.separate_images);
+			scanResources(activeRes.separate_samplers);
+			scanResources(activeRes.storage_images);
+			for (const auto& res : activeRes.subpass_inputs) {
+				if (pMSLCompiler->is_msl_subpass_input_framebuffer_fetched(res.id)) { continue; }
+				uint32_t descSet = pMSLCompiler->get_decoration(res.id, spv::DecorationDescriptorSet);
+				uint32_t binding = pMSLCompiler->get_decoration(res.id, spv::DecorationBinding);
+				recordFallback(descSet, binding);
+			}
+			scanResources(activeRes.atomic_counters);
+			scanResources(activeRes.acceleration_structures);
+			if (!activeRes.push_constant_buffers.empty()) {
+				recordFallback(SPIRV_CROSS_NAMESPACE::kPushConstDescSet, SPIRV_CROSS_NAMESPACE::kPushConstBinding);
+			}
+		}
 	}
 
 	delete pMSLCompiler;

@@ -174,6 +174,26 @@ id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdClearMTLRenderPipeli
 	return rps;
 }
 
+id<MTLRenderPipelineState> MVKCommandResourceFactory::newCmdResolveDSAttachmentMTLRenderPipelineState(const MVKRPSKeyResolveDSAtt& rpsKey, MVKVulkanAPIDeviceObject* owner) {
+	const bool isLayered = (rpsKey.flags & kMVKResolveDSKeyFlagLayered) != 0;
+	id<MTLFunction> vtxFunc = newResolveDSVertFunction(rpsKey);			// temp retain
+	id<MTLFunction> fragFunc = newResolveDSFragFunction(rpsKey);		// temp retain
+	MTLRenderPipelineDescriptor* plDesc = [MTLRenderPipelineDescriptor new];	// temp retain
+	owner->setMetalObjectLabel(plDesc, @"ResolveDepthStencilAttachments");
+	plDesc.rasterSampleCount = 1;
+	if (isLayered) {
+		plDesc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+	}
+	if (rpsKey.depthMTLPixelFormat != MTLPixelFormatInvalid) {
+		plDesc.depthAttachmentPixelFormat = (MTLPixelFormat)rpsKey.depthMTLPixelFormat;
+	}
+	if (rpsKey.stencilMTLPixelFormat != MTLPixelFormatInvalid) {
+		plDesc.stencilAttachmentPixelFormat = (MTLPixelFormat)rpsKey.stencilMTLPixelFormat;
+	}
+
+	return compileAndReleaseMTLRenderPipelineState(plDesc, vtxFunc, fragFunc, owner);
+}
+
 id<MTLFunction> MVKCommandResourceFactory::newResolveDSVertFunction(const MVKRPSKeyResolveDSAtt& rpsKey) {
 	@autoreleasepool {
 		const bool isLayered = (rpsKey.flags & kMVKResolveDSKeyFlagLayered) != 0;
@@ -697,7 +717,11 @@ MVKBuffer* MVKCommandResourceFactory::newMVKBuffer(MVKBufferDescriptorData& buff
     	.allocationSize = buffData.size,
     	.memoryTypeIndex = _device->getVulkanMemoryTypeIndex(MTLStorageModePrivate),
     };
-    buffMem = _device->allocateMemory(&allocInfo, nullptr);
+    // Invariant : internal scratch buffer pools suballocate across commands without
+    // Vulkan barriers tracking individual scratch slices; keep forceTracked=true by default.
+    const bool forceTracked = !false;
+    mvkLogOccupancyObs("scratch_pool kind=temp_buf hazard=%s\n", forceTracked ? "tracked" : "untracked");
+    buffMem = _device->allocateMemory(&allocInfo, nullptr, forceTracked);
     mvkBuff->bindDeviceMemory(buffMem, 0);
     return mvkBuff;
 }
@@ -781,6 +805,20 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectPopulat
 	return newMTLComputePipelineState("cmdDrawIndirectPopulateIndexes", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdClampIndirectDrawCountMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdClampIndirectDrawCount", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdEncodeMeshDrawsICBMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	if ( !getPhysicalDevice()->supportsMeshShaders() ) { return nil; }
+	return newMTLComputePipelineState("cmdEncodeMeshDrawsICB", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdFinalizeMeshICBDualRangesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	if ( !getPhysicalDevice()->supportsMeshShaders() ) { return nil; }
+	return newMTLComputePipelineState("cmdFinalizeMeshICBDualRanges", owner);
+}
+
 id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdEncodeDrawsICBMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
 	return newMTLComputePipelineState("cmdEncodeDrawsICB", owner);
 }
@@ -826,6 +864,188 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newConvertUint8IndicesMTL
 
 id<MTLFunction> MVKCommandResourceFactory::newEmbeddedFunctionNamed(const char* funcName) {
 	return _mtlLibraryIsEmbedded ? newFunctionNamed(funcName) : nil;
+}
+
+id<MTLFunction> MVKCommandResourceFactory::newMeshICBObjectStubFunction() {
+	{
+		std::lock_guard<std::mutex> lock(_meshStubLock);
+		if (_meshICBObjectStubMTLFunction) {
+			return [_meshICBObjectStubMTLFunction retain];	// +1 owned by caller
+		}
+	}
+	id<MTLFunction> created = _mtlLibrary ? newFunctionNamed("mvkMeshICBObjectStub") : nil;	// +1 outside _meshStubLock
+	if ( !created ) { return nil; }
+	id<MTLFunction> winner = nil;
+	id<MTLFunction> duplicate = nil;
+	{
+		std::lock_guard<std::mutex> lock(_meshStubLock);
+		if ( !_meshICBObjectStubMTLFunction ) {
+			_meshICBObjectStubMTLFunction = created;			// +1 owned by cache
+			winner = [created retain];							// +1 owned by caller
+		} else {
+			winner = [_meshICBObjectStubMTLFunction retain];	// +1 owned by caller
+			duplicate = created;								// release race loser outside _meshStubLock
+		}
+	}
+	if (duplicate) { releaseMetalObjects(duplicate); }
+	return winner;
+}
+
+id<MTLFunction> MVKCommandResourceFactory::compileNoOpFragmentFromSource(NSString* src,
+																		 NSString* funcName,
+																		 MVKBaseObject* errorReporter) {
+	@autoreleasepool {
+		NSError* err = nil;
+		MTLCompileOptions* opts = getDevice()->getMTLCompileOptions();
+		auto mtlDev = getMTLDevice();
+		uint64_t startTime = getPerformanceTimestamp();
+		id<MTLLibrary> mtlLib = nil;
+		@synchronized (mtlDev) {
+			mtlLib = [mtlDev newLibraryWithSource: src options: opts error: &err];	// temp retain
+		}
+		addPerformanceInterval(getPerformanceStats().shaderCompilation.mslCompile, startTime);
+		id<MTLFunction> mtlFunc = nil;
+		if ( !mtlLib ) {
+			long errCode = err ? (long)err.code : 0;
+			const char* errDesc = err ? err.localizedDescription.UTF8String : "unknown";
+			if (errorReporter) {
+				errorReporter->reportError(VK_ERROR_INITIALIZATION_FAILED,
+										   "Could not compile no-op fragment shader %s (Error code %li):\n%s",
+										   funcName.UTF8String, errCode, errDesc);
+			} else {
+				MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_ERROR,
+											 "Could not compile no-op fragment shader %s (Error code %li):\n%s",
+											 funcName.UTF8String, errCode, errDesc);
+			}
+			return nil;
+		}
+		startTime = getPerformanceTimestamp();
+		@synchronized (mtlDev) {
+			mtlFunc = [mtlLib newFunctionWithName: funcName];
+		}
+		addPerformanceInterval(getPerformanceStats().shaderCompilation.functionRetrieval, startTime);
+		releaseMetalObjects(mtlLib);
+		if ( !mtlFunc ) {
+			if (errorReporter) {
+				errorReporter->reportError(VK_ERROR_INITIALIZATION_FAILED,
+										   "Could not retrieve no-op fragment function %s from compiled library.",
+										   funcName.UTF8String);
+			} else {
+				MVKBaseObject::reportMessage(nullptr, MVK_CONFIG_LOG_LEVEL_ERROR,
+											 "Could not retrieve no-op fragment function %s from compiled library.",
+											 funcName.UTF8String);
+			}
+		}
+		return mtlFunc;
+	}
+}
+
+id<MTLFunction> MVKCommandResourceFactory::newNoOpFragmentFunction() {
+	if (false) {
+		// diagnostic slow arm (noop_fragment_uncached_vs_cached_compile):
+		// reproduce legacy per-pipeline MSL source compile strictly outside _noOpFragmentLock.
+		return compileNoOpFragmentFromSource(
+			@"#include <metal_stdlib>\n"
+			"using namespace metal;\n"
+			"fragment void mvkNoOpFragment() {}\n",
+			@"mvkNoOpFragment",
+			this);
+	}
+	{
+		std::lock_guard<std::mutex> lock(_noOpFragmentLock);
+		if (_noOpFragmentMTLFunction) {
+			return [_noOpFragmentMTLFunction retain];	// +1 owned by caller
+		}
+	}
+	id<MTLFunction> created = _mtlLibrary ? newFunctionNamed("mvkNoOpFragment") : nil;	// +1 owned locally, outside _noOpFragmentLock
+	if ( !created ) { return nil; }
+	id<MTLFunction> winner = nil;
+	id<MTLFunction> duplicate = nil;
+	{
+		std::lock_guard<std::mutex> lock(_noOpFragmentLock);
+		if ( !_noOpFragmentMTLFunction ) {
+			_noOpFragmentMTLFunction = created;			// +1 owned by cache
+			winner = [created retain];					// +1 owned by caller
+		} else {
+			winner = [_noOpFragmentMTLFunction retain];	// +1 owned by caller
+			duplicate = created;						// release race loser outside _noOpFragmentLock
+		}
+	}
+	if (duplicate) { releaseMetalObjects(duplicate); }
+	return winner;
+}
+
+id<MTLFunction> MVKCommandResourceFactory::newNoOpFragmentFunctionWithSampleMask(uint32_t effectiveSampleMask,
+																				 MVKVulkanAPIDeviceObject* owner) {
+	if (effectiveSampleMask == 0xFFFFFFFFu) {
+		if (false) {
+			return compileNoOpFragmentFromSource(
+				@"#include <metal_stdlib>\n"
+				"using namespace metal;\n"
+				"fragment void mvkNoOpFragment() {}\n",
+				@"mvkNoOpFragment",
+				owner);
+		}
+		return newNoOpFragmentFunction();
+	}
+	if (false) {
+		@autoreleasepool {
+			NSString* src = [NSString stringWithFormat:
+				@"#include <metal_stdlib>\n"
+				"using namespace metal;\n"
+				"struct MVKNoOpFragSampleMaskOut { uint sampleMask [[sample_mask]]; };\n"
+				"fragment MVKNoOpFragSampleMaskOut mvkNoOpFragmentSampleMask() {\n"
+				"    MVKNoOpFragSampleMaskOut out;\n"
+				"    out.sampleMask = %uu;\n"
+				"    return out;\n"
+				"}\n", effectiveSampleMask];
+			return compileNoOpFragmentFromSource(src, @"mvkNoOpFragmentSampleMask", owner);
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(_noOpFragmentLock);
+		auto it = _noOpFragmentSampleMaskCache.find(effectiveSampleMask);
+		if (it != _noOpFragmentSampleMaskCache.end()) {
+			return [it->second retain];	// +1 owned by caller
+		}
+	}
+	if ( !_mtlLibrary ) { return nil; }
+
+	// Specialize outside _noOpFragmentLock; use disposable sink when owner == nullptr (twin compile)
+	// so MVKMetalCompiler::deferError never poisons MVKDevice or a live MVKGraphicsPipeline.
+	id<MTLFunction> created = nil;
+	@autoreleasepool {
+		MTLFunctionConstantValues* fcVals = [[MTLFunctionConstantValues new] autorelease];
+		[fcVals setConstantValue: &effectiveSampleMask type: MTLDataTypeUInt atIndex: 0];
+		MVKDeferredCompileDiagnostics localDiag;
+		MVKSamplerReductionCompileSink* localSink = owner ? nullptr : new MVKSamplerReductionCompileSink(_device);
+		MVKVulkanAPIDeviceObject* fsOwner = localSink ? static_cast<MVKVulkanAPIDeviceObject*>(localSink) : owner;
+		MVKFunctionSpecializer* fs = new MVKFunctionSpecializer(fsOwner);
+		created = fs->newMTLFunction(_mtlLibrary, @"mvkNoOpFragmentSampleMask", fcVals, &localDiag);	// +1 retained
+		fs->destroy();
+		localDiag.emit();
+		if (localSink) { localSink->destroy(); }
+	}
+	if ( !created ) { return nil; }
+
+	// Only cache sample-count-bounded masks (<= 0xFFu for <= 8x MSAA -> max 255 entries device-wide).
+	if (effectiveSampleMask > 0xFFu) {
+		return created;		// +1 owned by caller without unbounded map growth
+	}
+	id<MTLFunction> winner = nil;
+	id<MTLFunction> duplicate = nil;
+	{
+		std::lock_guard<std::mutex> lock(_noOpFragmentLock);
+		auto [it, inserted] = _noOpFragmentSampleMaskCache.emplace(effectiveSampleMask, created);
+		if (inserted) {
+			winner = [created retain];		// +1 owned by cache, +1 owned by caller
+		} else {
+			winner = [it->second retain];	// +1 owned by caller
+			duplicate = created;			// release race loser outside _noOpFragmentLock
+		}
+	}
+	if (duplicate) { releaseMetalObjects(duplicate); }
+	return winner;
 }
 
 // Returns the retained MTLFunction with the name.
@@ -878,12 +1098,24 @@ id<MTLFunction> MVKCommandResourceFactory::newMTLFunction(NSString* mslSrcCode, 
 	}
 }
 
-id<MTLRenderPipelineState> MVKCommandResourceFactory::newMTLRenderPipelineState(MTLRenderPipelineDescriptor* plDesc,
-																				MVKVulkanAPIDeviceObject* owner) {
+id<MTLRenderPipelineState> MVKCommandResourceFactory::newMTLRenderPipelineState(MTLRenderPipelineDescriptor* plDesc, MVKVulkanAPIDeviceObject* owner) {
+	MVKDeferredCompileDiagnostics localDiag;
 	MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(owner);
-	id<MTLRenderPipelineState> rps = plc->newMTLRenderPipelineState(plDesc);	// retained
+	id<MTLRenderPipelineState> rps = plc->newMTLRenderPipelineState(plDesc, &localDiag);	// retained
 	plc->destroy();
+	localDiag.emit();
     return rps;
+}
+
+id<MTLRenderPipelineState> MVKCommandResourceFactory::compileAndReleaseMTLRenderPipelineState(MTLRenderPipelineDescriptor* plDesc,
+																											  id<MTLFunction> vtxFunc,
+																											  id<MTLFunction> fragFunc,
+																											  MVKVulkanAPIDeviceObject* owner) {
+	plDesc.vertexFunction = vtxFunc;
+	plDesc.fragmentFunction = fragFunc;
+	id<MTLRenderPipelineState> rps = (vtxFunc && fragFunc) ? newMTLRenderPipelineState(plDesc, owner) : nil;
+	releaseMetalObjects(plDesc, vtxFunc, fragFunc);
+	return rps;
 }
 
 id<MTLComputePipelineState> MVKCommandResourceFactory::compileAndReleaseMTLComputePipelineState(id<MTLFunction> mtlFunc,
@@ -894,9 +1126,11 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::compileAndReleaseMTLCompu
 	plDesc.computeFunction = mtlFunc;
 	id<MTLComputePipelineState> cps = nil;
 	if (mtlFunc) {
+		MVKDeferredCompileDiagnostics localDiag;
 		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner);
-		cps = plc->newMTLComputePipelineState(plDesc);					// retained
+		cps = plc->newMTLComputePipelineState(plDesc, &localDiag);					// retained
 		plc->destroy();
+		localDiag.emit();
 	}
 	releaseMetalObjects(plDesc, mtlFunc);
 	return cps;
@@ -976,7 +1210,10 @@ void MVKCommandResourceFactory::initImageDeviceMemory() {
 		.allocationSize = 0,
 		.memoryTypeIndex = _device->getVulkanMemoryTypeIndex(MTLStorageModePrivate),
 	};
-	_transferImageMemory = _device->allocateMemory(&allocInfo, nullptr);
+	// Invariant : internal transfer-image backing stays Tracked (forceTracked=true).
+	const bool forceTracked = !false;
+	mvkLogOccupancyObs("scratch_pool kind=transfer_img hazard=%s\n", forceTracked ? "tracked" : "untracked");
+	_transferImageMemory = _device->allocateMemory(&allocInfo, nullptr, forceTracked);
 }
 
 MVKCommandResourceFactory::~MVKCommandResourceFactory() {

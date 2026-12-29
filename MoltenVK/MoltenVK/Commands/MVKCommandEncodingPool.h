@@ -117,6 +117,26 @@ struct MVKPooledDrawICBs {
 // callable in constant expressions until the class is complete, so they live out here.
 static_assert(MVKPooledDrawICBs::slotCapForBucket(0, false) == MVKPooledDrawICBs::kMaxSlotsPerBucket,
 			  "smallest plain buckets get the slot ceiling");
+static_assert(MVKPooledDrawICBs::slotCapForBucket(0, true) == MVKPooledDrawICBs::kMaxSlotsPerBucket,
+			  "smallest mesh buckets get the slot ceiling");
+static_assert(MVKPooledDrawICBs::slotCapForBucket(MVKPooledDrawICBs::kBucketCount - 1, false) == MVKPooledDrawICBs::kMinSlotsPerBucket,
+			  "hugest plain buckets keep the old cap");
+static_assert(MVKPooledDrawICBs::slotCapForBucket(MVKPooledDrawICBs::kBucketCount - 1, true) == MVKPooledDrawICBs::kMinSlotsPerBucket,
+			  "hugest mesh buckets keep the old cap");
+static_assert(MVKPooledDrawICBs::capTableMonotonicNonIncreasing(false),
+			  "plain caps must not grow with ICB size");
+static_assert(MVKPooledDrawICBs::capTableMonotonicNonIncreasing(true),
+			  "mesh caps must not grow with ICB size");
+static_assert(MVKPooledDrawICBs::slotCapForBucket(10, false) >= 16,
+			  "bucket 10 must retain at least 16 slots to avoid indirect command buffer pool acquire churn");
+static_assert(MVKPooledDrawICBs::slotCapForBucket(10, true) == 12,
+			  "b10 mesh L1 cap stays within 16 MiB bucket budget (12 * 1.25 MiB = 15 MiB)");
+static_assert(MVKPooledDrawICBs::slotCapForBucket(12, true) == 3,
+			  "b12 mesh L1 cap fits triple-buffered steady state within 16 MiB budget (3 * 5 MiB = 15 MiB)");
+static_assert(MVKPooledDrawICBs::capTableAddedBytes(false) <= MVKPooledDrawICBs::kMaxAddedBytesPerPool,
+			  "worst-case plain added retention per pool must stay bounded");
+static_assert(MVKPooledDrawICBs::capTableAddedBytes(true) <= MVKPooledDrawICBs::kMaxAddedBytesPerPool,
+			  "worst-case mesh added retention per pool must stay bounded");
 static_assert(MVKPooledDrawICBs::kMaxSlotsPerBucket <= UINT8_MAX, "counts[] is uint8");
 
 
@@ -140,13 +160,13 @@ public:
 	MVKVulkanAPIObject* getVulkanAPIObject() override;
 
 	/** Returns a MTLRenderPipelineState to support certain Vulkan BLIT commands. */
-    id<MTLRenderPipelineState> getCmdBlitImageMTLRenderPipelineState(MVKRPSKeyBlitImg& blitKey);
+    id<MTLRenderPipelineState> getCmdBlitImageMTLRenderPipelineState(MVKRPSKeyBlitImg& blitKey) MVK_EXCLUDES(_lock);
 
     /**
      * Returns a MTLDepthStencilState dedicated to rendering to several attachments
      * to support clearing regions of those attachments.
      */
-    id<MTLDepthStencilState> getMTLDepthStencilState(bool useDepth, bool useStencil);
+    id<MTLDepthStencilState> getMTLDepthStencilState(bool useDepth, bool useStencil) MVK_EXCLUDES(_lock);
 
     /**
      * Acquires and returns an allocation of the specified length from within a MTLBuffer.
@@ -163,10 +183,16 @@ public:
 	 * Returns a MTLRenderPipelineState dedicated to rendering to several attachments
 	 * to support clearing regions of those attachments.
 	 */
-	id<MTLRenderPipelineState> getCmdClearMTLRenderPipelineState(MVKRPSKeyClearAtt& attKey);
+	id<MTLRenderPipelineState> getCmdClearMTLRenderPipelineState(MVKRPSKeyClearAtt& attKey) MVK_EXCLUDES(_lock);
+
+	/**
+	 * Returns a MTLRenderPipelineState for resolving untracked MSAA depth/stencil
+	 * attachments via an explicit fenced fragment pass.
+	 */
+	id<MTLRenderPipelineState> getCmdResolveDSAttachmentMTLRenderPipelineState(const MVKRPSKeyResolveDSAtt& rpsKey) MVK_EXCLUDES(_lock);
 
     /** Returns a MTLDepthStencilState configured from the specified data. */
-    id<MTLDepthStencilState> getMTLDepthStencilState(MVKMTLDepthStencilDescriptorData& dsData);
+    id<MTLDepthStencilState> getMTLDepthStencilState(MVKMTLDepthStencilDescriptorData& dsData) MVK_EXCLUDES(_lock);
 
     /**
      * Returns an MVKImage configured from the specified MTLTexture configuration,
@@ -179,7 +205,7 @@ public:
      * becuase the content only needs to be valid during the transfer, and it can be
      * reused by subsequent transfers in the same encoding run.
      */
-    MVKImage* getTransferMVKImage(MVKImageDescriptorData& imgData);
+    MVKImage* getTransferMVKImage(MVKImageDescriptorData& imgData) MVK_EXCLUDES(_lock);
     
     /**
      * Returns an MVKBuffer configured from the specified MTLBuffer configuration,
@@ -192,43 +218,101 @@ public:
      * becuase the content only needs to be valid during the transfer, and it can be 
      * reused by subsequent transfers in the same encoding run.
      */
-    MVKBuffer* getTransferMVKBuffer(MVKBufferDescriptorData& buffData);
+    MVKBuffer* getTransferMVKBuffer(MVKBufferDescriptorData& buffData) MVK_EXCLUDES(_lock);
     
 	/** Returns a MTLComputePipelineState for copying between two buffers with byte-aligned copy regions. */
-    id<MTLComputePipelineState> getCmdCopyBufferBytesMTLComputePipelineState();
+    id<MTLComputePipelineState> getCmdCopyBufferBytesMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for copying 4-byte-aligned buffer regions inline in a compute encoder. */
+	id<MTLComputePipelineState> getCmdCopyBufferWordsMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/** Returns a pipeline state for the observation instruments' parallel word copy. */
+	id<MTLComputePipelineState> getCmdObsCopyWordsMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for filling a buffer. */
-	id<MTLComputePipelineState> getCmdFillBufferMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdFillBufferMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for clearing an image. Currently only used for 2D linear images on Mac. */
-	id<MTLComputePipelineState> getCmdClearColorImageMTLComputePipelineState(MVKFormatType type, bool isTextureArray);
+	id<MTLComputePipelineState> getCmdClearColorImageMTLComputePipelineState(MVKFormatType type, bool isTextureArray) MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for resolving an image. */
-	id<MTLComputePipelineState> getCmdResolveColorImageMTLComputePipelineState(MVKFormatType type, bool isTextureArray);
+	id<MTLComputePipelineState> getCmdResolveColorImageMTLComputePipelineState(MVKFormatType type, bool isTextureArray) MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for populating an indirect index buffer from a non-indexed indirect buffer. */
-	id<MTLComputePipelineState> getCmdDrawIndirectPopulateIndexesMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdDrawIndirectPopulateIndexesMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for converting the contents of an indirect buffer. */
-	id<MTLComputePipelineState> getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed);
+	id<MTLComputePipelineState> getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed) MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for clamping an indirect-draw buffer against a GPU count (Mesh shader ). */
+	id<MTLComputePipelineState> getCmdClampIndirectDrawCountMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for GPU-encoding a mesh indirect-count draw's ICB. */
+	id<MTLComputePipelineState> getCmdEncodeMeshDrawsICBMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for reducing Multi-TG mesh ICB per-TG over-cap flags into dual execution ranges. */
+	id<MTLComputePipelineState> getCmdFinalizeMeshICBDualRangesMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for GPU-encoding a plain indirect-count draw's ICB. */
+	id<MTLComputePipelineState> getCmdEncodeDrawsICBMTLComputePipelineState() MVK_EXCLUDES(_lock);
+
+	/** Returns a MTLComputePipelineState for GPU-encoding an indexed indirect-count draw's ICB. */
+	id<MTLComputePipelineState> getCmdEncodeDrawsIndexedICBMTLComputePipelineState(MTLIndexType type) MVK_EXCLUDES(_lock);
+
+	/**
+	 * acquires a pooled MTLIndirectCommandBuffer with at least the given
+	 * command capacity (pow2-bucketed; inheritPipelineState + inheritBuffers; mesh =
+	 * DrawMeshThreadgroups, plain = Draw|DrawIndexed). The ICB comes back with a previous use's
+	 * commands intact: the encode kernels reset EVERY slot in-kernel before encoding (perf step
+	 * 3a; MVKICBSlotParams), and the caller returns the ICB via the matching return function
+	 * when the consuming command buffer completes.
+	 */
+	id<MTLIndirectCommandBuffer> acquireMeshDrawsICB(uint32_t cmdCount) MVK_EXCLUDES(_lock);
+	void returnMeshDrawsICB(id<MTLIndirectCommandBuffer> icb) MVK_EXCLUDES(_lock);
+	id<MTLIndirectCommandBuffer> acquirePlainDrawsICB(uint32_t cmdCount) MVK_EXCLUDES(_lock);
+	void returnPlainDrawsICB(id<MTLIndirectCommandBuffer> icb) MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for converting an indirect buffer for use in a tessellated draw. */
-	id<MTLComputePipelineState> getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(bool indexed);
+	id<MTLComputePipelineState> getCmdDrawIndirectTessConvertBuffersMTLComputePipelineState(bool indexed) MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for copying an index buffer for use in an indirect tessellated draw. */
-	id<MTLComputePipelineState> getCmdDrawIndexedCopyIndexBufferMTLComputePipelineState(MTLIndexType type);
+	id<MTLComputePipelineState> getCmdDrawIndexedCopyIndexBufferMTLComputePipelineState(MTLIndexType type) MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for copying query results to a buffer. */
-	id<MTLComputePipelineState> getCmdCopyQueryPoolResultsMTLComputePipelineState();
+	id<MTLComputePipelineState> getCmdCopyQueryPoolResultsMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for accumulating occlusion query results over multiple render passes. */
-	id<MTLComputePipelineState> getAccumulateOcclusionQueryResultsMTLComputePipelineState();
+	id<MTLComputePipelineState> getAccumulateOcclusionQueryResultsMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
 	/** Returns a MTLComputePipelineState for converting a Uint8 index buffer to Uint16. */
-	id<MTLComputePipelineState> getConvertUint8IndicesMTLComputePipelineState();
+	id<MTLComputePipelineState> getConvertUint8IndicesMTLComputePipelineState() MVK_EXCLUDES(_lock);
 
-	/** Deletes all the internal resources. */
-	void clear();
+	/**
+	 * Deletes all the internal resources. Only for a moment when no command buffer allocated from
+	 * this pool can be pending or executable: destruction, and the diagnostic knob.
+	 */
+	void clear() MVK_EXCLUDES(_lock);
+
+	/**
+	 * what vkResetCommandPool(RELEASE_RESOURCES) releases — the things that HOLD MEMORY (the
+	 * transfer images, the transfer buffers and their device memory, the pooled draw ICBs on the free
+	 * lists) and NOT the cached MTLRenderPipelineStates, MTLComputePipelineStates and
+	 * MTLDepthStencilStates, which hold compiled code, cost a compile each to get back, and are what
+	 * every later clear, blit, resolve, indirect-draw conversion and query copy on this pool would
+	 * otherwise pay for again. Same precondition as clear(): no command buffer from this pool is
+	 * pending (VUID-vkResetCommandPool-commandPool-00040).
+	 */
+	void releaseMemoryBearingResources() MVK_EXCLUDES(_lock);
+
+	/**
+	 * Releases the pooled draw ICBs that sit UNUSED on the free lists. Safe while command buffers
+	 * are pending, because an ICB a command buffer holds is not on a free list until its completion
+	 * handler returns it; this is what vkTrimCommandPool may release, which has no pending-state VU..
+	 */
+	void releaseFreeDrawICBs() MVK_EXCLUDES(_lock);
+
+	/** Releases idle pooled MTLBuffers across the shared/private/dedicated temp allocators. */
+	void trimUnusedBuffers();
 
 #pragma mark Construction
 
@@ -237,7 +321,15 @@ public:
 	~MVKCommandEncodingPool() override;
 
 protected:
-	void destroyMetalResources();
+	struct MVKDetachedEncodingPoolResources {
+		MVKSmallVector<id<NSObject>, 64> metalObjects;
+		MVKSmallVector<MVKImage*, 8> images;
+		MVKSmallVector<MVKBuffer*, 8> buffers;
+		MVKSmallVector<MVKDeviceMemory*, 8> memories;
+		bool trimBuffers = false;
+	};
+
+	MVKDevice* getDevice() const;
 	id<MTLDevice> getMTLDevice() const;
 	void assertLockHeld() const MVK_REQUIRES(_lock) {}
 	void releaseMetalObject(id<NSObject> obj) const;
@@ -249,6 +341,56 @@ protected:
 			for (id<NSObject> obj : objs) { [obj release]; }
 		}
 		objs.clear();
+	}
+
+	template<typename T, typename CreateFn>
+	T getOrCreateMetalSlot(T MVKCommandEncodingPool::* slotMember, CreateFn&& createFn) MVK_EXCLUDES(_lock) {
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			assertLockHeld();
+			if (T existing = this->*slotMember) { return existing; }
+		}
+		T created = createFn();
+		if (!created) { return nil; }
+		T winner = nil;
+		bool won = false;
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			assertLockHeld();
+			if (!(this->*slotMember)) {
+				this->*slotMember = created;
+				won = true;
+			}
+			winner = this->*slotMember;
+		}
+		if (!won) { releaseMetalObject(created); }
+		return winner;
+	}
+
+	template<typename T, size_t N, typename CreateFn>
+	T getOrCreateMetalArraySlot(T (MVKCommandEncodingPool::* arrMember)[N],
+								size_t idx,
+								CreateFn&& createFn) MVK_EXCLUDES(_lock) {
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			assertLockHeld();
+			if (T existing = (this->*arrMember)[idx]) { return existing; }
+		}
+		T created = createFn();
+		if (!created) { return nil; }
+		T winner = nil;
+		bool won = false;
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			assertLockHeld();
+			if (!((this->*arrMember)[idx])) {
+				(this->*arrMember)[idx] = created;
+				won = true;
+			}
+			winner = (this->*arrMember)[idx];
+		}
+		if (!won) { releaseMetalObject(created); }
+		return winner;
 	}
 
 	template<typename Map, typename Key, typename CreateFn>
@@ -284,52 +426,83 @@ protected:
 		return winner;
 	}
 
+	void detachAllResourcesLocked(MVKDetachedEncodingPoolResources& out) MVK_REQUIRES(_lock);
+	void detachMemoryBearingResourcesLocked(MVKDetachedEncodingPoolResources& out) MVK_REQUIRES(_lock);
+	void detachFreeDrawICBsLocked(MVKDetachedEncodingPoolResources& out) MVK_REQUIRES(_lock);
+	void destroyDetachedResources(MVKDetachedEncodingPoolResources& detached) MVK_EXCLUDES(_lock);
+
+	id<MTLIndirectCommandBuffer> acquirePooledICB(MVKPooledDrawICBs MVKCommandEncodingPool::* poolMember,
+												  uint32_t cmdCount,
+												  MTLIndirectCommandType types,
+												  bool isMesh) MVK_EXCLUDES(_lock);
+	void returnPooledICB(MVKPooledDrawICBs MVKCommandEncodingPool::* poolMember,
+						 id<MTLIndirectCommandBuffer> icb,
+						 bool isMesh) MVK_EXCLUDES(_lock);
+
 	MVKCommandPool* _commandPool;
 	std::mutex _lock;
-    std::unordered_map<MVKRPSKeyBlitImg, id<MTLRenderPipelineState>> _cmdBlitImageMTLRenderPipelineStates;
-	std::unordered_map<MVKRPSKeyClearAtt, id<MTLRenderPipelineState>> _cmdClearMTLRenderPipelineStates;
-    std::unordered_map<MVKMTLDepthStencilDescriptorData, id<MTLDepthStencilState>> _mtlDepthStencilStates;
-    std::unordered_map<MVKImageDescriptorData, MVKImage*> _transferImages;
-    std::unordered_map<MVKBufferDescriptorData, MVKBuffer*> _transferBuffers;
-    std::unordered_map<MVKBufferDescriptorData, MVKDeviceMemory*> _transferBufferMemory;
+	std::atomic<bool> _usedDeviceDrawICBPool{false};
+    std::unordered_map<MVKRPSKeyBlitImg, id<MTLRenderPipelineState>> _cmdBlitImageMTLRenderPipelineStates MVK_GUARDED_BY(_lock);
+	std::unordered_map<MVKRPSKeyClearAtt, id<MTLRenderPipelineState>> _cmdClearMTLRenderPipelineStates MVK_GUARDED_BY(_lock);
+	std::unordered_map<MVKRPSKeyResolveDSAtt, id<MTLRenderPipelineState>> _cmdResolveDSMTLRenderPipelineStates MVK_GUARDED_BY(_lock);
+    std::unordered_map<MVKMTLDepthStencilDescriptorData, id<MTLDepthStencilState>> _mtlDepthStencilStates MVK_GUARDED_BY(_lock);
+    std::unordered_map<MVKImageDescriptorData, MVKImage*> _transferImages MVK_GUARDED_BY(_lock);
+    std::unordered_map<MVKBufferDescriptorData, MVKBuffer*> _transferBuffers MVK_GUARDED_BY(_lock);
+    std::unordered_map<MVKBufferDescriptorData, MVKDeviceMemory*> _transferBufferMemory MVK_GUARDED_BY(_lock);
     MVKMTLBufferAllocator _mtlBufferAllocator;
     MVKMTLBufferAllocator _privateMtlBufferAllocator;
     MVKMTLBufferAllocator _dedicatedMtlBufferAllocator;
-    id<MTLDepthStencilState> _cmdClearDepthOnlyDepthStencilState = nil;
-    id<MTLDepthStencilState> _cmdClearStencilOnlyDepthStencilState = nil;
-    id<MTLDepthStencilState> _cmdClearDepthAndStencilDepthStencilState = nil;
-    id<MTLDepthStencilState> _cmdClearDefaultDepthStencilState = nil;
-    id<MTLComputePipelineState> _mtlCopyBufferBytesComputePipelineState = nil;
-	id<MTLComputePipelineState> _mtlFillBufferComputePipelineState = nil;
-	id<MTLComputePipelineState> _mtlDrawIndirectPopulateIndexesComputePipelineState = nil;
+    id<MTLDepthStencilState> _cmdClearDepthOnlyDepthStencilState MVK_GUARDED_BY(_lock) = nil;
+    id<MTLDepthStencilState> _cmdClearStencilOnlyDepthStencilState MVK_GUARDED_BY(_lock) = nil;
+    id<MTLDepthStencilState> _cmdClearDepthAndStencilDepthStencilState MVK_GUARDED_BY(_lock) = nil;
+    id<MTLDepthStencilState> _cmdClearDefaultDepthStencilState MVK_GUARDED_BY(_lock) = nil;
+    id<MTLComputePipelineState> _mtlCopyBufferBytesComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+    id<MTLComputePipelineState> _mtlCopyBufferWordsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+    id<MTLComputePipelineState> _mtlObsCopyWordsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlFillBufferComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlDrawIndirectPopulateIndexesComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlClampIndirectDrawCountComputePipelineState MVK_GUARDED_BY(_lock) = nil;	// Mesh shader /
 	// 6 slots, first 3 for non array textures, last 3 for array textures
 	static constexpr uint32_t kColorImageCount = 6u;
-	id<MTLComputePipelineState> _mtlClearColorImageComputePipelineState[kColorImageCount] = {nil, nil, nil, nil, nil, nil};
-	id<MTLComputePipelineState> _mtlResolveColorImageComputePipelineState[kColorImageCount] = {nil, nil, nil, nil, nil, nil};
-	id<MTLComputePipelineState> _mtlDrawIndirectConvertBuffersComputePipelineState[2] = {nil, nil};
-	id<MTLComputePipelineState> _mtlDrawIndirectTessConvertBuffersComputePipelineState[2] = {nil, nil};
-	id<MTLComputePipelineState> _mtlDrawIndexedCopyIndexBufferComputePipelineState[2] = {nil, nil};
-	id<MTLComputePipelineState> _mtlCopyQueryPoolResultsComputePipelineState = nil;
-	id<MTLComputePipelineState> _mtlAccumOcclusionQueryResultsComputePipelineState = nil;
-	id<MTLComputePipelineState> _mtlConvertUint8IndicesComputePipelineState = nil;
+	id<MTLComputePipelineState> _mtlClearColorImageComputePipelineState[kColorImageCount] MVK_GUARDED_BY(_lock) = {nil, nil, nil, nil, nil, nil};
+	id<MTLComputePipelineState> _mtlResolveColorImageComputePipelineState[kColorImageCount] MVK_GUARDED_BY(_lock) = {nil, nil, nil, nil, nil, nil};
+	id<MTLComputePipelineState> _mtlDrawIndirectConvertBuffersComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlDrawIndirectTessConvertBuffersComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlDrawIndexedCopyIndexBufferComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlCopyQueryPoolResultsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlAccumOcclusionQueryResultsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlConvertUint8IndicesComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlDrawGSGatherStripToListComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlDrawGSRestartSanitizeIndicesComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
 	id<MTLComputePipelineState> _mtlDrawGSRestartScanComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlDrawGSGatherRestartToListComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlGSRestartBlockCountAndLocalWinComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlGSRestartFusedDualSpineComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlGSRestartModWinBlockComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlGSRestartModWinSpineComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlGSRestartModCountBlockComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlGSRestartModSumSpineComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlGSRestartScatterComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbBuildParamsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbStoreCountersComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbGSDynScanComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbGSDynBlockScanComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbGSDynSpineComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbGSDynAddBlockOffsetsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbGSDynCompactComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbExpandIndicesComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlDrawIndirectByteCountConvertComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbByteCountBuildParamsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbIndirectBuildParamsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlXfbGSIndirectBuildParamsComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlXfbRestartEmitIndicesComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlDrawIndirectGSConvertBuffersComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
+	id<MTLComputePipelineState> _mtlDrawIndirectGSGatherZeroDivisorComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlDrawGSCopyIndexBufferComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
 	id<MTLComputePipelineState> _mtlDrawGSCopySanitizeIndexBufferComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
 	id<MTLComputePipelineState> _mtlDrawIndexedIndirectGSConvertBuffersRestartComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlEncodeMeshDrawsICBComputePipelineState MVK_GUARDED_BY(_lock) = nil;
+	id<MTLComputePipelineState> _mtlFinalizeMeshICBDualRangesComputePipelineState MVK_GUARDED_BY(_lock) = nil;	// Dual-Range ICB
 	id<MTLComputePipelineState> _mtlEncodeDrawsICBComputePipelineState MVK_GUARDED_BY(_lock) = nil;
 	id<MTLComputePipelineState> _mtlEncodeDrawsIndexedICBComputePipelineState[2] MVK_GUARDED_BY(_lock) = {nil, nil};
 	// free-lists of pooled draw ICBs — one pool per command-type set

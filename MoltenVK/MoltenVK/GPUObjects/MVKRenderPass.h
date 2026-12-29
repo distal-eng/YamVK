@@ -193,6 +193,9 @@ public:
 	/** Returns whether any color, depth, or stencil attachment also appears as an input attachment. */
 	bool hasAnyInputAttachmentOverlap();
 
+	/** Returns whether any resolve attachment in this subpass requires compute fallback. */
+	bool hasUnresolvableAttachments(MVKCommandEncoder* cmdEncoder, MVKArrayRef<MVKImageView*const> attachments);
+
 	/** Returns whether this subpass is rendering dynamically.  */
 	bool isDynamicRendering() { return _isDynamicRendering; }
 
@@ -225,7 +228,8 @@ public:
 										 MVKArrayRef<MVKImageView*const> attachments,
 										 MVKArrayRef<const VkClearValue> clearValues,
 										 bool isRenderingEntireAttachment,
-                                         bool loadOverride = false);
+                                         bool loadOverride = false,
+										 bool useUnfusedSubpass = false);
 
 	/**
 	 * Populates the specified vector with the attachments that need to be cleared
@@ -248,7 +252,8 @@ public:
 	void encodeStoreActions(MVKCommandEncoder* cmdEncoder,
 							bool isRenderingEntireAttachment,
 							MVKArrayRef<MVKImageView*const> attachments,
-							bool storeOverride = false);
+							bool storeOverride = false,
+							bool useUnfusedSubpass = false);
 
 	/** Resolves any resolve attachments that cannot be handled by native Metal subpass resolve behavior. */
 	void resolveUnresolvableAttachments(MVKCommandEncoder* cmdEncoder, MVKArrayRef<MVKImageView*const> attachments);
@@ -327,6 +332,17 @@ protected:
 
 	uint32_t getViewMaskGroupForMetalPass(uint32_t passIdx);
 	MVKMTLFmtCaps getRequiredFormatCapabilitiesForAttachmentAt(uint32_t rpAttIdx);
+	bool canUseShaderDSResolve(MVKImageView* msaaView, MVKImageView* rslvView, bool isStencil,
+							   const MVKCommandEncoder* cmdEncoder = nullptr) const;
+	bool isShaderDSResolveRequired(MVKImageView* msaaView, MVKImageView* rslvView, bool isStencil,
+								   uint32_t passIdx, uint32_t fbLayerCount,
+								   const MVKCommandEncoder* cmdEncoder = nullptr) const;
+	bool needsShaderDepthResolve(bool isRenderingEntireAttachment, MVKArrayRef<MVKImageView*const> attachments,
+								 uint32_t passIdx, uint32_t fbLayerCount, bool forceIfCandidate = false,
+								 const MVKCommandEncoder* cmdEncoder = nullptr);
+	bool needsShaderStencilResolve(bool isRenderingEntireAttachment, MVKArrayRef<MVKImageView*const> attachments,
+								   uint32_t passIdx, uint32_t fbLayerCount, bool forceIfCandidate = false,
+								   const MVKCommandEncoder* cmdEncoder = nullptr);
 	void populatePipelineRenderingCreateInfo();
 	void updateColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs,
 										const MVKArrayRef<MVKImageView*> attachments,
@@ -399,7 +415,8 @@ public:
 												   bool hasResolveAttachment,
 												   bool canResolveFormat,
                                                    bool isStencil,
-                                                   bool loadOverride);
+                                                   bool loadOverride,
+												   bool useUnifiedGroup = false);
 
 	bool requiresPersistentAttachmentBacking(MVKRenderSubpass* subpass,
 											 MVKImageView* attachment,
@@ -415,8 +432,10 @@ public:
 						   bool hasResolveAttachment,
 						   bool canResolveFormat,
 						   uint32_t caIdx,
+						   uint32_t boundAttMaskBit,
 					   	   bool isStencil,
-						   bool storeOverride = false);
+						   bool storeOverride = false,
+						   bool useUnifiedGroup = false);
 
 	/** Populates the specified vector with VkClearRects for clearing views of a multiview attachment on first use. */
 	void populateMultiviewClearRects(MVKSmallVector<VkClearRect, 1>& clearRects, MVKCommandEncoder* cmdEncoder);

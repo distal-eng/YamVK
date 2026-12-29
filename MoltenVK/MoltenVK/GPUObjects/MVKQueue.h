@@ -354,6 +354,8 @@ protected:
 	void setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled = false);
 	void clearActiveCBIsPrefilled() { _activeCBIsPrefilled = false; }
 	VkResult commitActiveMTLCommandBuffer(bool signalCompletion = false);
+	void releaseAsyncExecUnreadySignals();
+	void releaseTimelineUnreadySignals();
 	void finish() override;
 	virtual void submitCommandBuffers() {}
 
@@ -366,6 +368,7 @@ protected:
 	bool _activeCBIsPrefilled = false;
 	bool _hasUnreadyWait = false;
 	bool _asyncExecHeldUnreadySignals = false;
+	bool _timelineHeldUnreadySignals = false;
 	uint64_t _retainTicket = 0;
 };
 

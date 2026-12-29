@@ -3611,7 +3611,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 23;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 24;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
@@ -4930,8 +4930,9 @@ void MVKDevice::destroyCommandPool(MVKCommandPool* mvkCmdPool,
 }
 
 MVKDeviceMemory* MVKDevice::allocateMemory(const VkMemoryAllocateInfo* pAllocateInfo,
-										   const VkAllocationCallbacks* pAllocator) {
-	return new MVKDeviceMemory(this, pAllocateInfo, pAllocator);
+										   const VkAllocationCallbacks* pAllocator,
+										   bool forceTracked) {
+	return new MVKDeviceMemory(this, pAllocateInfo, pAllocator, forceTracked);
 }
 
 void MVKDevice::freeMemory(MVKDeviceMemory* mvkDevMem,
@@ -5517,7 +5518,9 @@ void MVKDevice::getMetalObjects(VkExportMetalObjectsInfoEXT* pMetalObjectsInfo) 
 			case VK_STRUCTURE_TYPE_EXPORT_METAL_BUFFER_INFO_EXT: {
 				auto* pBuffInfo = (VkExportMetalBufferInfoEXT*)next;
 				auto* mvkDevMem = (MVKDeviceMemory*)pBuffInfo->memory;
-				pBuffInfo->mtlBuffer = mvkDevMem->getMTLBuffer();
+				// Skip eager whole-slab MTLBuffer creation on Private placement MTLHeaps
+				// during vkBindBufferMemory; materialize it lazily when explicitly exported.
+				pBuffInfo->mtlBuffer = mvkDevMem ? mvkDevMem->exportMTLBuffer() : nil;
 				break;
 			}
 			case VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT: {

@@ -762,6 +762,313 @@ static inline uint32_t mvkAdjustIndirectDrawCount(uint32_t rawCount, uint32_t ma
 	return count;
 }
 
+// 32-bit overflow-free mesh slab decomposition (0 udiv i64).
+// Caller clamps `g` to <= 65535 per axis so `otherProd <= 65535 * 65535 = 4,294,836,225 <= UINT32_MAX`,
+// and floor((1048575 * D) / (D * otherProd)) == floor(1048575u / otherProd) identically.
+static inline void mvkComputeMeshSlabExtent(uint3 g, thread uint& outD, thread uint& outAxis,
+                                            thread uint& outExtent, thread uint& outSlabs, thread bool& outOverCap) {
+	const uint kCap32 = 1048575u;
+	if (g.x == 0u || g.y == 0u || g.z == 0u) {
+		outD = 0u; outAxis = 0u; outExtent = 0u; outSlabs = 0u; outOverCap = false;
+		return;
+	}
+	uint otherProd;
+	if (g.z >= g.x && g.z >= g.y)      { outD = g.z; outAxis = 2u; otherProd = g.x * g.y; }
+	else if (g.y >= g.x)               { outD = g.y; outAxis = 1u; otherProd = g.x * g.z; }
+	else                               { outD = g.x; outAxis = 0u; otherProd = g.y * g.z; }
+	if (ulong(outD) * ulong(otherProd) <= ulong(kCap32)) {
+		outExtent = outD; outSlabs = 1u; outOverCap = false;
+	} else {
+		uint ext = kCap32 / otherProd;	// Pure 32-bit unsigned division (0 udiv i64)
+		if (ext == 0u) { ext = 1u; }
+		outExtent = ext;
+		outSlabs = min((outD + ext - 1u) / ext, 8u);
+		outOverCap = true;
+	}
+}
+
+kernel void cmdClampIndirectDrawCount(const device char* srcBuff [[buffer(0)]],
+                                      device uint32_t* dstBuff [[buffer(1)]],
+                                      const device uint32_t* countBuff [[buffer(2)]],
+                                      constant uint32_t& srcStride [[buffer(3)]],
+                                      constant uint32_t& maxDrawCount [[buffer(4)]],
+                                      constant uint32_t& argWordsAndFlags [[buffer(5)]],
+                                      constant MVKCountAdjust& countAdj [[buffer(6)]],
+                                      uint idx [[thread_position_in_grid]]) {
+    if (idx >= maxDrawCount) { return; }
+    const uint32_t argWords  = argWordsAndFlags & 0x0FFFFFFFu;
+    const bool forceStub     = (argWordsAndFlags & 0x10000000u) != 0u;
+    const bool noCountBuf    = (argWordsAndFlags & 0x20000000u) != 0u;
+    const bool emitDualMesh  = (argWordsAndFlags & 0x40000000u) != 0u;
+    const bool clamp65535    = (argWordsAndFlags & 0x80000000u) != 0u;
+    const uint32_t outWords  = emitDualMesh ? 12u : argWords;
+    uint32_t count = noCountBuf
+        ? maxDrawCount
+        : mvkAdjustIndirectDrawCount(countBuff[0], maxDrawCount, countAdj, srcBuff, srcStride, argWords);
+    device uint32_t* dst = dstBuff + ulong(idx) * ulong(outWords);
+    if (idx < count) {
+        const device uint32_t* src = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(idx) * ulong(srcStride));
+        if (!emitDualMesh) {
+            for (uint32_t w = 0u; w < argWords; w++) {
+                dst[w] = clamp65535 ? min(src[w], 65535u) : src[w];
+            }
+        } else {
+            uint3 rawG = uint3(src[0], src[1], src[2]);
+            uint3 g = clamp65535 ? min(rawG, uint3(65535u)) : rawG;
+            uint D, axis, ext, slabs;
+            bool overCap;
+            mvkComputeMeshSlabExtent(g, D, axis, ext, slabs, overCap);
+            bool useSlab = overCap || (slabs > 0u && forceStub);
+            dst[0] = useSlab ? 0u : g.x;   dst[1] = useSlab ? 0u : g.y; dst[2] = useSlab ? 0u : g.z;	// +0:  fastNativeGrid
+            dst[3] = useSlab ? slabs : 0u; dst[4] = useSlab ? 1u : 0u;  dst[5] = useSlab ? 1u : 0u;	// +12: slabObjectGrid
+            dst[6] = g.x;                  dst[7] = g.y;                dst[8] = g.z;				// +24: clampedFullGrid
+            dst[9] = 0u;                   dst[10] = 0u;                dst[11] = 0u;
+        }
+    } else {
+        for (uint32_t w = 0u; w < outWords; w++) { dst[w] = 0u; }
+    }
+}
+
+// GPU-encodes an ICB for a mesh indirect/indirect-count draw, replacing the
+// CPU-side maxDrawCount loop with executeCommandsInBuffer:indirectBuffer:.
+// Dual-Range Adaptive mode (flags bit 1): 1-slot/thread dispatch (0 TG mem, 0 barriers, 0 loops)
+// classifies each live draw against kMVKMeshSlabSpawnBudget (1,048,575) and writes CPU-zeroed
+// dualOut.anyOverCap ONLY when a draw is over-cap (0 atomic stores on the <1M fast path!),
+// finalized by 1 thread/chunk in cmdFinalizeMeshICBDualRanges.
+typedef struct {
+	uint32_t srcStride;			// app indirect-buffer stride, bytes
+	uint32_t maxDrawCount;
+	uint32_t objThreads[3];		// threadsPerObjectThreadgroup (1,1,1 without a task stage)
+	uint32_t meshThreads[3];	// threadsPerMeshThreadgroup
+	uint32_t flags;				// bit0=hasCountBuffer, bit1=adaptiveDualRange, bit2=forceStubUnder1M, bit3=unclampedMesh
+} EncodeMeshDrawsICBParams;
+static_assert(sizeof(EncodeMeshDrawsICBParams) == 36 && alignof(EncodeMeshDrawsICBParams) == 4,
+              "EncodeMeshDrawsICBParams ABI must stay 36 B / 4 B aligned");
+
+// Note: the ICB kernels need the MSL render_command
+// mesh API (MSL 3.1+). This source compiles as ONE library on the runtime-compile fallback
+// path (no embedded metallib — static-library/upstream builds), where an unguarded compile
+// error here would nil the entire internal shader library. Unreachable on supported
+// MSL 4.0 floor; the guard exists so the source stays upstreamable.
+#if __METAL_VERSION__ >= 310
+
+typedef struct { command_buffer icb; } MVKICBRef;			// gpuResourceID written CPU-side
+
+// == MTLIndirectCommandBufferExecutionRange.
+// STALE-SLOT CONTRACT: every encode kernel below writes
+// execRange.length <= params.maxDrawCount (plain/indexed through mvkAdjustIndirectDrawCount's
+// ceiling, mesh through its inline min). The ICB being filled is POOLED at pow2 capacity
+// >= maxDrawCount and recycled ACROSS frames, so slots past maxDrawCount hold a PREVIOUS
+// use's commands — including baked index-buffer gpuAddresses of buffers that may since have
+// been freed — until they are reset. previously (inline reset optimization) that reset happens IN
+// THESE KERNELS: the dispatch covers the ICB's FULL capacity (MVKICBSlotParams.capacity, the
+// dispatch width — not maxDrawCount), and every thread resets its slot (render_command::reset)
+// BEFORE the count / zero-draw early-outs, so a tail slot, a zero-draw slot and an encoded slot
+// all start from a no-op, on every dispatch, unconditionally. There is no separate blit reset
+// any more — the 18 resetCommandsInBuffer commands per frame it cost were 2.0-2.2 ms of GPU idle
+// (in-kernel tail reset avoids per-command CPU reset overhead on recycled ICBs).
+// Both layers are still load-bearing: widen this range past maxDrawCount, or move the reset
+// below an early-out, and the other layer is the only thing standing between a pool recycle
+// and freed-memory draws (stale zero-count command reset protection for recycled indirect command buffers).
+typedef struct { uint32_t location, length; } MVKICBExecRange;
+
+// Dual execution ranges + relaxed over-cap flag stored inside one uniform 256 B
+// mvkICBChunkSlotStride slot in MTLStorageModeShared rangeBuff (CPU zeroes anyOverCap before dispatch).
+typedef struct {
+	MVKICBExecRange fastNativeRange;	// +0  (executed with mainPSO -> 0 object TGs!)
+	MVKICBExecRange companionRange;		// +8  (executed with companionPSO -> only when >= 1 draw > 1,048,575)
+	uint32_t chunkDrawCount;			// +16 (outLen written by tid==0)
+	atomic_uint anyOverCap;				// +20 (CPU-zeroed; set to 1 only on >1M / forceStub draw)
+} MVKMeshICBDualRanges;
+static_assert(sizeof(MVKMeshICBDualRanges) == 24 && alignof(MVKMeshICBDualRanges) == 4 &&
+              sizeof(MVKMeshICBDualRanges) <= 256,
+              "MVKMeshICBDualRanges must stay 24 B / 4 B aligned inside one 256 B mvkICBChunkSlotStride slot");
+
+// Slot-contract inputs shared by every ICB encode kernel (buffer 6), bound by mvkEncodeICBBuildChunk:
+//   capacity          = icb.size, the pooled ICB's full slot count and the dispatch width. A
+//                       thread at or past it returns before touching the ICB (the
+//                       threadgroups fallback dispatch rounds up).
+//   testSkipTailReset = diagnostic flag: tail threads (>= chunkCount) skip reset()
+//                       return WITHOUT resetting and execRange.length is left at capacity,
+//                       reconstructing the stale-tail hazard for fault-injection tests. Never enabled in production.
+//   drawOffset        = global draw index offset for this chunk (chunkIdx * 65536).
+//   chunkMaxDraws     = max draws owned by this chunk (min(65536, maxDrawCount - drawOffset)).
+typedef struct {
+	uint32_t capacity;
+	uint32_t testSkipTailReset;
+	uint32_t drawOffset;
+	uint32_t chunkMaxDraws;
+} MVKICBSlotParams;
+static_assert(sizeof(MVKICBSlotParams) == 16 && alignof(MVKICBSlotParams) == 4,
+              "MVKICBSlotParams ABI must stay 16 B / 4 B aligned");
+
+// the plain and indexed siblings of cmdEncodeMeshDrawsICB below. Only the
+// no-adjustment class reaches these (no multiview instance-fold, no triangle-fan rewrite, no
+// private-API restart/provoking rewrites, no draw-ID feed — the encode-time gate routes every
+// adjusted shape to the CPU-loop path), so the commands are arg pass-throughs. primType is the
+// draw's MTLPrimitiveType (numerically identical to MSL primitive_type).
+typedef struct {
+	uint32_t srcStride;			// app indirect-buffer stride, bytes
+	uint32_t maxDrawCount;
+	uint32_t primType;
+	MVKCountAdjust countAdj;	// normally all-zero = inert; see mvkAdjustIndirectDrawCount
+	uint32_t hasCountBuffer;	// nonzero: read countBuff[0]; zero: full maxDrawCount without reading countBuff
+	ulong maxIndexCount;		// bound index-buffer element capacity (64-bit; ignored by non-indexed kernel)
+} EncodeDrawsICBParams;
+static_assert(sizeof(EncodeDrawsICBParams) == 48 && alignof(EncodeDrawsICBParams) == 8,
+              "EncodeDrawsICBParams ABI must stay 48 B / 8 B aligned");
+
+static inline uint mvkICBChunkDrawCount(uint totalCount, constant MVKICBSlotParams& slots) {
+	return (totalCount > slots.drawOffset) ? min(totalCount - slots.drawOffset, slots.chunkMaxDraws) : 0u;
+}
+
+kernel void cmdEncodeDrawsICB(const device char* srcBuff [[buffer(0)]],
+                              const device uint32_t* countBuff [[buffer(1)]],
+                              device MVKICBExecRange& execRange [[buffer(2)]],
+                              device MVKICBRef& icbRef [[buffer(3)]],
+                              constant EncodeDrawsICBParams& params [[buffer(4)]],
+                              constant MVKICBSlotParams& slots [[buffer(6)]],
+                              uint tid [[thread_position_in_grid]]) {
+	if (tid >= slots.capacity) { return; }
+	// Stale-slot contract: reset EVERY slot inside capacity unconditionally BEFORE reading
+	// count/zero-draw early-outs (including chunks whose chunkCount == 0).
+	render_command cmd(icbRef.icb, tid);
+	if (slots.testSkipTailReset == 0u) { cmd.reset(); }
+	uint32_t rawCount = (params.hasCountBuffer != 0u) ? countBuff[0] : params.maxDrawCount;
+	uint32_t totalCount = mvkAdjustIndirectDrawCount(rawCount, params.maxDrawCount, params.countAdj,
+	                                                 srcBuff, params.srcStride, 4u);
+	uint chunkCount = mvkICBChunkDrawCount(totalCount, slots);
+	if (tid == 0) {
+		execRange.location = 0;
+		execRange.length = (slots.testSkipTailReset != 0u) ? slots.capacity : chunkCount;
+	}
+	if (tid >= chunkCount) { return; }
+	if (slots.testSkipTailReset != 0u) { cmd.reset(); }
+	uint idx = slots.drawOffset + tid;
+	// VkDrawIndirectCommand = {vertexCount, instanceCount, firstVertex, firstInstance}
+	const device uint32_t* src = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(idx) * ulong(params.srcStride));
+	if (src[0] == 0u || src[1] == 0u) { return; }	// zero draw: the slot stays reset
+	cmd.draw_primitives(static_cast<primitive_type>(params.primType), src[2], src[0], src[1], src[3]);
+}
+
+// Shared body of the two index-width variants (review fix: they were byte-identical twins —
+// the populateTriIndxsFromTriFan template precedent).
+template<typename T>
+static inline void mvkEncodeDrawIndexedICBOne(const device char* srcBuff,
+                                              const device uint32_t* countBuff,
+                                              device MVKICBExecRange& execRange,
+                                              device MVKICBRef& icbRef,
+                                              constant EncodeDrawsICBParams& params,
+                                              const device T* idxBuff,
+                                              constant MVKICBSlotParams& slots,
+                                              uint tid) {
+	if (tid >= slots.capacity) { return; }
+	render_command cmd(icbRef.icb, tid);
+	if (slots.testSkipTailReset == 0u) { cmd.reset(); }
+	uint32_t rawCount = (params.hasCountBuffer != 0u) ? countBuff[0] : params.maxDrawCount;
+	uint32_t totalCount = mvkAdjustIndirectDrawCount(rawCount, params.maxDrawCount, params.countAdj,
+	                                                 srcBuff, params.srcStride, 5u);
+	uint chunkCount = mvkICBChunkDrawCount(totalCount, slots);
+	if (tid == 0) {
+		execRange.location = 0;
+		execRange.length = (slots.testSkipTailReset != 0u) ? slots.capacity : chunkCount;
+	}
+	if (tid >= chunkCount) { return; }
+	if (slots.testSkipTailReset != 0u) { cmd.reset(); }
+	uint idx = slots.drawOffset + tid;
+	// VkDrawIndexedIndirectCommand = {indexCount, instanceCount, firstIndex, vertexOffset(i32), firstInstance}
+	const device uint32_t* src = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(idx) * ulong(params.srcStride));
+	if (src[0] == 0u || src[1] == 0u || ulong(src[2]) >= params.maxIndexCount) { return; }	// zero/OOB draw: the slot stays reset
+	const uint clampedIdxCnt = uint(min(ulong(src[0]), params.maxIndexCount - ulong(src[2])));
+	cmd.draw_indexed_primitives(static_cast<primitive_type>(params.primType), clampedIdxCnt, idxBuff + ulong(src[2]),
+	                            src[1], src[3], src[4]);
+}
+
+kernel void cmdEncodeDrawsIndexedICB16(const device char* srcBuff [[buffer(0)]],
+                                       const device uint32_t* countBuff [[buffer(1)]],
+                                       device MVKICBExecRange& execRange [[buffer(2)]],
+                                       device MVKICBRef& icbRef [[buffer(3)]],
+                                       constant EncodeDrawsICBParams& params [[buffer(4)]],
+                                       const device ushort* idxBuff [[buffer(5)]],
+                                       constant MVKICBSlotParams& slots [[buffer(6)]],
+                                       uint tid [[thread_position_in_grid]]) {
+	mvkEncodeDrawIndexedICBOne<ushort>(srcBuff, countBuff, execRange, icbRef, params, idxBuff, slots, tid);
+}
+
+kernel void cmdEncodeDrawsIndexedICB32(const device char* srcBuff [[buffer(0)]],
+                                       const device uint32_t* countBuff [[buffer(1)]],
+                                       device MVKICBExecRange& execRange [[buffer(2)]],
+                                       device MVKICBRef& icbRef [[buffer(3)]],
+                                       constant EncodeDrawsICBParams& params [[buffer(4)]],
+                                       const device uint32_t* idxBuff [[buffer(5)]],
+                                       constant MVKICBSlotParams& slots [[buffer(6)]],
+                                       uint tid [[thread_position_in_grid]]) {
+	mvkEncodeDrawIndexedICBOne<uint32_t>(srcBuff, countBuff, execRange, icbRef, params, idxBuff, slots, tid);
+}
+
+kernel void cmdEncodeMeshDrawsICB(const device char* srcBuff [[buffer(0)]],
+                                  const device uint32_t* countBuff [[buffer(1)]],
+                                  device MVKMeshICBDualRanges& dualOut [[buffer(2)]],
+                                  device MVKICBRef& icbRef [[buffer(3)]],
+                                  constant EncodeMeshDrawsICBParams& params [[buffer(4)]],
+                                  constant MVKICBSlotParams& slots [[buffer(6)]],
+                                  uint tid [[thread_position_in_grid]]) {
+	if (tid >= slots.capacity) { return; }
+	// Stale-slot contract: reset EVERY slot inside capacity unconditionally BEFORE reading
+	// count/zero-draw early-outs (including chunks whose chunkCount == 0).
+	render_command cmd(icbRef.icb, tid);
+	if (slots.testSkipTailReset == 0u) { cmd.reset(); }
+	const bool hasCount       = (params.flags & 1u) != 0u;
+	const bool adaptiveDual   = (params.flags & 2u) != 0u;
+	const bool forceStub      = (params.flags & 4u) != 0u;
+	const bool unclamped      = (params.flags & 8u) != 0u;
+	const uint32_t rawCount   = hasCount ? countBuff[0] : params.maxDrawCount;
+	const uint32_t totalCount = min(rawCount, params.maxDrawCount);	// ceiling load-bearing: MVKICBExecRange contract
+	const uint chunkCount     = mvkICBChunkDrawCount(totalCount, slots);
+	if (tid == 0u) {
+		const uint outLen = (slots.testSkipTailReset != 0u) ? slots.capacity : chunkCount;
+		dualOut.fastNativeRange.location = 0u;
+		dualOut.fastNativeRange.length   = outLen;
+		dualOut.companionRange.location  = 0u;
+		dualOut.companionRange.length    = 0u;
+		dualOut.chunkDrawCount           = outLen;
+	}
+	if (tid >= chunkCount) { return; }
+	if (slots.testSkipTailReset != 0u) { cmd.reset(); }
+	const uint idx = slots.drawOffset + tid;
+	const device uint32_t* src = reinterpret_cast<const device uint32_t*>(srcBuff + ulong(idx) * ulong(params.srcStride));
+	const uint3 rawG = uint3(src[0], src[1], src[2]);
+	const uint3 grid = unclamped ? rawG : min(rawG, uint3(65535u));
+	if (grid.x == 0u || grid.y == 0u || grid.z == 0u) { return; }	// zero grid: slot stays reset
+	if (adaptiveDual) {
+		const ulong total = ulong(grid.x) * ulong(grid.y) * ulong(grid.z);
+		if (total > 1048575ul || forceStub) {
+			if (simd_is_first()) {
+				atomic_store_explicit(&dualOut.anyOverCap, 1u, memory_order_relaxed);
+			}
+		}
+	}
+	const uint3 objT  = uint3(params.objThreads[0], params.objThreads[1], params.objThreads[2]);
+	const uint3 meshT = uint3(params.meshThreads[0], params.meshThreads[1], params.meshThreads[2]);
+	cmd.draw_mesh_threadgroups(grid, objT, meshT);
+}
+
+kernel void cmdFinalizeMeshICBDualRanges(device char* rangeBuffBase [[buffer(0)]],
+                                         constant uint32_t& slotStride [[buffer(1)]],
+                                         constant uint32_t& chunkCount [[buffer(2)]],
+                                         uint tid [[thread_position_in_grid]]) {
+	if (tid >= chunkCount) { return; }
+	device MVKMeshICBDualRanges* d = reinterpret_cast<device MVKMeshICBDualRanges*>(rangeBuffBase + ulong(tid) * ulong(slotStride));
+	const uint anyOver = atomic_load_explicit(&d->anyOverCap, memory_order_relaxed);
+	const uint outLen = d->chunkDrawCount;
+	d->fastNativeRange.location = 0u;
+	d->fastNativeRange.length   = anyOver ? 0u : outLen;
+	d->companionRange.location  = 0u;
+	d->companionRange.length    = anyOver ? outLen : 0u;
+}
+
+#endif	// __METAL_VERSION__ >= 310 (the ICB encode kernels)
+
 kernel void cmdDrawIndirectTessConvertBuffers(const device char* srcBuff [[buffer(0)]],
                                               device char* destBuff [[buffer(1)]],
                                               device char* paramsBuff [[buffer(2)]],
@@ -932,6 +1239,69 @@ kernel void convertUint8IndicesRaw(device uint8_t* src [[ buffer(0) ]],
 	uint8_t idx = src[pos];
 	dst[pos] = idx;
 }
+
+#if __METAL_VERSION__ >= 300
+// Mesh shader slab dispatch: object stub of the mesh-only slab-companion PSO. Metal drops any
+// directly-dispatched (or single-spawned) mesh grid whose TOTAL threadgroup count reaches
+// maxTotalThreadgroupsPerMeshGrid (2^20; the limit is EXCLUSIVE — exactly 2^20 already drops),
+// but the cap is per SPAWNED grid, so each of up to 8 one-thread object threadgroups slices the
+// app's full grid along its largest dimension into <= (2^20 - 1)-threadgroup slabs, spawns its
+// slab, and passes {slabOrigin, fullGrid} for the mesh-side builtin remap
+// (spirv-cross Options::mesh_slab_dispatch). Threadgroups past the needed slab count spawn
+// (0,0,0), which Metal tolerates — that lets the INDIRECT route dispatch a fixed 8 object TGs
+// while reading the app's VkDrawMeshTasksIndirectCommandEXT straight from GPU memory. Legal
+// grids (total <= 2^22, the advertised maxMeshWorkGroupTotalCount) need at most 5 slabs.
+// fullGrid is device + packed (12 B): the indirect route binds the app buffer at the per-draw
+// arg offset, where exactly 12 bytes may remain before the buffer end — a uint3 load could
+// fetch 16 bytes and cross it. Slab math mirrored CPU-side by mvkMeshSlabCount (MVKCmdDraw.mm);
+// Verified end to end for mesh-only companion slab dispatches.
+struct MVKMeshSlabPayload {
+	uint32_t ox, oy, oz;	// slab origin, in threadgroups, on the app's full grid
+	uint32_t gx, gy, gz;	// the app's full grid
+};
+
+[[object]] void mvkMeshSlabObjectStub(const device packed_uint3& fullGrid [[ buffer(0) ]],
+                                      object_data MVKMeshSlabPayload& sp [[ payload ]],
+                                      mesh_grid_properties mgp,
+                                      uint tgIdx [[threadgroup_position_in_grid]]) {
+	// Clamp per-axis to 65535 before product so (0x10000000, 0x10000000, 0x100) cannot
+	// overflow ulong to 0 and single-axis >65535 grids stay inside Metal's envelope (0 udiv i64).
+	uint3 g = min(uint3(fullGrid.x, fullGrid.y, fullGrid.z), uint3(65535u));
+	uint D, d, extent, slabs;
+	bool overCap;
+	mvkComputeMeshSlabExtent(g, D, d, extent, slabs, overCap);
+	uint start = tgIdx * extent;
+	if (D == 0u || start >= D) {
+		mgp.set_threadgroups_per_grid(uint3(0u, 0u, 0u));
+		return;
+	}
+	uint3 spawn = g;
+	spawn[d] = min(extent, D - start);
+	sp.ox = (d == 0u) ? start : 0u;
+	sp.oy = (d == 1u) ? start : 0u;
+	sp.oz = (d == 2u) ? start : 0u;
+	sp.gx = g.x; sp.gy = g.y; sp.gz = g.z;
+	mgp.set_threadgroups_per_grid(spawn);
+}
+
+// Buffer-free one-thread object stub for mesh-only ICBs (`inheritBuffers = YES`,
+// `maxTotalThreadgroupsPerMeshGrid = 1`). Each object threadgroup spawns a single (1,1,1)
+// mesh threadgroup and passes (tgPos, fullGrid) in MVKMeshSlabPayload so mesh-only indirect
+// grids >= 2^20 (e.g. 1024x1024x1) never hit AGX's silent mesh-grid drop cliff while
+// preserving gl_WorkGroupID / gl_NumWorkGroups bit-identically.
+[[object]] void mvkMeshICBObjectStub(object_data MVKMeshSlabPayload& sp [[ payload ]],
+                                     mesh_grid_properties mgp,
+                                     uint3 tgPos [[threadgroup_position_in_grid]],
+                                     uint3 fullGrid [[threadgroups_per_grid]]) {
+	sp.ox = tgPos.x;
+	sp.oy = tgPos.y;
+	sp.oz = tgPos.z;
+	sp.gx = fullGrid.x;
+	sp.gy = fullGrid.y;
+	sp.gz = fullGrid.z;
+	mgp.set_threadgroups_per_grid(uint3(1u, 1u, 1u));
+}
+#endif
 
 // Precompiled no-op fragment shaders for rasterized fragmentless mesh/GS pipelines.
 // kMVKNoOpFragSampleMask is specialized via MTLFunctionConstantValues only when the pipeline's
