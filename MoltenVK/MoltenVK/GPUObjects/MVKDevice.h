@@ -416,11 +416,14 @@ public:
 	 */
 	uint32_t getLazilyAllocatedMemoryTypes() const { return _lazilyAllocatedMemoryTypes; }
 
-	/** Returns the external memory properties supported for buffers for the handle type. */
-	VkExternalMemoryProperties& getExternalBufferProperties(VkExternalMemoryHandleTypeFlagBits handleType);
+	/** Returns the external memory properties supported for buffers for the handle type and creation flags. */
+	const VkExternalMemoryProperties& getExternalBufferProperties(VkExternalMemoryHandleTypeFlagBits handleType,
+																  VkBufferCreateFlags flags = 0) const;
 
-	/** Returns the external memory properties supported for images for the handle type. */
-	VkExternalMemoryProperties& getExternalImageProperties(VkFormat format, VkExternalMemoryHandleTypeFlagBits handleType);
+	/** Returns the external memory properties supported for images for the handle type and creation flags. */
+	const VkExternalMemoryProperties& getExternalImageProperties(VkFormat format,
+																 VkExternalMemoryHandleTypeFlagBits handleType,
+																 VkImageCreateFlags flags = 0) const;
 
 	uint32_t getExternalResourceMemoryTypeBits(VkExternalMemoryHandleTypeFlagBits handleType, const void* handle) const;
 
@@ -1083,6 +1086,9 @@ public:
 	void getMetalObjects(VkExportMetalObjectsInfoEXT* pMetalObjectsInfo);
 
 	void* getResourceIdFromHandle(const VkMemoryGetMetalHandleInfoEXT* pGetMetalHandleInfo) const;
+	VkResult getMemoryMetalHandleProperties(VkExternalMemoryHandleTypeFlagBits handleType,
+											const void* handle,
+											VkMemoryMetalHandlePropertiesEXT* pMemoryMetalHandleProperties);
 
 
 	/**
@@ -1227,6 +1233,8 @@ public:
 		uint32_t qfIdx = 0;
 		uint32_t qIdx = 0;
 	};
+
+	uint64_t nextSparseMemoryID() { return _nextSparseMemoryID.fetch_add(1, std::memory_order_relaxed); }
 	bool hasObjectMeshPipelines() const { return _objectMeshPipelineCount.load(std::memory_order_acquire) > 0u; }
 	bool exchangeWarnedLargeTBDRRenderPass() { return _warnedLargeTBDRRenderPass.exchange(true, std::memory_order_relaxed); }
 
@@ -1336,6 +1344,7 @@ protected:
 	bool _asyncCompletionsDrained MVK_GUARDED_BY(_asyncCompletionMutex) = false;
 	uint64_t _asyncDrainTargetEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
 	uint64_t _asyncDrainedEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
+	std::atomic<uint64_t> _nextSparseMemoryID{1};
 
 	// Active Object/Mesh/GS pipeline refcount & test knobs.
 	std::atomic<uint32_t> _objectMeshPipelineCount{0};

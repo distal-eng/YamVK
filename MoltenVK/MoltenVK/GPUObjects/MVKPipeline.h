@@ -555,6 +555,9 @@ public:
 	/** Merges the contents of the specified number of pipeline caches into this cache. */
 	VkResult mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
 
+	/** Acquires the pipeline cache lock and clears cached serialization size. */
+	void markDirtySynchronized() MVK_EXCLUDES(_shaderCacheLock);
+
 #pragma mark Construction
 
 	/** Constructs an instance for the specified device. */
@@ -577,8 +580,18 @@ protected:
 	void markDirty();
 
 	std::unordered_map<MVKShaderModuleKey, MVKShaderLibraryCache*> _shaderCache;
+	std::unordered_map<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>> _pipelineSamplerLodBiasMasks;
+	std::unordered_map<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>> _pipelineSamplerReductionMasks;
+	std::unordered_map<uint64_t, uint64_t> _pipelineActive2DRaygenMasks;
 	size_t _dataSize = 0;
 	std::mutex _shaderCacheLock;
+	id<MTLBinaryArchive> _mtlBinaryArchive = nil;		// render/mesh/compute PSOs
+	id<MTLBinaryArchive> _mtlBinaryArchiveRT = nil;		// RT linked scheduler PSOs only
+	NSURL* _mtlBinaryArchiveRTTempURL = nil;			// backing file of a rehydrated RT archive; must outlive it
+	bool _mtlBinaryArchiveHasContent = false;	// accepted an add or rehydrated; empty archives
+	bool _mtlBinaryArchiveRTHasContent = false;	// are never serialized (Metal errors on them)
+	bool _mtlBinaryArchiveChanged = false;		// an add/rehydrate landed since the last snapshot,
+	bool _mtlBinaryArchiveRTChanged = false;	// so the next counting pass must re-serialize
 	// serializeMTLBinaryArchive runs three frames below writeData(size_t*, void*)'s
 	// _shaderCacheLock and CANNOT be moved out of it (see the comment on serialization budget in
 	// writeData(ostream&, bool) — the counting pass's snapshot must be installed atomically with
@@ -587,6 +600,13 @@ protected:
 	// vkGetPipelineCacheData/vkMergePipelineCaches also take. Written under the lock, drained and
 	// reported by writeData(size_t*, void*) after the scope ends.
 	std::string _deferredArchiveWarning;
+	// Base-library non-macro FC keys frozen during writeData(isCounting=true) and cleared on markDirty().
+	// Macro-specialized child libraries (_specializationVariants) remain in-memory / vkMergePipelineCaches-only.
+	struct MVKSpecializedFunctionKeySnapshot {
+		uint32_t libraryOrdinal = 0;
+		std::vector<std::string> keys;
+	};
+	std::vector<MVKSpecializedFunctionKeySnapshot> _specializedFunctionKeysSnapshot;
 	bool _isExternallySynchronized = false;
 	bool _isMergeInternallySynchronized = false;
 };

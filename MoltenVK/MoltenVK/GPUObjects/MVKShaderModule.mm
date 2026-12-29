@@ -95,6 +95,20 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
 	return wgDim.size;
 }
 
+void mvkSnapshotReflectedFunctionConstants(NSArray<MTLFunctionConstant*>* mtlFCs,
+										   MVKSmallVector<MVKReflectedFunctionConstant, 16>& outFCs) {
+	outFCs.clear();
+	if (!mtlFCs || mtlFCs.count == 0) { return; }
+	outFCs.reserve(mtlFCs.count);
+	for (MTLFunctionConstant* mfc in mtlFCs) {
+		if (!mfc) { continue; }
+		outFCs.push_back({ static_cast<uint32_t>(mfc.index), mfc.type });
+	}
+	std::sort(outFCs.begin(), outFCs.end(), [](const MVKReflectedFunctionConstant& a, const MVKReflectedFunctionConstant& b) {
+		return a.index < b.index;
+	});
+}
+
 MVKMTLFunction MVKShaderLibrary::getMTLFunction(const VkSpecializationInfo* pSpecializationInfo,
 												VkPipelineCreationFeedback* pShaderFeedback,
 												MVKShaderModule* shaderModule) {
@@ -413,6 +427,145 @@ void MVKShaderLibraryCache::merge(MVKShaderLibraryCache* other) {
 
 MVKShaderLibraryCache::~MVKShaderLibraryCache() {
 	for (auto& slPair : _shaderLibraries) { slPair.second->destroy(); }
+}
+
+std::vector<MVKSPIRVSpecConstantDesc> MVKShaderModule::getSPIRVSpecConstantDescs() {
+	lock_guard<mutex> lock(_accessLock);
+	if (_spirvSpecConstantsCached) {
+		return _spirvSpecConstants;
+	}
+
+	std::vector<MVKSPIRVSpecConstantDesc> descs;
+	if (!_directMSLLibrary) {
+		const std::vector<uint32_t>& words = _spvConverter.getSPIRV();
+		if (words.size() >= 5 && words[0] == spv::MagicNumber) {
+			const uint32_t bound = words[3];
+			if (bound > 0 && bound <= (1u << 22)) {
+				struct SPVScalarType {
+					uint8_t byteSize = 0;
+					bool isBool = false;
+				};
+				struct SPVRawSpecConst {
+					uint32_t id = 0;
+					uint32_t typeId = 0;
+					uint32_t rawWord = 0;
+					bool isBoolLit = false;
+					bool boolVal = false;
+				};
+				std::vector<uint32_t> specIDOf(bound, 0);
+				std::vector<uint8_t> hasSpecID(bound, 0);
+				std::vector<std::pair<uint32_t, uint32_t>> groupDecoratePairs;
+				std::vector<SPVScalarType> scalarTypes(bound);
+				std::vector<SPVRawSpecConst> rawSpecConsts;
+
+				const size_t wordEnd = words.size();
+				for (size_t idx = 5; idx < wordEnd; ) {
+					uint32_t word0 = words[idx];
+					uint32_t wc = word0 >> 16;
+					spv::Op op = static_cast<spv::Op>(word0 & 0xFFFFu);
+					if (wc == 0 || wc > wordEnd - idx) { break; }
+					if (op == spv::OpFunction) { break; }
+					const uint32_t* w = &words[idx];
+					idx += wc;
+
+					switch (op) {
+						case spv::OpDecorate:
+							if (wc >= 4 && w[1] < bound && w[2] == spv::DecorationSpecId) {
+								specIDOf[w[1]] = w[3];
+								hasSpecID[w[1]] = 1;
+							}
+							break;
+						case spv::OpGroupDecorate:
+							if (wc >= 2 && w[1] < bound) {
+								for (uint32_t tIdx = 2; tIdx < wc; tIdx++) {
+									if (w[tIdx] < bound) {
+										groupDecoratePairs.emplace_back(w[1], w[tIdx]);
+									}
+								}
+							}
+							break;
+						case spv::OpTypeBool:
+							if (wc >= 2 && w[1] < bound) {
+								scalarTypes[w[1]] = { 4, true };
+							}
+							break;
+						case spv::OpTypeInt:
+							if (wc >= 4 && w[1] < bound && (w[2] == 8u || w[2] == 16u || w[2] == 32u)) {
+								scalarTypes[w[1]] = { static_cast<uint8_t>(w[2] / 8u), false };
+							}
+							break;
+						case spv::OpTypeFloat:
+							if (wc >= 3 && w[1] < bound && (w[2] == 16u || w[2] == 32u)) {
+								scalarTypes[w[1]] = { static_cast<uint8_t>(w[2] / 8u), false };
+							}
+							break;
+						case spv::OpSpecConstantTrue:
+							if (wc >= 3 && w[1] < bound && w[2] < bound) {
+								rawSpecConsts.push_back({ w[2], w[1], 1u, true, true });
+							}
+							break;
+						case spv::OpSpecConstantFalse:
+							if (wc >= 3 && w[1] < bound && w[2] < bound) {
+								rawSpecConsts.push_back({ w[2], w[1], 0u, true, false });
+							}
+							break;
+						case spv::OpSpecConstant:
+							if (wc >= 4 && w[1] < bound && w[2] < bound) {
+								rawSpecConsts.push_back({ w[2], w[1], w[3], false, false });
+							}
+							break;
+						default:
+							break;
+					}
+				}
+
+				for (const auto& gp : groupDecoratePairs) {
+					if (hasSpecID[gp.first] && !hasSpecID[gp.second]) {
+						specIDOf[gp.second] = specIDOf[gp.first];
+						hasSpecID[gp.second] = 1;
+					}
+				}
+
+				std::vector<MVKSPIRVSpecConstantDesc> rawDescs;
+				rawDescs.reserve(rawSpecConsts.size());
+				for (const auto& rc : rawSpecConsts) {
+					if (!hasSpecID[rc.id]) { continue; }
+					const SPVScalarType st = scalarTypes[rc.typeId];
+					if (st.byteSize == 0) { continue; }
+					uint32_t defVal = 0u;
+					if (st.isBool) {
+						defVal = rc.isBoolLit ? (rc.boolVal ? 1u : 0u) : (rc.rawWord != 0u ? 1u : 0u);
+					} else {
+						const uint32_t mask = (st.byteSize == 1u) ? 0xFFu : ((st.byteSize == 2u) ? 0xFFFFu : 0xFFFFFFFFu);
+						defVal = rc.rawWord & mask;
+					}
+					rawDescs.push_back({ specIDOf[rc.id], defVal, st.byteSize, st.isBool, true });
+				}
+
+				std::sort(rawDescs.begin(), rawDescs.end(), [](const MVKSPIRVSpecConstantDesc& a, const MVKSPIRVSpecConstantDesc& b) {
+					return a.specID < b.specID;
+				});
+
+				descs.reserve(rawDescs.size());
+				for (const auto& d : rawDescs) {
+					if (!descs.empty() && descs.back().specID == d.specID) {
+						auto& prev = descs.back();
+						if (prev.defaultU32 != d.defaultU32 || prev.byteSize != d.byteSize || prev.isBool != d.isBool) {
+							prev.hasUniformDefault = false;
+							prev.byteSize = std::max(prev.byteSize, d.byteSize);
+							prev.isBool = prev.isBool && d.isBool;
+						}
+					} else {
+						descs.push_back(d);
+					}
+				}
+			}
+		}
+	}
+
+	_spirvSpecConstants = std::move(descs);
+	_spirvSpecConstantsCached = true;
+	return _spirvSpecConstants;
 }
 
 

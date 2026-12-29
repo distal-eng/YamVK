@@ -472,6 +472,9 @@ protected:
     bool _hasChromaSubsampling;
 	bool _isLinear;
 	bool _isAliasable;
+	bool _exportsMetalObject = false;
+	bool _importsMetalTexture = false;
+	bool _isSwapchainImage = false;		// set by the MVKSwapchainImage constructor
 	std::atomic<bool> _mayHaveIOSurface{false};
 	std::atomic<bool> _hasMaterializedMemorylessBacking{false};
 	bool _hasExtendedUsage;
@@ -481,7 +484,9 @@ protected:
 	bool _is2DViewOn3DImageCompatible = false;
 	bool _isBlockTexelViewCompatible = false;
 	bool _isSparse = false;
+	bool _isSparseAliased = false;
 	bool _isDirectPlacementSparse = false;
+	bool _isOpaqueBufferSparse = false;
 	std::atomic<bool> _hasMetalFXViewRegistrations{false};
 };
 

@@ -176,6 +176,9 @@ void MVKDeviceMemory::removeBuffer(MVKDeviceMemory** pMem, MVKBuffer* mvkBuff) {
 		*pMem = nullptr;
 		std::lock_guard<std::mutex> lock(mem->_rezLock);
 		mvkRemoveAllOccurances(mem->_buffers, mvkBuff);
+		if (mem->_dedicatedBufferTag != nullptr && mem->_dedicatedBufferTag == static_cast<const void*>(mvkBuff)) {
+			mem->_dedicatedBufferDetached.store(true, std::memory_order_release);
+		}
 	}
 	os_unfair_lock_unlock(&s_device_memory_destruction_lock);
 }
@@ -186,11 +189,16 @@ VkResult MVKDeviceMemory::addImageMemoryBinding(MVKImageMemoryBinding* mvkImg) {
 	// If a dedicated alloc, ensure this image is the one and only image
 	// I am dedicated to. If my image is aliasable, though, allow other aliasable
 	// images to bind to me.
-	if (_isDedicated && (_imageMemoryBindings.empty() || !(mvkContains(_imageMemoryBindings, mvkImg) || (_imageMemoryBindings[0]->_image->getIsAliasable() && mvkImg->_image->getIsAliasable()))) ) {
+	if (_isDedicated && !(isDedicatedOwnerImage(mvkImg->_image) || (_isDedicatedImageAliasable && mvkImg->_image->getIsAliasable()))) {
 		return reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not bind VkImage %p to a VkDeviceMemory dedicated to resource %p. A dedicated allocation may only be used with the resource it was dedicated to.", mvkImg, getDedicatedResource() );
 	}
 
-	if (!_isDedicated) { _imageMemoryBindings.push_back(mvkImg); }
+	if (_isDedicated && !isDedicatedOwnerImage(mvkImg->_image)) {
+		if (!mvkContains(_dedicatedAliasBindings, mvkImg)) { _dedicatedAliasBindings.push_back(mvkImg); }
+	} else {
+		if (!mvkContains(_imageMemoryBindings, mvkImg)) { _imageMemoryBindings.push_back(mvkImg); }
+	}
+	_hasImageBindings.store(true, std::memory_order_release);
 
 	return VK_SUCCESS;
 }
@@ -201,6 +209,21 @@ void MVKDeviceMemory::removeImageMemoryBinding(MVKDeviceMemory** pMem, MVKImageM
 		*pMem = nullptr;
 		std::lock_guard<std::mutex> lock(mem->_rezLock);
 		mvkRemoveAllOccurances(mem->_imageMemoryBindings, mvkImg);
+		mvkRemoveAllOccurances(mem->_dedicatedAliasBindings, mvkImg);
+		if (mvkImg && mem->_dedicatedImageTag != nullptr && mem->_dedicatedImageTag == static_cast<const void*>(mvkImg->_image)) {
+			mem->_dedicatedDonorDetached.store(true, std::memory_order_release);
+		}
+	}
+	os_unfair_lock_unlock(&s_device_memory_destruction_lock);
+}
+
+void MVKDeviceMemory::detachDedicatedDonor(MVKDeviceMemory* const* pMem, const MVKImage* img) {
+	os_unfair_lock_lock(&s_device_memory_destruction_lock);
+	if (MVKDeviceMemory* mem = pMem ? *pMem : nullptr) {
+		if (mem->_dedicatedImageTag != nullptr && mem->_dedicatedImageTag == static_cast<const void*>(img)) {
+			std::lock_guard<std::mutex> lock(mem->_rezLock);
+			mem->_dedicatedDonorDetached.store(true, std::memory_order_release);
+		}
 	}
 	os_unfair_lock_unlock(&s_device_memory_destruction_lock);
 }

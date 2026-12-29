@@ -1997,15 +1997,24 @@ bool MVKImage::validateLinear(const VkImageCreateInfo* pCreateInfo, bool isAttac
 void MVKImage::initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes) {
 	if ( !handleTypes ) { return; }
 
-	auto& xmProps = getPhysicalDevice()->getExternalImageProperties(_vkFormat, (VkExternalMemoryHandleTypeFlagBits)handleTypes);
-	if (xmProps.compatibleHandleTypes == 0) {
-		setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateImage(): Only Metal and host external memory handle types are supported."));
-		return;
- 	}
+	bool requiresDedicated = false;
+	const VkImageCreateFlags sparseFlag = _isSparse ? VK_IMAGE_CREATE_SPARSE_BINDING_BIT : 0;
+	for (uint32_t mask = handleTypes; mask; mask &= mask - 1u) {
+		auto handleBit = (VkExternalMemoryHandleTypeFlagBits)(1u << __builtin_ctz(mask));
+		const auto& xmProps = getPhysicalDevice()->getExternalImageProperties(_vkFormat, handleBit, sparseFlag);
+		if (!(xmProps.compatibleHandleTypes & handleBit)) {
+			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT,
+											   _isSparse
+											   ? "vkCreateImage(): Sparse images do not support external memory handle types."
+											   : "vkCreateImage(): Only Metal and host external memory handle types are supported."));
+			return;
+		}
+		requiresDedicated = requiresDedicated || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+	}
 
 	for(auto& memoryBinding : _memoryBindings) {
 		memoryBinding->_externalMemoryHandleTypes = handleTypes;
-		memoryBinding->_requiresDedicatedMemoryAllocation = memoryBinding->_requiresDedicatedMemoryAllocation || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+		memoryBinding->_requiresDedicatedMemoryAllocation = memoryBinding->_requiresDedicatedMemoryAllocation || requiresDedicated;
 	}
 }
 

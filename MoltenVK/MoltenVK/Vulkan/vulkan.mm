@@ -3404,9 +3404,9 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetMemoryMetalHandlePropertiesEXT(
 
 	MVKTraceVulkanCallStart();
 	MVKDevice* mvkDvc = MVKDevice::getMVKDevice(device);
-	pMemoryMetalHandleProperties->memoryTypeBits = mvkDvc->getPhysicalDevice()->getExternalResourceMemoryTypeBits(handleType, handle);
+	VkResult rslt = mvkDvc->getMemoryMetalHandleProperties(handleType, handle, pMemoryMetalHandleProperties);
 	MVKTraceVulkanCallEnd();
-	return VK_SUCCESS;
+	return rslt;
 }
 
 

@@ -75,6 +75,13 @@ public:
     /** Returns the intended usage of this buffer. */
     VkBufferUsageFlags2 getUsage() const { return _usage; }
 
+	/** Returns whether this buffer's usage requires a shader device address. */
+	bool usesDeviceAddress() const {
+		return mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+		                                   VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+		                                   VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT);
+	}
+
 
 #pragma mark Metal
 
@@ -107,6 +114,9 @@ protected:
 	VkBufferUsageFlags2 _usage;
 	id<MTLBuffer> _mtlBuffer = nil;
 	std::atomic<uint64_t> _gpuAddress{0};
+	std::atomic<bool> _isAddressTracked{false};
+	bool _isSparse = false;
+	bool _exportsMetalObject = false;
     std::mutex _lock;
 };
 

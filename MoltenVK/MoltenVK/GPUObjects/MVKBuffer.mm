@@ -66,7 +66,7 @@ VkResult MVKBuffer::getMemoryRequirements(VkMemoryRequirements2* pMemoryRequirem
 		switch (next->sType) {
 		case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
 			auto* dedicatedReqs = (VkMemoryDedicatedRequirements*)next;
-			dedicatedReqs->requiresDedicatedAllocation = _requiresDedicatedMemoryAllocation;
+			dedicatedReqs->requiresDedicatedAllocation = _isSparse ? VK_FALSE : _requiresDedicatedMemoryAllocation;
 			dedicatedReqs->prefersDedicatedAllocation = dedicatedReqs->requiresDedicatedAllocation;
 			break;
 		}
@@ -207,14 +207,23 @@ MVKBuffer::MVKBuffer(MVKDevice* device, const VkBufferCreateInfo* pCreateInfo) :
 void MVKBuffer::initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes) {
 	if ( !handleTypes ) { return; }
 
-	auto& xmProps = getPhysicalDevice()->getExternalBufferProperties((VkExternalMemoryHandleTypeFlagBits)handleTypes);
-	if (xmProps.compatibleHandleTypes == 0) {
-		setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateBuffer(): Only Metal and host external memory handle types are supported."));
-		return;
- 	}
+	bool requiresDedicated = false;
+	const VkBufferCreateFlags sparseFlag = _isSparse ? VK_BUFFER_CREATE_SPARSE_BINDING_BIT : 0;
+	for (uint32_t mask = handleTypes; mask; mask &= mask - 1u) {
+		auto handleBit = (VkExternalMemoryHandleTypeFlagBits)(1u << __builtin_ctz(mask));
+		const auto& xmProps = getPhysicalDevice()->getExternalBufferProperties(handleBit, sparseFlag);
+		if (!(xmProps.compatibleHandleTypes & handleBit)) {
+			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT,
+											   _isSparse
+											   ? "vkCreateBuffer(): Sparse buffers do not support external memory handle types."
+											   : "vkCreateBuffer(): Only Metal and host external memory handle types are supported."));
+			return;
+		}
+		requiresDedicated = requiresDedicated || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+	}
 
 	_externalMemoryHandleTypes = handleTypes;
-	_requiresDedicatedMemoryAllocation = _requiresDedicatedMemoryAllocation || mvkIsAnyFlagEnabled(xmProps.externalMemoryFeatures, VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+	_requiresDedicatedMemoryAllocation = _requiresDedicatedMemoryAllocation || requiresDedicated;
 }
 
 // Memory detached in destructor too, as a fail-safe.

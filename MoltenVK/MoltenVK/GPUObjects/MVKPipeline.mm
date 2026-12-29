@@ -2840,6 +2840,11 @@ void MVKPipelineCache::markDirty() {
 	_dataSize = 0;
 }
 
+void MVKPipelineCache::markDirtySynchronized() {
+	lock_guard<mutex> lock(_shaderCacheLock);
+	markDirty();
+}
+
 VkResult MVKPipelineCache::mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches) {
 	if (!_isMergeInternallySynchronized) {
 		return mergePipelineCachesImpl(srcCacheCount, pSrcCaches);

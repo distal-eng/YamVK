@@ -123,14 +123,27 @@ public:
 	/** Returns the Metal heap underlying this memory allocation. */
 	id<MTLHeap> getMTLHeap() { return _mtlHeap; }
 
+	/** Returns the imported external memory handle types enabled on this allocation. */
+	inline VkExternalMemoryHandleTypeFlags getImportMemoryHandleTypes() const { return _importMemoryHandleTypes; }
+
 	/** Returns the exported external memory handle types enabled on this allocation. */
 	inline VkExternalMemoryHandleTypeFlags getExportMemoryHandleTypes() const { return _exportMemoryHandleTypes; }
+
+	/** Returns all external memory handle types (import or export) enabled on this allocation. */
+	inline VkExternalMemoryHandleTypeFlags getExternalMemoryHandleTypes() const { return _importMemoryHandleTypes | _exportMemoryHandleTypes; }
 
 	/** Returns whether this dedicated allocation is owned by the specified image. */
 	inline bool isDedicatedOwnerImage(const MVKImage* img) const {
 		return !_dedicatedDonorDetached.load(std::memory_order_acquire) &&
 		       _dedicatedImageTag != nullptr &&
 		       _dedicatedImageTag == static_cast<const void*>(img);
+	}
+
+	/** Returns whether this dedicated allocation is owned by the specified buffer. */
+	inline bool isDedicatedOwnerBuffer(const MVKBuffer* buf) const {
+		return !_dedicatedBufferDetached.load(std::memory_order_acquire) &&
+		       _dedicatedBufferTag != nullptr &&
+		       _dedicatedBufferTag == static_cast<const void*>(buf);
 	}
 
 	/** Returns the Metal storage mode used by this memory allocation. */
@@ -166,6 +179,7 @@ protected:
 	static void removeBuffer(MVKDeviceMemory** pMem, MVKBuffer* mvkBuf);
 	VkResult addImageMemoryBinding(MVKImageMemoryBinding* mvkImg);
 	static void removeImageMemoryBinding(MVKDeviceMemory** pMem, MVKImageMemoryBinding* mvkImg);
+	static void detachDedicatedDonor(MVKDeviceMemory* const* pMem, const MVKImage* img);
 	bool ensureMTLHeap();
 	bool ensureMTLBuffer();
 	bool ensureHostMemory();
@@ -177,7 +191,10 @@ protected:
 	MVKSmallVector<MVKImageMemoryBinding*, 4> _imageMemoryBindings;
 	MVKSmallVector<MVKImageMemoryBinding*, 2> _dedicatedAliasBindings;
 	const void* _dedicatedImageTag = nullptr;
+	const void* _dedicatedBufferTag = nullptr;
+	bool _isDedicatedImageAliasable = false;
 	std::atomic<bool> _dedicatedDonorDetached{false};
+	std::atomic<bool> _dedicatedBufferDetached{false};
 	std::mutex _rezLock;
 	std::mutex _heapLock MVK_ACQUIRED_AFTER(_rezLock);
     VkDeviceSize _allocationSize = 0;
@@ -199,10 +216,16 @@ protected:
 	MTLStorageMode _mtlStorageMode;
 	MTLCPUCacheMode _mtlCPUCacheMode;
 	bool _isDedicated = false;
+	bool _forceTracked = false;
+	bool _importsMetalHeap = false;
 	bool _importsMetalBuffer = false;
 	bool _importsMetalTexture = false;
+	bool _exportsMetalObject = false;
 	bool _isHostMemImported = false;
 	VkExternalMemoryHandleTypeFlags _externalMemoryHandleType = 0u;
+	std::atomic<bool> _hasImageBindings{false};
+	VkExternalMemoryHandleTypeFlags _importMemoryHandleTypes = 0u;
 	VkExternalMemoryHandleTypeFlags _exportMemoryHandleTypes = 0u;
+	const uint64_t _sparseMemoryID = 0;
 };
 

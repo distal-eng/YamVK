@@ -25,6 +25,7 @@
 #include "MVKSmallVector.h"
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 #include <mutex>
+#include <set>
 
 #import <Metal/Metal.h>
 
@@ -56,6 +57,24 @@ private:
 /** A MVKMTLFunction indicating an invalid MTLFunction. The mtlFunction member is nil. */
 const MVKMTLFunction MVKMTLFunctionNull(nil, mvk::SPIRVToMSLConversionResultInfo(), MTLSizeMake(1, 1, 1));
 
+/** POD snapshot of a reflected Metal function constant sorted by constant index. */
+struct MVKReflectedFunctionConstant {
+	uint32_t index = 0;
+	MTLDataType type = MTLDataTypeNone;
+};
+
+/** Canonical description of a SPIR-V scalar specialization constant declared in a shader module. */
+struct MVKSPIRVSpecConstantDesc {
+	uint32_t specID = 0;
+	uint32_t defaultU32 = 0;
+	uint8_t byteSize = 4;
+	bool isBool = false;
+	bool hasUniformDefault = true;
+};
+
+void mvkSnapshotReflectedFunctionConstants(NSArray<MTLFunctionConstant*>* mtlFCs,
+										   MVKSmallVector<MVKReflectedFunctionConstant, 16>& outFCs);
+
 typedef struct MVKShaderMacroValue {
 	union {
 		int8_t si8;
@@ -76,6 +95,20 @@ typedef struct MVKShaderMacroValue {
 			   (value.ui64 == other.value.ui64 && size < other.size);
 	}
 } MVKShaderMacroValue;
+
+/**
+ * Shared hydration gate for an underlying id<MTLLibrary>. Held across
+ * MVKShaderLibrary::MVKShaderLibrary(const MVKShaderLibrary&) copies (e.g.
+ * vkMergePipelineCaches) so only the first specialization against a freshly
+ * created or deserialized MTLLibrary runs serialized while subsequent clones
+ * and specializations execute lock-free.
+ */
+struct MVKShaderLibraryHydrationGate {
+	std::mutex lock;
+	std::atomic<bool> hydrated{false};
+	std::atomic<uint32_t> unhydratedInFlight{0};
+	std::atomic<uint32_t> maxConcurrentUnhydrated{0};
+};
 
 /**
  * Wraps a single MTLLibrary or a set of MTLLibrary variants with macro-based specialization
@@ -160,6 +193,12 @@ protected:
 	bool _maySpecializeWithMacro;
 	/** Can only be populated when _maySpecializeWithMacro is true */
 	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary *> _specializationVariants;
+	/**
+	 * Shared across MVKShaderLibrary clones of the same retained id<MTLLibrary> so only the
+	 * first specialization hydrates Metal's per-library specialization/FSCache state while
+	 * subsequent clones and specializations run lock-free.
+	 */
+	std::shared_ptr<MVKShaderLibraryHydrationGate> _hydrationGate;
 };
 
 
@@ -238,6 +277,23 @@ namespace std {
 }
 
 /**
+ * Disposable error/configuration sink for VkPipelineCache deserialization MSL rehydration.
+ * Absorbs setConfigurationResult() so a corrupt or incompatible cached MSL entry never
+ * poisons MVKPipelineCache::_configurationResult with VK_ERROR_INITIALIZATION_FAILED.
+ */
+class MVKPipelineCacheLoadCompileSink : public MVKVulkanAPIDeviceObject {
+
+public:
+	VkObjectType getVkObjectType() override { return VK_OBJECT_TYPE_DEVICE; }
+	VkDebugReportObjectTypeEXT getVkDebugReportObjectType() override { return VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_EXT; }
+	MVKVulkanAPIObject* getVulkanAPIObject() override { return _device; }
+	MVKPipelineCacheLoadCompileSink(MVKDevice* device) : MVKVulkanAPIDeviceObject(device) {}
+
+protected:
+	void propagateDebugName() override {}
+};
+
+/**
  * Disposable error/configuration sink for dispatch- or draw-time lazy sampler-reduction
  * shader-library and PSO compilation. Absorbs setConfigurationResult() from MVKShaderLibrary
  * and MVKMetalCompiler while forwarding reportError() to the parent VkInstance/VkDevice, so
@@ -288,12 +344,15 @@ protected:
 	friend MVKShaderCacheIterator;
 
 	void propagateDebugName() override {}
+	std::vector<MVKSPIRVSpecConstantDesc> getSPIRVSpecConstantDescs() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 	MVKShaderLibraryCache _shaderLibraryCache;
 	mvk::SPIRVToMSLConverter _spvConverter;
 	MVKShaderLibrary* _directMSLLibrary;
 	MVKShaderModuleKey _key;
     std::mutex _accessLock;
 	std::shared_ptr<const std::vector<uint32_t>> _spirvSnapshot MVK_GUARDED_BY(_accessLock);
+	bool _spirvSpecConstantsCached MVK_GUARDED_BY(_accessLock) = false;
+	std::vector<MVKSPIRVSpecConstantDesc> _spirvSpecConstants MVK_GUARDED_BY(_accessLock);
 	mutable std::mutex _compressedSPIRVLock MVK_ACQUIRED_AFTER(_accessLock);
 	MVKCompressor<std::vector<uint8_t>> _compressedSPIRV MVK_GUARDED_BY(_compressedSPIRVLock);
 	size_t _reservedSPIRVBytes MVK_GUARDED_BY(_compressedSPIRVLock) = 0;
