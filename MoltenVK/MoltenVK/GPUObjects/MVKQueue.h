@@ -92,6 +92,15 @@ public:
 	/** Return the name of this queue. */
 	const std::string& getName() { return _name; }
 
+	/** Returns the queue family owning this queue. */
+	MVKQueueFamily* getQueueFamily() const { return _queueFamily; }
+
+	/** Returns the queue family index of this queue. */
+	uint32_t getQueueFamilyIndex() const { return _queueFamily ? _queueFamily->getIndex() : 0u; }
+
+	/** Returns the queue index within its queue family. */
+	uint32_t getIndex() const { return _index; }
+
 #pragma mark Queue submissions
 
 	/** Submits the specified command buffers to the queue. */
@@ -114,6 +123,9 @@ public:
 
 	/** Returns a Metal command buffer from the Metal queue. */
 	id<MTLCommandBuffer> getMTLCommandBuffer(MVKCommandUse cmdUse, bool retainRefs = false);
+
+	/** Logs diagnostics and applies device-loss policy for a faulted MTLCommandBuffer. */
+	void handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff, const MVKCommandBufferFaultSummary* pSummary = nullptr);
 
 	uint64_t acquireRetainTicket();
 	void retainTicketRef(uint64_t ticket);
@@ -152,7 +164,6 @@ protected:
 	void destroyExecQueue();
 	VkResult submit(MVKQueueSubmission* qSubmit);
 	NSString* getMTLCommandBufferLabel(MVKCommandUse cmdUse);
-	void handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff);
 
 	MVKQueueFamily* _queueFamily;
 	std::string _name;

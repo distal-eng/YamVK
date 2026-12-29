@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #ifndef __mvkDataTypes_hpp_
 #define __mvkDataTypes_hpp_ 1
 
@@ -82,5 +83,20 @@ MTLWinding mvkMTLWindingFromSpvExecutionModeInObj(uint32_t spvMode, MVKBaseObjec
 
 MTLTessellationPartitionMode mvkMTLTessellationPartitionModeFromSpvExecutionModeInObj(uint32_t spvMode, MVKBaseObject* mvkObj);
 #define mvkMTLTessellationPartitionModeFromSpvExecutionMode(spvMode) mvkMTLTessellationPartitionModeFromSpvExecutionModeInObj(spvMode, this)
+
+class MVKDevice;
+uint64_t mvkBarrierStagesFromPipelineStageFlags(VkPipelineStageFlags2 flags, const MVKDevice* device, bool* outOmittedObjectMesh = nullptr);
+
+/**
+ * Maps a second-synchronization-scope (dstStageMask) to Metal barrier stages.
+ * Per Vulkan 1.3 §7.4, BOTTOM_OF_PIPE_BIT in the second sync scope specifies no stages
+ * (equivalent to NONE), while TOP_OF_PIPE_BIT still expands to all stages.
+ */
+static inline uint64_t mvkBarrierDstStagesFromPipelineStageFlags(VkPipelineStageFlags2 vkStages,
+                                                                 const MVKDevice* device,
+                                                                 bool* outOmittedObjectMesh = nullptr) {
+	return mvkBarrierStagesFromPipelineStageFlags(
+		vkStages & ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, device, outOmittedObjectMesh);
+}
 
 #endif

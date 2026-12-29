@@ -144,6 +144,12 @@ VkResult MVKCmdCopyQueryPoolResults::setContent(MVKCommandBuffer* cmdBuff,
 	return rslt;
 }
 
+bool MVKCmdCopyQueryPoolResults::isHostDeferredQueryCopy() const {
+	if (_queryCount == 0 || !_queryPool || !_queryPool->hasMTLCounterBuffer() || !_destBuffer) { return false; }
+	MTLStorageMode dstMode = _destBuffer->getMTLBuffer().storageMode;
+	return (dstMode != MTLStorageModePrivate) && (dstMode != MTLStorageModeMemoryless);
+}
+
 void MVKCmdCopyQueryPoolResults::encode(MVKCommandEncoder* cmdEncoder) {
     // What happens now depends on whether or not I was added before or after the query ended.
     if (!_queryPool->areQueriesDeviceAvailable(_query, _queryCount) && mvkIsAnyFlagEnabled(_flags, VK_QUERY_RESULT_WAIT_BIT)) {

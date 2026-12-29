@@ -20,10 +20,46 @@
 #include "MVKSync.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
+#include <unistd.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
+#include <cstdio>
+#include <cstring>
 
 using namespace std;
+
+
+#pragma mark -
+#pragma mark Fence-sitter registration instruments
+
+// The three knobs below exist because the fence-sitter bookkeeping has NO other observable.
+// MVKDevice::removeSemaphore() is mvkRemoveFirstOccurance() — a silent no-op when the entry is
+// absent — and every fence in one wait registers the SAME &fenceSitter->_blocker pointer, so a
+// blanket teardown removes the real entries plus harmless no-ops and _awaitingSemaphores still
+// returns to its pre-wait size. Wait RESULTS are therefore identical either way; only the
+// registration COUNT and the post-wait registry SIZE can tell the shapes apart.
+// All three are read once (getenv, not MVKConfig — MVKConfig is not populated on all paths
+// in external loaders) and are off in every unarmed process.
+
+// wait, on stderr (the barrier stats/RSTAT idiom: it survives MVK_CONFIG_LOG_LEVEL=1 and lands in a
+// runtime log):
+//
+//     SITTERS pid=<n> fences=<n> pre=<n> post=<n> added=<n>
+//
+// pre/post bracket the whole wait, so `added` (how many fences genuinely registered) and the
+// registry balance (post == pre) are in the SAME record — the "how many pended" denominator is
+// not visible if the record is emitted from addSitter() instead. The instrument for both gates.
+static bool mvkSyncObsSitters() {
+	return false;
+}
+
+static bool mvkSyncAddSitterAlwaysTrue() {
+	return false;
+}
+
+static bool mvkSyncGatedUnhook() {
+	return false;
+}
 
 
 #pragma mark -
@@ -95,6 +131,32 @@ MVKSemaphoreImpl::~MVKSemaphoreImpl() {
     lock_guard<mutex> lock(_lock);
 }
 
+
+#pragma mark -
+#pragma mark Long-CB attribution: the Metal event signal ring
+
+// Armed by MVK_PRESENT_OBS_FILE, the same key as the present-obs records and the encoder journal.
+// Read here with its own getenv rather than through mvkEncoderJournalArmed(), so this file keeps
+// its two-header include set — pulling MVKCommandBuffer.h into MVKSync.mm for one bool would drag
+// the whole command hierarchy in behind it. Both are process-lifetime constants of the same var.
+static const char* mvkJournalObsPath() {
+	static const char* path = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_FILE");
+		return (s && *s) ? s : nullptr;
+	}();
+	return path;
+}
+static bool mvkJournalSignalRingArmed() {
+	static const bool cbThresholdPositive = [] {
+		const char* s = getenv("MVK_LONG_CB_MS");
+		if ( !s || !*s ) { return true; }
+		char* end = nullptr;
+		double v = strtod(s, &end);
+		return (end != s && v >= 0.0) ? (v > 0.0) : true;
+	}();
+	return mvkJournalObsPath() != nullptr && cbThresholdPositive;
+}
+
 // Y records: how long each Metal compile blocked its caller (see MVKMetalCompiler::compile).
 // Threshold in ms, MVK_COMPILE_OBS_MS, default 1.0 — 0 records every compile.
 static double mvkCompileObsThresholdMs() {
@@ -105,6 +167,60 @@ static double mvkCompileObsThresholdMs() {
 		return v >= 0.0 ? v : 1.0;
 	}();
 	return ms;
+}
+
+// A fixed ring, overwritten oldest-first. The X record's lookup runs in the long command
+// buffer's COMPLETED handler, so the ring has to reach back from there to the wait's encode —
+// for a 2 s monster plus queueing that is seconds of the process's timeline-and-event signal
+// traffic, whose rate in real workloads is not measured. 4096 entries (160 KB static) is sized to make
+// eviction across that window unlikely; the reader is told the oldest surviving timestamp so
+// that if it does happen it reads as "unknown", never as "nothing signalled it" (session review
+// earlier: at 256 an evicted early signal inverted the verdict). Locked so that arming costs
+// the signal paths one uncontended mutex; unarmed it costs the leading branch only.
+static constexpr size_t kMVKJournalSignalRingSize = 4096;
+struct MVKJournalSignal {
+	const void* mtlEvent = nullptr;
+	uint64_t value = 0;
+	uint64_t ms = 0;
+	const void* mtlCmdBuff = nullptr;
+	char src = '?';
+};
+static MVKJournalSignal _mvkJournalSignalRing[kMVKJournalSignalRingSize];
+static size_t _mvkJournalSignalNext = 0;
+static uint64_t _mvkJournalSignalTotal = 0;		// ever recorded; min(total, size) entries are live
+static std::mutex _mvkJournalSignalLock;
+
+void mvkJournalRecordSignal(const void* mtlEvent, uint64_t value, char src, const void* mtlCmdBuff) {
+	if ( !mvkJournalSignalRingArmed() || !mtlEvent ) { return; }
+	uint64_t ms = mvkGetRuntimeNanoseconds() / 1000000ull;	// runtime clock — see the note in MVKQueue.mm's X record
+	lock_guard<mutex> lock(_mvkJournalSignalLock);
+	_mvkJournalSignalRing[_mvkJournalSignalNext] = { mtlEvent, value, ms, mtlCmdBuff, src };
+	_mvkJournalSignalNext = (_mvkJournalSignalNext + 1) % kMVKJournalSignalRingSize;
+	_mvkJournalSignalTotal++;
+}
+
+bool mvkJournalFindSignal(const void* mtlEvent, uint64_t value, uint64_t* outMs, char* outSrc, const void** outMTLCmdBuff, uint64_t* outRingOldestMs) {
+	if (outRingOldestMs) { *outRingOldestMs = 0; }
+	if ( !mvkJournalSignalRingArmed() || !mtlEvent ) { return false; }
+	lock_guard<mutex> lock(_mvkJournalSignalLock);
+	size_t live = (size_t)std::min<uint64_t>(_mvkJournalSignalTotal, kMVKJournalSignalRingSize);
+	if (outRingOldestMs && live) {
+		size_t oldest = (_mvkJournalSignalTotal >= kMVKJournalSignalRingSize) ? _mvkJournalSignalNext : 0;
+		*outRingOldestMs = _mvkJournalSignalRing[oldest].ms;
+	}
+	// Walk newest-first and keep overwriting on every match, so the scan ends on the OLDEST
+	// entry that satisfies the wait: values only rise, so that is the signal the GPU actually
+	// unblocked on, and its timestamp is the "when was this wait satisfied" the record reports.
+	bool found = false;
+	for (size_t i = 0; i < live; i++) {
+		const MVKJournalSignal& e = _mvkJournalSignalRing[(_mvkJournalSignalNext + kMVKJournalSignalRingSize - 1 - i) % kMVKJournalSignalRingSize];
+		if (e.mtlEvent != mtlEvent || e.value < value) { continue; }
+		if (outMs) { *outMs = e.ms; }
+		if (outSrc) { *outSrc = e.src; }
+		if (outMTLCmdBuff) { *outMTLCmdBuff = e.mtlCmdBuff; }
+		found = true;
+	}
+	return found;
 }
 
 
@@ -193,6 +309,131 @@ namespace {
 		}
 	};
 }
+static thread_local MVKApiThreadSlotTeardown _mvkApiSlotGuard;
+
+static inline MVKApiThreadSlot* mvkGetCurrentThreadApiSlot() {
+	MVKApiThreadSlot* s = _mvkApiSlot;
+	if (__builtin_expect(!s, 0)) {
+		if (_mvkApiSlotRetired) { return nullptr; }
+		(void)&_mvkApiSlotGuard; // ODR-use ensures TLS destructor is registered on this thread.
+		s = mvkAcquireApiThreadSlot();
+		_mvkApiSlot = s;
+	}
+	return s;
+}
+// _mvkApiSlotGuard has been destroyed during thread teardown.
+static std::atomic<uint64_t> _mvkApiAcctGlobalTicks[kMVKApiBucketCount];
+static std::atomic<uint64_t> _mvkApiAcctGlobalCalls{0};
+
+bool mvkApiAccountArmed() {
+	int8_t st = _mvkApiAcctArmedState.load(std::memory_order_relaxed);
+	if (__builtin_expect(st < 0, 0)) {
+		st = (mvkJournalObsPath() != nullptr) ? 1 : 0;
+		_mvkApiAcctArmedState.store(st, std::memory_order_relaxed);
+	}
+	return st != 0;
+}
+
+static inline void mvkApiAccountTicks(MVKApiBucket bucket, uint64_t ticks) {
+	if (bucket >= kMVKApiBucketCount) { return; }
+	MVKApiThreadSlot* slot = mvkGetCurrentThreadApiSlot();
+	if (__builtin_expect(!slot, 0)) {
+		_mvkApiAcctGlobalTicks[bucket].fetch_add(ticks, std::memory_order_relaxed);
+		_mvkApiAcctGlobalCalls.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	slot->frameTicks[bucket] += ticks;
+	slot->frameCalls++;
+	if (__builtin_expect(false, 0)) {
+		_mvkApiAcctGlobalTicks[bucket].fetch_add(ticks, std::memory_order_relaxed);
+		_mvkApiAcctGlobalCalls.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		uint64_t prevTicks = slot->cumTicks[bucket].load(std::memory_order_relaxed);
+		slot->cumTicks[bucket].store(prevTicks + ticks, std::memory_order_relaxed);
+		uint64_t prevCalls = slot->cumCalls.load(std::memory_order_relaxed);
+		slot->cumCalls.store(prevCalls + 1ull, std::memory_order_relaxed);
+	}
+}
+
+void mvkApiAccount(MVKApiBucket bucket, uint64_t ns) {
+	if (bucket >= kMVKApiBucketCount) { return; }
+	const auto& tb = mvkApiTimebase();
+	uint64_t ticks = (tb.numer == tb.denom) ? ns : (uint64_t)(((__uint128_t)ns * tb.denom) / tb.numer);
+	mvkApiAccountTicks(bucket, ticks);
+}
+
+uint64_t mvkApiScopeBeginSlow(MVKApiBucket bucket) {
+	(void)bucket;
+	if (!mvkApiAccountArmed()) { return 0; }
+	uint64_t ticks = mach_absolute_time();
+	return ticks ? ticks : 1ull;
+}
+
+void mvkApiScopeEndSlow(MVKApiBucket bucket, uint64_t startTicks) {
+	uint64_t endTicks = mach_absolute_time();
+	uint64_t dt = (endTicks >= startTicks) ? (endTicks - startTicks) : 0ull;
+	mvkApiAccountTicks(bucket, dt);
+}
+
+void mvkApiAccountEmitPresent(const void* swapchain) {
+	const char* obsPath = mvkJournalObsPath();
+	if ( !obsPath ) { return; }
+	_mvkApiAcctArmedState.store(1, std::memory_order_relaxed);
+	MVKApiThreadSlot* a = mvkGetCurrentThreadApiSlot();
+	const auto& tb = mvkApiTimebase();
+	uint64_t nowNs = mvkGetRuntimeNanoseconds();
+	// A record is emitted on EVERY present, including a thread's first: the global-delta chain of
+	// a swapchain must not have a hole wherever a pool thread presents for the first time. On a
+	// first present frame_ms is 0 (no previous present on this thread to measure from — a reader
+	// skips it for per-thread purposes) while the buckets are real blocking since thread start.
+	double frameMs = (a && a->frameStartNs) ? (double)(nowNs - a->frameStartNs) / 1.0e6 : 0.0;
+	double acct[kMVKApiBucketCount];
+	double acctMs = 0;
+	uint64_t gTicks[kMVKApiBucketCount] = {};
+	uint64_t gCalls = 0;
+	size_t gSlots = 0;
+	if (!false) {
+		for (MVKApiThreadSlot* s = _mvkApiSlotHead.load(std::memory_order_acquire); s != nullptr; s = s->next) {
+			gSlots++;
+			for (int i = 0; i < kMVKApiBucketCount; i++) {
+				gTicks[i] += s->cumTicks[i].load(std::memory_order_relaxed);
+			}
+			gCalls += s->cumCalls.load(std::memory_order_relaxed);
+		}
+	}
+	for (int i = 0; i < kMVKApiBucketCount; i++) {
+		gTicks[i] += _mvkApiAcctGlobalTicks[i].load(std::memory_order_relaxed);
+	}
+	gCalls += _mvkApiAcctGlobalCalls.load(std::memory_order_relaxed);
+	double glob[kMVKApiBucketCount];
+	for (int i = 0; i < kMVKApiBucketCount; i++) {
+		acct[i] = a ? mvkApiTicksToMs(a->frameTicks[i], tb) : 0.0;
+		acctMs += acct[i];
+		glob[i] = mvkApiTicksToMs(gTicks[i], tb);
+	}
+	uint64_t tid = 0;
+	pthread_threadid_np(nullptr, &tid);
+	// Field order matters to nobody but the gate's strstr() keys; the v1 fields keep their
+	// names and meaning, the v2 fields (sc, tns, g_*) are appended so old readers ignore them.
+	mvkAppendPresentObsFmt(obsPath,
+						   "F t=%llu tid=%llu frame_ms=%.2f acct_ms=%.2f submit=%.2f present=%.2f "
+						   "acquire=%.2f wait=%.2f query=%.2f alloc=%.2f pipe=%.2f calls=%u "
+						   "sc=%p tns=%llu g_submit=%.2f g_present=%.2f g_acquire=%.2f g_wait=%.2f "
+						   "g_query=%.2f g_alloc=%.2f g_pipe=%.2f g_calls=%llu g_slots=%zu\n",
+						   (unsigned long long)(nowNs / 1000000ull), (unsigned long long)tid,
+						   frameMs, acctMs, acct[kMVKApiSubmit], acct[kMVKApiPresent],
+						   acct[kMVKApiAcquire], acct[kMVKApiWait], acct[kMVKApiQuery],
+						   acct[kMVKApiAlloc], acct[kMVKApiPipeline], a ? a->frameCalls : 0u,
+						   swapchain, (unsigned long long)nowNs,
+						   glob[kMVKApiSubmit], glob[kMVKApiPresent], glob[kMVKApiAcquire], glob[kMVKApiWait],
+						   glob[kMVKApiQuery], glob[kMVKApiAlloc], glob[kMVKApiPipeline],
+						   (unsigned long long)gCalls, gSlots);
+	if (a) {
+		for (int i = 0; i < kMVKApiBucketCount; i++) { a->frameTicks[i] = 0; }
+		a->frameCalls = 0;
+		a->frameStartNs = nowNs;
+	}
+}
 
 
 #pragma mark -
@@ -262,8 +503,12 @@ void MVKSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t 
 	}
 }
 
-void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
-	if (mtlCmdBuff) { [mtlCmdBuff encodeSignalEvent: _mtlEvent value: _mtlEventValue]; }
+void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
+	if (mtlCmdBuff) {
+		uint64_t tok = value ? value : (false ? _mtlEventValue.load() : reserveSignalToken());
+		[mtlCmdBuff encodeSignalEvent: _mtlEvent value: tok];
+		mvkJournalRecordSignal((__bridge const void*)_mtlEvent, tok, 'G', (__bridge const void*)mtlCmdBuff);
+	}
 }
 
 uint64_t MVKSemaphoreMTLEvent::deferSignal() {
@@ -272,6 +517,26 @@ uint64_t MVKSemaphoreMTLEvent::deferSignal() {
 
 void MVKSemaphoreMTLEvent::encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t deferToken) {
 	[mtlCmdBuff encodeSignalEvent: _mtlEvent value: deferToken];
+	// The swapchain's acquire path arrives here (MVKPresentableSwapchainImage::acquireAndSignal-
+	// WhenAvailable), so this is where "the acquire semaphore was signalled" enters the record.
+	// A nil command buffer encodes nothing and is not a signal, so it is not recorded.
+	if (mtlCmdBuff) { mvkJournalRecordSignal((__bridge const void*)_mtlEvent, deferToken, 'G', (__bridge const void*)mtlCmdBuff); }
+}
+
+MVKSemaphoreJournalInfo MVKSemaphoreMTLEvent::getJournalInfo(uint64_t value) {
+	// encodeWait() waits on the PRE-increment value, so report _mtlEventValue / reserved token.
+	MVKSemaphoreJournalInfo info;
+	info.mtlEvent = (__bridge const void*)_mtlEvent;
+	info.value = false
+		? _mtlEventValue.load()
+		: (value ? value : (_tokenState.load(std::memory_order_acquire) >> 1));
+	info.kind = 'B';
+	info.encodesWait = true;
+	if ([_mtlEvent conformsToProtocol: @protocol(MTLSharedEvent)]) {	// imported/exported only; newEvent is plain
+		info.sharedEvent = true;
+		info.signaledValue = ((id<MTLSharedEvent>)_mtlEvent).signaledValue;
+	}
+	return info;
 }
 
 MVKSemaphoreMTLEvent::MVKSemaphoreMTLEvent(MVKDevice* device,
@@ -312,7 +577,21 @@ void MVKSemaphoreEmulated::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t)
 }
 
 void MVKSemaphoreEmulated::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
-	if ( !mtlCmdBuff ) { _blocker.release(); }
+	if ( !mtlCmdBuff ) {
+		_blocker.release();
+		// No Metal event exists here, so the semaphore itself keys the ring — the same key
+		// getJournalInfo() reports, which is what lets an X.w 'M' line find its release.
+		mvkJournalRecordSignal(this, 1, 'H', nullptr);
+	}
+}
+
+MVKSemaphoreJournalInfo MVKSemaphoreEmulated::getJournalInfo(uint64_t) {
+	MVKSemaphoreJournalInfo info;
+	info.mtlEvent = this;
+	info.value = 1;
+	info.kind = 'M';
+	info.encodesWait = true;
+	return info;
 }
 
 uint64_t MVKSemaphoreEmulated::deferSignal() {
@@ -349,10 +628,26 @@ void MVKTimelineSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, u
 // Nil mtlCmdBuff will do nothing.
 void MVKTimelineSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
 	[mtlCmdBuff encodeSignalEvent: _mtlEvent value: value];
+	if (mtlCmdBuff) { mvkJournalRecordSignal((__bridge const void*)_mtlEvent, value, 'G', (__bridge const void*)mtlCmdBuff); }
 }
 
 void MVKTimelineSemaphoreMTLEvent::signal(const VkSemaphoreSignalInfo* pSignalInfo) {
+	if (!_device->shouldSkipHostSignalFlush()) { _device->flushResidencySet(); }
 	_mtlEvent.signaledValue = pSignalInfo->value;
+	// vkSignalSemaphore: the host-side producer an X.w line names when the GPU sat idle waiting
+	// for it. This is the signal whose lateness the monster instrument exists to measure.
+	mvkJournalRecordSignal((__bridge const void*)_mtlEvent, pSignalInfo->value, 'H', nullptr);
+}
+
+MVKSemaphoreJournalInfo MVKTimelineSemaphoreMTLEvent::getJournalInfo(uint64_t value) {
+	MVKSemaphoreJournalInfo info;
+	info.mtlEvent = (__bridge const void*)_mtlEvent;
+	info.value = value;
+	info.signaledValue = _mtlEvent.signaledValue;
+	info.kind = 'T';
+	info.sharedEvent = true;
+	info.encodesWait = true;
+	return info;
 }
 
 bool MVKTimelineSemaphoreMTLEvent::registerWait(MVKFenceSitter* sitter, const VkSemaphoreWaitInfo* pWaitInfo, uint32_t index) {
@@ -515,14 +810,89 @@ MTLSharedEventListener* MVKFenceSitter::getMTLSharedEventListener() {
 bool MVKEventNative::isSet() { return (_mtlEvent.signaledValue & 1ull) != 0; }
 
 void MVKEventNative::signal(bool status) {
-	if (isSet() != status) {
-		_mtlEvent.signaledValue += 1;
+	if (status && !_skipHostSignalFlush) { _device->flushResidencySet(); }
+	if (_legacyEventEncode) {
+		if (isSet() != status) {
+			_mtlEvent.signaledValue += 1;
+			// vkSetEvent/vkResetEvent — the other host-side producer a mid-CB X.w wait can name.
+			mvkJournalRecordSignal((__bridge const void*)_mtlEvent, _mtlEvent.signaledValue, 'H', nullptr);
+		}
+		return;
+	}
+	uint64_t signalVal = 0;
+	{
+		lock_guard<MVKUnfairLock> lock(_lock);
+		const bool extShared = _isExternallyShared.load(std::memory_order_acquire);
+		if (extShared) {
+			uint64_t sv = _mtlEvent.signaledValue;
+			if (sv > _targetValue) { _targetValue = sv; }
+			if (sv > _knownSignaledValue) { _knownSignaledValue = sv; }
+			if (((_targetValue & 1ull) != 0) != status) { _targetValue += 1; }
+			if (sv < _targetValue) {
+				signalVal = _targetValue;
+				_mtlEvent.signaledValue = signalVal;
+				_knownSignaledValue = signalVal;
+			}
+		} else if (((_targetValue & 1ull) != 0) != status) {
+			_targetValue += 1;
+			signalVal = _targetValue;
+			_mtlEvent.signaledValue = signalVal;
+			_knownSignaledValue = signalVal;
+		} else if (_knownSignaledValue < _targetValue) {
+			uint64_t sv = _mtlEvent.signaledValue;
+			if (sv > _knownSignaledValue) { _knownSignaledValue = sv; }
+			if (sv > _targetValue) { _targetValue = sv; }
+			if (sv < _targetValue) {
+				signalVal = _targetValue;
+				_mtlEvent.signaledValue = signalVal;
+				_knownSignaledValue = signalVal;
+			}
+		}
+	}
+	if (signalVal) {
+		// vkSetEvent/vkResetEvent — the other host-side producer a mid-CB X.w wait can name.
+		mvkJournalRecordSignal((__bridge const void*)_mtlEvent, signalVal, 'H', nullptr);
 	}
 }
 
 void MVKEventNative::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, bool status) {
-	if (isSet() != status) {
-		[mtlCmdBuff encodeSignalEvent: _mtlEvent value: _mtlEvent.signaledValue + 1];
+	if (!mtlCmdBuff) { return; }
+	if (_legacyEventEncode) {
+		if (isSet() != status) {
+			[mtlCmdBuff encodeSignalEvent: _mtlEvent value: _mtlEvent.signaledValue + 1];
+			mvkJournalRecordSignal((__bridge const void*)_mtlEvent, _mtlEvent.signaledValue + 1, 'G', (__bridge const void*)mtlCmdBuff);
+		}
+		return;
+	}
+	uint64_t signalVal = 0;
+	{
+		lock_guard<MVKUnfairLock> lock(_lock);
+		const bool extShared = _isExternallyShared.load(std::memory_order_acquire);
+		if (extShared) {
+			uint64_t sv = _mtlEvent.signaledValue;
+			if (sv > _targetValue) { _targetValue = sv; }
+			if (sv > _knownSignaledValue) { _knownSignaledValue = sv; }
+			if (((_targetValue & 1ull) != 0) != status) {
+				_targetValue += 1;
+				signalVal = _targetValue;
+			} else if (sv < _targetValue) {
+				signalVal = _targetValue;
+			}
+		} else if (((_targetValue & 1ull) != 0) != status) {
+			_targetValue += 1;
+			signalVal = _targetValue;
+		} else if (_knownSignaledValue < _targetValue) {
+			uint64_t sv = _mtlEvent.signaledValue;
+			if (sv > _knownSignaledValue) { _knownSignaledValue = sv; }
+			if (sv > _targetValue) { _targetValue = sv; }
+			if (sv < _targetValue) {
+				signalVal = _targetValue;
+			}
+		}
+	}
+	if (signalVal) {
+		[mtlCmdBuff encodeSignalEvent: _mtlEvent value: signalVal];
+		mvkJournalRecordSignal((__bridge const void*)_mtlEvent, signalVal, 'G', (__bridge const void*)mtlCmdBuff);
 	}
 }
 
@@ -561,6 +931,44 @@ void MVKEventNative::encodeWait(id<MTLCommandBuffer> mtlCmdBuff) {
 	if (waitVal) {
 		[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: waitVal];
 	}
+}
+
+MVKSemaphoreJournalInfo MVKEventNative::getJournalInfo() {
+	if (_legacyEventEncode) {
+		// An already-set event encodes no wait: report the value encodeWait() would use, but say so.
+		// One read of signaledValue so value/signaledValue/encodesWait describe the same instant.
+		uint64_t sv = _mtlEvent.signaledValue;
+		MVKSemaphoreJournalInfo info;
+		info.mtlEvent = (__bridge const void*)_mtlEvent;
+		info.value = sv + 1;
+		info.signaledValue = sv;
+		info.kind = 'E';
+		info.sharedEvent = true;
+		info.encodesWait = !(sv & 1);	// odd == set (isSet())
+		return info;
+	}
+	uint64_t sv = 0;
+	uint64_t candidate = 0;
+	{
+		lock_guard<MVKUnfairLock> lock(_lock);
+		const bool extShared = _isExternallyShared.load(std::memory_order_acquire);
+		if (extShared || _knownSignaledValue < _targetValue) {
+			sv = _mtlEvent.signaledValue;
+			if (sv > _knownSignaledValue) { _knownSignaledValue = sv; }
+			if (sv > _targetValue) { _targetValue = sv; }
+		} else {
+			sv = _knownSignaledValue;
+		}
+		candidate = (_targetValue & 1ull) ? _targetValue : (_targetValue + 1ull);
+	}
+	MVKSemaphoreJournalInfo info;
+	info.mtlEvent = (__bridge const void*)_mtlEvent;
+	info.value = candidate;
+	info.signaledValue = sv;
+	info.kind = 'E';
+	info.sharedEvent = true;
+	info.encodesWait = (sv < candidate);
+	return info;
 }
 
 MVKEventNative::MVKEventNative(MVKDevice* device,
@@ -700,6 +1108,14 @@ void MVKMetalCompiler::compile(unique_lock<mutex>& lock, dispatch_block_t block)
 	if (_compileError) { handleError(); }
 
 	addPerformanceInterval(*_pPerformanceTracker, _startTime);
+}
+
+// The other half of the split above: the actual write, which must not happen under any lock.
+void mvkEmitMetalCompileObs(const std::string& record) {
+	if (record.empty()) { return; }
+	const char* obsPath = mvkJournalObsPath();
+	if ( !obsPath ) { return; }
+	mvkAppendPresentObsBytes(obsPath, record.data(), record.size());
 }
 
 void MVKMetalCompiler::handleError() {

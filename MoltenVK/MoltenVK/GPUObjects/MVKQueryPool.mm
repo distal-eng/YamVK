@@ -28,6 +28,8 @@
 #include <atomic>
 #include <pthread.h>
 #include <string>
+#include <chrono>
+#include <thread>
 
 using namespace std;
 
@@ -52,26 +54,49 @@ static void mvkQueryPoolObsEmit(const std::string& record) {
 }
 
 
+
+
+
+
 #pragma mark MVKQueryPool
 
 void MVKQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) {
     uint32_t queryCount = cmdEncoder->isInRenderPass() ? cmdEncoder->getSubpass()->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex()) : 1;
     queryCount = max(queryCount, 1u);
-    lock_guard<mutex> lock(_availabilityLock);
-    for (uint32_t i = query; i < query + queryCount; ++i) {
-        _availability[i] = DeviceAvailable;
-    }
-    lock_guard<mutex> copyLock(_deferredCopiesLock);
-    if (!_deferredCopies.empty()) {
-        // Partition by readiness.
-        auto ready = std::partition(_deferredCopies.begin(), _deferredCopies.end(), [this](const DeferredCopy& copy) {
-            return !areQueriesDeviceAvailable(copy.firstQuery, copy.queryCount);
-        });
-        // Execute the ready copies, then remove them.
-        for (auto i = ready; i != _deferredCopies.end(); ++i) {
-            encodeCopyResults(cmdEncoder, i->firstQuery, i->queryCount, i->destBuffer, i->destOffset, i->stride, i->flags);
+
+    // the deferred copies these queries make ready are COLLECTED under both locks and
+    // ENCODED after the scopes close. encodeCopyResults() takes _availabilityLock itself (its
+    // compute path binds the availability array under it) and std::mutex is not recursive, so
+    // encoding here, inside the lock_guard, deadlocked the recording thread. VALID usage reaches
+    // it: a copy is deferred whenever it is encoded before the query it waits on ends, and the
+    // prefill styles encode at RECORD time, so an app that records the copy's command buffer
+    // first and submits it second (legal: the query ends first in submission order) hands the
+    // deferred copy to this call. Readiness is still decided under _availabilityLock, and
+    // encodeCopyResults() re-reads availability under its own lock when it binds it.
+    MVKSmallVector<DeferredCopy, 4> readyCopies;
+    {
+        lock_guard<mutex> lock(_availabilityLock);
+        for (uint32_t i = query; i < query + queryCount; ++i) {
+            _availability[i] = DeviceAvailable;
         }
-        _deferredCopies.erase(ready, _deferredCopies.end());
+        lock_guard<mutex> copyLock(_deferredCopiesLock);
+        if (!_deferredCopies.empty()) {
+            // Partition by readiness, and take the ready ones out.
+            auto ready = std::partition(_deferredCopies.begin(), _deferredCopies.end(), [this](const DeferredCopy& copy) {
+                return !areQueriesDeviceAvailable(copy.firstQuery, copy.firstQuery + copy.queryCount);
+            });
+            for (auto i = ready; i != _deferredCopies.end(); ++i) { readyCopies.push_back(*i); }
+            _deferredCopies.erase(ready, _deferredCopies.end());
+        }
+        if (false) {		// the shape: wedges (see the knob)
+            for (auto& c : readyCopies) {
+                encodeCopyResults(cmdEncoder, c.firstQuery, c.queryCount, c.destBuffer, c.destOffset, c.stride, c.flags);
+            }
+            return;
+        }
+    }
+    for (auto& c : readyCopies) {
+        encodeCopyResults(cmdEncoder, c.firstQuery, c.queryCount, c.destBuffer, c.destOffset, c.stride, c.flags);
     }
 }
 
@@ -154,6 +179,50 @@ VkResult MVKQueryPool::getResults(uint32_t firstQuery,
 	return rqstRslt;
 }
 
+// Applies the same per-query formatting as getResults(), straight into mapped destination
+// memory. Runs on a Metal completion-handler thread, so it takes _availabilityLock exactly
+// as getResults() does. The caller guarantees the queries are already finished.
+void MVKQueryPool::writeHostResults(uint32_t firstQuery,
+									uint32_t queryCount,
+									id<MTLBuffer> destMTLBuffer,
+									NSUInteger destOffset,
+									VkDeviceSize stride,
+									VkQueryResultFlags flags) {
+	if (_device->getConfigurationResult() != VK_SUCCESS) { return; }
+
+	void* pBase = destMTLBuffer.contents;
+	if ( !pBase ) { return; }		// MTLStorageModePrivate: not host-writable
+
+	lock_guard<mutex> lock(_availabilityLock);
+
+	firstQuery = min(firstQuery, (uint32_t)_availability.size());
+	queryCount = min(queryCount, (uint32_t)_availability.size() - firstQuery);
+
+	// Clamp to the destination allocation. The GPU path this replaces wrote through Metal,
+	// which bounds the write to the buffer; a host memcpy does not, so an app that passes a
+	// destOffset/stride pair overrunning its own buffer would corrupt heap PAST it rather
+	// than committing ordinary invalid usage. Writes are dropped, never truncated mid-result.
+	size_t elemSize = mvkAreAllFlagsEnabled(flags, VK_QUERY_RESULT_64_BIT) ? sizeof(uint64_t) : sizeof(uint32_t);
+	size_t rsltSize = (_queryElementCount + (mvkAreAllFlagsEnabled(flags, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1 : 0)) * elemSize;
+	NSUInteger destLen = destMTLBuffer.length;
+	if (destOffset > destLen || destLen - destOffset < rsltSize) { return; }
+	// Room for the last result is destOffset + (n-1)*stride + rsltSize <= destLen.
+	VkDeviceSize slack = (destLen - destOffset) - rsltSize;
+	uint32_t maxQueries = stride ? (uint32_t)min<VkDeviceSize>(slack / stride + 1, UINT32_MAX) : 1;
+	queryCount = min(queryCount, maxQueries);
+	if (queryCount == 0) { return; }
+
+	uint32_t endQuery = firstQuery + queryCount;
+
+	@autoreleasepool {
+		NSData* srcData = getQuerySourceData(firstQuery, queryCount);
+		uintptr_t pDstData = (uintptr_t)pBase + destOffset;
+		for (uint32_t query = firstQuery; query < endQuery; query++, pDstData += stride) {
+			getResult(query, srcData, firstQuery, (void*)pDstData, flags);
+		}
+	}
+}
+
 bool MVKQueryPool::areQueriesDeviceAvailable(uint32_t firstQuery, uint32_t endQuery) {
     for (uint32_t query = firstQuery; query < endQuery; query++) {
         if ( _availability[query] < DeviceAvailable ) { return false; }
@@ -179,17 +248,26 @@ VkResult MVKQueryPool::getResult(uint32_t query, NSData* srcData, uint32_t srcDa
 
 	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
 
-	bool isAvailable = _availability[query] == Available;
-	bool shouldOutput = (isAvailable || mvkAreAllFlagsEnabled(flags, VK_QUERY_RESULT_PARTIAL_BIT));
+	// The source data may be nil, or cover fewer queries than requested — e.g.
+	// -[MTLCounterSampleBuffer resolveCounterRange:] when part of the range is still
+	// unresolved. A query whose slot lies beyond the returned data is reported unavailable
+	// rather than read through a nil or short buffer, which crashed apps that poll
+	// timestamp pairs without waiting. See internal architecture.
+	bool hasSrcData = ((size_t)(query - srcDataQueryOffset + 1) * _queryElementCount * sizeof(uint64_t)) <= srcData.length;
+	bool isAvailable = hasSrcData && _availability[query] == Available;
+	bool shouldOutput = hasSrcData && (_availability[query] == Available ||
+									   mvkAreAllFlagsEnabled(flags, VK_QUERY_RESULT_PARTIAL_BIT));
 	bool shouldOutput64Bit = mvkAreAllFlagsEnabled(flags, VK_QUERY_RESULT_64_BIT);
 
-	// Output the results of this query
+	// Output the results of this query. Source data holds _queryElementCount 64-bit values per query.
 	if (shouldOutput) {
-		uint64_t rsltVal = ((uint64_t*)srcData.bytes)[query - srcDataQueryOffset];
-		if (shouldOutput64Bit) {
-			*(uint64_t*)pDstData = rsltVal;
-		} else {
-			*(uint32_t*)pDstData = (uint32_t)rsltVal;
+		const uint64_t* pSrcVals = &((const uint64_t*)srcData.bytes)[(query - srcDataQueryOffset) * _queryElementCount];
+		for (uint32_t elem = 0; elem < _queryElementCount; elem++) {
+			if (shouldOutput64Bit) {
+				((uint64_t*)pDstData)[elem] = pSrcVals[elem];
+			} else {
+				((uint32_t*)pDstData)[elem] = (uint32_t)pSrcVals[elem];
+			}
 		}
 	}
 
@@ -316,6 +394,9 @@ void MVKOcclusionQueryPool::resetResults(uint32_t firstQuery, uint32_t queryCoun
 
 NSData* MVKOcclusionQueryPool::getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) {
 	id<MTLBuffer> vizBuff = getVisibilityResultMTLBuffer();
+	// A nil buffer (allocation failure) must not become a garbage non-nil pointer below;
+	// getResult() treats nil source data as "results unavailable".
+	if ( !vizBuff ) { return nil; }
 	return [NSData dataWithBytesNoCopy: (void*)((uintptr_t)vizBuff.contents + getVisibilityResultOffset(firstQuery))
 	                            length: queryCount * kMVKQuerySlotSizeInBytes
 	                      freeWhenDone: false];
@@ -478,6 +559,10 @@ NSData* MVKTimestampQueryPool::getQuerySourceData(uint32_t firstQuery, uint32_t 
 	}
 }
 
+// Same fallback-only role as encodeComputeCopyResults() above. ⚠ This override must exist:
+// MVKQueryPool::encodeDirectCopyResults() sources its bytes from getResultBuffer(), which for
+// this pool memcpy's from _timestamps -- EMPTY whenever a counter buffer is in use, so letting
+// the base run for a counter pool reads off the end of an empty vector.
 void MVKTimestampQueryPool::encodeDirectCopyResults(MVKCommandEncoder* cmdEncoder,
 													uint32_t firstQuery,
 													uint32_t queryCount,
@@ -506,8 +591,11 @@ id<MTLBuffer> MVKTimestampQueryPool::getResultBuffer(MVKCommandEncoder* cmdEncod
 
 id<MTLComputeCommandEncoder> MVKTimestampQueryPool::encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) {
 	if (_mtlCounterBuffer) {
-		// We first need to resolve from the MTLCounterSampleBuffer into a temp buffer using a
-		// MTLBlitCommandEncoder, before creating the compute encoder and set that temp buffer into it.
+		// Reached ONLY for a destination the host cannot write (see encodeCopyResults()).
+		// This resolve returns a stale generation, and no in-command-buffer ordering repairs
+		// that -- deliberately no fence here, because a fence provably does not help
+		//. It is kept because writing nothing is worse: an
+		// app polling the destination for a non-zero availability bit would never see one.
 		const MVKMTLBufferAllocation* tempBuff = cmdEncoder->getTempMTLBuffer(queryCount * _queryElementCount * sizeof(uint64_t));
 		id<MTLBlitCommandEncoder> mtlBlitCmdEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyQueryPoolResults);
 		[mtlBlitCmdEnc resolveCounters: _mtlCounterBuffer
@@ -518,12 +606,13 @@ id<MTLComputeCommandEncoder> MVKTimestampQueryPool::encodeComputeCopyResults(MVK
 		id<MTLComputeCommandEncoder> mtlCmdEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseCopyQueryPoolResults);
 		cmdEncoder->getMtlCompute().bindBuffer(mtlCmdEnc, tempBuff->_mtlBuffer, tempBuff->_offset, index);
 		return mtlCmdEnc;
-	} else {
-		// We can set the timestamp bytes into the compute encoder.
-		id<MTLComputeCommandEncoder> mtlCmdEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseCopyQueryPoolResults);
-		cmdEncoder->setComputeBytes(mtlCmdEnc, &_timestamps[firstQuery], queryCount * _queryElementCount * sizeof(uint64_t), index);
-		return mtlCmdEnc;
 	}
+	// Emulated path: host-held _timestamps, whose bytes already exist at encode time.
+	// ⚠ _timestamps is sized ONLY when there is no counter buffer, so the branch above is
+	// what keeps this from indexing an empty vector.
+	id<MTLComputeCommandEncoder> mtlCmdEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseCopyQueryPoolResults);
+	cmdEncoder->setComputeBytes(mtlCmdEnc, &_timestamps[firstQuery], queryCount * _queryElementCount * sizeof(uint64_t), index);
+	return mtlCmdEnc;
 }
 
 

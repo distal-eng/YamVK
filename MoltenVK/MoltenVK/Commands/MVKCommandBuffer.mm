@@ -546,6 +546,15 @@ void MVKCommandEncoder::endEncoding() {
 	finishQueries();
 }
 
+static inline uint32_t mvkSparseAliasBindPointIndex(VkPipelineBindPoint bindPoint) {
+	switch (bindPoint) {
+		case VK_PIPELINE_BIND_POINT_GRAPHICS:        return 0u;
+		case VK_PIPELINE_BIND_POINT_COMPUTE:         return 1u;
+		case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: return 2u;
+		default:                                     return 0u;
+	}
+}
+
 void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
 	secondaryCmdBuffer->beginSecondaryEncoding(this);
 	MVKCommand* cmd = secondaryCmdBuffer->_head;
@@ -723,6 +732,14 @@ static MVKBarrierStage commandUseToBarrierStage(MVKCommandUse use) {
 	case kMVKCommandConvertUint8Indices:             return kMVKBarrierStageCopy; /**< Converting a Uint8 index buffer to Uint16. */
 	case kMVKCommandUseRecordGPUCounterSample:       return kMVKBarrierStageNone; /**< Any command triggering the recording of a GPU counter sample. */
 	}
+}
+
+static bool mvkOccupancyObsArmed() {
+	static const bool armed = [] {
+		const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
+		return path && *path;
+	}();
+	return armed;
 }
 
 
@@ -1230,6 +1247,7 @@ id<MTLCommandEncoder> MVKCommandEncoder::getMTLEncoder(){
 	if (_mtlRenderEncoder) { return _mtlRenderEncoder; }
 	if (_mtlComputeEncoder) { return _mtlComputeEncoder; }
 	if (_mtlBlitEncoder) { return _mtlBlitEncoder; }
+  if (_mtlAccelerationStructureEncoder) { return _mtlAccelerationStructureEncoder; }
 	return nil;
 }
 
@@ -1603,6 +1621,79 @@ void MVKCommandEncoder::endOcclusionQuery(MVKOcclusionQueryPool* pQueryPool, uin
     _occlusionQueryState.endOcclusionQuery(this, pQueryPool, query);
 }
 
+static bool mvkTimestampIsStartBoundStage(VkPipelineStageFlags2 stage) {
+	return (stage == VK_PIPELINE_STAGE_2_NONE) || (stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+}
+
+static bool mvkTimestampIsPreFragRenderStage(VkPipelineStageFlags2 stage) {
+	return mvkIsAnyFlagEnabled(stage,
+		VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+		VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+		VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+		VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+		VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+		VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+		VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+		VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT) &&
+		!mvkIsAnyFlagEnabled(stage,
+			VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+			VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+			VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+			VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+			VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+}
+
+static bool mvkCommandKindClosesNonRenderEncoder(MVKCommandKind kind,
+                                                 char encKind,
+                                                 MVKBarrierStage passStage,
+                                                 MTLDispatchType dispatchType,
+                                                 bool concurrentAppCompute) {
+	switch (kind) {
+		case kMVKCommandKindBeginRenderPass:
+		case kMVKCommandKindBeginRendering:
+		case kMVKCommandKindExecuteCommands:
+			return true;
+		case kMVKCommandKindComputeWork:
+			if (encKind != 'C') { return true; }
+			return (passStage != kMVKBarrierStageCompute) && concurrentAppCompute;
+		case kMVKCommandKindBlitWork:
+			if (encKind == 'A') { return true; }
+			if (encKind == 'C') { return (dispatchType == MTLDispatchTypeConcurrent); }
+			return false;
+		case kMVKCommandKindASWork:
+			return encKind != 'A';
+		default:
+			return false;
+	}
+}
+
+bool MVKCommandEncoder::consumeLookAheadTimestamp(const MVKCommand* cmd, uint32_t query) {
+	for (size_t i = 0; i < _consumedLookAheadTimestamps.size(); ++i) {
+		if (_consumedLookAheadTimestamps[i].cmd == cmd && _consumedLookAheadTimestamps[i].query == query) {
+			_consumedLookAheadTimestamps.erase(_consumedLookAheadTimestamps.begin() + i);
+			return true;
+		}
+	}
+	return false;
+}
+
+void MVKCommandEncoder::flushPendingStageTimestamps() {
+	if (_pendingStartTimestamps.empty()) { return; }
+	for (const auto& q : _pendingStartTimestamps) {
+		_timestampStageCounterQueries.push_back(q);
+	}
+	_pendingStartTimestamps.clear();
+	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder) {
+		encodeTimestampStageCounterSamples();
+	}
+}
+
 void MVKCommandEncoder::markTimestamp(MVKTimestampQueryPool* pQueryPool, uint32_t query) {
     uint32_t queryCount = 1;
     if (isInRenderPass() && getSubpass()->isMultiview()) {
@@ -1679,6 +1770,18 @@ id<MTLFence> MVKCommandEncoder::getStageCountersMTLFence() {
 }
 
 void MVKCommandEncoder::resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount) {
+	if (pQueryPool && queryCount > 0 && !_pendingStartTimestamps.empty()) {
+		MVKSmallVector<GPUCounterQuery, 8> kept;
+		for (const auto& entry : _pendingStartTimestamps) {
+			if (!(entry.queryPool == pQueryPool && entry.query >= firstQuery && (entry.query - firstQuery) < queryCount)) {
+				kept.push_back(entry);
+			}
+		}
+		if (kept.size() != _pendingStartTimestamps.size()) {
+			_pendingStartTimestamps.clear();
+			for (const auto& entry : kept) { _pendingStartTimestamps.push_back(entry); }
+		}
+	}
     addActivatedQueries(pQueryPool, firstQuery, queryCount);
 }
 

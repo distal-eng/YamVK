@@ -442,6 +442,7 @@ protected:
 	bool _isTessellationPipeline = false;
 	bool _isGeometryPipeline = false;
 	bool _isMeshShaderPipeline = false;
+	bool _isXfbPipeline = false;
 	bool _writesLayer = true;
 	bool _inputAttachmentIsDSAttachment = false;
 	bool _hasRemappedAttachmentLocations = false;

@@ -571,6 +571,8 @@ public:
 
 	void prepareHelperDraw(id<MTLRenderCommandEncoder> encoder, MVKCommandEncoder* mvkEncoder);
 
+	bool hasPendingRenderPassQueries() const { return _currentPool != nullptr || !_mtlRenderPassQueries.empty(); }
+
 private:
 	/** Advances to the next index in the Metal visibility buffer. */
 	void nextMetalQuery(MVKCommandEncoder* cmdEncoder);

@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommand.h"
@@ -53,6 +54,7 @@ public:
 						VkQueryControlFlags flags);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -87,6 +89,12 @@ public:
 						uint32_t query);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindWriteTimestamp; }
+	bool allowsEndTimestampLookAhead(VkDeviceSize) const override { return false; }
+
+	VkPipelineStageFlags2 getStage() const { return _stage; }
+	MVKQueryPool* getQueryPool() const { return _queryPool; }
+	uint32_t getQuery() const { return _query; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -131,6 +139,7 @@ public:
 						VkQueryResultFlags flags);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    bool isHostDeferredQueryCopy() const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

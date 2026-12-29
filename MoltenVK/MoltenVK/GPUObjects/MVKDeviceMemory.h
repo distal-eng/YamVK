@@ -117,6 +117,12 @@ public:
 
 #pragma mark Metal
 
+	/** Returns the monotonic device-scoped ID of this memory allocation (ABA-immune for sparse aliasing). */
+	uint64_t getSparseMemoryID() const { return _sparseMemoryID; }
+
+
+#pragma mark Metal
+
 	/** Returns the Metal buffer underlying this memory allocation. */
 	id<MTLBuffer> getMTLBuffer() { return _mtlBuffer; }
 

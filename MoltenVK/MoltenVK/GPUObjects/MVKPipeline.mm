@@ -31,6 +31,7 @@
 #include "mvk_datatypes.hpp"
 #include <sys/stat.h>
 #include <sstream>
+#include <unistd.h>
 
 #ifndef MVK_USE_CEREAL
 #define MVK_USE_CEREAL (1)

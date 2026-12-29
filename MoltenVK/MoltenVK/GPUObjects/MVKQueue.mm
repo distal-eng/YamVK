@@ -81,14 +81,23 @@ static inline VkResult execute(MVKQueueSubmission* qSubmit) { @autoreleasepool {
 // Relying on the dispatch queue to find time to drain the autoreleasepool can
 // result in significant memory creep under heavy workloads.
 VkResult MVKQueue::submit(MVKQueueSubmission* qSubmit) {
-	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
-
 	if ( !qSubmit ) { return VK_SUCCESS; }     // Ignore nils
+
+	if (_device->getConfigurationResult() != VK_SUCCESS) {
+		VkResult cfgRslt = _device->getConfigurationResult();
+		qSubmit->destroy();
+		return cfgRslt;
+	}
+
+	if (_device->needsHighWaterGPUIntervalFlush()) {
+		_device->flushGPUQueueIntervals(false);
+	}
 
 	// Extract result before submission to avoid race condition with early destruction
 	// Submit regardless of config result, to ensure submission semaphores and fences are signalled.
 	// The submissions will ensure a misconfiguration will be safe to execute.
 	VkResult rslt = qSubmit->getConfigurationResult();
+	qSubmit->armRetainTicket();
 	if (_execQueue) {
 		std::unique_lock lock(_execQueueMutex);
 		_execQueueJobCount++;
@@ -307,66 +316,123 @@ static const char* mvkStringFromMTLCommandEncoderErrorState(MTLCommandEncoderErr
 	return "unknown";
 }
 
-void MVKQueue::handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff) {
-	if (mtlCmdBuff.status != MTLCommandBufferStatusError) { return; }
+void MVKQueue::handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff, const MVKCommandBufferFaultSummary* pSummary) {
+	if (!mtlCmdBuff || mtlCmdBuff.status != MTLCommandBufferStatusError) { return; }
+	MVKCompletionCallbackScope completionScope;
+	@autoreleasepool {
+		NSError* err = mtlCmdBuff.error;
+		const NSInteger errCode = err ? err.code : 0;
+		const char* errName = mvkStringFromMTLCommandBufferError(errCode);
+		const char* errDom = (err && err.domain.UTF8String) ? err.domain.UTF8String : "";
+		const char* errDesc = (err && err.localizedDescription.UTF8String) ? err.localizedDescription.UTF8String : "";
+		const char* label = (mtlCmdBuff.label && mtlCmdBuff.label.UTF8String) ? mtlCmdBuff.label.UTF8String : "";
 
-	// If a command buffer error has occurred, report the error. If the error affects
-	// the physical device, always mark both the device and physical device as lost.
-	// If the error is local to this command buffer, optionally mark the device (but not the
-	// physical device) as lost, depending on the value of MVKConfiguration::resumeLostDevice.
-	VkResult vkErr = VK_ERROR_UNKNOWN;
-	bool markDeviceLoss = !getMVKConfig().resumeLostDevice;
-	bool markPhysicalDeviceLoss = false;
-	switch (mtlCmdBuff.error.code) {
-		case MTLCommandBufferErrorBlacklisted:
-		case MTLCommandBufferErrorNotPermitted:	// May also be used for command buffers executed in the background without the right entitlement.
+		// If a command buffer error has occurred, report the error. If the error affects
+		// the physical device, always mark both the device and physical device as lost.
+		// If the error is local to this command buffer, optionally mark the device (but not the
+		// physical device) as lost, depending on the value of MVKConfiguration::resumeLostDevice.
+		VkResult vkErr = VK_ERROR_UNKNOWN;
+		bool markDeviceLoss = !getMVKConfig().resumeLostDevice;
+		bool markPhysicalDeviceLoss = false;
+		switch (errCode) {
+			case MTLCommandBufferErrorAccessRevoked:
+			case MTLCommandBufferErrorNotPermitted:	// May also be used for command buffers executed in the background without the right entitlement.
 #if MVK_MACOS && !MVK_MACCAT
-		case MTLCommandBufferErrorDeviceRemoved:
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			case MTLCommandBufferErrorDeviceRemoved:
+#pragma clang diagnostic pop
 #endif
-			vkErr = VK_ERROR_DEVICE_LOST;
-			markDeviceLoss = true;
-			markPhysicalDeviceLoss = true;
-			break;
-		case MTLCommandBufferErrorTimeout:
-			vkErr = VK_TIMEOUT;
-			break;
-		case MTLCommandBufferErrorStackOverflow:
-		case MTLCommandBufferErrorPageFault:
-		case MTLCommandBufferErrorOutOfMemory:
-		default:
-			vkErr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-			break;
-	}
-	if (markDeviceLoss) {
-		getDevice()->stopAutoGPUCapture(MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_DEVICE);
-		getDevice()->markLost(markPhysicalDeviceLoss);
-	}
-	reportResult(vkErr, (markDeviceLoss ? MVK_CONFIG_LOG_LEVEL_ERROR : MVK_CONFIG_LOG_LEVEL_WARNING),
-				 "%s VkDevice after MTLCommandBuffer \"%s\" execution failed (code %li): %s",
-				 (markDeviceLoss ? "Lost" : "Resumed"),
-				 (mtlCmdBuff.label ? mtlCmdBuff.label.UTF8String : ""),
-				 mtlCmdBuff.error.code, mtlCmdBuff.error.localizedDescription.UTF8String);
+				vkErr = VK_ERROR_DEVICE_LOST;
+				markDeviceLoss = true;
+				markPhysicalDeviceLoss = true;
+				break;
+			case MTLCommandBufferErrorTimeout:
+				vkErr = VK_TIMEOUT;
+				break;
+			case MTLCommandBufferErrorStackOverflow:
+			case MTLCommandBufferErrorPageFault:
+			case MTLCommandBufferErrorOutOfMemory:
+			default:
+				vkErr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+				break;
+		}
+		char underlyingBuf[512];
+		mvkFormatNSErrorChain(err, underlyingBuf, sizeof(underlyingBuf));
+		char gpuTiming[64];
+		char kernelTiming[64];
+		mvkFormatMTLTiming("gpu", mtlCmdBuff.GPUStartTime, mtlCmdBuff.GPUEndTime, gpuTiming, sizeof(gpuTiming));
+		mvkFormatMTLTiming("kernel", mtlCmdBuff.kernelStartTime, mtlCmdBuff.kernelEndTime, kernelTiming, sizeof(kernelTiming));
+		const MVKPhysicalDevice* physDev = _device ? _device->getPhysicalDevice() : nullptr;
+		const double allocMB = physDev ? ((double)physDev->getCurrentAllocatedSize() / (1024.0 * 1024.0)) : 0.0;
+		const double recMB = physDev ? ((double)physDev->getRecommendedMaxWorkingSetSize() / (1024.0 * 1024.0)) : 0.0;
+		const uint32_t qfIdx = _queueFamily ? _queueFamily->getIndex() : 0u;
+		char summaryBuf[512];
+		summaryBuf[0] = '\0';
+		if (pSummary && (pSummary->cbFlags & kMVKCBSummaryValid)) {
+			const uint8_t rpf = pSummary->peakRPFlags;
+			snprintf(summaryBuf, sizeof(summaryBuf),
+					 " encoders=%u(R=%u,C=%u,B=%u,AS=%u,failR=%u)"
+					 " peak_rp=%ux%u(rt_array_len=%u,fb_layers=%u,samples=%u,tiles32=%llu,attless=%u,mv=%u,elided=%u,empty=%u,tbdr_guard=%u,use=%s)"
+					 " prefilled=%u had_oom=%u",
+					 pSummary->totalEncoders, pSummary->renderEncoders, pSummary->computeEncoders,
+					 pSummary->blitEncoders, pSummary->accelEncoders, (unsigned)pSummary->failedRenderEncoders,
+					 pSummary->peakRPWidth, pSummary->peakRPHeight, pSummary->peakRPLayers,
+					 pSummary->peakRPFBLayers, pSummary->peakRPSamples,
+					 (unsigned long long)pSummary->peakRPTiles32,
+					 (rpf & kMVKPeakRPAttachmentless) ? 1u : 0u,
+					 (rpf & kMVKPeakRPMultiview) ? 1u : 0u,
+					 (rpf & kMVKPeakRPElidedLayers) ? 1u : 0u,
+					 (rpf & kMVKPeakRPEmptyCollapsed) ? 1u : 0u,
+					 (rpf & kMVKPeakRPFailClosedTBDR) ? 1u : 0u,
+					 mvkVkCommandName((MVKCommandUse)pSummary->peakRPCommandUse),
+					 (pSummary->cbFlags & kMVKCBSummaryPrefilled) ? 1u : 0u,
+					 (pSummary->cbFlags & kMVKCBSummaryHadOOM) ? 1u : 0u);
+		}
+		char underlyingField[544];
+		if (underlyingBuf[0]) {
+			snprintf(underlyingField, sizeof(underlyingField), " underlying=[%s]", underlyingBuf);
+		} else {
+			underlyingField[0] = '\0';
+		}
 
-	if (NSArray<id<MTLCommandBufferEncoderInfo>>* mtlEncInfo = mtlCmdBuff.error.userInfo[MTLCommandBufferEncoderInfoErrorKey]) {
-		MVKLogInfo("Encoders for %p \"%s\":", mtlCmdBuff, mtlCmdBuff.label ? mtlCmdBuff.label.UTF8String : "");
-		for (id<MTLCommandBufferEncoderInfo> enc in mtlEncInfo) {
-			MVKLogInfo(" - %s: %s", enc.label.UTF8String, mvkStringFromMTLCommandEncoderErrorState(enc.errorState));
-			if (enc.debugSignposts.count > 0) {
-				MVKLogInfo("   Debug signposts:");
-				for (NSString* signpost in enc.debugSignposts) {
-					MVKLogInfo("    - %s", signpost.UTF8String);
+		if (markDeviceLoss) {
+			getDevice()->stopAutoGPUCapture(MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_DEVICE);
+			getDevice()->markLost(markPhysicalDeviceLoss);
+		}
+		reportResult(vkErr, (markDeviceLoss ? MVK_CONFIG_LOG_LEVEL_ERROR : MVK_CONFIG_LOG_LEVEL_WARNING),
+					 "%s VkDevice after MTLCommandBuffer \"%s\" execution failed (code %li): %s [%s domain=%s%s queue=qf%u:q%u %s %s mem_alloc_mb=%.1f mem_rec_mb=%.1f%s]",
+					 (markDeviceLoss ? "Lost" : "Resumed"), label, (long)errCode, errDesc,
+					 errName, errDom, underlyingField, qfIdx, _index,
+					 gpuTiming, kernelTiming, allocMB, recMB, summaryBuf);
+
+		id encInfoObj = err ? err.userInfo[MTLCommandBufferEncoderInfoErrorKey] : nil;
+		if ([encInfoObj isKindOfClass:[NSArray class]] && ((NSArray*)encInfoObj).count > 0) {
+			NSArray<id<MTLCommandBufferEncoderInfo>>* mtlEncInfo = (NSArray<id<MTLCommandBufferEncoderInfo>>*)encInfoObj;
+			MVKLogInfo("Encoders for %p \"%s\":", mtlCmdBuff, label);
+			for (id<MTLCommandBufferEncoderInfo> enc in mtlEncInfo) {
+				MVKLogInfo(" - %s: %s", enc.label.UTF8String ?: "", mvkStringFromMTLCommandEncoderErrorState(enc.errorState));
+				if (enc.debugSignposts.count > 0) {
+					MVKLogInfo("   Debug signposts:");
+					for (NSString* signpost in enc.debugSignposts) {
+						MVKLogInfo("    - %s", signpost.UTF8String ?: "");
+					}
 				}
 			}
+		} else {
+			MVKLogInfo("encoder_infos=0 (kernel/submission-level abort before encoder attribution; inspect peak_rp tiles32 & mem_alloc_mb, or enable MVK_CONFIG_CB_ERROR_ATTRIBUTION=1)");
 		}
-	}
 
-	bool isFirstMsg = true;
-	for (id<MTLFunctionLog> log in mtlCmdBuff.logs) {
-		if (isFirstMsg) {
-			MVKLogInfo("Shader log messages:");
-			isFirstMsg = false;
+		uint32_t logCount = 0;
+		for (id<MTLFunctionLog> log in mtlCmdBuff.logs) {
+			if (logCount == 0) { MVKLogInfo("Shader log messages:"); }
+			if (logCount >= 8) {
+				MVKLogInfo("... (additional shader logs truncated)");
+				break;
+			}
+			MVKLogInfo("%s", log.description.UTF8String ?: "");
+			logCount++;
 		}
-		MVKLogInfo("%s", log.description.UTF8String);
 	}
 }
 
@@ -509,6 +575,20 @@ void MVKSemaphoreSubmitInfo::encodeWait(id<MTLCommandBuffer> mtlCmdBuff) {
 
 void MVKSemaphoreSubmitInfo::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff) {
 	if (_semaphore) { _semaphore->encodeSignal(mtlCmdBuff, value); }
+}
+
+void MVKSemaphoreSubmitInfo::journalWait(MVKEncoderJournal* journal, uint32_t afterEncoder) {
+	if ( !journal || !_semaphore ) { return; }
+	MVKSemaphoreJournalInfo info = _semaphore->getJournalInfo(value);
+	MVKEncoderJournalWait& w = journal->waits.emplace_back();
+	w.mtlEvent = info.mtlEvent;
+	w.value = info.value;
+	w.sigAtEnc = info.signaledValue;
+	w.encodeMs = mvkGetRuntimeNanoseconds() / 1000000ull;
+	w.afterEncoder = afterEncoder;
+	w.kind = info.kind;
+	w.sharedEvent = info.sharedEvent;
+	w.encodesWait = info.encodesWait;
 }
 
 MVKSemaphoreSubmitInfo::MVKSemaphoreSubmitInfo(const VkSemaphoreSubmitInfo& semaphoreSubmitInfo) :
@@ -693,6 +773,23 @@ static NSString* mvkExpectedMTLEncoderLabel(const MVKEncoderJournalEntry& e) {
 		case 'B': return mvkMTLBlitCommandEncoderLabel(e.use);
 		case 'A': return mvkMTLAccelerationStructureCommandEncoderLabel(e.use);
 		default:  return nil;	// A render pass may carry the app's debug name instead; not checked.
+	}
+}
+
+
+static inline void mvkRecordMTLCommandBufferGPUInterval(
+		const std::shared_ptr<MVKDevice::MVKGPUIntervalRecorder>& gpuRecorder,
+		uint32_t qfIdx, uint32_t qIdx, id<MTLCommandBuffer> mtlCB) {
+	if (!gpuRecorder || !mtlCB) { return; }
+	const double gpuStart = mtlCB.GPUStartTime;
+	const double gpuEnd = mtlCB.GPUEndTime;
+	if (std::isfinite(gpuStart) && std::isfinite(gpuEnd) &&
+		gpuStart > 0.0 && gpuEnd > gpuStart && gpuEnd < 1.8e10) {
+		const uint64_t startNs = (uint64_t)(gpuStart * 1e9);
+		const uint64_t endNs = (uint64_t)(gpuEnd * 1e9);
+		if (startNs > 0u && endNs > startNs) {
+			gpuRecorder->record(qfIdx, qIdx, startNs, endNs);
+		}
 	}
 }
 

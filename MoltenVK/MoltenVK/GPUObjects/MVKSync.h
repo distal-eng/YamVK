@@ -329,6 +329,12 @@ public:
 	 */
 	virtual id<MTLSharedEvent> getMTLSharedEvent() { return nil; };
 
+	/**
+	 * Long-CB attribution: the Metal-level wait encodeWait() would encode for `value`, read
+	 * before encoding it (see MVKSemaphoreJournalInfo). Default: this semaphore encodes none.
+	 */
+	virtual MVKSemaphoreJournalInfo getJournalInfo(uint64_t value) { return {}; }
+
 	void retainUnreadySignal() { _unreadySignalCount.fetch_add(1, std::memory_order_acq_rel); }
 	void releaseUnreadySignal() {
 		uint32_t prev = _unreadySignalCount.fetch_sub(1, std::memory_order_acq_rel);
@@ -391,6 +397,7 @@ public:
 	bool isUsingCommandEncoding() override { return true; }
 	uint64_t reserveSignalToken() override;
 	uint64_t reserveWaitToken() override;
+	MVKSemaphoreJournalInfo getJournalInfo(uint64_t value) override;
 
 	MVKSemaphoreMTLEvent(MVKDevice* device,
 						 const VkSemaphoreCreateInfo* pCreateInfo,
@@ -418,6 +425,7 @@ public:
 	uint64_t deferSignal() override;
 	void encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) override;
 	bool isUsingCommandEncoding() override { return false; }
+	MVKSemaphoreJournalInfo getJournalInfo(uint64_t value) override;
 
 	MVKSemaphoreEmulated(MVKDevice* device,
 						 const VkSemaphoreCreateInfo* pCreateInfo,
@@ -476,9 +484,10 @@ public:
 	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) override;
 	bool isUsingCommandEncoding() override { return true; }
 	id<MTLSharedEvent> getMTLSharedEvent() override { return _mtlEvent; };
+	MVKSemaphoreJournalInfo getJournalInfo(uint64_t value) override;
 
 	uint64_t getCounterValue() override { return _mtlEvent.signaledValue; }
-	void signal(const VkSemaphoreSignalInfo* pSignalInfo) override;
+	void signal(const VkSemaphoreSignalInfo* pSignalInfo) override MVK_EXCLUDES(_lock);
 	bool registerWait(MVKFenceSitter* sitter, const VkSemaphoreWaitInfo* pWaitInfo, uint32_t index) override MVK_EXCLUDES(_lock);
 	void unregisterWait(MVKFenceSitter* sitter) override MVK_EXCLUDES(_lock);
 
@@ -647,6 +656,13 @@ public:
 	/** Returns the MTLSharedEvent underlying this Vulkan event. */
 	virtual id<MTLSharedEvent> getMTLSharedEvent() = 0;
 
+	/**
+	 * Long-CB attribution: the Metal-level wait encodeWait() would encode right now, read before
+	 * encoding it. `encodesWait` is false when the event is already set, because encodeWait()
+	 * then encodes nothing — the distinction the X.w reader needs to avoid a phantom wait.
+	 */
+	virtual MVKSemaphoreJournalInfo getJournalInfo() { return {}; }
+
 
 #pragma mark Construction
 
@@ -669,13 +685,14 @@ class MVKEventNative : public MVKEvent {
 
 public:
 	bool isSet() override;
-	void signal(bool status) override;
-	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, bool status) override;
+	void signal(bool status) override MVK_EXCLUDES(_lock);
+	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, bool status) override MVK_EXCLUDES(_lock);
 	void encodeWait(id<MTLCommandBuffer> mtlCmdBuff) override MVK_EXCLUDES(_lock);
 	id<MTLSharedEvent> getMTLSharedEvent() override {
 		_isExternallyShared.store(true, std::memory_order_release);
 		return _mtlEvent;
 	};
+	MVKSemaphoreJournalInfo getJournalInfo() override MVK_EXCLUDES(_lock);
 
 	MVKEventNative(MVKDevice* device,
 				   const VkEventCreateInfo* pCreateInfo,

@@ -122,6 +122,9 @@ public:
 	/** Returns whether or not the depth stencil is being used as input attachment */
 	bool isInputAttachmentDepthStencilAttachment() const { return _isInputAttachmentDepthStencilAttachment; }
 
+	/** Returns whether any color, depth, or stencil attachment also appears as an input attachment. */
+	bool hasAnyInputAttachmentOverlap();
+
 	/** Returns whether this subpass is rendering dynamically.  */
 	bool isDynamicRendering() { return _isDynamicRendering; }
 

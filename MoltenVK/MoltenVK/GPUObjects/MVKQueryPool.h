@@ -69,6 +69,9 @@ public:
     /** Finishes the specified queries and marks them as available. */
     virtual void finishQueries(MVKArrayRef<const uint32_t> queries);
 
+    /** Returns whether a MTLCounterSampleBuffer is being used by this query pool. */
+    virtual bool hasMTLCounterBuffer() const { return false; }
+
 	/** Resets the results and availability status of the specified queries. */
 	virtual void resetResults(uint32_t firstQuery, uint32_t queryCount, MVKCommandEncoder* cmdEncoder);
 
@@ -108,6 +111,19 @@ public:
 						  uint32_t queryCount,
 						  MVKBuffer* destBuffer,
 						  VkDeviceSize destOffset,
+						  VkDeviceSize stride,
+						  VkQueryResultFlags flags);
+
+	/**
+	 * Writes the results of the specified queries directly into host-visible destination
+	 * memory, applying the same formatting as getResults(). Called from a Metal command
+	 * buffer completion handler for copies that could not be produced by GPU work inside
+	 * that command buffer -- see MVKCommandEncoder::PendingQueryHostCopy.
+	 */
+	void writeHostResults(uint32_t firstQuery,
+						  uint32_t queryCount,
+						  id<MTLBuffer> destMTLBuffer,
+						  NSUInteger destOffset,
 						  VkDeviceSize stride,
 						  VkQueryResultFlags flags);
 
@@ -228,7 +244,7 @@ class MVKGPUCounterQueryPool : public MVKQueryPool {
 public:
 
 	/** Returns whether a MTLCounterBuffer is being used by this query pool. */
-	bool hasMTLCounterBuffer() { return _mtlCounterBuffer != nil; }
+	bool hasMTLCounterBuffer() const override { return _mtlCounterBuffer != nil; }
 
 	/**
 	 * Returns the MTLCounterBuffer being used by this query pool,

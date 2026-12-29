@@ -51,6 +51,7 @@ protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
 	uint32_t _firstBinding;
+	uint32_t _sparseAliasedMask = 0;
     MVKSmallVector<MVKVertexMTLBufferBinding, N> _bindings;
 };
 
@@ -78,11 +79,13 @@ public:
 						VkIndexType indexType);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	VkIndexType getVkIndexType() const { return _binding.vkIndexType; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
 
     MVKIndexMTLBufferBinding _binding;
+	bool _isSparseAliased = false;
 };
 
 
@@ -100,6 +103,7 @@ public:
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
 	void encodeIndexedIndirect(MVKCommandEncoder* cmdEncoder);
+	bool encodesMetalRenderDraw() const override { return _vertexCount > 0 && _instanceCount > 0; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -125,6 +129,7 @@ public:
 						uint32_t firstInstance);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool encodesMetalRenderDraw() const override { return _indexCount > 0 && _instanceCount > 0; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -151,6 +156,7 @@ public:
 						uint32_t stride);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindDrawIndirect; }
 	bool encodesMetalRenderDraw() const override { return _drawCount > 0; }
 
 protected:
@@ -193,6 +199,7 @@ public:
 						uint32_t directCmdFirstInstance);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindDrawIndexedIndirect; }
 	bool encodesMetalRenderDraw() const override { return _drawCount > 0; }
 	void encode(MVKCommandEncoder* cmdEncoder, const MVKIndexMTLBufferBinding& ibbOrig);
 

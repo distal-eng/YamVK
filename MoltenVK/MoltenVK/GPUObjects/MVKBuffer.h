@@ -21,6 +21,7 @@
 
 #include "MVKResource.h"
 #include "MVKCommandBuffer.h"
+#include <unordered_map>
 
 class MVKCommandEncoder;
 
@@ -82,6 +83,17 @@ public:
 		                                   VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT);
 	}
 
+	/** Returns whether any virtual tile of this buffer currently shares a 64 KiB physical tile with >= 1 other virtual tile. */
+	bool isActivelySparseAliased() const {
+		return (_activeSparseAliasOverlapTiles.load(std::memory_order_acquire) > 0u) ||
+			   (_registeredSparseAliased && false && _device && _device->hasActiveSparsePhysicalAliases());
+	}
+
+	/** Returns whether this buffer was created with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (or descriptor-buffer address usage). */
+	bool hasShaderDeviceAddressUsage() const {
+		return usesDeviceAddress();
+	}
+
 
 #pragma mark Metal
 
@@ -104,6 +116,7 @@ public:
 
 protected:
 	friend class MVKDeviceMemory;
+	friend class MVKDevice;
 
 	void propagateDebugName() override;
 	bool needsHostReadSync(MVKPipelineBarrier& barrier);
@@ -117,6 +130,9 @@ protected:
 	std::atomic<bool> _isAddressTracked{false};
 	bool _isSparse = false;
 	bool _exportsMetalObject = false;
+	bool _registeredSparseAliased = false;
+	std::atomic<uint32_t> _activeSparseAliasOverlapTiles{0};
+	std::unordered_map<uint64_t, MVKSparsePhysTileKey> _sparseBoundPhysTiles MVK_GUARDED_BY(_device->getSparseAliasLock());
     std::mutex _lock;
 };
 
@@ -130,6 +146,9 @@ public:
 
 	/** Returns the debug report object type of this object. */
 	VkDebugReportObjectTypeEXT getVkDebugReportObjectType() override { return VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_VIEW_EXT; }
+
+	/** Returns the underlying buffer for this view. */
+	MVKBuffer* getBuffer() const { return _buffer; }
 
 #pragma mark Metal
 

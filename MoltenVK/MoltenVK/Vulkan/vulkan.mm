@@ -3227,9 +3227,12 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetPhysicalDeviceCalibrateableTimeDomainsKHR
 	VkTimeDomainEXT*							pTimeDomains) {
 	MVKTraceVulkanCallStart();
 	MVKPhysicalDevice* mvkPD = MVKPhysicalDevice::getMVKPhysicalDevice(physicalDevice);
-	mvkPD->getCalibrateableTimeDomains(pTimeDomainCount, pTimeDomains);
+	// Propagate the result: getCalibrateableTimeDomains() returns VK_INCOMPLETE when the caller's
+	// array is smaller than the domain count, and the enumerate idiom requires the app to see it.
+	// Swallowing it and reporting VK_SUCCESS hands back silently truncated data.
+	VkResult rslt = mvkPD->getCalibrateableTimeDomains(pTimeDomainCount, pTimeDomains);
 	MVKTraceVulkanCallEnd();
-	return VK_SUCCESS;
+	return rslt;
 }
 
 MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetCalibratedTimestampsKHR(
@@ -3391,9 +3394,9 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetMemoryMetalHandleEXT(
 
 	MVKTraceVulkanCallStart();
 	MVKDevice* mvkDvc = MVKDevice::getMVKDevice(device);
-	*pHandle = mvkDvc->getResourceIdFromHandle(pGetMetalHandleInfo);
+	VkResult rslt = mvkDvc->getMemoryMetalHandle(pGetMetalHandleInfo, pHandle);
 	MVKTraceVulkanCallEnd();
-	return VK_SUCCESS;
+	return rslt;
 }
 
 MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetMemoryMetalHandlePropertiesEXT(

@@ -533,11 +533,18 @@ VkResult MVKSwapchain::getPastPresentationTiming(uint32_t *pCount, VkPastPresent
 }
 
 VkResult MVKSwapchain::waitForPresent(const VkPresentWait2InfoKHR* pWaitInfo) {
-	std::unique_lock lock(_currentPresentIdMutex);
-	const auto success = _currentPresentIdCondVar.wait_for(lock, std::chrono::nanoseconds(pWaitInfo->timeout), [this, pWaitInfo] {
-		return _currentPresentId >= pWaitInfo->presentId || getConfigurationResult() == VK_ERROR_OUT_OF_DATE_KHR;
-	});
+	bool success;
+	{
+		std::unique_lock lock(_currentPresentIdMutex);
+		success = _currentPresentIdCondVar.wait_for(lock, std::chrono::nanoseconds(pWaitInfo->timeout), [this, pWaitInfo] {
+			return _currentPresentId >= pWaitInfo->presentId || getConfigurationResult() == VK_ERROR_OUT_OF_DATE_KHR;
+		});
+	}
 	if (getConfigurationResult() == VK_ERROR_OUT_OF_DATE_KHR) return VK_ERROR_OUT_OF_DATE_KHR;
+	// Delay OUTSIDE the mutex: notifyPresentComplete takes it from the Metal
+	// completed-handler thread, and sleeping while holding it would backpressure the
+	// whole completion queue — the lever must move only the app's view of completion.
+	if (success) { mvkDelaySignalVisibility(4); }
 	return success ? VK_SUCCESS : VK_TIMEOUT;
 }
 

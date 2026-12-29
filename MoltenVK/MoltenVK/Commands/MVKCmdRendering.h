@@ -225,6 +225,7 @@ public:
 						const VkRenderingAttachmentLocationInfo* pLocationInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindRenderingAttachmentMap; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -243,6 +244,7 @@ public:
 						const VkRenderingInputAttachmentIndexInfo* pInputAttachmentIndexInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindRenderingAttachmentMap; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -281,6 +283,7 @@ public:
 						const VkSampleLocationsInfoEXT* pSampleLocationsInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -296,6 +299,7 @@ class MVKCmdSetSampleLocationsEnable : public MVKSingleValueCommand<VkBool32> {
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -637,6 +641,7 @@ class MVKCmdSetLineRasterizationMode : public MVKSingleValueCommand<VkLineRaster
 
 public:
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool mayRestartMetalRenderPass() const override { return true; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;

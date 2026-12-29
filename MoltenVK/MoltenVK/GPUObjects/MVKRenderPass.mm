@@ -411,6 +411,15 @@ MVKMTLFmtCaps MVKRenderSubpass::getRequiredFormatCapabilitiesForAttachmentAt(uin
 	return caps;
 }
 
+bool MVKRenderSubpass::hasAnyInputAttachmentOverlap() {
+	if (_isInputAttachmentDepthStencilAttachment) { return true; }
+	size_t caCnt = _colorAttachments.size();
+	for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
+		if (isColorAttachmentAlsoInputAttachment(caIdx)) { return true; }
+	}
+	return false;
+}
+
 void MVKRenderSubpass::resolveUnresolvableAttachments(MVKCommandEncoder* cmdEncoder, MVKArrayRef<MVKImageView*const> attachments) {
 	MVKPixelFormats* pixFmts = cmdEncoder->getPixelFormats();
 	size_t raCnt = _resolveAttachments.size();

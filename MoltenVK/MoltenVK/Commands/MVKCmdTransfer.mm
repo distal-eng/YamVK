@@ -1057,6 +1057,21 @@ void MVKCmdCopyBuffer<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	}
 }
 
+template <size_t N>
+bool MVKCmdCopyBuffer<N>::allowsEndTimestampLookAhead(VkDeviceSize buffAlign) const {
+	if (_bufferCopyRegions.size() <= 1 || buffAlign <= 1) { return true; }
+	bool hasBlit = false;
+	bool hasCompute = false;
+	for (const auto& cpyRgn : _bufferCopyRegions) {
+		const bool useCompute = (cpyRgn.srcOffset % buffAlign != 0 ||
+		                         cpyRgn.dstOffset % buffAlign != 0 ||
+		                         cpyRgn.size      % buffAlign != 0);
+		if (useCompute) { hasCompute = true; } else { hasBlit = true; }
+		if (hasBlit && hasCompute) { return false; }
+	}
+	return true;
+}
+
 template class MVKCmdCopyBuffer<1>;
 template class MVKCmdCopyBuffer<4>;
 

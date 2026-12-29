@@ -241,6 +241,12 @@ public:
 	/** Returns whether this image is allowed to alias another image. */
 	bool getIsAliasable() { return _isAliasable; }
 
+	/** Returns whether any virtual tile of this image currently shares a 64 KiB physical tile with >= 1 other virtual tile. */
+	bool isActivelySparseAliased() const {
+		return (_activeSparseAliasOverlapTiles.load(std::memory_order_acquire) > 0u) ||
+			   (_registeredSparseAliased && false && _device && _device->hasActiveSparsePhysicalAliases());
+	}
+
 	/** Returns whether this image uses a direct Metal 4 placement-sparse MTLTexture. */
 	bool useDirectPlacementSparseTexture() const { return _isDirectPlacementSparse; }
 
@@ -505,7 +511,10 @@ protected:
 	bool _isSparseAliased = false;
 	bool _isDirectPlacementSparse = false;
 	bool _isOpaqueBufferSparse = false;
+	bool _registeredSparseAliased = false;
 	std::atomic<bool> _hasMetalFXViewRegistrations{false};
+	std::atomic<uint32_t> _activeSparseAliasOverlapTiles{0};
+	std::unordered_map<uint64_t, MVKSparsePhysTileKey> _sparseBoundPhysTiles MVK_GUARDED_BY(_device->getSparseAliasLock());
 };
 
 

@@ -4007,6 +4007,7 @@ std::pair<MVKLiveList::Lock*, bool> MVKLiveList::isLive_(id object) {
 
 #pragma mark - MVKVisibilityBuffer
 
+
 MVKVisibilityBuffer::MVKVisibilityBuffer(id<MTLDevice> device, NSUInteger size, uint32_t nameIdx) {
 	_halfSize = static_cast<uint32_t>(size / 2);
 	assert(_halfSize % kMVKQuerySlotSizeInBytes == 0);
@@ -4024,6 +4025,7 @@ MVKVisibilityBuffer::MVKVisibilityBuffer(id<MTLDevice> device, NSUInteger size, 
 		}
 	}
 }
+
 
 MVKVisibilityBuffer::~MVKVisibilityBuffer() {
 	if (_buffer) {
@@ -5222,9 +5224,12 @@ MTLCompileOptions* MVKDevice::getMTLCompileOptions(uint32_t fpFastMathFlags,
 	return [mtlCompOpt autorelease];
 }
 
-// Can't use prefilled Metal command buffers if any of the resource descriptors can be updated after binding.
+// Can't use prefilled Metal command buffers if any of the resource descriptors can be updated after binding,
+// or if placement-sparse aliasing is enabled (prefilled CBs have no active submission for alias CB splits).
 bool MVKDevice::shouldPrefillMTLCommandBuffers() {
 	return (getMVKConfig().prefillMetalCommandBuffers &&
+			!hasConfirmedMetalFXSentinel() &&
+			!(_enabledFeatures.sparseResidencyAliased && _physicalDevice->getMetalFeatures()->placementSparse) &&
 			!(_enabledDescriptorIndexingFeatures.descriptorBindingUniformBufferUpdateAfterBind ||
 			  _enabledDescriptorIndexingFeatures.descriptorBindingSampledImageUpdateAfterBind ||
 			  _enabledDescriptorIndexingFeatures.descriptorBindingStorageImageUpdateAfterBind ||
@@ -5371,17 +5376,32 @@ void* MVKDevice::getResourceIdFromHandle(const VkMemoryGetMetalHandleInfoEXT* pG
 	return handle;
 }
 
-
-#pragma mark Construction
-
-static NSString *mvkBarrierStageName(MVKBarrierStage stage) {
-	switch (stage) {
-	case kMVKBarrierStageVertex:   return @"Vertex";
-	case kMVKBarrierStageFragment: return @"Fragment";
-	case kMVKBarrierStageCompute:  return @"Compute";
-	case kMVKBarrierStageCopy:     return @"Copy";
-	default:                       return [NSString stringWithFormat:@"Invalid (%d)", stage];
+VkResult MVKDevice::getMemoryMetalHandle(const VkMemoryGetMetalHandleInfoEXT* pGetMetalHandleInfo, void** pHandle) {
+	if (!pHandle) {
+		return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkGetMemoryMetalHandleEXT(): pHandle is NULL.");
 	}
+	*pHandle = nullptr;
+	if (!pGetMetalHandleInfo || !pGetMetalHandleInfo->memory) {
+		return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkGetMemoryMetalHandleEXT(): pGetMetalHandleInfo or memory is NULL.");
+	}
+	const VkExternalMemoryHandleTypeFlagBits hType = pGetMetalHandleInfo->handleType;
+	const bool validMetalType = (hType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT ||
+								 hType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT ||
+								 hType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
+	if (!validMetalType) {
+		return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkGetMemoryMetalHandleEXT(): unsupported handleType 0x%x.", hType);
+	}
+	MVKDeviceMemory* memory = (MVKDeviceMemory*)pGetMetalHandleInfo->memory;
+	if (!false &&
+		((memory->getExportMemoryHandleTypes() & hType) != hType)) {
+		return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkGetMemoryMetalHandleEXT(): handleType 0x%x was not specified in VkExportMemoryAllocateInfo::handleTypes.", hType);
+	}
+	void* handle = getResourceIdFromHandle(pGetMetalHandleInfo);
+	if (!handle) {
+		return reportError(VK_ERROR_UNKNOWN, "vkGetMemoryMetalHandleEXT(): underlying Metal handle for handleType 0x%x is nil.", hType);
+	}
+	*pHandle = handle;
+	return VK_SUCCESS;
 }
 
 VkResult MVKDevice::getMemoryMetalHandleProperties(VkExternalMemoryHandleTypeFlagBits handleType,
@@ -5997,6 +6017,73 @@ void MVKDevice::recordCommandBufferCompletionPerf(uint64_t startTime, id<MTLComm
 	}
 }
 
+void MVKDevice::MVKGPUIntervalRecorder::flush(bool blocking) {
+	if (obsPath.empty()) { return; }
+	if (!blocking && pendingCount.load(std::memory_order_acquire) == 0u) { return; }
+
+	std::vector<MVKGPUCBInterval> localScratch;
+	std::string localOutBuf;
+	{
+		MVKUniqueLock lock(_flushStateLock);
+		if (!blocking) {
+			if (_flushInProgress) { return; }
+		} else {
+			while (_flushInProgress) {
+				_flushCV.wait(lock.raw());
+			}
+		}
+		_flushInProgress = true;
+		localScratch.swap(_scratch);
+		localOutBuf.swap(_outBuf);
+	}
+
+	struct FlushResetGuard {
+		MVKGPUIntervalRecorder* rec;
+		std::vector<MVKGPUCBInterval>& localScratch;
+		std::string& localOutBuf;
+		~FlushResetGuard() {
+			localScratch.clear();
+			localOutBuf.clear();
+			{
+				std::lock_guard<std::mutex> lock(rec->_flushStateLock);
+				rec->_scratch.swap(localScratch);
+				rec->_outBuf.swap(localOutBuf);
+				rec->_flushInProgress = false;
+			}
+			rec->_flushCV.notify_all();
+		}
+	} flushGuard{this, localScratch, localOutBuf};
+
+	_highWater.store(false, std::memory_order_release);
+	localOutBuf.clear();
+	for (uint32_t qf = 0; qf < kMVKQueueFamilyCount; qf++) {
+		localScratch.clear();
+		uint64_t drops = 0;
+		rings[qf].drainTo(localScratch, drops, pendingCount);
+		for (const MVKGPUCBInterval& entry : localScratch) {
+			char line[128];
+			int len = snprintf(line, sizeof(line), "G,%u,%u,%llu,%llu\n",
+							   entry.qfIdx, entry.qIdx,
+							   (unsigned long long)entry.gpuStartNs,
+							   (unsigned long long)entry.gpuEndNs);
+			if (len > 0) {
+				localOutBuf.append(line, (size_t)std::min<int>(len, (int)sizeof(line) - 1));
+			}
+		}
+		if (drops > 0u) {
+			char line[96];
+			int len = snprintf(line, sizeof(line), "G_DROP,%u,%llu\n", qf, (unsigned long long)drops);
+			if (len > 0) {
+				localOutBuf.append(line, (size_t)std::min<int>(len, (int)sizeof(line) - 1));
+			}
+		}
+	}
+
+	if (!localOutBuf.empty()) {
+		mvkAppendPresentObsBytes(obsPath.c_str(), localOutBuf.data(), localOutBuf.size());
+	}
+}
+
 void MVKDevice::noteASConditionAllocation(bool pooled) {
 	if (pooled) {
 		_asConditionPooledCount.fetch_add(1, std::memory_order_relaxed);
@@ -6078,4 +6165,167 @@ void MVKDevice::drainAllDeferredResidencyAllocations() {
 		[a release];
 	}
 #endif
+}
+
+// exact 64 KiB physical sparse-alias tracker & descriptor-set alias index.
+void MVKDevice::adjustSparseAliasOverlapLocked(const MVKSparseVirtTileRef& ref, int32_t delta) {
+	if (!ref.resource || delta == 0) { return; }
+	if (ref.kind == MVKSparseAliasResourceKind::Buffer) {
+		auto* buf = static_cast<MVKBuffer*>(ref.resource);
+		if (delta > 0) {
+			uint32_t prev = buf->_activeSparseAliasOverlapTiles.fetch_add((uint32_t)delta, std::memory_order_acq_rel);
+			if (prev == 0u && buf->hasShaderDeviceAddressUsage()) {
+				_activeSparseAliasedBDABufferCount.fetch_add(1u, std::memory_order_release);
+			}
+		} else {
+			uint32_t dec = (uint32_t)(-delta);
+			uint32_t prev = buf->_activeSparseAliasOverlapTiles.fetch_sub(dec, std::memory_order_acq_rel);
+			assert(prev >= dec && "MVKBuffer::_activeSparseAliasOverlapTiles underflow");
+			if (prev == dec && buf->hasShaderDeviceAddressUsage()) {
+				uint32_t prevBDA = _activeSparseAliasedBDABufferCount.fetch_sub(1u, std::memory_order_acq_rel);
+				assert(prevBDA > 0u && "MVKDevice::_activeSparseAliasedBDABufferCount underflow");
+				(void)prevBDA;
+			}
+		}
+	} else {
+		auto* img = static_cast<MVKImage*>(ref.resource);
+		if (delta > 0) {
+			img->_activeSparseAliasOverlapTiles.fetch_add((uint32_t)delta, std::memory_order_acq_rel);
+		} else {
+			uint32_t dec = (uint32_t)(-delta);
+			uint32_t prev = img->_activeSparseAliasOverlapTiles.fetch_sub(dec, std::memory_order_acq_rel);
+			assert(prev >= dec && "MVKImage::_activeSparseAliasOverlapTiles underflow");
+			(void)prev;
+		}
+	}
+}
+
+void MVKDevice::unbindSparseVirtTileLocked(std::unordered_map<uint64_t, MVKSparsePhysTileKey>& boundTiles,
+										   void* resource, MVKSparseAliasResourceKind kind,
+										   uint64_t virtKey) {
+	auto it = boundTiles.find(virtKey);
+	if (it == boundTiles.end()) { return; }
+	MVKSparsePhysTileKey oldKey = it->second;
+	boundTiles.erase(it);
+
+	auto mit = _sparsePhysTileMap.find(oldKey);
+	if (mit == _sparsePhysTileMap.end()) { return; }
+	auto& vec = mit->second;
+	MVKSparseVirtTileRef target{ resource, virtKey, kind };
+	size_t foundIdx = vec.size();
+	for (size_t i = 0; i < vec.size(); ++i) {
+		if (vec[i] == target) {
+			foundIdx = i;
+			break;
+		}
+	}
+	if (foundIdx == vec.size()) { return; }
+	const size_t oldSize = vec.size();
+	if (foundIdx + 1u < oldSize) { vec[foundIdx] = vec.back(); }
+	vec.pop_back();
+	const size_t newSize = vec.size();
+	if (oldSize == 2u && newSize == 1u) {
+		uint32_t prev = _activeSparsePhysicalAliasTileCount.fetch_sub(1u, std::memory_order_acq_rel);
+		assert(prev > 0u && "MVKDevice::_activeSparsePhysicalAliasTileCount underflow");
+		(void)prev;
+		adjustSparseAliasOverlapLocked(target, -1);
+		adjustSparseAliasOverlapLocked(vec[0], -1);
+	} else if (oldSize >= 3u) {
+		adjustSparseAliasOverlapLocked(target, -1);
+	}
+	if (newSize == 0u) {
+		_sparsePhysTileMap.erase(mit);
+	}
+}
+
+void MVKDevice::bindSparseVirtTileLocked(std::unordered_map<uint64_t, MVKSparsePhysTileKey>& boundTiles,
+										 void* resource, MVKSparseAliasResourceKind kind,
+										 uint64_t virtKey, MVKSparsePhysTileKey physKey) {
+	auto it = boundTiles.find(virtKey);
+	if (it != boundTiles.end()) {
+		if (it->second == physKey) { return; }
+		unbindSparseVirtTileLocked(boundTiles, resource, kind, virtKey);
+	}
+	boundTiles[virtKey] = physKey;
+	MVKSparseVirtTileRef ref{ resource, virtKey, kind };
+	auto& vec = _sparsePhysTileMap[physKey];
+	const size_t oldSize = vec.size();
+	vec.push_back(ref);
+	if (oldSize == 1u) {
+		_activeSparsePhysicalAliasTileCount.fetch_add(1u, std::memory_order_release);
+		_latchedSparsePhysicalAlias.store(true, std::memory_order_release);
+		adjustSparseAliasOverlapLocked(vec[0], 1);
+		adjustSparseAliasOverlapLocked(ref, 1);
+	} else if (oldSize >= 2u) {
+		adjustSparseAliasOverlapLocked(ref, 1);
+	}
+}
+
+void MVKDevice::clearSparseBufferAliases(MVKBuffer* mvkBuff) {
+	if (!mvkBuff) { return; }
+	std::lock_guard<std::mutex> lock(_sparseAliasLock);
+	assertSameDeviceSparseAliasLock(mvkBuff->_device);
+	while (!mvkBuff->_sparseBoundPhysTiles.empty()) {
+		uint64_t virtKey = mvkBuff->_sparseBoundPhysTiles.begin()->first;
+		unbindSparseVirtTileLocked(mvkBuff->_sparseBoundPhysTiles, mvkBuff, MVKSparseAliasResourceKind::Buffer, virtKey);
+	}
+}
+
+void MVKDevice::clearSparseImageAliases(MVKImage* mvkImg) {
+	if (!mvkImg) { return; }
+	std::lock_guard<std::mutex> lock(_sparseAliasLock);
+	assertSameDeviceSparseAliasLock(mvkImg->_device);
+	while (!mvkImg->_sparseBoundPhysTiles.empty()) {
+		uint64_t virtKey = mvkImg->_sparseBoundPhysTiles.begin()->first;
+		unbindSparseVirtTileLocked(mvkImg->_sparseBoundPhysTiles, mvkImg, MVKSparseAliasResourceKind::Image, virtKey);
+	}
+}
+
+void MVKDevice::noteDescriptorSetSparseAliased(const MVKDescriptorSet* set) {
+	if (!set) { return; }
+	std::lock_guard<std::mutex> lock(_sparseAliasedDescSetsLock);
+	if (_sparseAliasedDescriptorSets.insert(set).second) {
+		_sparseAliasedDescriptorSetCount.fetch_add(1u, std::memory_order_release);
+	}
+}
+
+bool MVKDevice::isDescriptorSetSparseAliased(const MVKDescriptorSet* set) const {
+	if (!set || !hasSparseAliasedDescriptorSets()) { return false; }
+	std::lock_guard<std::mutex> lock(_sparseAliasedDescSetsLock);
+	return _sparseAliasedDescriptorSets.find(set) != _sparseAliasedDescriptorSets.end();
+}
+
+void MVKDevice::clearDescriptorSetsSparseAliased(uint32_t count, const VkDescriptorSet* sets) {
+	if (count == 0u || !sets || !hasSparseAliasedDescriptorSets()) { return; }
+	std::lock_guard<std::mutex> lock(_sparseAliasedDescSetsLock);
+	uint32_t removed = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (sets[i] != VK_NULL_HANDLE &&
+			_sparseAliasedDescriptorSets.erase(reinterpret_cast<const MVKDescriptorSet*>(sets[i])) > 0u) {
+			++removed;
+		}
+	}
+	if (removed > 0u) {
+		_sparseAliasedDescriptorSetCount.fetch_sub(removed, std::memory_order_acq_rel);
+	}
+}
+
+void MVKDevice::clearDescriptorSetsSparseAliasedInRange(const void* firstSet, const void* lastSet) {
+	if (!firstSet || !lastSet || !hasSparseAliasedDescriptorSets()) { return; }
+	const uintptr_t lo = reinterpret_cast<uintptr_t>(firstSet);
+	const uintptr_t hi = reinterpret_cast<uintptr_t>(lastSet);
+	std::lock_guard<std::mutex> lock(_sparseAliasedDescSetsLock);
+	uint32_t removed = 0;
+	for (auto it = _sparseAliasedDescriptorSets.begin(); it != _sparseAliasedDescriptorSets.end(); ) {
+		uintptr_t p = reinterpret_cast<uintptr_t>(*it);
+		if (p >= lo && p <= hi) {
+			it = _sparseAliasedDescriptorSets.erase(it);
+			++removed;
+		} else {
+			++it;
+		}
+	}
+	if (removed > 0u) {
+		_sparseAliasedDescriptorSetCount.fetch_sub(removed, std::memory_order_acq_rel);
+	}
 }

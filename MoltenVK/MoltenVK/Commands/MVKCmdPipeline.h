@@ -1,4 +1,3 @@
-// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKCmdPipeline.h
  *
@@ -17,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommand.h"
@@ -57,6 +57,22 @@ protected:
 // Concrete template class implementations.
 typedef MVKCmdExecuteCommands<1> MVKCmdExecuteCommands1;
 typedef MVKCmdExecuteCommands<16> MVKCmdExecuteCommandsMulti;
+
+
+#pragma mark -
+#pragma mark MVKCmdPipelineBarrierBase
+
+/**
+ * Abstract base class of MVKCmdPipelineBarrier.
+ * Exposes read-only barrier accessors independent of inline vector capacity.
+ */
+class MVKCmdPipelineBarrierBase : public MVKCommand {
+
+public:
+	bool isPipelineBarrier() const override { return true; }
+
+protected:
+};
 
 
 #pragma mark -
@@ -110,6 +126,7 @@ public:
 	VkResult setContent(MVKCommandBuffer* cmdBuff, VkPipeline pipeline);
 
 	virtual bool isTessellationPipeline() { return false; };
+	bool isTimestampPassSafeState() const override { return true; }
 
 	/** The recorded pipeline (read by encode-time look-ahead scans). */
 	MVKPipeline* getPipeline() const { return _pipeline; }
@@ -169,6 +186,7 @@ public:
 						const VkDescriptorSet* pDescriptorSets);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool isTimestampPassSafeState() const override { return true; }
 
 	~MVKCmdBindDescriptorSetsStatic() override;
 
@@ -240,6 +258,7 @@ public:
 						const void* pValues);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool isTimestampPassSafeState() const override { return true; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -269,6 +288,7 @@ public:
 						const VkWriteDescriptorSet* pDescriptorWrites);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool isTimestampPassSafeState() const override { return true; }
 
 	~MVKCmdPushDescriptorSet() override;
 
@@ -296,6 +316,7 @@ public:
 						const void* pData);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	bool isTimestampPassSafeState() const override { return true; }
 
 	~MVKCmdPushDescriptorSetWithTemplate() override;
 
@@ -385,8 +406,16 @@ public:
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+	bool barrierHasLayoutChange(size_t idx) const {
+		return (idx < 64u) ? ((_imageLayoutChangeMask & (1ull << idx)) != 0u) : _overflowImageLayoutChange;
+	}
 
 	MVKSmallVector<MVKEvent*, N> _mvkEvents;
+	MVKSmallVector<MVKPipelineBarrier, 4> _barriers;
+	VkPipelineStageFlags _srcStageMask = 0;
+	VkPipelineStageFlags _dstStageMask = 0;
+	uint64_t _imageLayoutChangeMask = 0;
+	bool _overflowImageLayoutChange = false;
 
 };
 

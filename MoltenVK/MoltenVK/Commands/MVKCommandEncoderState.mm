@@ -1536,6 +1536,7 @@ void MVKMetalGraphicsCommandEncoderState::prepareHelperDraw(
 		_pipeline = state.pipeline;
 		[encoder setRenderPipelineState:state.pipeline];
 	}
+	mvkEncoder.noteRenderVertexWork();
 	if (_cullMode != MTLCullModeNone) {
 		_cullMode = MTLCullModeNone;
 		[encoder setCullMode:MTLCullModeNone];

@@ -31,6 +31,8 @@
 #include <array>
 #include <string>
 #include <mutex>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 #include <os/lock.h>
 
@@ -42,6 +44,8 @@ class MVKDevice;
 class MVKQueue;
 class MVKQueueFamily;
 class MVKSurface;
+
+NSString* mvkBarrierStageName(MVKBarrierStage stage);
 void mvkLogOccupancyObs(const char* fmt, ...);
 class MVKSemaphoreImpl;
 class MVKResource;
@@ -66,6 +70,7 @@ class MVKSampler;
 class MVKSamplerYcbcrConversion;
 class MVKDescriptorSetLayout;
 class MVKDescriptorPool;
+struct MVKDescriptorSet;
 class MVKDescriptorUpdateTemplate;
 class MVKResourcesCommandEncoderState;
 class MVKFramebuffer;
@@ -92,6 +97,7 @@ static constexpr uint32_t   kMVKMaxViewportScissorCount = 16;
 static constexpr uint32_t   kMVKMaxDescriptorSetCount = SPIRV_CROSS_NAMESPACE::kMaxArgumentBuffers;
 static constexpr uint32_t   kMVKMaxTextureCount = 128; // Maximum value across all GPUs in Metal feature set tables
 static constexpr uint32_t   kMVKMaxBufferCount = 31;
+static constexpr uint32_t   kMVKMaxVertexInputAttributes = 31;	// the device limit AND bindVertexInputBounds' table size
 static constexpr uint32_t   kMVKMaxSamplerCount = 16;
 static constexpr uint32_t   kMVKMaxSampleCount = 8;
 static constexpr uint32_t   kMVKSampleLocationCoordinateGridSize = 16;
@@ -658,17 +664,39 @@ public:
 private:
 	id<MTLBuffer> _buffer = nullptr;
 	uint32_t _currentOffset = 0;
-	uint32_t _halfSize;
+	uint32_t _halfSize = 0;		///< 0, not indeterminate: currentFence()'s >= test reads it on default-constructed instances
 	id<MTLFence> _fences[3][2] = {};
 public:
 	id<MTLBuffer> buffer() const { return _buffer; }
 	uint32_t offset() const { return _currentOffset; }
 	uint32_t size() const { return _halfSize * 2; }
 	bool isFirstWithCurrentFence() const { return _currentOffset == _halfSize || _currentOffset == 0; }
+	/**
+	 * The half boundary is INCLUSIVE: `_currentOffset == _halfSize` is the FIRST slot of the
+	 * HIGH half — isFirstWithCurrentFence() says so itself. A `>` test therefore handed that
+	 * one slot the LOW half's fences, and since MVKOcclusionQueryCommandEncoderState records
+	 * a _copyFences entry exactly when isFirstWithCurrentFence() is true, a query batch that
+	 * crosses the boundary recorded the low half's write fence twice and the high half's
+	 * never — so the accumulate pass could read the high half's slots before the fragment
+	 * writes landed, and the boundary write skipped the high half's WAR wait.
+	 */
 	FenceSet currentFence() const {
-		uint32_t idx = _currentOffset > _halfSize ? 1 : 0;
+		uint32_t idx = fenceHalfForOffset(_currentOffset);
 		return { _fences[0][idx], _fences[1][idx], _fences[2][idx] };
 	}
+	/**
+	 * Which half's fences a slot offset selects. Split out of currentFence() so the
+	 * self-test below can walk the EXACT predicate the driver uses — including the fault
+	 * flag — rather than a restatement of it that could drift.
+	 */
+	uint32_t fenceHalfForOffset(uint32_t offset) const {
+		uint32_t idx = offset >= _halfSize ? 1 : 0;
+		return idx;
+	}
+	/**
+	 * Writes one line per visibility buffer created when the boundary self-test is armed —
+	 * `vizfence_selftest=<violations>:<slots>:<halfSlots>`.
+	 */
 	MVKVisibilityBuffer() = default;
 	MVKVisibilityBuffer(id<MTLDevice> device, NSUInteger size, uint32_t nameIdx);
 	MVKVisibilityBuffer(const MVKVisibilityBuffer&) = delete;
@@ -1056,7 +1084,7 @@ public:
 	void removeSemaphore(MVKSemaphoreImpl* sem4) MVK_EXCLUDES(_sem4Lock);
 
 	/** Adds the specified timeline semaphore to be woken at the specified value upon device loss. */
-	void addTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value);
+	void addTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value) MVK_EXCLUDES(_sem4Lock);
 
 	/** Removes the specified timeline semaphore. */
 	void removeTimelineSemaphore(MVKTimelineSemaphore* sem4, uint64_t value) MVK_EXCLUDES(_sem4Lock);
@@ -1155,6 +1183,7 @@ public:
 	void getMetalObjects(VkExportMetalObjectsInfoEXT* pMetalObjectsInfo);
 
 	void* getResourceIdFromHandle(const VkMemoryGetMetalHandleInfoEXT* pGetMetalHandleInfo) const;
+	VkResult getMemoryMetalHandle(const VkMemoryGetMetalHandleInfoEXT* pGetMetalHandleInfo, void** pHandle);
 	VkResult getMemoryMetalHandleProperties(VkExternalMemoryHandleTypeFlagBits handleType,
 											const void* handle,
 											VkMemoryMetalHandlePropertiesEXT* pMemoryMetalHandleProperties);
@@ -1274,6 +1303,7 @@ public:
 		if (_residencySet) [queue removeResidencySet:_residencySet];
 #endif
 	}
+	bool hasConfirmedMetalFXSentinel() const { return _confirmedMetalFXSentinels.load(std::memory_order_acquire) != 0u; }
 
 	bool hasResidencySet() const {
 #if MVK_XCODE_16
@@ -1309,6 +1339,20 @@ public:
 
 	/** Returns true when internal DEVICE_LOCAL Metal resources use MTLHazardTrackingModeUntracked. */
 	bool shouldUseUntrackedMetalResources() const { return _useUntrackedMetalResources; }
+
+	/**
+	 * MoltenVK : whether the compute encoders that carry APP dispatches (kMVKCommandUseDispatch:
+	 * vkCmdDispatch*, vkCmdTraceRays*) open as MTLDispatchTypeConcurrent. Three conjuncts:
+	 *   - MVKConfiguration::concurrentComputeDispatch (MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH, default ON; its doc in
+	 *     MVKEnvironment.h carries the why and the risk), read once, at device creation;
+	 *   - the Metal device supports MTLGPUFamilyApple1 — read from Metal, never from the reported Vulkan identity,
+	 *     which an environment may override (upstream's concurrent compute, PR #2431, broke compute on AMD RX 6000 and was
+	 *     reverted, so AMD and Intel never get it);
+	 *   - barriersUseFences(): only with the fence matrix does vkCmdPipelineBarrier order compute at all (an encoder
+	 *     split plus fences, or the consolidated in-encoder memoryBarrierWithScope:).
+	 * Every MoltenVK-internal compute use stays serial whatever this answers.
+	 */
+	bool concurrentAppCompute() { return _concurrentAppComputeArmed && barriersUseFences(); }
 
 	/**
 	 * OBSERVATION ONLY -- it mutates nothing and is never on a submission path. Answers
@@ -1380,6 +1424,14 @@ public:
 		return _barrierFences[stage][index];
 	}
 
+	/** Returns a shared global fence when global test fences are armed. */
+
+	/**
+	 * The single fence chaining all encoders under MVK_CONFIG_FORCE_ENCODER_SERIALIZATION:
+	 * every encoder waits it at begin and updates it at end (diagnostic; see MVKEnvironment.h).
+	 */
+	id<MTLFence> getEncoderSerialFence() { return _encoderSerialFence; }
+
 	/** Returns the bitmask of MVKSamplerLoweringBits for samplers created on this device. */
 	uint8_t getCreatedSamplerLoweringMask() const { return _createdSamplerLoweringMask.load(std::memory_order_acquire); }
 
@@ -1414,6 +1466,12 @@ public:
 	/** Releases all unused draw ICBs held in the device-level shared pool (L2). */
 	void releaseFreeDrawICBs() MVK_EXCLUDES(_drawICBPoolLock);
 
+	/** Returns the number of currently live placement-sparse aliased resources on this device. */
+	uint32_t getSparseAliasedResourceCount() const { return _sparseAliasedResourceCount.load(std::memory_order_acquire); }
+
+	/** Returns whether any placement-sparse aliased resource is currently live on this device. */
+	bool hasSparseAliasedResources() const { return getSparseAliasedResourceCount() > 0; }
+
 	struct MVKGPUCBInterval {
 		uint64_t gpuStartNs = 0;
 		uint64_t gpuEndNs = 0;
@@ -1421,10 +1479,161 @@ public:
 		uint32_t qIdx = 0;
 	};
 
+	struct alignas(128) MVKGPUQueueIntervalRing {
+		static constexpr uint32_t kCapacity = 4096u;
+		static constexpr uint32_t kHighWater = 3072u;
+		std::mutex _lock;
+		MVKGPUCBInterval _entries[kCapacity] MVK_GUARDED_BY(_lock) = {};
+		uint32_t _head MVK_GUARDED_BY(_lock) = 0;
+		uint32_t _count MVK_GUARDED_BY(_lock) = 0;
+		uint64_t _droppedCount MVK_GUARDED_BY(_lock) = 0;
+
+		void push(const MVKGPUCBInterval& item,
+				  std::atomic<uint32_t>& globalPending,
+				  std::atomic<bool>& highWater) MVK_EXCLUDES(_lock) {
+			std::lock_guard<std::mutex> guard(_lock);
+			if (_count < kCapacity) {
+				_entries[(_head + _count) % kCapacity] = item;
+				_count++;
+				globalPending.fetch_add(1u, std::memory_order_release);
+			} else {
+				_entries[_head] = item;
+				_head = (_head + 1u) % kCapacity;
+				_droppedCount++;
+			}
+			if (_count >= kHighWater) {
+				highWater.store(true, std::memory_order_release);
+			}
+		}
+
+		void drainTo(std::vector<MVKGPUCBInterval>& outEntries,
+					 uint64_t& outDrops,
+					 std::atomic<uint32_t>& globalPending) MVK_EXCLUDES(_lock) {
+			std::lock_guard<std::mutex> guard(_lock);
+			const uint32_t n = _count;
+			outEntries.reserve(outEntries.size() + n);
+			for (uint32_t i = 0; i < n; i++) {
+				outEntries.push_back(_entries[(_head + i) % kCapacity]);
+			}
+			_head = 0;
+			_count = 0;
+			outDrops = _droppedCount;
+			_droppedCount = 0;
+			if (n > 0u) {
+				globalPending.fetch_sub(n, std::memory_order_release);
+			}
+		}
+	};
+
+	struct MVKGPUIntervalRecorder {
+		MVKGPUQueueIntervalRing rings[kMVKQueueFamilyCount];
+		std::atomic<uint32_t> pendingCount{0};
+		std::atomic<bool> _highWater{false};
+		std::mutex _flushStateLock;
+		std::condition_variable _flushCV;
+		bool _flushInProgress MVK_GUARDED_BY(_flushStateLock) = false;
+		std::string obsPath;
+		std::vector<MVKGPUCBInterval> _scratch MVK_GUARDED_BY(_flushStateLock);
+		std::string _outBuf MVK_GUARDED_BY(_flushStateLock);
+
+		explicit MVKGPUIntervalRecorder(std::string path) : obsPath(std::move(path)) {
+			std::lock_guard<std::mutex> guard(_flushStateLock);
+			_scratch.reserve(256u);
+			_outBuf.reserve(16384u);
+		}
+		~MVKGPUIntervalRecorder() { flush(true); }
+
+		uint32_t getPendingCount() const { return pendingCount.load(std::memory_order_acquire); }
+		bool needsHighWaterFlush() const { return _highWater.load(std::memory_order_acquire); }
+
+		void record(uint32_t qfIdx, uint32_t qIdx, uint64_t startNs, uint64_t endNs) {
+			if (obsPath.empty() || startNs == 0u || endNs <= startNs) { return; }
+			const uint32_t ringIdx = (qfIdx < kMVKQueueFamilyCount) ? qfIdx : (kMVKQueueFamilyCount - 1u);
+			rings[ringIdx].push(MVKGPUCBInterval{ startNs, endNs, qfIdx, qIdx }, pendingCount, _highWater);
+		}
+
+		void flush(bool blocking) MVK_EXCLUDES(_flushStateLock);
+	};
+
+	const std::shared_ptr<MVKGPUIntervalRecorder>& getGPUIntervalRecorder() const { return _gpuIntervalRecorder; }
+	bool isGPUIntervalObsArmed() const { return _gpuIntervalObsArmed; }
+	uint32_t getPendingGPUIntervalCount() const {
+		return _gpuIntervalRecorder ? _gpuIntervalRecorder->getPendingCount() : 0u;
+	}
+	bool needsHighWaterGPUIntervalFlush() const {
+		return _gpuIntervalRecorder && _gpuIntervalRecorder->needsHighWaterFlush();
+	}
+	void recordGPUQueueInterval(uint32_t qfIdx, uint32_t qIdx, uint64_t startNs, uint64_t endNs) {
+		if (_gpuIntervalRecorder) { _gpuIntervalRecorder->record(qfIdx, qIdx, startNs, endNs); }
+	}
+	void flushGPUQueueIntervals(bool blocking = false) {
+		if (_gpuIntervalRecorder) { _gpuIntervalRecorder->flush(blocking); }
+	}
+
+	/** MoltenVK : exact 64 KiB physical sparse-alias tracker types & queries. */
+	struct MVKSparsePhysTileKey {
+		uint64_t memoryID = 0;
+		uint64_t physTile = 0;
+		bool operator==(const MVKSparsePhysTileKey& rhs) const {
+			return memoryID == rhs.memoryID && physTile == rhs.physTile;
+		}
+	};
+	struct MVKSparsePhysTileKeyHash {
+		size_t operator()(const MVKSparsePhysTileKey& k) const {
+			uint64_t h = k.memoryID * 0x9E3779B97F4A7C15ull;
+			h ^= k.physTile + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+			return (size_t)h;
+		}
+	};
+	enum class MVKSparseAliasResourceKind : uint8_t {
+		Buffer = 0,
+		Image = 1,
+	};
+	struct MVKSparseVirtTileRef {
+		void* resource = nullptr;
+		uint64_t virtKey = 0;
+		MVKSparseAliasResourceKind kind = MVKSparseAliasResourceKind::Buffer;
+		bool operator==(const MVKSparseVirtTileRef& rhs) const {
+			return resource == rhs.resource && virtKey == rhs.virtKey && kind == rhs.kind;
+		}
+	};
+
 	uint64_t nextSparseMemoryID() { return _nextSparseMemoryID.fetch_add(1, std::memory_order_relaxed); }
+	bool hasActiveSparsePhysicalAliases() const {
+		return (_activeSparsePhysicalAliasTileCount.load(std::memory_order_acquire) > 0u) ||
+			   (false && _latchedSparsePhysicalAlias.load(std::memory_order_acquire));
+	}
+	uint32_t getActiveSparsePhysicalAliasTileCount() const {
+		return _activeSparsePhysicalAliasTileCount.load(std::memory_order_acquire);
+	}
+	bool hasActiveSparseAliasedBDABuffers() const {
+		return _activeSparseAliasedBDABufferCount.load(std::memory_order_acquire) > 0u;
+	}
+	bool hasSparseAliasedBDAResources() const {
+		return _sparseAliasedBDAResourceCount.load(std::memory_order_acquire) > 0u;
+	}
+	void registerSparseAliasedBDAResource() {
+		_sparseAliasedBDAResourceCount.fetch_add(1u, std::memory_order_release);
+	}
+	void unregisterSparseAliasedBDAResource() {
+		uint32_t prev = _sparseAliasedBDAResourceCount.fetch_sub(1u, std::memory_order_acq_rel);
+		assert(prev > 0u && "MVKDevice::_sparseAliasedBDAResourceCount underflow");
+		(void)prev;
+	}
 	bool hasSparseAliasedDescriptorSets() const {
 		return _sparseAliasedDescriptorSetCount.load(std::memory_order_acquire) > 0u;
 	}
+	std::mutex& getSparseAliasLock() const MVK_RETURN_CAPABILITY(_sparseAliasLock) { return _sparseAliasLock; }
+	void clearSparseBufferAliases(MVKBuffer* mvkBuff) MVK_EXCLUDES(_sparseAliasLock);
+	void clearSparseImageAliases(MVKImage* mvkImg) MVK_EXCLUDES(_sparseAliasLock);
+	void noteDescriptorSetSparseAliased(const MVKDescriptorSet* set) MVK_EXCLUDES(_sparseAliasedDescSetsLock);
+	bool isDescriptorSetSparseAliased(const MVKDescriptorSet* set) const MVK_EXCLUDES(_sparseAliasedDescSetsLock);
+	void clearDescriptorSetsSparseAliased(uint32_t count, const VkDescriptorSet* sets) MVK_EXCLUDES(_sparseAliasedDescSetsLock);
+	void clearDescriptorSetsSparseAliasedInRange(const void* firstSet, const void* lastSet) MVK_EXCLUDES(_sparseAliasedDescSetsLock);
+
+	/** Active Object/Mesh/GS pipeline refcount & fence-pruning test knobs. */
+	void registerObjectMeshPipeline() { _objectMeshPipelineCount.fetch_add(1u, std::memory_order_release); }
+	void unregisterObjectMeshPipeline() { _objectMeshPipelineCount.fetch_sub(1u, std::memory_order_release); }
 	bool hasObjectMeshPipelines() const { return _objectMeshPipelineCount.load(std::memory_order_acquire) > 0u; }
 	bool exchangeWarnedLargeTBDRRenderPass() { return _warnedLargeTBDRRenderPass.exchange(true, std::memory_order_relaxed); }
 
@@ -1458,6 +1667,17 @@ protected:
 														   VkDescriptorSetLayoutSupport* pSupport,
 														   VkDescriptorSetVariableDescriptorCountLayoutSupport* pVarDescSetCountSupport);
 	bool readGPUCapturePipe() { char dummy; return _capturePipeFileDesc >= 0 && read(_capturePipeFileDesc, &dummy, 1) > 0; };
+	void adjustSparseAliasOverlapLocked(const MVKSparseVirtTileRef& ref, int32_t delta) MVK_REQUIRES(_sparseAliasLock);
+	void unbindSparseVirtTileLocked(std::unordered_map<uint64_t, MVKSparsePhysTileKey>& boundTiles,
+									void* resource, MVKSparseAliasResourceKind kind,
+									uint64_t virtKey) MVK_REQUIRES(_sparseAliasLock);
+	void bindSparseVirtTileLocked(std::unordered_map<uint64_t, MVKSparsePhysTileKey>& boundTiles,
+								  void* resource, MVKSparseAliasResourceKind kind,
+								  uint64_t virtKey, MVKSparsePhysTileKey physKey) MVK_REQUIRES(_sparseAliasLock);
+	void assertSameDeviceSparseAliasLock(const MVKDevice* objDev) const
+		MVK_REQUIRES(_sparseAliasLock) MVK_ASSERT_CAPABILITY(objDev->_sparseAliasLock) {
+		assert(objDev == this);
+	}
 
 	MVKPhysicalDevice* _physicalDevice = nullptr;
 	MVKExtensionList _enabledExtensions;
@@ -1474,6 +1694,8 @@ protected:
 
 	id<MTLFence> _barrierFences[kMVKBarrierStageCount][kMVKBarrierFenceCount];
 	bool _robustBufferAccessByDefault = false;	// see robustBufferAccessByDefault
+
+	id<MTLFence> _encoderSerialFence = nil;
 
 	MVKPerformanceStatistics _performanceStats;
     MVKCommandResourceFactory* _commandResourceFactory = nullptr;
@@ -1516,6 +1738,7 @@ protected:
 	os_unfair_lock _residencyLock = OS_UNFAIR_LOCK_INIT;
 	std::atomic<bool> _residencyDirty{false};
 #endif
+	std::mutex _sparseSubmitMutex;
 	std::mutex _sparseFinishMutex;
 	uint32_t _visibilityBufferCount = 0;
 	int _capturePipeFileDesc = -1;
@@ -1525,6 +1748,7 @@ protected:
 	std::atomic<uint8_t> _createdSamplerLoweringMask{0};
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
+	std::atomic<uint32_t> _sparseAliasedResourceCount{0};
 	std::atomic<bool> _warnedLargeTBDRRenderPass{false};
 	std::mutex _drawICBPoolLock;
 	MVKDeviceDrawICBPool::BucketArray _meshDrawsICBs MVK_GUARDED_BY(_drawICBPoolLock);
@@ -1557,14 +1781,29 @@ protected:
 	std::atomic<uint64_t> _bdaUseResourceBuffers{0};
 	std::atomic<uint64_t> _asConditionPooledCount{0};
 	std::atomic<uint64_t> _asConditionUnpooledCount{0};
+
+	std::shared_ptr<MVKGPUIntervalRecorder> _gpuIntervalRecorder;
+	bool _gpuIntervalObsArmed = false;
+
+	// MoltenVK : exact 64 KiB physical sparse-alias tracker state.
+	mutable std::mutex _sparseAliasLock MVK_ACQUIRED_AFTER(_sparseSubmitMutex);
+	std::unordered_map<MVKSparsePhysTileKey, MVKSmallVector<MVKSparseVirtTileRef, 2>, MVKSparsePhysTileKeyHash> _sparsePhysTileMap MVK_GUARDED_BY(_sparseAliasLock);
+	mutable std::mutex _sparseAliasedDescSetsLock;
+	std::unordered_set<const MVKDescriptorSet*> _sparseAliasedDescriptorSets MVK_GUARDED_BY(_sparseAliasedDescSetsLock);
 	std::atomic<uint64_t> _nextSparseMemoryID{1};
+	std::atomic<uint32_t> _activeSparsePhysicalAliasTileCount{0};
+	std::atomic<uint32_t> _activeSparseAliasedBDABufferCount{0};
+	std::atomic<uint32_t> _sparseAliasedBDAResourceCount{0};
 	std::atomic<uint32_t> _sparseAliasedDescriptorSetCount{0};
+	std::atomic<bool> _latchedSparsePhysicalAlias{false};
 
 	// Active Object/Mesh/GS pipeline refcount & test knobs.
 	std::atomic<uint32_t> _objectMeshPipelineCount{0};
 	// Cached MTLGPUFamilyApple7 capability (uses trailing alignment padding before std::string; +0 B ABI).
 	bool _supportsApple7 = false;
+	std::atomic<uint32_t> _confirmedMetalFXSentinels{0};
 };
+using MVKSparsePhysTileKey = MVKDevice::MVKSparsePhysTileKey;
 
 
 #pragma mark -

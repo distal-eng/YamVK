@@ -450,8 +450,14 @@ public:
 	/** Returns whether this layout has image bindings that can hold IOSurface-backed textures . */
 	bool hasIOSurfaceCandidateBindings() const { return _flags.has(Flag::HasIOSurfaceCandidateBindings); }
 
+	/** Returns whether any binding in this layout carries VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT . */
+	bool hasUpdateAfterBindBindings() const { return _flags.has(Flag::HasUpdateAfterBindBindings); }
+
 	/** Returns whether this Metal 3 layout retains host-side CPU descriptors for stage-scoped GS direct binding . */
 	bool hasGeometryDirectBindBindings() const { return _flags.has(Flag::HasGeometryDirectBindBindings); }
+
+	/** MoltenVK (MetalFX): returns whether this layout matches the 3-binding NGX->MoltenVK interop signature. */
+	bool isMetalFXInteropLayout() const { return _flags.has(Flag::IsMetalFXInteropLayout); }
 
 	enum class Flag {
 		IsPushDescriptorSetLayout,         /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */

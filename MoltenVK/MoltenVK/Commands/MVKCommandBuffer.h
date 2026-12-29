@@ -755,6 +755,13 @@ public:
     /** Marks a timestamp for the specified query. */
     void markTimestamp(MVKTimestampQueryPool* pQueryPool, uint32_t query);
 
+    /** Records whether the active Metal render encoder actually executed vertex or object/mesh draws. */
+    void noteRenderVertexWork() { _mtlRenderEncoderHasVertexWork = true; }
+    void noteRenderObjectMeshWork() { _mtlRenderEncoderHasObjectMeshWork = true; }
+
+    /** Flushes any pending stage-timestamp samples whose start could not attach to a following Metal pass. */
+    void flushPendingStageTimestamps();
+
     /** Reset a range of queries. */
     void resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);
 	inline void flushRetainedIOSurfaceTextures();
@@ -771,6 +778,11 @@ public:
 
 	/** Owning queue submission when encoding for queue submit (nullptr during prefill). */
 	MVKQueueCommandBufferSubmission* _cmdSubmission = nullptr;
+
+	/** MoltenVK : per-bind-point (Graphics/Compute/RT), XFB/IB, and VB masks of currently bound SPARSE_ALIASED resources (occupies 8 B slot formerly held by _hasPriorMTLCommandBufferWork + padding). */
+	uint8_t _boundDescSetSparseAliasMask[3] = {};
+	uint8_t _boundXfbAndIBSparseAliasMask = 0;
+	uint32_t _boundVBSparseAliasMask = 0;
 
 	/** The command buffer whose commands are being encoded. */
 	MVKCommandBuffer* _cmdBuffer;
@@ -803,6 +815,66 @@ public:
 
 	~MVKCommandEncoder() override;
 
+	// Argument-observation instrument state: one shared snapshot buffer per observed draw
+	// (word 0 = count, then the argument-buffer prefix). Same ownership pattern.
+	struct MVKArgObsSlot {
+		id<MTLBuffer> buf;			// retained; the completed handler releases
+		uint32_t maxDrawCount;
+		uint32_t stride;
+		uint32_t argWords;
+		uint32_t copiedBlocks;
+		bool viaICB;
+		// MVK_ARG_CMP three-point compare: CPU folds of the same lanes at Encode
+		// time (E) and at command-buffer-Scheduled time (S, Metal's last CPU-side
+		// moment before execution) against the GPU fold at execute (G). S==G means
+		// the consumed content already existed before execution began (a wrong
+		// value was WRITTEN wrong); S!=G means the content mutated under an
+		// in-flight command buffer (aliasing/lifetime on the serving memory).
+		// srcBuf/countBuf are retained while the compare OR the late arm is armed.
+		id<MTLBuffer> srcBuf;
+		VkDeviceSize srcOfst;
+		id<MTLBuffer> countBuf;
+		VkDeviceSize countOfst;
+		// GPU addresses of the count word and the argument base, captured at ENCODE time
+		// (when the buffers are provably alive — srcBuf/countBuf above are only retained
+		// when the compare or late arm is on) and logged on the argaddr= line. These are
+		// the arenas' only durable identity: every one is MTLStorageModePrivate, so they
+		// cannot be named any other way, and producer attribution needs to point a
+		// dispatch-side probe at the exact word.
+		uint64_t srcAddr;
+		uint64_t countAddr;
+		uint32_t encCount;
+		uint32_t schedCount;
+		uint32_t encFold[8];
+		uint32_t schedFold[8];
+		uint8_t peek;				// bit0: E was CPU-readable, bit1: S was
+		// MVK_ARG_OBS_LATE late re-read arm. The draw-time bank samples inside the
+		// consumer's own encoder, so it cannot tell "never written" from "not landed yet".
+		// TWO further banks, because one cannot be both sound and provably late:
+		//
+		// lateBuf — re-read at the first Metal encoder boundary after the observed draw,
+		//            from a fresh encoder that waits on every barrier stage's current
+		//            fence. Strictly after the producer (which precedes the consumer) and
+		//            before anything the app encodes afterwards, so nothing later can be
+		//            folded in. THIS IS THE BANK THE VERDICT IS READ FROM.
+		// endBuf  — re-read again at the end of the encode session. Its only job is to
+		//            catch contamination: if it differs from lateBuf, something later in
+		//            the same command buffer wrote the arena, and any "the record IS there
+		//            late" reading taken from an end-of-buffer sample would have been an
+		//            artifact of that write rather than of a visibility race.
+		//
+		// Sampling only at end-of-session — the obvious design — is unsound for exactly
+		// that reason, and would also not be "the end of the command buffer" at all:
+		// MVKQueueFullCommandBufferSubmission encodes every VkCommandBuffer of a submit
+		// into ONE MTLCommandBuffer, so a later VkCommandBuffer's producers follow it.
+		id<MTLBuffer> lateBuf;		// nil unless armed; retained, the handler releases
+		id<MTLBuffer> endBuf;		// nil unless armed; retained, the handler releases
+		uint32_t copyWords;			// words the raw copy covers, = (blocks-1)*stride/4 + argWords
+		bool lateDone;				// the lateBuf dispatch was encoded
+		bool endDone;				// the endBuf dispatch was encoded
+	};
+	std::vector<MVKArgObsSlot>* _argObs = nullptr;
+
 protected:
     void addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t query, uint32_t queryCount);
     void finishQueries();
@@ -815,6 +887,13 @@ protected:
 	void encodeGPUCounterSample(MVKGPUCounterQueryPool* mvkQryPool, uint32_t sampleIndex, MVKCounterSamplingFlags samplingPoints);
 	void encodeTimestampStageCounterSamples();
 	id<MTLFence> getStageCountersMTLFence();
+	// Apple Silicon AGX exposes 4 sampleBufferAttachments[] slots per pass descriptor for distinct
+	// MTLCounterSet types, NOT multiple timestamp buffers: attaching >= 2 distinct timestamp
+	// MTLCounterSampleBuffers to one pass silently leaves all earlier buffers at 0 even under
+	// MTL_DEBUG_LAYER=1. Cap timestamp pass
+	// attachments to 1 distinct MTLCounterSampleBuffer per pass (same-pool start+end share slot 0).
+	static constexpr NSUInteger kMVKTimestampAttachmentSlotCount = 1;
+	bool consumeLookAheadTimestamp(const MVKCommand* cmd, uint32_t query);
 	NSString* getMTLRenderCommandEncoderName(MVKCommandUse cmdUse);
 	template<typename T> void retainIfImmediatelyEncoding(T& mtlEnc);
 	template<typename T> void endMetalEncoding(T& mtlEnc);
@@ -823,6 +902,8 @@ protected:
 	typedef struct GPUCounterQuery {
 		MVKGPUCounterQueryPool* queryPool = nullptr;
 		uint32_t query = 0;
+		uint32_t stageMask = 0;					/**< Producer MVKBarrierStage bitmask to wait in fallback pass (0 = none). */
+		bool isStartPending = false;			/**< Queued pre-encoder start sample waiting for the next Metal pass descriptor. */
 	} GPUCounterQuery;
 
 	struct ConsumedTimestampSample {
@@ -830,14 +911,39 @@ protected:
 		uint32_t query = 0;
 	};
 
-	VkRect2D _renderArea;
+	/**
+	 * A vkCmdCopyQueryPoolResults() whose destination write is deferred to Metal command
+	 * buffer completion, because the source data does not exist any earlier.
+	 *
+	 * Apple-Silicon stage-boundary timestamp samples are not observable by a GPU-side
+	 * -[MTLBlitCommandEncoder resolveCounters:] until the command buffer that TOOK the
+	 * sample has COMPLETED -- see tests Encoding the resolve into
+	 * the sampling command buffer therefore reads the previous generation's timestamps, so
+	 * these copies are performed on the host instead, from a completion handler installed
+	 * after the one finishQueries() installs (which is what marks the queries Available).
+	 */
+	typedef struct PendingQueryHostCopy {
+		MVKQueryPool* queryPool = nullptr;
+		uint32_t firstQuery = 0;
+		uint32_t queryCount = 0;
+		id<MTLBuffer> destMTLBuffer = nil;		// retained until the copy runs
+		NSUInteger destOffset = 0;
+		VkDeviceSize stride = 0;
+		VkQueryResultFlags flags = 0;
+	} PendingQueryHostCopy;
+
+	VkRect2D _renderArea = {};	// set only by beginRenderpass, so value-initialize it
 	MVKCommand* _lastMultiviewPassCmd;
 	MVKCommand* _currentEncodeCmd = nullptr;
     MVKActivatedQueries* _pActivatedQueries;
 	MVKSmallVector<GPUCounterQuery, 16> _timestampStageCounterQueries;
+	MVKSmallVector<GPUCounterQuery, 8> _pendingStartTimestamps;
 	MVKSmallVector<ConsumedTimestampSample, 8> _consumedLookAheadTimestamps;
 	bool _mtlRenderEncoderHasVertexWork = false;
 	bool _mtlRenderEncoderHasObjectMeshWork = false;
+	uint32_t _encoderWaitedStagesMask = 0;
+	uint32_t _encoderVertexWaitedStagesMask = 0;
+	uint32_t _encoderObjectMeshWaitedStagesMask = 0;
 	bool _hasDeferredUntrackedDSResolve = false;
 	bool _remainingSecondaryCBsMayHaveObjectMesh = false;	// packed in 6B alignment padding before _pDeferredEncodeState
 	uint8_t _passClearedDSAspectMask = 0;		// Proposal A: bit0=depth cleared, bit1=stencil cleared via vkCmdClearAttachments

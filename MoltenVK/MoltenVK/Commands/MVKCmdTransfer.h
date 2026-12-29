@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommand.h"
@@ -52,6 +53,7 @@ public:
                         const VkCopyImageInfo2* pImageInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override { encode(cmdEncoder, kMVKCommandUseCopyImage); }
+	MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
 
 	void encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse commandUse);
 
@@ -103,6 +105,8 @@ public:
                         const VkBlitImageInfo2* pBlitImageInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override { encode(cmdEncoder, kMVKCommandUseBlitImage); }
+	MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
+	bool allowsEndTimestampLookAhead(VkDeviceSize) const override { return false; }
 
 	void encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse commandUse);
 
@@ -154,6 +158,8 @@ public:
                         const VkResolveImageInfo2* pResolveImageInfo);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
+    bool allowsEndTimestampLookAhead(VkDeviceSize) const override { return false; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -191,6 +197,8 @@ public:
                         const VkCopyBufferInfo2* pCopyBufferInfo);
 
 	void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
+	bool allowsEndTimestampLookAhead(VkDeviceSize mtlCopyBufferAlignment) const override;
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -229,6 +237,8 @@ public:
                         const VkCopyImageToBufferInfo2* pImageToBufferInfo);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
+    bool allowsEndTimestampLookAhead(VkDeviceSize) const override { return false; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -267,6 +277,7 @@ public:
 						MVKCommandUse cmdUse = kMVKCommandUseClearAttachments);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+	MVKCommandKind getKind() const override { return kMVKCommandKindClearAttachments; }
 
 protected:
     uint32_t getVertexCount(MVKCommandEncoder* cmdEncoder);
@@ -349,6 +360,8 @@ public:
 						const VkImageSubresourceRange* pRanges);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
+    bool allowsEndTimestampLookAhead(VkDeviceSize) const override { return false; }
 
 protected:
     uint32_t populateMetalCopyRegions(const VkImageBlit* pRegion, uint32_t cpyRgnIdx);
@@ -413,6 +426,7 @@ public:
 						uint32_t data);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
@@ -438,6 +452,7 @@ public:
 						const void* pData);
 
     void encode(MVKCommandEncoder* cmdEncoder) override;
+    MVKCommandKind getKind() const override { return kMVKCommandKindBlitWork; }
 
 protected:
 	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
