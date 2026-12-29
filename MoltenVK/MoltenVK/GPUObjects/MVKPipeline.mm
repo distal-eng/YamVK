@@ -1120,6 +1120,7 @@ void MVKPipeline::configureAppleSiliconMSLOptions(SPIRV_CROSS_NAMESPACE::Compile
 	mslOpts.constant_buffer_device_demote_min_ubos        = demoteLargeUBO ? kMVKAppleLargeUBODeviceDemoteMinUBOs : 0u;
 	if (isRayTracing) {
 		mslOpts.sampler_record_function_constants = false;
+		mslOpts.sampler_reduce_mip0_gather = false;
 	}
 }
 
@@ -8953,12 +8954,17 @@ uint8_t MVKGraphicsPipeline::populateStageSamplerAndRobustConfig(SPIRVToMSLConve
 			ctx.stageResources[slotStage].implicitBuffers.ids[MVKImplicitBuffer::SamplerRecords];
 		shaderConfig.options.mslOptions.sampler_record_function_constants =
 			ctx.allowSamplerRecordFC && (slotStage == kMVKShaderStageVertex || slotStage == kMVKShaderStageFragment);
+		shaderConfig.options.mslOptions.sampler_reduce_mip0_gather =
+			!false &&
+			shaderConfig.options.mslOptions.emulate_sampler_reduction &&
+			shaderConfig.options.mslOptions.sampler_record_function_constants;
 	} else {
 		shaderConfig.options.mslOptions.emulate_sampler_reduction = false;
 		shaderConfig.options.mslOptions.emulate_sampler_lod_bias = false;
 		shaderConfig.options.mslOptions.sampler_records_per_stage_buffer = false;
 		shaderConfig.options.mslOptions.sampler_records_buffer_index = 0;
 		shaderConfig.options.mslOptions.sampler_record_function_constants = false;
+		shaderConfig.options.mslOptions.sampler_reduce_mip0_gather = false;
 	}
 	uint32_t rzIdx = ctx.stageResources[slotStage].implicitBuffers.ids[MVKImplicitBuffer::RobustZero];
 	bool useDevRobustZero = shaderConfig.options.mslOptions.robust_buffer_access &&
@@ -9361,12 +9367,17 @@ MVKMTLFunction MVKComputePipeline::compileComputeStageFunction(MVKShaderModule* 
 		shaderConfig.options.mslOptions.sampler_records_per_stage_buffer = true;
 		shaderConfig.options.mslOptions.sampler_records_buffer_index = outStageResources.implicitBuffers.ids[MVKImplicitBuffer::SamplerRecords];
 		shaderConfig.options.mslOptions.sampler_record_function_constants = allowSRFC;
+		shaderConfig.options.mslOptions.sampler_reduce_mip0_gather =
+			!false &&
+			shaderConfig.options.mslOptions.emulate_sampler_reduction &&
+			shaderConfig.options.mslOptions.sampler_record_function_constants;
 	} else {
 		shaderConfig.options.mslOptions.emulate_sampler_reduction = false;
 		shaderConfig.options.mslOptions.emulate_sampler_lod_bias = false;
 		shaderConfig.options.mslOptions.sampler_records_per_stage_buffer = false;
 		shaderConfig.options.mslOptions.sampler_records_buffer_index = 0;
 		shaderConfig.options.mslOptions.sampler_record_function_constants = false;
+		shaderConfig.options.mslOptions.sampler_reduce_mip0_gather = false;
 	}
 
 	id<MTLLibrary> rawMTLLib = nil;
@@ -16061,7 +16072,8 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.constant_buffer_device_demote_min_descriptors,
 				opt.constant_buffer_device_demote_min_loads,
 				opt.constant_buffer_device_demote_min_ubos,
-				opt.sampler_record_function_constants);
+				opt.sampler_record_function_constants,
+				opt.sampler_reduce_mip0_gather);
 	}
 
 	template<class Archive>
@@ -17086,13 +17098,13 @@ static int64_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 // is the overwhelmingly likely shape, since nearly every new option is a bool.
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(16);		// sizeof 256, archive 240, pad 16
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(15);		// sizeof 256, archive 241, pad 15
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(72);		// sizeof 376, archive 304, pad 72 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(71);		// sizeof 376, archive 305, pad 71 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
@@ -17101,7 +17113,7 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(232);		// sizeof 640, archive 408, pad 232 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(231);		// sizeof 640, archive 409, pad 231 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLSamplerRecordFC>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(76);		// sizeof 256, archive 180, pad 76 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
