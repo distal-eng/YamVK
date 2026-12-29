@@ -16,14 +16,22 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommonEnvironment.h"
+#include <stdbool.h>
 
 #import <QuartzCore/QuartzCore.h>
 
 #if MVK_MACOS && !MVK_MACCAT
 #	include <AppKit/NSScreen.h>
+
+/** Potential EDR headroom reported for a CAMetalLayer and whether a window screen was resolved. */
+typedef struct MVKLayerEDRInfo {
+	float potentialEDR;
+	bool resolvedWindowScreen;
+} MVKLayerEDRInfo;
 #elif !MVK_VISIONOS
 #	include <UIKit/UIScreen.h>
 #endif
@@ -64,14 +72,45 @@
  */
 @property(nonatomic, readwrite) CFStringRef colorspaceNameMVK;
 
+/**
+ * Clears any attached EDR metadata on this layer if supported by the OS and currently non-nil.
+ */
+-(void) clearEDRMetadataMVK;
+
 #if MVK_MACOS && !MVK_MACCAT
 /** Returns the screen on which this layer is rendering. */
 @property(nonatomic, readonly) NSScreen* screenMVK;
 
 @property(nonatomic, readonly) NSScreen* privateScreenMVKImpl;
+
+/**
+ * Returns whether this layer or any ancestor layer is delegated by an NSView attached to an NSWindow.
+ * Must be called on the main thread.
+ */
+-(BOOL) hasAttachedNSViewWindowMVKOnMainThread;
+
+/**
+ * Returns the maximum potential EDR headroom for this layer's display and whether a window screen
+ * was resolved. Detached layers fall back to the conservative minimum across all screens with
+ * resolvedWindowScreen == false. Must be called on the main thread.
+ */
+-(MVKLayerEDRInfo) potentialEDRHeadroomMVKOnMainThread;
 #elif !MVK_VISIONOS
 /** Returns the screen on which this layer is rendering. */
 @property(nonatomic, readonly) UIScreen* screenMVK;
 #endif
 
 @end
+
+#ifdef __cplusplus
+#if MVK_MACOS && !MVK_MACCAT
+/** Refreshes and returns the conservative minimum potential EDR headroom across all screens. Must be called on the main thread. */
+float mvkRefreshMinSystemPotentialEDROnMainThread();
+
+/** Schedules a non-blocking one-shot main-queue refresh of the minimum system potential EDR headroom. */
+void mvkScheduleMinSystemPotentialEDRSeedAsync();
+
+/** Returns the last observed conservative minimum potential EDR headroom across all screens, or 0.0f if not yet queried. */
+float mvkGetMinSystemPotentialEDRHeadroom();
+#endif
+#endif

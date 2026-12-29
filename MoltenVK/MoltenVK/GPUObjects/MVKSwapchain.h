@@ -167,6 +167,9 @@ public:
 
 	/** Adds HDR metadata to this swapchain. */
 	void setHDRMetadataEXT(const VkHdrMetadataEXT& metadata);
+
+	/** Returns whether colorSpace is an extended-range or HDR color space. */
+	static bool isExtendedOrHDRColorSpace(VkColorSpaceKHR colorSpace);
 	
 	/** VK_GOOGLE_display_timing - returns the duration of the refresh cycle */
 	VkResult getRefreshCycleDuration(VkRefreshCycleDurationGOOGLE *pRefreshCycleDuration);
@@ -195,6 +198,11 @@ protected:
 	void initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 						  VkSwapchainPresentScalingCreateInfoKHR* pScalingInfo,
 						  uint32_t imgCnt);
+	void initCAMetalLayerColorSpace(CAMetalLayer* mtlLayer, CFStringRef csName, bool wantsEDR);
+#if MVK_MACOS
+	float getHDROpticalOutputScale() const;
+	bool shouldAttachCAEDRMetadata();
+#endif
 	void initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo, uint32_t imgCnt);
 	bool getIsSurfaceLost();
 	bool hasOptimalSurface();
@@ -243,6 +251,8 @@ protected:
 	std::condition_variable _currentPresentIdCondVar;
 	uint64_t _currentPresentId = 0;
 	uint64_t _lastFrameTime = 0;
+	const VkFormat _imageFormat = VK_FORMAT_UNDEFINED;
+	const VkColorSpaceKHR _imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	VkExtent2D _imageExtent = {0, 0};
 	// Under high load, the layer's natural extent
 	// (bounds x contentsScale) at swapchain creation. hasOptimalSurface() compares the

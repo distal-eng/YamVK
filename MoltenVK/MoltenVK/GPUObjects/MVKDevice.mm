@@ -2838,7 +2838,9 @@ VkResult MVKPhysicalDevice::getSurfaceFormats(MVKSurface* surface,
 	addSurfFmt(BGRA8Unorm);
 	addSurfFmt(BGRA8Unorm_sRGB);
 	addSurfFmt(RGBA16Float);
-	addSurfFmt(RGB10A2Unorm);
+	// Advertise hardware-FBC / direct-scanout formats before non-FBC formats:
+	// Apple display engines natively scan out BGRA-ordered 10-bit surfaces (BGR10A2Unorm),
+	// whereas RGB10A2Unorm disables framebuffer compression and forces compositing.
 	addSurfFmt(BGR10A2Unorm);
 #if !MVK_OS_SIMULATOR
 	if (_gpuCapabilities.isAppleGPU) {
@@ -2848,6 +2850,7 @@ VkResult MVKPhysicalDevice::getSurfaceFormats(MVKSurface* surface,
 		addSurfFmt(BGR10_XR_sRGB);
 	}
 #endif
+	addSurfFmt(RGB10A2Unorm);
 
 	MVKSmallVector<VkColorSpaceKHR, 16> colorSpaces;
 	colorSpaces.push_back(VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);

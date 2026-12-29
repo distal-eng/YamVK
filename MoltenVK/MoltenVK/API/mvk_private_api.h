@@ -45,7 +45,7 @@ typedef unsigned long MTLArgumentBuffersTier;
  */
 
 
-#define MVK_PRIVATE_API_VERSION					49
+#define MVK_PRIVATE_API_VERSION					50
 
 
 #pragma mark -
@@ -202,6 +202,14 @@ typedef enum MVKConfigSamplerEmulation {
 	MVK_CONFIG_SAMPLER_EMULATION_MAX_ENUM          = 0x7FFFFFFF
 } MVKConfigSamplerEmulation;
 
+/** Identifies when CoreAnimation EDR metadata (CAEDRMetadata) is attached for OS HDR tone-mapping. */
+typedef enum MVKConfigHDRMetadataToneMapping {
+	MVK_CONFIG_HDR_METADATA_TONEMAPPING_NEVER       = 0,  /**< Never attach CAEDRMetadata to the CAMetalLayer (always preserve direct scanout; values above display EDR headroom may clamp). */
+	MVK_CONFIG_HDR_METADATA_TONEMAPPING_SDR_DISPLAY = 1,  /**< Attach CAEDRMetadata only when the target display has no EDR headroom (<= 1.0) or its headroom cannot be determined; omit on HDR/EDR-capable displays (> 1.0) to preserve direct-to-display scanout and avoid OS HDR compositing. */
+	MVK_CONFIG_HDR_METADATA_TONEMAPPING_ALWAYS      = 2,  /**< Always attach CAEDRMetadata when vkSetHdrMetadataEXT() is called on extended/HDR swapchains (legacy behavior; engages OS tone-mapping even on HDR displays). */
+	MVK_CONFIG_HDR_METADATA_TONEMAPPING_MAX_ENUM    = 0x7FFFFFFF
+} MVKConfigHDRMetadataToneMapping;
+
 /**
  * MoltenVK configuration. You can retrieve a copy of this structure using the vkGetMoltenVKConfigurationMVK() function.
  *
@@ -293,6 +301,7 @@ typedef struct {
 	VkBool32 forcePositionInvariant;                                           /**< MVK_CONFIG_FORCE_POSITION_INVARIANT */
 	VkBool32 metalFXUpscaleEnabled;                                            /**< MVK_CONFIG_METALFX_UPSCALE_ENABLED */
 	VkBool32 enableDescriptorBuffer;                                           /**< MVK_CONFIG_ENABLE_DESCRIPTOR_BUFFER */
+	MVKConfigHDRMetadataToneMapping hdrMetadataToneMapping;                    /**< MVK_CONFIG_HDR_METADATA_TONEMAPPING */
 } MVKConfiguration;
 
 // Legacy support for renamed struct elements.

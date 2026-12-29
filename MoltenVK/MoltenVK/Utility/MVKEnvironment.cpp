@@ -20,6 +20,7 @@
 #include "MVKEnvironment.h"
 #include "MVKOSExtensions.h"
 #include "MVKFoundation.h"
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -75,6 +76,27 @@ static int mvkParseMetalFXEnvBool(const char* s, int* outVal) {
 		}
 	}
 	return 0;
+}
+
+// Strict base-10 integer parser for MVK_CONFIG_HDR_METADATA_TONEMAPPING.
+// Accepts only trimmed integer tokens in [NEVER (0), ALWAYS (2)] so empty, non-numeric,
+// trailing-junk, overflow, or out-of-range env values never silently resolve to NEVER (0).
+static bool mvkParseHDRMetadataToneMappingEnv(const char* s, MVKConfigHDRMetadataToneMapping& outVal) {
+	if (!s) { return false; }
+	const char* start = s;
+	while (*start && mvkIsAsciiSpace((unsigned char)*start)) { ++start; }
+	if (*start == '\0') { return false; }
+	errno = 0;
+	char* end = nullptr;
+	long val = strtol(start, &end, 10);
+	if (end == start || errno == ERANGE) { return false; }
+	while (*end && mvkIsAsciiSpace((unsigned char)*end)) { ++end; }
+	if (*end != '\0') { return false; }
+	if (val < MVK_CONFIG_HDR_METADATA_TONEMAPPING_NEVER || val > MVK_CONFIG_HDR_METADATA_TONEMAPPING_ALWAYS) {
+		return false;
+	}
+	outVal = (MVKConfigHDRMetadataToneMapping)val;
+	return true;
 }
 
 
@@ -229,6 +251,21 @@ static void mvkInitGlobalConfigFromEnvVars() {
 			evCfg.metalFXUpscaleEnabled = parsedVal ? VK_TRUE : VK_FALSE;
 		} else {
 			evCfg.metalFXUpscaleEnabled = MVK_CONFIG_METALFX_UPSCALE_ENABLED ? VK_TRUE : VK_FALSE;
+		}
+	}
+
+	// Strict integer env parsing for MVK_CONFIG_HDR_METADATA_TONEMAPPING.
+	// Unconditionally overwrites the raw strtod parse from MVKConfigMembers.def so empty,
+	// non-numeric, overflow, or out-of-range env strings fall back to the default (SDR_DISPLAY = 1)
+	// rather than silently mapping to NEVER (0).
+	{
+		std::string hdrTmEnvStr;
+		MVKConfigHDRMetadataToneMapping parsedMode = MVK_CONFIG_HDR_METADATA_TONEMAPPING;
+		if (mvkGetEnvVar("MVK_CONFIG_HDR_METADATA_TONEMAPPING", hdrTmEnvStr) &&
+		    mvkParseHDRMetadataToneMappingEnv(hdrTmEnvStr.c_str(), parsedMode)) {
+			evCfg.hdrMetadataToneMapping = parsedMode;
+		} else {
+			evCfg.hdrMetadataToneMapping = MVK_CONFIG_HDR_METADATA_TONEMAPPING;
 		}
 	}
 

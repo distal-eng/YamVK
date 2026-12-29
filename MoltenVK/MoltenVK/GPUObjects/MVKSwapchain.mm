@@ -35,6 +35,7 @@
 #import <objc/runtime.h>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <dlfcn.h>
 #include <libgen.h>
 #include <os/lock.h>
@@ -319,6 +320,85 @@ using namespace std;
 
 #pragma mark -
 #pragma mark MVKSwapchain
+
+// RAII owner for a retained CAMetalLayer returned by MVKSurface::retainCAMetalLayer().
+// Releases inside an autoreleasepool on scope exit so callers never drop the last
+// reference without an active pool under manual retain-release.
+class MVKRetainedCAMetalLayer {
+public:
+	explicit MVKRetainedCAMetalLayer(CAMetalLayer* layer) : _layer(layer) {}
+	~MVKRetainedCAMetalLayer() {
+		if (_layer) {
+			@autoreleasepool { [_layer release]; }
+		}
+	}
+	MVKRetainedCAMetalLayer(const MVKRetainedCAMetalLayer&) = delete;
+	MVKRetainedCAMetalLayer& operator=(const MVKRetainedCAMetalLayer&) = delete;
+
+	CAMetalLayer* get() const { return _layer; }
+
+private:
+	CAMetalLayer* _layer = nil;
+};
+
+bool MVKSwapchain::isExtendedOrHDRColorSpace(VkColorSpaceKHR colorSpace) {
+	switch (colorSpace) {
+		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+		case VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT:
+		case VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT:
+		case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
+		case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+		case VK_COLOR_SPACE_HDR10_HLG_EXT:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool mvkGetColorSpaceConfig(VkColorSpaceKHR colorSpace, CFStringRef& outName, bool& outWantsEDR) {
+	outName = nullptr;
+	outWantsEDR = MVKSwapchain::isExtendedOrHDRColorSpace(colorSpace);
+	switch (colorSpace) {
+		case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+			outName = kCGColorSpaceSRGB;
+			return true;
+		case VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT:
+			outName = kCGColorSpaceDisplayP3;
+			return true;
+		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+			outName = kCGColorSpaceExtendedLinearSRGB;
+			return true;
+		case VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT:
+			outName = kCGColorSpaceExtendedSRGB;
+			return true;
+		case VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT:
+			outName = kCGColorSpaceExtendedLinearDisplayP3;
+			return true;
+		case VK_COLOR_SPACE_DCI_P3_NONLINEAR_EXT:
+			outName = kCGColorSpaceDCIP3;
+			return true;
+		case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
+			outName = kCGColorSpaceITUR_709;
+			return true;
+		case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
+			outName = kCGColorSpaceExtendedLinearITUR_2020;
+			return true;
+		case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+			outName = kCGColorSpaceITUR_2100_PQ;
+			return true;
+		case VK_COLOR_SPACE_HDR10_HLG_EXT:
+			outName = kCGColorSpaceITUR_2100_HLG;
+			return true;
+		case VK_COLOR_SPACE_ADOBERGB_NONLINEAR_EXT:
+			outName = kCGColorSpaceAdobeRGB1998;
+			return true;
+		case VK_COLOR_SPACE_PASS_THROUGH_EXT:
+			outName = nullptr;
+			return true;
+		default:
+			return false;
+	}
+}
 
 void MVKSwapchain::propagateDebugName() {
 	if (NSString* dbName = copyDebugName()) {
@@ -627,63 +707,170 @@ struct CIE1931XY {
 	uint16_t y;
 } __attribute__((packed));
 
-// According to D.3.28:
-//   "[x and y] specify the normalized x and y chromaticity coordinates, respectively...
-//    in normalized increments of 0.00002."
-static constexpr uint16_t FloatToCIE1931Unorm(float x) { return OSSwapHostToBigInt16((uint16_t)(x * 100000 / 2)); }
-static inline CIE1931XY VkXYColorEXTToCIE1931XY(VkXYColorEXT xy) {
-	return { FloatToCIE1931Unorm(xy.x), FloatToCIE1931Unorm(xy.y) };
-}
-#endif
+struct MVKHDR10ColorVolumeSEI {
+	CIE1931XY display_primaries[3];  // Green, blue, red
+	CIE1931XY white_point;
+	uint32_t max_display_mastering_luminance;
+	uint32_t min_display_mastering_luminance;
+} __attribute__((packed));
 
-void MVKSwapchain::setHDRMetadataEXT(const VkHdrMetadataEXT& metadata) {
-#if MVK_MACOS
-	// We were given metadata as floats, but CA wants it as specified in H.265.
-	// More specifically, it wants "Mastering display colour volume" (D.2.28) and
-	// "Content light level information" (D.2.35) SEI messages, with big-endian
-	// integers. We have to convert.
-	struct ColorVolumeSEI {
-		CIE1931XY display_primaries[3];  // Green, blue, red
-		CIE1931XY white_point;
-		uint32_t max_display_mastering_luminance;
-		uint32_t min_display_mastering_luminance;
-	} __attribute__((packed));
-	struct LightLevelSEI {
-		uint16_t max_content_light_level;
-		uint16_t max_pic_average_light_level;
-	} __attribute__((packed));
-	ColorVolumeSEI colorVol;
-	LightLevelSEI lightLevel;
+struct MVKHDR10LightLevelSEI {
+	uint16_t max_content_light_level;
+	uint16_t max_pic_average_light_level;
+} __attribute__((packed));
+
+static_assert(sizeof(MVKHDR10ColorVolumeSEI) == 24, "MVKHDR10ColorVolumeSEI must match ITU-T H.265 D.2.28 (24 bytes)");
+static_assert(sizeof(MVKHDR10LightLevelSEI) == 4, "MVKHDR10LightLevelSEI must match ITU-T H.265 D.2.35 (4 bytes)");
+
+// According to ITU-T H.265 D.3.28 / D.3.35:
+//   Chromaticity coordinates use increments of 0.00002 (scale 50000),
+//   mastering display luminance uses increments of 0.0001 cd/m^2 (scale 10000),
+//   content light levels use increments of 1 cd/m^2, and 0 denotes unspecified.
+static inline uint16_t mvkFloatToCIE1931BE(float v) {
+	if (!std::isfinite(v) || v <= 0.0f) { return 0; }
+	long long scaled = std::llround(std::clamp(double(v) * 50000.0, 0.0, 50000.0));
+	return OSSwapHostToBigInt16((uint16_t)scaled);
+}
+
+static inline uint32_t mvkFloatToMasterLumBE(float v) {
+	if (!std::isfinite(v) || v <= 0.0f) { return 0; }
+	long long scaled = std::llround(std::clamp(double(v) * 10000.0, 0.0, (double)UINT32_MAX));
+	return OSSwapHostToBigInt32((uint32_t)scaled);
+}
+
+static inline uint16_t mvkFloatToLightLevelBE(float v) {
+	if (!std::isfinite(v) || v <= 0.0f) { return 0; }
+	long long scaled = std::llround(std::clamp(double(v), 0.0, (double)UINT16_MAX));
+	return OSSwapHostToBigInt16((uint16_t)scaled);
+}
+
+static inline CIE1931XY mvkVkXYColorEXTToCIE1931XY(VkXYColorEXT xy) {
+	return { mvkFloatToCIE1931BE(xy.x), mvkFloatToCIE1931BE(xy.y) };
+}
+
+static bool mvkIsIEEEFloatPixelFormat(MTLPixelFormat mtlPixFmt) {
+	switch (mtlPixFmt) {
+		case MTLPixelFormatRGBA16Float:
+		case MTLPixelFormatRGBA32Float:
+		case MTLPixelFormatRG11B10Float:
+		case MTLPixelFormatRGB9E5Float:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static void mvkPackHDR10SEIMetadata(const VkHdrMetadataEXT& metadata,
+									MVKHDR10ColorVolumeSEI& colorVol,
+									MVKHDR10LightLevelSEI& lightLevel) {
 	// According to D.3.28:
 	//   "For describing mastering displays that use red, green, and blue colour
 	//    primaries, it is suggested that index value c equal to 0 should correspond
 	//    to the green primary, c equal to 1 should correspond to the blue primary
 	//    and c equal to 2 should correspond to the red colour primary."
-	colorVol.display_primaries[0] = VkXYColorEXTToCIE1931XY(metadata.displayPrimaryGreen);
-	colorVol.display_primaries[1] = VkXYColorEXTToCIE1931XY(metadata.displayPrimaryBlue);
-	colorVol.display_primaries[2] = VkXYColorEXTToCIE1931XY(metadata.displayPrimaryRed);
-	colorVol.white_point = VkXYColorEXTToCIE1931XY(metadata.whitePoint);
-	// Later in D.3.28:
-	//   "max_display_mastering_luminance and min_display_mastering_luminance specify
-	//    the nominal maximum and minimum display luminance, respectively, of the mastering
-	//    display in units of 0.0001 candelas [sic] per square metre."
-	// N.B. 1 nit = 1 cd/m^2
-	colorVol.max_display_mastering_luminance = OSSwapHostToBigInt32((uint32_t)(metadata.maxLuminance * 10000));
-	colorVol.min_display_mastering_luminance = OSSwapHostToBigInt32((uint32_t)(metadata.minLuminance * 10000));
-	lightLevel.max_content_light_level = OSSwapHostToBigInt16((uint16_t)metadata.maxContentLightLevel);
-	lightLevel.max_pic_average_light_level = OSSwapHostToBigInt16((uint16_t)metadata.maxFrameAverageLightLevel);
-	NSData* colorVolData = [[NSData alloc] initWithBytes: &colorVol length: sizeof(colorVol)];
-	NSData* lightLevelData = [[NSData alloc] initWithBytes: &lightLevel length: sizeof(lightLevel)];
-    @autoreleasepool {
-        CAEDRMetadata* caMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo: colorVolData
-                                                                    contentInfo: lightLevelData
-                                                             opticalOutputScale: 1];
-        auto* mtlLayer = getCAMetalLayer();
-        mtlLayer.EDRMetadata = caMetadata;
-        mtlLayer.wantsExtendedDynamicRangeContent = YES;
-    }
-	[colorVolData release];
-	[lightLevelData release];
+	colorVol.display_primaries[0] = mvkVkXYColorEXTToCIE1931XY(metadata.displayPrimaryGreen);
+	colorVol.display_primaries[1] = mvkVkXYColorEXTToCIE1931XY(metadata.displayPrimaryBlue);
+	colorVol.display_primaries[2] = mvkVkXYColorEXTToCIE1931XY(metadata.displayPrimaryRed);
+	colorVol.white_point = mvkVkXYColorEXTToCIE1931XY(metadata.whitePoint);
+	colorVol.max_display_mastering_luminance = mvkFloatToMasterLumBE(metadata.maxLuminance);
+	colorVol.min_display_mastering_luminance = mvkFloatToMasterLumBE(metadata.minLuminance);
+	lightLevel.max_content_light_level = mvkFloatToLightLevelBE(metadata.maxContentLightLevel);
+	lightLevel.max_pic_average_light_level = mvkFloatToLightLevelBE(metadata.maxFrameAverageLightLevel);
+}
+
+float MVKSwapchain::getHDROpticalOutputScale() const {
+	MTLPixelFormat mtlPixFmt = getPixelFormats()->getMTLPixelFormat(_imageFormat);
+	if (!mvkIsIEEEFloatPixelFormat(mtlPixFmt)) {
+		// Normalized pixel formats (BGR10A2Unorm, RGB10A2Unorm, BGRA8Unorm):
+		// CAEDRMetadata documents that normalized formats assume 10,000 cd/m^2.
+		return 10000.0f;
+	}
+	switch (_imageColorSpace) {
+		case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+			// SMPTE ST 2084 (PQ) maps [0.0, 1.0] to [0, 10,000] cd/m^2 even in float buffers.
+			return 10000.0f;
+		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+		case VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT:
+			// IEC 61966-2-2 / Windows scRGB defines 1.0 = 80 cd/m^2 (12.5 -> 1,000 cd/m^2);
+			// CoreAnimation linearizes kCGColorSpaceExtendedSRGB via its sRGB EOTF before scaling.
+			return 80.0f;
+		case VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT:
+		case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
+		default:
+			// Display-referred linear reference diffuse white = 100 cd/m^2 (per CAEDRMetadata).
+			return 100.0f;
+	}
+}
+
+bool MVKSwapchain::shouldAttachCAEDRMetadata() {
+	auto mode = getMVKConfig().hdrMetadataToneMapping;
+	if (mode == MVK_CONFIG_HDR_METADATA_TONEMAPPING_NEVER)  { return false; }
+	if (mode == MVK_CONFIG_HDR_METADATA_TONEMAPPING_ALWAYS) { return true; }
+#if MVK_MACOS && !MVK_MACCAT
+	float potEDR = _surface->getPotentialEDRHeadroom();
+	return (potEDR <= 1.0f);
+#else
+	return true;
+#endif
+}
+#endif
+
+void MVKSwapchain::setHDRMetadataEXT(const VkHdrMetadataEXT& metadata) {
+#if MVK_MACOS
+	if (@available(macOS 10.15, macCatalyst 16.0, *)) {
+		if (_surface->getActiveSwapchain() != this || getIsSurfaceLost()) { return; }
+
+		MVKRetainedCAMetalLayer layerGuard(_surface->retainCAMetalLayer());
+		CAMetalLayer* mtlLayer = layerGuard.get();
+		if (!mtlLayer) { return; }
+
+		// Non-extended [0, 1] SDR color spaces must never opt into EDR or HDR tone-mapping.
+		if (!isExtendedOrHDRColorSpace(_imageColorSpace)) {
+			[mtlLayer clearEDRMetadataMVK];
+			return;
+		}
+
+		if (!shouldAttachCAEDRMetadata()) {
+			[mtlLayer clearEDRMetadataMVK];
+			if (!mtlLayer.wantsExtendedDynamicRangeContentMVK) {
+				mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			}
+			return;
+		}
+
+		// Set wantsExtendedDynamicRangeContent before attaching EDRMetadata.
+		if (!mtlLayer.wantsExtendedDynamicRangeContentMVK) {
+			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+		}
+
+		if (_imageColorSpace == VK_COLOR_SPACE_HDR10_HLG_EXT) {
+			@autoreleasepool {
+				mtlLayer.EDRMetadata = CAEDRMetadata.HLGMetadata;
+			}
+			return;
+		}
+
+		// We were given metadata as floats, but CA wants it as specified in H.265.
+		// More specifically, it wants "Mastering display colour volume" (D.2.28) and
+		// "Content light level information" (D.2.35) SEI messages, with big-endian
+		// integers. We have to convert.
+		MVKHDR10ColorVolumeSEI colorVol;
+		MVKHDR10LightLevelSEI lightLevel;
+		mvkPackHDR10SEIMetadata(metadata, colorVol, lightLevel);
+
+		NSData* colorVolData = [[NSData alloc] initWithBytes: &colorVol length: sizeof(colorVol)];
+		NSData* lightLevelData = [[NSData alloc] initWithBytes: &lightLevel length: sizeof(lightLevel)];
+		@autoreleasepool {
+			CAEDRMetadata* caMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo: colorVolData
+																		contentInfo: lightLevelData
+																 opticalOutputScale: getHDROpticalOutputScale()];
+			mtlLayer.EDRMetadata = caMetadata;
+		}
+		[colorVolData release];
+		[lightLevelData release];
+	}
+#else
+	(void)metadata;
 #endif
 }
 
@@ -693,13 +880,13 @@ void MVKSwapchain::setHDRMetadataEXT(const VkHdrMetadataEXT& metadata) {
 MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pCreateInfo)
 	: MVKVulkanAPIDeviceObject(device),
 	_surface((MVKSurface*)pCreateInfo->surface),
+	_imageFormat(pCreateInfo->imageFormat),
+	_imageColorSpace(pCreateInfo->imageColorSpace),
 	_imageExtent(pCreateInfo->imageExtent) {
 
 	// Check if oldSwapchain is properly set
 	auto* oldSwapchain = (MVKSwapchain*)pCreateInfo->oldSwapchain;
-	if (oldSwapchain == _surface->_activeSwapchain) {
-		_surface->setActiveSwapchain(this);
-	} else {
+	if (!_surface->trySetActiveSwapchain(oldSwapchain, this)) {
 		setConfigurationResult(reportError(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, "vkCreateSwapchainKHR(): pCreateInfo->oldSwapchain does not match the VkSwapchain that is in use by the surface"));
 		return;
 	}
@@ -903,13 +1090,34 @@ void MVKSwapchain::retireVendHold() {
 	_vendHoldCV.notify_all();
 }
 
+// Configures the colorspace, clears any stale EDR metadata, and sets the EDR flag on the CAMetalLayer.
+void MVKSwapchain::initCAMetalLayerColorSpace(CAMetalLayer* mtlLayer, CFStringRef csName, bool wantsEDR) {
+	[mtlLayer clearEDRMetadataMVK];
+	if (csName) {
+		mtlLayer.colorspaceNameMVK = csName;
+	} else {
+		mtlLayer.colorspace = nil;
+	}
+	mtlLayer.wantsExtendedDynamicRangeContentMVK = wantsEDR ? YES : NO;
+}
+
 // Initializes the CAMetalLayer underlying the surface of this swapchain.
 void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 									VkSwapchainPresentScalingCreateInfoKHR* pScalingInfo,
 									uint32_t imgCnt) {
 
-	auto* mtlLayer = getCAMetalLayer();
+	MVKRetainedCAMetalLayer layerGuard(_surface->retainCAMetalLayer());
+	CAMetalLayer* mtlLayer = layerGuard.get();
 	if ( !mtlLayer || getIsSurfaceLost() ) { return; }
+
+	// Validate the requested color space before mutating any CAMetalLayer property
+	// (including EDRMetadata), so a rejected swapchain leaves the live layer intact.
+	CFStringRef csName = nullptr;
+	bool wantsEDR = false;
+	if (!mvkGetColorSpaceConfig(_imageColorSpace, csName, wantsEDR)) {
+		setConfigurationResult(reportError(VK_ERROR_FORMAT_NOT_SUPPORTED, "vkCreateSwapchainKHR(): Metal does not support VkColorSpaceKHR value %d.", _imageColorSpace));
+		return;
+	}
 
 	VkExtent2D prevSurfaceExtent = _surface->getExtent();
 	auto* oldSwapchain = (MVKSwapchain*)pCreateInfo->oldSwapchain;
@@ -989,59 +1197,19 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 		mtlLayer.opaque = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	}
 
-	switch (pCreateInfo->imageColorSpace) {
-		case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceSRGB;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
-			break;
-		case VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceDisplayP3;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedLinearSRGB;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedSRGB;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedLinearDisplayP3;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_DCI_P3_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceDCIP3;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceITUR_709;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
-			break;
-		case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedLinearITUR_2020;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_HDR10_ST2084_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceITUR_2100_PQ;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_HDR10_HLG_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceITUR_2100_HLG;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
-			break;
-		case VK_COLOR_SPACE_ADOBERGB_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceAdobeRGB1998;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
-			break;
-		case VK_COLOR_SPACE_PASS_THROUGH_EXT:
-			mtlLayer.colorspace = nil;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
-			break;
-		default:
-			setConfigurationResult(reportError(VK_ERROR_FORMAT_NOT_SUPPORTED, "vkCreateSwapchainKHR(): Metal does not support VkColorSpaceKHR value %d.", pCreateInfo->imageColorSpace));
-			break;
+	initCAMetalLayerColorSpace(mtlLayer, csName, wantsEDR);
+
+#if MVK_MACOS && !MVK_MACCAT
+	if (isExtendedOrHDRColorSpace(_imageColorSpace)) {
+		if (NSThread.isMainThread) {
+			_surface->refreshPotentialEDRHeadroomOnMainThread();
+		} else {
+			// Preserve any existing window-resolved headroom while scheduling an
+			// unthrottled background refresh for the recreated swapchain.
+			_surface->schedulePotentialEDRRefresh(true);
+		}
 	}
+#endif
 
 	// TODO: set additional CAMetalLayer properties before extracting drawables:
 	//	- presentsWithTransaction
@@ -1058,6 +1226,7 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo, uint32_t imgCnt) {
 
     if ( _device->getConfigurationResult() != VK_SUCCESS ) { return; }
+    if ( !wasConfigurationSuccessful() ) { return; }
     if ( getIsSurfaceLost() ) { return; }
 
 	VkImageFormatListCreateInfo fmtListInfo;
@@ -1105,7 +1274,8 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
 		_presentableImages.push_back(_device->createPresentableSwapchainImage(&imgInfo, this, imgIdx, nullptr));
 	}
 
-	auto* mtlLayer = getCAMetalLayer();
+	MVKRetainedCAMetalLayer layerGuard(_surface->retainCAMetalLayer());
+	CAMetalLayer* mtlLayer = layerGuard.get();
 	if (mtlLayer) {
 		NSString* screenName = @"Main Screen";
 #if MVK_MACOS && !MVK_MACCAT
@@ -1151,8 +1321,7 @@ void MVKSwapchain::destroy() {
 
 	// If this swapchain was not replaced by a new swapchain, remove this swapchain
 	// from the surface, and force any outstanding presentations to complete.
-	if (_surface->_activeSwapchain == this) {
-		_surface->_activeSwapchain = nullptr;
+	if (_surface->clearActiveSwapchainIf(this)) {
 		forceUnpresentedImageCompletion();
 	}
 	MVKSmallVector<MVKPresentableSwapchainImage*, kMVKMaxSwapchainImageCount> imagesToDestroy;

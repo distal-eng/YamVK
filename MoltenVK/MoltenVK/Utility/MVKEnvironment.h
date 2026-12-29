@@ -902,3 +902,32 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #ifndef MVK_CONFIG_ENABLE_DESCRIPTOR_BUFFER
 #   define MVK_CONFIG_ENABLE_DESCRIPTOR_BUFFER 1
 #endif
+
+/**
+ * Controls when CoreAnimation EDR metadata (CAEDRMetadata) is attached to a CAMetalLayer during
+ * vkSetHdrMetadataEXT() on extended-range / HDR swapchains (non-extended SDR color spaces always
+ * remain untagged).
+ *
+ * Valid values (environment variable MVK_CONFIG_HDR_METADATA_TONEMAPPING, or VK_EXT_layer_settings
+ * setting "MVK_CONFIG_HDR_METADATA_TONEMAPPING" of type VK_LAYER_SETTING_TYPE_INT32_EXT or
+ * VK_LAYER_SETTING_TYPE_UINT32_EXT):
+ *   - 0 (MVK_CONFIG_HDR_METADATA_TONEMAPPING_NEVER): Never attach CAEDRMetadata; always preserve
+ *       direct-to-display scanout (highlights above display EDR headroom may clip).
+ *   - 1 (MVK_CONFIG_HDR_METADATA_TONEMAPPING_SDR_DISPLAY, default): Attach CAEDRMetadata only when
+ *       the target display reports no EDR headroom (<= 1.0) or headroom cannot be determined; omit
+ *       on EDR/HDR-capable displays (> 1.0) to preserve direct scanout and avoid OS HDR compositing.
+ *       Malformed or out-of-range values fall back to this default.
+ *   - 2 (MVK_CONFIG_HDR_METADATA_TONEMAPPING_ALWAYS): Always attach CAEDRMetadata on extended/HDR
+ *       swapchains to engage OS HDR tone-mapping even on HDR displays (recommended escape hatch for
+ *       low-peak external HDR displays with 1.0 < headroom < 2.0 such as DisplayHDR 400 where the
+ *       app does not tone-map to display peak, or when dragging a window from an HDR display to an
+ *       SDR display without swapchain recreation or re-calling vkSetHdrMetadataEXT()).
+ *
+ * When CAEDRMetadata is attached via HDR10MetadataWithDisplayInfo:, opticalOutputScale uses
+ * 10000 cd/m^2 for normalized formats and ST 2084 PQ, 80 cd/m^2 for IEEE-float extended sRGB
+ * (IEC 61966-2-2 scRGB), and 100 cd/m^2 for other display-referred linear IEEE-float spaces;
+ * VK_COLOR_SPACE_HDR10_HLG_EXT attaches CAEDRMetadata.HLGMetadata.
+ */
+#ifndef MVK_CONFIG_HDR_METADATA_TONEMAPPING
+#   define MVK_CONFIG_HDR_METADATA_TONEMAPPING MVK_CONFIG_HDR_METADATA_TONEMAPPING_SDR_DISPLAY
+#endif

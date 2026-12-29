@@ -3130,6 +3130,7 @@ static_assert(offsetof(MVKConfiguration, coalesceASConvertCompute) == 324, "MVKC
 static_assert(offsetof(MVKConfiguration, forcePositionInvariant) == 328, "MVKConfiguration forcePositionInvariant offset");
 static_assert(offsetof(MVKConfiguration, metalFXUpscaleEnabled) == 332, "MVKConfiguration metalFXUpscaleEnabled offset");
 static_assert(offsetof(MVKConfiguration, enableDescriptorBuffer) == 336, "MVKConfiguration enableDescriptorBuffer offset");
+static_assert(offsetof(MVKConfiguration, hdrMetadataToneMapping) == 340, "MVKConfiguration hdrMetadataToneMapping offset");
 
 /**
  * MoltenVK: log2 of the emulated-atomic64 lock table's cell count — the SINGLE source of

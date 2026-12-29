@@ -37,6 +37,10 @@
 #	import <AppKit/NSView.h>
 #endif
 
+#if MVK_MACOS && !MVK_MACCAT
+#	import <AppKit/NSApplication.h>
+#endif
+
 
 // We need to double-dereference the name to first convert to the platform symbol, then to a string.
 #define STR_PLATFORM(NAME) #NAME
@@ -46,6 +50,46 @@
 // Spec is currently somewhat ambiguous about whether an undefined surface extent should be updated
 // once a swapchain is attached, but consensus amoung the spec authors is that it should not.
 static constexpr VkExtent2D kMVKUndefinedExtent = {0xFFFFFFFF, 0xFFFFFFFF};
+
+#if MVK_MACOS && !MVK_MACCAT
+static constexpr uint32_t kMVKMaxPendingSurfaceEDRRefreshes = 8;
+static constexpr uint64_t kMVKSurfaceEDRRefreshThrottleNs = 500000000ULL;
+static std::atomic<uint32_t> _mvkPendingSurfaceEDRRefreshes{0};
+
+void MVKSurfaceEDRCache::attachLayer(CAMetalLayer* mtlLayer) {
+	CAMetalLayer* retained = [mtlLayer retain];
+	CAMetalLayer* oldLayer = nil;
+	{
+		std::lock_guard<std::mutex> lock(layerLock);
+		oldLayer = layer;
+		layer = retained;
+	}
+	if (oldLayer) {
+		@autoreleasepool { [oldLayer release]; }
+	}
+}
+
+void MVKSurfaceEDRCache::detachLayer() {
+	CAMetalLayer* oldLayer = nil;
+	{
+		std::lock_guard<std::mutex> lock(layerLock);
+		oldLayer = layer;
+		layer = nil;
+	}
+	if (oldLayer) {
+		@autoreleasepool { [oldLayer release]; }
+	}
+}
+
+CAMetalLayer* MVKSurfaceEDRCache::retainLayer() {
+	std::lock_guard<std::mutex> lock(layerLock);
+	return [layer retain];
+}
+
+MVKSurfaceEDRCache::~MVKSurfaceEDRCache() {
+	detachLayer();
+}
+#endif
 
 
 #pragma mark MVKSurface
@@ -68,26 +112,134 @@ VkExtent2D MVKSurface::getNaturalExtent() {
 	return _mtlCAMetalLayer ? mvkVkExtent2DFromCGSize(_mtlCAMetalLayer.naturalDrawableSizeMVK) : kMVKUndefinedExtent;
 }
 
-void MVKSurface::setActiveSwapchain(MVKSwapchain* swapchain) {
-	_activeSwapchain = swapchain;
+bool MVKSurface::trySetActiveSwapchain(MVKSwapchain* expected, MVKSwapchain* next) {
+	return _activeSwapchain.compare_exchange_strong(expected, next, std::memory_order_acq_rel, std::memory_order_acquire);
 }
+
+bool MVKSurface::clearActiveSwapchainIf(MVKSwapchain* expected) {
+	return _activeSwapchain.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+MVKSwapchain* MVKSurface::getActiveSwapchain() const {
+	return _activeSwapchain.load(std::memory_order_acquire);
+}
+
+#if MVK_MACOS && !MVK_MACCAT
+float MVKSurface::getPotentialEDRHeadroom() {
+	if (!_edrCache) { return 0.0f; }
+	if (NSThread.isMainThread) {
+		CAMetalLayer* mtlLayer = retainCAMetalLayer();
+		if (!mtlLayer) { return 0.0f; }
+		MVKLayerEDRInfo info = [mtlLayer potentialEDRHeadroomMVKOnMainThread];
+		if (info.resolvedWindowScreen && info.potentialEDR > 0.0f) {
+			_edrCache->potentialEDR.store(info.potentialEDR, std::memory_order_release);
+		}
+		@autoreleasepool { [mtlLayer release]; }
+		return info.potentialEDR;
+	}
+	schedulePotentialEDRRefresh(false);
+	float pot = _edrCache->potentialEDR.load(std::memory_order_acquire);
+	return (pot > 0.0f) ? pot : mvkGetMinSystemPotentialEDRHeadroom();
+}
+
+void MVKSurface::refreshPotentialEDRHeadroomOnMainThread() {
+	if (!NSThread.isMainThread || !_edrCache) { return; }
+	CAMetalLayer* mtlLayer = retainCAMetalLayer();
+	bool refreshedSystemMin = false;
+	if (mtlLayer) {
+		MVKLayerEDRInfo info = [mtlLayer potentialEDRHeadroomMVKOnMainThread];
+		if (info.resolvedWindowScreen && info.potentialEDR > 0.0f) {
+			_edrCache->potentialEDR.store(info.potentialEDR, std::memory_order_release);
+		} else {
+			refreshedSystemMin = true;
+		}
+		@autoreleasepool { [mtlLayer release]; }
+	}
+	if (!refreshedSystemMin) {
+		mvkRefreshMinSystemPotentialEDROnMainThread();
+	}
+	_edrCache->lastRefreshNs.store(mvkGetRuntimeNanoseconds(), std::memory_order_release);
+}
+
+void MVKSurface::schedulePotentialEDRRefresh(bool force) {
+	if (!_edrCache) { return; }
+	uint64_t lastNs = _edrCache->lastRefreshNs.load(std::memory_order_acquire);
+	if (!force && lastNs != 0) {
+		uint64_t nowNs = mvkGetRuntimeNanoseconds();
+		if (nowNs >= lastNs && (nowNs - lastNs) < kMVKSurfaceEDRRefreshThrottleNs) {
+			return;
+		}
+	}
+	bool expected = false;
+	if (!_edrCache->refreshInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+		return;
+	}
+	uint32_t pending = _mvkPendingSurfaceEDRRefreshes.load(std::memory_order_acquire);
+	while (true) {
+		if (pending >= kMVKMaxPendingSurfaceEDRRefreshes) {
+			_edrCache->refreshInFlight.store(false, std::memory_order_release);
+			return;
+		}
+		if (_mvkPendingSurfaceEDRRefreshes.compare_exchange_weak(pending, pending + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+			break;
+		}
+	}
+	std::shared_ptr<MVKSurfaceEDRCache> cache = _edrCache;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			bool refreshedSystemMin = false;
+			CAMetalLayer* mtlLayer = cache->retainLayer();
+			if (mtlLayer) {
+				MVKLayerEDRInfo info = [mtlLayer potentialEDRHeadroomMVKOnMainThread];
+				if (info.resolvedWindowScreen && info.potentialEDR > 0.0f) {
+					cache->potentialEDR.store(info.potentialEDR, std::memory_order_release);
+				} else {
+					refreshedSystemMin = true;
+				}
+				[mtlLayer release];
+			}
+			if (!refreshedSystemMin) {
+				mvkRefreshMinSystemPotentialEDROnMainThread();
+			}
+		}
+		cache->lastRefreshNs.store(mvkGetRuntimeNanoseconds(), std::memory_order_release);
+		cache->refreshInFlight.store(false, std::memory_order_release);
+		_mvkPendingSurfaceEDRRefreshes.fetch_sub(1, std::memory_order_release);
+	});
+}
+#endif
 
 MVKSurface::MVKSurface(MVKInstance* mvkInstance,
 					   const VkMetalSurfaceCreateInfoEXT* pCreateInfo,
-					   const VkAllocationCallbacks* pAllocator) : _mvkInstance(mvkInstance) {
+					   const VkAllocationCallbacks* pAllocator)
+	: _mvkInstance(mvkInstance)
+#if MVK_MACOS && !MVK_MACCAT
+	, _edrCache(std::make_shared<MVKSurfaceEDRCache>())
+#endif
+{
 	initLayer((CAMetalLayer*)pCreateInfo->pLayer, "vkCreateMetalSurfaceEXT", false);
 }
 
 MVKSurface::MVKSurface(MVKInstance* mvkInstance,
 					   const VkHeadlessSurfaceCreateInfoEXT* pCreateInfo,
-					   const VkAllocationCallbacks* pAllocator) : _mvkInstance(mvkInstance) {
+					   const VkAllocationCallbacks* pAllocator)
+	: _mvkInstance(mvkInstance)
+#if MVK_MACOS && !MVK_MACCAT
+	, _edrCache(std::make_shared<MVKSurfaceEDRCache>())
+#endif
+{
 	initLayer(nil, "vkCreateHeadlessSurfaceEXT", true);
 }
 
 // pCreateInfo->pView can be either a CAMetalLayer or a view (NSView/UIView).
 MVKSurface::MVKSurface(MVKInstance* mvkInstance,
 					   const Vk_PLATFORM_SurfaceCreateInfoMVK* pCreateInfo,
-					   const VkAllocationCallbacks* pAllocator) : _mvkInstance(mvkInstance) {
+					   const VkAllocationCallbacks* pAllocator)
+	: _mvkInstance(mvkInstance)
+#if MVK_MACOS && !MVK_MACCAT
+	, _edrCache(std::make_shared<MVKSurfaceEDRCache>())
+#endif
+{
 	MVKLogWarn("%s() is deprecated. Use vkCreateMetalSurfaceEXT() from the VK_EXT_metal_surface extension.", STR(vkCreate_PLATFORM_SurfaceMVK));
 
 	// Get the platform object contained in pView
@@ -108,6 +260,23 @@ void MVKSurface::initLayer(CAMetalLayer* mtlLayer, const char* vkFuncName, bool 
 	_mtlCAMetalLayer = [mtlLayer retain];	// retained
 	if ( !_mtlCAMetalLayer && !isHeadless ) { setConfigurationResult(reportError(VK_ERROR_SURFACE_LOST_KHR, "%s(): On-screen rendering requires a layer of type CAMetalLayer.", vkFuncName)); }
 
+#if MVK_MACOS && !MVK_MACCAT
+	_edrCache->attachLayer(_mtlCAMetalLayer);
+	if (_mtlCAMetalLayer) {
+		if (NSThread.isMainThread) {
+			if (NSApp != nil || [_mtlCAMetalLayer hasAttachedNSViewWindowMVKOnMainThread]) {
+				MVKLayerEDRInfo info = [_mtlCAMetalLayer potentialEDRHeadroomMVKOnMainThread];
+				if (info.resolvedWindowScreen && info.potentialEDR > 0.0f) {
+					_edrCache->potentialEDR.store(info.potentialEDR, std::memory_order_release);
+					_edrCache->lastRefreshNs.store(mvkGetRuntimeNanoseconds(), std::memory_order_release);
+				}
+			}
+		} else {
+			schedulePotentialEDRRefresh(false);
+		}
+	}
+#endif
+
 	// Sometimes, the owning view can replace its CAMetalLayer.
 	// When that happens, the app needs to recreate the surface.
 	if ([_mtlCAMetalLayer.delegate isKindOfClass: [PLATFORM_VIEW_CLASS class]]) {
@@ -118,12 +287,23 @@ void MVKSurface::initLayer(CAMetalLayer* mtlLayer, const char* vkFuncName, bool 
 }
 
 void MVKSurface::releaseLayer() {
-	std::lock_guard<std::mutex> lock(_layerLock);
-	setConfigurationResult(VK_ERROR_SURFACE_LOST_KHR);
-	[_mtlCAMetalLayer release];
-	_mtlCAMetalLayer = nil;
-	[_layerObserver release];
-	_layerObserver = nil;
+	CAMetalLayer* oldLayer = nil;
+	MVKBlockObserver* oldObserver = nil;
+	{
+		std::lock_guard<std::mutex> lock(_layerLock);
+		setConfigurationResult(VK_ERROR_SURFACE_LOST_KHR);
+		oldLayer = _mtlCAMetalLayer;
+		_mtlCAMetalLayer = nil;
+		oldObserver = _layerObserver;
+		_layerObserver = nil;
+	}
+#if MVK_MACOS && !MVK_MACCAT
+	_edrCache->detachLayer();
+#endif
+	@autoreleasepool {
+		[oldObserver release];
+		[oldLayer release];
+	}
 }
 
 MVKSurface::~MVKSurface() {

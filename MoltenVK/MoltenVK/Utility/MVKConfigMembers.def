@@ -124,6 +124,7 @@ MVK_CONFIG_MEMBER(coalesceASConvertCompute,               VkBool32,             
 MVK_CONFIG_MEMBER(forcePositionInvariant,                 VkBool32,                                 FORCE_POSITION_INVARIANT)
 MVK_CONFIG_MEMBER(metalFXUpscaleEnabled,                  VkBool32,                                 METALFX_UPSCALE_ENABLED)
 MVK_CONFIG_MEMBER(enableDescriptorBuffer,                 VkBool32,                                 ENABLE_DESCRIPTOR_BUFFER)
+MVK_CONFIG_MEMBER(hdrMetadataToneMapping,                 MVKConfigHDRMetadataToneMapping,          HDR_METADATA_TONEMAPPING)
 
 #undef MVK_CONFIG_MEMBER
 #undef MVK_CONFIG_MEMBER_STRING
@@ -139,5 +140,5 @@ MVK_CONFIG_MEMBER(enableDescriptorBuffer,                 VkBool32,             
  * Once  MVKConfiguration and the list above are in agreement, it may be necessary to modify
  * this value if the internal padding has changed as a result of new MVKConfiguration members.
  */
-#define kMVKConfigurationInternalPaddingByteCount 8	/* sizeof(MVKConfiguration) == 344 - .def sum 336 = 8 (8 internal + 4 tail - 4 alias = 8). */
+#define kMVKConfigurationInternalPaddingByteCount 4	/* sizeof(MVKConfiguration) == 344 - .def sum 340 = 4 (8 internal + 0 tail - 4 alias = 4). */
 

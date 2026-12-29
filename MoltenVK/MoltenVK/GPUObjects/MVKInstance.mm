@@ -26,6 +26,8 @@
 #include "MVKOSExtensions.h"
 #include "mvk_deprecated_api.h"
 
+#import "CAMetalLayer+MoltenVK.h"
+
 #include <string_view>
 
 using namespace std;
@@ -301,6 +303,15 @@ MVKInstance::MVKInstance(const VkInstanceCreateInfo* pCreateInfo) : _enabledExte
 												  getDriverLayer()->getSupportedInstanceExtensions()));
 
 	initMVKConfig(pCreateInfo);		// After extensions enabled.
+
+#if MVK_MACOS && !MVK_MACCAT
+	// For background-thread WSI apps, asynchronously seed the conservative minimum system
+	// EDR headroom on the main queue without blocking or waking SkyLight on main-thread CLI
+	// or compute-only processes.
+	if (_enabledExtensions.vk_KHR_surface.enabled && !NSThread.isMainThread) {
+		mvkScheduleMinSystemPotentialEDRSeedAsync();
+	}
+#endif
 
 	// If a maximum API version has been configured, honor it.
 	auto cfgAPIVer = getMVKConfig().apiVersionToAdvertise;
