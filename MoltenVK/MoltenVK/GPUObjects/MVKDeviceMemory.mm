@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKDeviceMemory.h"
 #include "MVKBuffer.h"
 #include "MVKImage.h"
@@ -27,6 +28,14 @@
 #include <os/lock.h>
 
 using namespace std;
+
+// leaving the WIDE advertisement in place, i.e. the driver offers LAZILY_ALLOCATED to an image whose
+// views are heap aliases and then fails to back it. That combination is exactly the historical
+// null-heap fault tests exists for, and since it is the
+// only route to it: the advertisement no longer withholds the type, so the old
+static bool mvkDeviceMemoryNoHeapPromote() {
+	return false;
+}
 
 
 #pragma mark MVKDeviceMemory

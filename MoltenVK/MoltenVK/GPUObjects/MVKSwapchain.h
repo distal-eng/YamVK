@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKSwapchain.h
  *
@@ -26,6 +27,19 @@
 #import <Metal/Metal.h>
 
 class MVKWatermark;
+
+/** True when MVK_PRESENT_OBS_TRANSACTIONS=1 (read once; the profiling band-storm probe). */
+bool mvkPresentObsTransactionsEnabled();
+
+/**
+ * Register a layer for T-record contents-set observation (installs the setContents:
+ * swizzle on first use; registers this layer and, asynchronously on main, its
+ * superlayer chain). No-op unless MVK_PRESENT_OBS_TRANSACTIONS=1 and obsPath armed.
+ */
+void mvkPresentObsTransactionsWatch(CALayer* layer, const char* obsPath);
+
+/** Most recent P-record serial (0 before any present). Stamped into T records. */
+uint64_t mvkPresentObsCurrentSerial();
 
 
 #pragma mark -

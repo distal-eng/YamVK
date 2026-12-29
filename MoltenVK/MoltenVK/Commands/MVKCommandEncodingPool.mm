@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKCommandEncodingPool.h"
 #include "MVKCommandPool.h"
 #include "MVKImage.h"
@@ -169,7 +170,6 @@ void MVKCommandEncodingPool::clear() {
 	lock_guard<mutex> lock(_lock);
 	destroyMetalResources();
 }
-
 
 #pragma mark Construction
 

@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKQueryPool.h"
 #include "MVKBuffer.h"
 #include "MVKRenderPass.h"
@@ -24,8 +25,29 @@
 #include "MVKOSExtensions.h"
 #include "MVKFoundation.h"
 #include <sys/mman.h>
+#include <string>
 
 using namespace std;
+
+// TS record plumbing (see MVKTimestampQueryPool::noteResultsRead). The PATH lookup and the
+// FORMATTING may run under _availabilityLock; the WRITE may not . Splitting them is what
+// keeps a Metal completion-handler thread — which takes the same lock in writeHostResults() —
+// off a blocking file write.
+static const char* mvkQueryPoolObsPath() {
+	static const char* obsPath = [] {
+		const char* s = getenv("MVK_PRESENT_OBS_FILE");
+		return (s && *s) ? s : nullptr;
+	}();
+	return obsPath;
+}
+
+// Appends one already-formatted record. ⚠ CALL THIS OUTSIDE EVERY LOCK SCOPE.
+static void mvkQueryPoolObsEmit(const std::string& record) {
+	if (record.empty()) { return; }
+	const char* obsPath = mvkQueryPoolObsPath();
+	if ( !obsPath ) { return; }
+	mvkAppendPresentObsBytes(obsPath, record.data(), record.size());
+}
 
 
 #pragma mark MVKQueryPool
@@ -64,9 +86,14 @@ void MVKQueryPool::finishQueries(MVKArrayRef<const uint32_t> queries) {
 
 void MVKQueryPool::resetResults(uint32_t firstQuery, uint32_t queryCount, MVKCommandEncoder* cmdEncoder) {
     lock_guard<mutex> lock(_availabilityLock);
+    // Unclamped, this loop is an out-of-bounds WRITE into _availability for any range past the
+    // pool (MVKSmallVector::operator[] forwards to a bare ptr[i]), and `firstQuery + queryCount`
+    // is itself a wrapping uint32_t sum. clampQueryRange() makes both total — see its header.
+    clampQueryRange(firstQuery, queryCount);
     uint32_t endQuery = firstQuery + queryCount;
     for (uint32_t query = firstQuery; query < endQuery; query++) {
         _availability[query] = Initial;
+        _queryGenerations[query]++;
     }
 }
 
@@ -292,6 +319,10 @@ MVKOcclusionQueryPool::MVKOcclusionQueryPool(MVKDevice* device,
 
 	MTLResourceOptions mtlBuffOpts = MTLResourceStorageModeShared | MTLResourceCPUCacheModeDefaultCache;
 	_visibilityResultMTLBuffer = [getMTLDevice() newBufferWithLength: reqBuffLen options: mtlBuffOpts];     // retained
+	if ( !_visibilityResultMTLBuffer ) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateQueryPool: Could not allocate %llu bytes for occlusion query results.", reqBuffLen));
+		return;
+	}
 	[_visibilityResultMTLBuffer setLabel:@"Occlusion Query Result Buffer"];
 }
 

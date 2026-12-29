@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKDescriptorSet.h"
 #include "MVKBuffer.h"
 #include "MVKCommandBuffer.h"
@@ -1359,6 +1360,40 @@ static void writeDescriptorSetCPUBufferDispatch(
 #undef CASE
 	}
 }
+
+static inline void mvkUpdateSamplerLoweringBit(
+	uint32_t dynOrdinal,
+	bool becomingNonZero,
+	uint32_t& count,
+	uint32_t& overflowCount,
+	std::atomic<uint64_t>& mask)
+{
+	if (becomingNonZero) {
+		if (count++ == 0) {
+			uint64_t cur = mask.load(std::memory_order_relaxed);
+			if (dynOrdinal < 63u) {
+				mask.store(cur | (1ull << dynOrdinal), std::memory_order_release);
+			} else if (overflowCount++ == 0) {
+				mask.store(cur | (1ull << 63u), std::memory_order_release);
+			}
+		}
+	} else {
+		assert(count > 0);
+		if (--count == 0) {
+			uint64_t cur = mask.load(std::memory_order_relaxed);
+			if (dynOrdinal < 63u) {
+				mask.store(cur & ~(1ull << dynOrdinal), std::memory_order_release);
+			} else {
+				assert(overflowCount > 0);
+				if (--overflowCount == 0) {
+					mask.store(cur & ~(1ull << 63u), std::memory_order_release);
+				}
+			}
+		}
+	}
+}
+
+static std::atomic<uint64_t> sIOSurfReaderLocks{0};
 
 static void writeDescriptorSetBinding(
 	const MVKDescriptorSetLayout* layout,

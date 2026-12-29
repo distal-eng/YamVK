@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKCommandResourceFactory.h"
 #include "MVKCommandPipelineStateFactoryShaderSource.h"
 #include "MVKImage.h"
@@ -24,6 +25,8 @@
 #include "MVKBuffer.h"
 #include "NSString+MoltenVK.h"
 #include "MTLRenderPipelineDescriptor+MoltenVK.h"
+#include <dlfcn.h>
+#include <mach-o/getsect.h>
 
 using namespace std;
 
@@ -621,6 +624,13 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newConvertUint8IndicesMTL
 	}
 #endif
 	return newMTLComputePipelineState("convertUint8Indices", owner);
+}
+
+
+#pragma mark Support methods
+
+id<MTLFunction> MVKCommandResourceFactory::newEmbeddedFunctionNamed(const char* funcName) {
+	return _mtlLibraryIsEmbedded ? newFunctionNamed(funcName) : nil;
 }
 
 

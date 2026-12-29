@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKFoundation.h"
@@ -27,9 +28,10 @@
 #include "MVKPixelFormats.h"
 #include "MVKOSExtensions.h"
 #include "mvk_datatypes.hpp"
-#include <shared_mutex>
+#include <array>
 #include <string>
 #include <mutex>
+#include <vector>
 #include <os/lock.h>
 
 #import <Metal/Metal.h>
@@ -650,6 +652,39 @@ public:
 	}
 };
 
+/**
+ * MoltenVK : the ROLES of the device-owned emergency temp-buffer regions.
+ *
+ *  gave each MVKMTLBufferAllocator its own 64 KiB emergency region. Three allocators live in
+ * every MVKCommandEncodingPool and one MVKCommandEncodingPool lives in every VkCommandPool, so the
+ * cost was 3 x 64 KiB of permanently allocated, permanently MTLPurgeableStateNonVolatile device
+ * memory PER VkCommandPool -- paid even by a pool that never encodes . moved the regions
+ * here: three per VkDevice, created at vkCreateDevice, with every other property held
+ * byte-identical (length, storage mode, residency, purgeability, the `length <= region` serve
+ * predicate, the report text and the OOM latch).
+ *
+ * ⚠ THE ROLES ARE NOT STORAGE MODES, and collapsing them to two would be a behaviour change, not
+ * a tidy-up. The private and dedicated allocators both ask for MTLStorageModePrivate, so a
+ * storage-mode-keyed store would hand them ONE shared region where today they hold two distinct
+ * ones. That may well be sound -- the region's contents are garbage by construction and the
+ * submission is latched VK_ERROR_OUT_OF_DEVICE_MEMORY -- but it is a separate proposition with no
+ * measurement behind it, and the core claim is that everything except the owner is unchanged.
+ * Keep one region per allocator role.
+ */
+enum MVKEmergencyRegionRole {
+	kMVKEmergencyRegionRoleShared    = 0,	/**< MVKCommandEncodingPool::_mtlBufferAllocator (MTLStorageModeShared). */
+	kMVKEmergencyRegionRolePrivate   = 1,	/**< MVKCommandEncodingPool::_privateMtlBufferAllocator. */
+	kMVKEmergencyRegionRoleDedicated = 2,	/**< MVKCommandEncodingPool::_dedicatedMtlBufferAllocator. */
+	kMVKEmergencyRegionRoleCount     = 3,
+};
+
+class MVK_SCOPED_CAPABILITY MVKUniqueLock {
+public:
+	explicit MVKUniqueLock(std::mutex& m) MVK_ACQUIRE(m) : _lk(m) {}
+private:
+	std::unique_lock<std::mutex> _lk;
+};
+
 /** Represents a Vulkan logical GPU device, associated with a physical device. */
 class MVKDevice : public MVKDispatchableVulkanAPIObject {
 
@@ -869,6 +904,38 @@ public:
 
 	/** Tell the GPU to be ready to use any of the GPU-addressable buffers. */
 	void encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage);
+	void endAsyncCompletion() MVK_EXCLUDES(_asyncCompletionMutex) {
+		uint64_t expected = _asyncCompletionState.load(std::memory_order_acquire);
+		for (;;) {
+			if ((expected & kAsyncDrainCountMask) == 0ull) { return; }
+			if ((expected & (kAsyncDrainWaitingBit | kAsyncDrainCountMask)) != (kAsyncDrainWaitingBit | 1ull)) {
+				if (_asyncCompletionState.compare_exchange_weak(
+						expected, expected - 1ull,
+						std::memory_order_acq_rel, std::memory_order_acquire)) {
+					return;
+				}
+			} else {
+				const uint64_t desired = (expected - 1ull) + kAsyncDrainNotifierOne;
+				if (_asyncCompletionState.compare_exchange_weak(
+						expected, desired,
+						std::memory_order_acq_rel, std::memory_order_acquire)) {
+					const uint32_t obsGen = static_cast<uint32_t>((expected >> kAsyncDrainGenShift) & kAsyncDrainGenMask);
+					std::lock_guard<std::mutex> lock(_asyncCompletionMutex);
+					_asyncCompletionsDrained = true;
+					const uint32_t backDelta = (static_cast<uint32_t>(_asyncDrainTargetEpoch) - obsGen) & kAsyncDrainGenMask;
+					if (backDelta <= (_asyncDrainTargetEpoch - _asyncDrainedEpoch)) {
+						const uint64_t obsEpoch = _asyncDrainTargetEpoch - uint64_t(backDelta);
+						if (obsEpoch > _asyncDrainedEpoch) {
+							_asyncDrainedEpoch = obsEpoch;
+						}
+					}
+					_asyncCompletionState.fetch_sub(kAsyncDrainNotifierOne, std::memory_order_acq_rel);
+					_asyncCompletionCV.notify_all();
+					return;
+				}
+			}
+		}
+	}
 
 	/** Adds the specified host semaphore to be woken upon device loss. */
 	void addSemaphore(MVKSemaphoreImpl* sem4);
@@ -977,6 +1044,21 @@ public:
 
 	void* getResourceIdFromHandle(const VkMemoryGetMetalHandleInfoEXT* pGetMetalHandleInfo) const;
 
+
+	/**
+	 * MoltenVK : the device-owned emergency temp-buffer region for one allocator role,
+	 * device-owned set entirely so each allocator allocates its own (single-binary
+	 * diagnostic toggle). Every caller must therefore nil-test the result
+	 * and fall back to the report-then-refuse path, which is exactly what
+	 * MVKMTLBufferAllocator's constructor does.
+	 */
+	id<MTLBuffer> getEmergencyMTLBuffer(uint32_t role) {
+		return role < kMVKEmergencyRegionRoleCount ? _emergencyMTLBuffers[role] : nil;
+	}
+
+	/** MoltenVK : max(kMVKEmergencyRegionLength, mtlBufferAlignment), or 0 if none was created. */
+	NSUInteger getEmergencyRegionLength() { return _emergencyRegionLength; }
+
 #if !MVK_XCODE_16
 	void makeResident(id allocation) {}
 #else
@@ -1011,13 +1093,43 @@ public:
 #endif
 	}
 
-	bool hasResidencySet() {
+	bool hasResidencySet() const {
 #if MVK_XCODE_16
 		return _residencySet != nil;
 #else
 		return false;
 #endif
 	}
+
+	constexpr bool isResidencyForceSlowFlush() const { return false; }
+	constexpr bool shouldSkipHostSignalFlush() const { return false; }
+
+	/**
+	 * True when the encoder orders work with the per-stage MTLFence matrix (barrierWait /
+	 * barrierUpdate / syncFences) rather than relying on Metal's automatic hazard tracking.
+	 * That tracking sees only resources named by a Metal bind call, so the fence matrix exists
+	 * for the two consumers that reach resources some other way — and it is keyed on the
+	 * residency set because the set is created for exactly those two:
+	 *   - argument buffers: a resource reached through an argument buffer by GPU address;
+	 *  ray tracing : a bottom-level structure a TLAS build references by RESOURCE ID
+	 *     from an instance descriptor buffer, in EVERY argument-buffer mode. Measured: 64 BLAS builds, the TLAS build and a ray query recorded in one command
+	 *     buffer with the app's AS_BUILD -> ALL_COMMANDS barriers between them, no fences —
+	 *     the last-built instance misses (63/64) with argument buffers off, and with them on
+	 *  the same run reads 64/64, 0 of 10 (acceleration-structure residency ordering).
+	 * Before every site spelled this `isUsingMetalArgumentBuffers && hasResidencySet`,
+	 * which was the same predicate while the set existed only under argument buffers; now the
+	 * set — and with it the fences — also exists for a device that enabled
+	 * VK_KHR_acceleration_structure (initQueues), so the conjunct is gone and the set alone
+	 */
+	bool barriersUseFences() {
+		return hasResidencySet();
+	}
+
+	/** Returns true when internal DEVICE_LOCAL Metal resources use MTLHazardTrackingModeUntracked. */
+	bool shouldUseUntrackedMetalResources() const { return _useUntrackedMetalResources; }
+
+	/** Returns the 64-bit-atomics emulation lock-table MTLBuffer (nil when unemulated). */
+	id<MTLBuffer> getAtomic64LockTableMTLBuffer() const { return _atomic64LockTableBuffer; }
 
 #pragma mark Construction
 
@@ -1049,6 +1161,32 @@ public:
 	id<MTLFence> getFence(MVKBarrierStage stage, int index) {
 		return _barrierFences[stage][index];
 	}
+
+	/** Returns the bitmask of MVKSamplerLoweringBits for samplers created on this device. */
+	uint8_t getCreatedSamplerLoweringMask() const { return _createdSamplerLoweringMask.load(std::memory_order_acquire); }
+
+	/** Returns whether any MVKSampler with a non-zero emulation record has been created on this device. */
+	bool hasCreatedNonZeroSamplerRecord() const { return getCreatedSamplerLoweringMask() != 0; }
+
+	/** Latches the supplied MVKSamplerLoweringBits mask onto this device. */
+	void noteSamplerLoweringCreated(uint8_t mask) {
+		if (mask != 0 && (_createdSamplerLoweringMask.load(std::memory_order_relaxed) & mask) != mask) {
+			_createdSamplerLoweringMask.fetch_or(mask, std::memory_order_release);
+		}
+	}
+
+	/** Allocates a monotonically increasing revision stamp for descriptor set sampler records. */
+	uint64_t nextSamplerRecordRevision() { return _nextSamplerRecordRevision.fetch_add(1, std::memory_order_relaxed); }
+
+	/** Allocates a monotonically increasing ID for pipeline layouts with sampler-record bindings. */
+	uint64_t nextPipelineLayoutSamplerID() { return _nextPipelineLayoutSamplerID.fetch_add(1, std::memory_order_relaxed); }
+
+	struct MVKGPUCBInterval {
+		uint64_t gpuStartNs = 0;
+		uint64_t gpuEndNs = 0;
+		uint32_t qfIdx = 0;
+		uint32_t qIdx = 0;
+	};
 
 protected:
 	friend class MVKDeviceTrackingMixin;
@@ -1109,8 +1247,23 @@ protected:
     std::mutex _perfLock;
 	std::mutex _vizLock;
 	std::string _capturePipeFileName;
+	std::string _effectiveCaptureOutputPath;	/**< MoltenVK: auto-GPU-capture output path, getenv-first (mvkAutoGPUCaptureConfig, MVKDevice.mm). */
 	id<MTLSamplerState> _defaultMTLSamplerState = nil;
 	id<MTLBuffer> _dummyBlitMTLBuffer = nil;
+	id<MTLBuffer> _atomic64LockTableBuffer = nil;	/**< MoltenVK: 64-bit-atomics emulation lock table (MVK_CONFIG_EMULATE_INT64_ATOMICS). Created only under MVK_XCODE_16 — its raw-GPU-address delivery requires the residency set. */
+	id<MTLBuffer> _robustZeroMTLBuffer = nil;		/**< MoltenVK : 128B read-only zero buffer for branchless device SSBO robustBufferAccess loads. */
+	std::atomic<bool> _atomic64EmulationWarned = false;
+	bool _isAppleGPU = false;								/**< MoltenVK : MTLGPUFamilyApple1 capability on the underlying Metal device. */
+	bool _concurrentAppComputeArmed = false;				/**< MoltenVK : concurrentComputeDispatch AND an MTLGPUFamilyApple1 Metal device (set in the constructor). */
+	bool _useUntrackedMetalResources = false;
+	/** MoltenVK : one emergency temp-buffer region per allocator role, device-lifetime. Any entry may be nil. */
+	id<MTLBuffer> _emergencyMTLBuffers[kMVKEmergencyRegionRoleCount] = { nil, nil, nil };
+	NSUInteger _emergencyRegionLength = 0;
+	struct MVK_CAPABILITY("mutex") MVKResidencyLockCap {
+		inline void acquire() const MVK_ACQUIRE() {}
+		inline void release() const MVK_RELEASE() {}
+	};
+	mutable MVKResidencyLockCap _residencyCap;
 #if MVK_XCODE_16
 	id<MTLResidencySet> _residencySet = nil;
 #endif
@@ -1118,7 +1271,23 @@ protected:
 	int _capturePipeFileDesc = -1;
 	bool _isPerformanceTracking = false;
 	bool _isCurrentlyAutoGPUCapturing = false;
-
+	std::atomic<uint8_t> _createdSamplerLoweringMask{0};
+	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
+	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
+	static constexpr uint64_t kAsyncDrainWaitingBit  = 1ull << 63;
+	static constexpr uint32_t kAsyncDrainGenShift    = 48u;
+	static constexpr uint32_t kAsyncDrainGenMask     = 0x7FFFu;
+	static constexpr uint32_t kAsyncDrainNotifierShift = 32u;
+	static constexpr uint64_t kAsyncDrainNotifierOne   = 1ull << kAsyncDrainNotifierShift;
+	static constexpr uint64_t kAsyncDrainCountMask     = 0xFFFFFFFFull;
+	std::atomic<uint64_t> _asyncCompletionState{0};
+	std::mutex _asyncCompletionMutex;
+	std::condition_variable _asyncCompletionCV;
+	bool _asyncCompletionsDrained MVK_GUARDED_BY(_asyncCompletionMutex) = false;
+	uint64_t _asyncDrainTargetEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
+	uint64_t _asyncDrainedEpoch MVK_GUARDED_BY(_asyncCompletionMutex) = 0;
+	// Cached MTLGPUFamilyApple7 capability (uses trailing alignment padding before std::string; +0 B ABI).
+	bool _supportsApple7 = false;
 };
 
 
@@ -1194,6 +1363,9 @@ public:
 	 */
 	uint64_t getPerformanceTimestamp() { return _device->_isPerformanceTracking ? mvkGetTimestamp() : 0; }
 
+	/** Returns whether device performance tracking is enabled. */
+	bool isPerformanceTracking() const { return _device->_isPerformanceTracking; }
+
 	/**
 	 * If performance is being tracked, adds the performance for an activity with a duration interval
 	 * between the start and end times, measured in milliseconds, to the given performance statistics.
@@ -1204,6 +1376,16 @@ public:
 	void addPerformanceInterval(MVKPerformanceTracker& perfTracker, uint64_t startTime, uint64_t endTime = 0, bool addAlways = false) {
 		if (_device->_isPerformanceTracking || addAlways) {
 			_device->updateActivityPerformance(perfTracker, mvkGetElapsedMilliseconds(startTime, endTime));
+		}
+	};
+
+	/**
+	 * If performance is being tracked, adds a pre-measured performance value (in milliseconds
+	 * or tracker units) to the given performance statistics.
+	 */
+	void addPerformanceValue(MVKPerformanceTracker& perfTracker, double value, bool addAlways = false) {
+		if (_device->_isPerformanceTracking || addAlways) {
+			_device->updateActivityPerformance(perfTracker, value);
 		}
 	};
 

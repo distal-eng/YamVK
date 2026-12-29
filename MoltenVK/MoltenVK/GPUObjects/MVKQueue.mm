@@ -16,14 +16,18 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKInstance.h"
 #include "MVKQueue.h"
 #include "MVKSurface.h"
 #include "MVKSwapchain.h"
+#include "MVKBuffer.h"
+#include "MVKDeviceMemory.h"
 #include "MVKSync.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKGPUCapture.h"
+#include <cmath>
 
 using namespace std;
 
@@ -683,6 +687,10 @@ MVKQueueFullCommandBufferSubmission<N>::MVKQueueFullCommandBufferSubmission(MVKQ
 		_cmdBuffers.reserve(cbCnt);
 		for (uint32_t i = 0; i < cbCnt; i++) {
 			_cmdBuffers.emplace_back(pSubmit->pCommandBufferInfos[i]);
+			// this ORDER is the fix. See MVKCommandBuffer:prepareForSubmissionCycle — the
+			// line below is the earliest read of a command buffer's result in a submission cycle,
+			// so a reusable buffer's recoverable OOM has to be cleared here or not at all.
+			_cmdBuffers.back().commandBuffer->prepareForSubmissionCycle();
 			setConfigurationResult(_cmdBuffers.back().commandBuffer->getConfigurationResult());
 		}
 	}
@@ -700,6 +708,8 @@ MVKQueueFullCommandBufferSubmission<N>::MVKQueueFullCommandBufferSubmission(MVKQ
 		_cmdBuffers.reserve(cbCnt);
 		for (uint32_t i = 0; i < cbCnt; i++) {
 			_cmdBuffers.emplace_back(pSubmit->pCommandBuffers[i]);
+			// same ordering as the VkSubmitInfo2 constructor above, and for the same reason.
+			_cmdBuffers.back().commandBuffer->prepareForSubmissionCycle();
 			setConfigurationResult(_cmdBuffers.back().commandBuffer->getConfigurationResult());
 		}
 	}

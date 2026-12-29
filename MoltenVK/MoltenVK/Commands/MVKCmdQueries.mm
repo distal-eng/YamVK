@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKCmdQueries.mm
  *
@@ -19,6 +20,7 @@
 #include "MVKCmdQueries.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCommandPool.h"
+#include "MVKBuffer.h"
 #include "MVKQueryPool.h"
 
 

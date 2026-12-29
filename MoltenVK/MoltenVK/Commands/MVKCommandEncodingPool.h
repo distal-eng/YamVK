@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommandResourceFactory.h"
@@ -27,6 +28,70 @@
 
 
 class MVKCommandPool;
+
+
+#pragma mark -
+#pragma mark MVKPooledDrawICBs
+
+/**
+ * Free-lists of pooled draw ICBs, bucketed by pow2 command capacity.
+ * The bucket index is the capacity's pow2 exponent, so the whole key space is 32 values —
+ * a fixed array replaces the former hash map, which only added hashing and node allocation
+ * to the per-draw acquire/return path.
+ *
+ * Per-bucket slot caps are BYTE-aware: every concurrently
+ * in-flight draw acquires its OWN ICB (~692 B/command, measured estimate), and returns ride
+ * MTLCommandBuffer completion handlers, so a bucket's free-list must absorb ~2 frames of
+ * that bucket's in-flight demand or every over-stock acquire re-allocates and every
+ * over-cap return releases. A uniform 2-slot cap measured 36% miss/drop churn in real workloads
+ * (143k newIndirectCommandBuffer calls in a ~2-min leg, worst bucket b10 at 62% miss)
+ * while the EXPENSIVE buckets (b13+, MBs per ICB) fit in 2 slots and hit ~100% — the
+ * uniform cap spent its memory ceiling exactly backwards. slotCapForBucket() instead
+ * budgets kBucketByteBudget of retained ICB memory per bucket, floored at the old cap of
+ * kMinSlotsPerBucket (big buckets keep today's behavior) and clamped to
+ * kMaxSlotsPerBucket. Over-cap returns still release, so a spike frame cannot pin
+ * memory past the budget; worst-case added retention vs the uniform cap is bounded by
+ * kMaxAddedBytesPerPool (static_assert below), and realistic retention is bounded by the
+ * app's own in-flight high-water — memory it was already allocating and freeing every
+ * frame. Readout + acceptance: internal architecture.
+ */
+struct MVKPooledDrawICBs {
+	static constexpr uint32_t kBucketCount = 32;	// pow2 exponents representable in a uint32 capacity
+	static constexpr uint32_t kPlainICBBytesPerCommand = 692;		// ~measured, measured (see header comment)
+	static constexpr uint32_t kMeshICBBytesPerCommand = 1280;		// Measured 1,310,720 B @ N=1024
+	static constexpr uint32_t kICBBytesPerCommand = kPlainICBBytesPerCommand;
+	static constexpr uint32_t kMinSlotsPerBucket = 2;			// the former uniform kMaxPerBucket
+	static constexpr uint32_t kMaxSlotsPerBucket = 32;
+	static constexpr uint64_t kBucketByteBudget = 16ull * 1024 * 1024;
+	static constexpr uint64_t kMaxAddedBytesPerPool = 64ull * 1024 * 1024;
+
+	static constexpr uint64_t bytesForBucket(uint32_t bucket, bool isMesh = false) {
+		return (uint64_t)(isMesh ? kMeshICBBytesPerCommand : kPlainICBBytesPerCommand) << bucket;
+	}
+	static constexpr uint32_t slotCapForBucket(uint32_t bucket, bool isMesh = false) {
+		uint64_t icbBytes = bytesForBucket(bucket, isMesh);
+		uint64_t byBudget = kBucketByteBudget / icbBytes;
+		return byBudget < kMinSlotsPerBucket ? kMinSlotsPerBucket
+			 : byBudget > kMaxSlotsPerBucket ? kMaxSlotsPerBucket : (uint32_t)byBudget;
+	}
+
+	static constexpr bool capTableMonotonicNonIncreasing(bool isMesh = false) {
+		for (uint32_t b = 1; b < kBucketCount; b++) {
+			if (slotCapForBucket(b, isMesh) > slotCapForBucket(b - 1, isMesh)) { return false; }
+		}
+		return true;
+	}
+	static constexpr uint64_t capTableAddedBytes(bool isMesh = false) {
+		uint64_t total = 0;
+		for (uint32_t b = 0; b < kBucketCount; b++) {
+			total += (slotCapForBucket(b, isMesh) - kMinSlotsPerBucket) * bytesForBucket(b, isMesh);
+		}
+		return total;
+	}
+
+	id<MTLIndirectCommandBuffer> icbs[kBucketCount][kMaxSlotsPerBucket] = {};
+	uint8_t counts[kBucketCount] = {};
+};
 
 
 #pragma mark -
@@ -147,6 +212,7 @@ public:
 
 protected:
 	void destroyMetalResources();
+	void assertLockHeld() const MVK_REQUIRES(_lock) {}
 
 	MVKCommandPool* _commandPool;
 	std::mutex _lock;
@@ -176,5 +242,10 @@ protected:
 	id<MTLComputePipelineState> _mtlCopyQueryPoolResultsComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlAccumOcclusionQueryResultsComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlConvertUint8IndicesComputePipelineState = nil;
+	// free-lists of pooled draw ICBs — one pool per command-type set
+	// (retained; guarded by _lock; capped per bucket — over-cap returns release; remainder
+	// released in destroyDetachedResources).
+	MVKPooledDrawICBs _meshDrawsICBs MVK_GUARDED_BY(_lock);
+	MVKPooledDrawICBs _plainDrawsICBs MVK_GUARDED_BY(_lock);
 };
 

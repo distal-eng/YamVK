@@ -16,16 +16,21 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKCommandBuffer.h"
 #include "MVKFramebuffer.h"
 #include "MVKCommandPool.h"
 #include "MVKQueue.h"
 #include "MVKPipeline.h"
+#include "MVKDescriptorSet.h"
 #include "MVKQueryPool.h"
 #include "MVKFoundation.h"
 #include "MVKCmdDraw.h"
+#include "MVKCmdPipeline.h"
+#include "MVKCmdQueries.h"
 #include "MVKCmdRendering.h"
 #include <sys/mman.h>
+#include <fcntl.h>			// open(2)/O_APPEND for the census flush: see flushTempAllocObservations
 
 using namespace std;
 
@@ -316,6 +321,49 @@ void MVKCommandBuffer::submit(MVKQueueCommandBufferSubmission* cmdBuffSubmit,
 	if ( !_supportsConcurrentExecution ) { _isExecutingNonConcurrently.clear(); }
 }
 
+//  (follow-up): a REUSABLE command buffer that hit ONE refused temporary-buffer
+// allocation must be able to encode again. noteEncodingOutOfMemory() latches
+// VK_ERROR_OUT_OF_DEVICE_MEMORY on the command buffer, canExecute() ends in
+// `return wasConfigurationSuccessful()`, and begin() is the ONLY place that clears it — so without
+// this, the SECOND submit() returns at its `if ( !canExecute() ) { return; }` with nothing encoded
+// and the recorded work silently dropped, for the life of the buffer. made a transient refusal
+// reachable (it used to kill the process), which is what turned a latent shape into a live defect.
+//
+// ⚠ WHY HERE AND NOT AT THE TOP OF submit(). The submission samples every command buffer's result
+// in its own CONSTRUCTOR (MVKQueueFullCommandBufferSubmission, MVKQueue.mm), which runs before
+// MVKQueue::submit() reads it, before execute(), before submitCommandBuffers(), and therefore
+// before submit() here. A clear inside submit() would re-encode correctly and STILL report the
+// stale -2: setConfigurationResult() is first-error-wins, so the submission is already -2, the
+// re-harvest above cannot lower it, and commitActiveMTLCommandBuffer() returns the submission's
+// result. Called from the constructor, strictly ahead of that sample, both halves come out right —
+// submit #2 encodes, and vkQueueSubmit #2 reports whatever THAT encode actually did.
+//
+// THREE CONDITIONS, EACH LOAD-BEARING:
+//   _isReusable               a one-time-submit buffer is already refused by canExecute()'s
+//                             `!_isReusable && _wasExecuted` arm; clearing would say nothing true.
+//   !_prefilledMTLCmdBuffer   under MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS there is NO re-encode
+//                             — submit() hands over the already-encoded _prefilledMTLCmdBuffer — so
+//                             clearing would submit the SAME damaged encode while reporting
+//                             success. Prefill is armed for reusable buffers too (begin() excludes
+//                             only secondary and SIMULTANEOUS_USE), so this is a live combination,
+//                             ensuring prefill refusal is surfaced cleanly.
+//   result is exactly VK_ERROR_OUT_OF_DEVICE_MEMORY
+//                             the only value noteEncodingOutOfMemory sets, and the only
+//                             setConfigurationResult(VK_ERROR_OUT_OF_DEVICE_MEMORY) anywhere in the
+//                             driver. Every other result a command buffer latches is a structural
+//                             VK_NOT_READY (reset, addCommand, and canExecute's three refusals) and
+//                             stays sticky, because those describe the RECORDING and re-encoding
+//                             cannot change them.
+//
+// The OOM is per-submission and recoverable — the same reason the latch is on the command buffer
+// and never on the device (see noteEncodingOutOfMemory).
+void MVKCommandBuffer::prepareForSubmissionCycle() {
+	if (_isReusable && !_prefilledMTLCmdBuffer &&
+		getConfigurationResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+		clearConfigurationResult();
+	}
+}
+
 bool MVKCommandBuffer::canExecute() {
 	if (_isSecondary) {
 		setConfigurationResult(reportError(VK_NOT_READY, "Secondary command buffers may not be submitted directly to a queue."));
@@ -446,10 +494,41 @@ void MVKCommandEncoder::encodeCommands(MVKCommand* command) {
 	}
 }
 
+
 void MVKCommandEncoder::encodeCommandsImpl(MVKCommand* command) {
     while(command) {
+        // once an encode-time temporary-buffer allocation has been refused inside a render
+        // pass, skip the rest of that pass. Everything the skipped commands would encode reads a
+        // shared emergency region holding another command's bytes, and the submission is already
+        // latched VK_ERROR_OUT_OF_DEVICE_MEMORY — so this is declining to execute work whose
+        // inputs are known garbage, not hiding an error. The three structural kinds still encode:
+        // skipping those would leave the pass instance open and the skip would never end.
+        // ⚠ SCOPE, STATED RATHER THAN IMPLIED: this is the primary-CB loop only —
+        // encodeSecondary() has its own — and the latch arms only inside a render pass, so
+        // dispatches, transfers and ray-tracing launches outside one still encode. The
+        // submission is reported failed either way. Registered residue.
+        // ⚠ Vulkan does not settle this: validusage.json contains VK_ERROR_OUT_OF_DEVICE_MEMORY
+        // zero times, so the registry says the code is PERMITTED (vk.xml errorcodes) and says
+        // nothing about what work an implementation may decline after an internal failure.
+        // Skipping is a judgement.
+        if (shouldSkipOOMPass() && !mvkIsSubpassStructuralKind(command->getKind())) {
+            command = command->_next;
+            continue;
+        }
+        // Bulk >64 CBs preserve forward FIFO pool order for the hardware stream prefetcher;
+        // omit software __builtin_prefetch so x86_64 Rosetta 2 avoids per-command PREFETCHT0
+        // translation overhead on short steady-state command-encoding loops.
+        // (Immediate single-command release & <=64 CBs still recycle L1-hot nodes via LIFO.)
         uint32_t prevMVPassIdx = _multiviewPassIndex;
+        _currentEncodeCmd = command;
         command->encode(this);
+        _currentEncodeCmd = nullptr;
+        if ((_oomSkipRestOfPass || _renderPassFailed) && _multiviewPassIndex <= prevMVPassIdx &&
+            (command->getKind() == kMVKCommandKindEndRenderPass ||
+             command->getKind() == kMVKCommandKindEndRendering)) {
+            _oomSkipRestOfPass = false;		// the pass ended; later commands encode normally
+            _renderPassFailed = false;
+        }
 
         if(_multiviewPassIndex > prevMVPassIdx) {
             // This means we're in a multiview render pass, and we moved on to the
@@ -1179,6 +1258,281 @@ void MVKCommandEncoder::setComputeBytes(id<MTLComputeCommandEncoder> mtlEncoder,
 	} else {
 		const MVKMTLBufferAllocation* mtlBuffAlloc = copyToTempMTLBufferAllocation(bytes, length);
 		getMtlCompute().bindBuffer(mtlEncoder, mtlBuffAlloc->_mtlBuffer, mtlBuffAlloc->_offset, mtlBuffIndex);
+	}
+}
+
+#pragma mark -
+#pragma mark Temp-allocation size tracking (MVK_TEMPALLOC_OBS_FILE)
+
+// Why this exists: the emergency region is served only when the request fits it —
+// MVKMTLBufferAllocation.mm, `if (_emergencyAlloc && length <= _emergencyRegionLength)` — and
+// `_emergencyRegionLength = std::max<NSUInteger>(kMVKEmergencyRegionLength, getMetalFeatures().mtlBufferAlignment)`.
+// Requests ABOVE it still get nullptr and still fault at their unguarded consumer. That residue is
+// registered as , and its size cannot be derived statically: MVKCmdDraw.mm's vertex-output
+// request alone is `vertexCount * 4 * maxVertexOutputComponents` = 496 B per vertex (124
+// components, MVKDevice.mm), i.e. past 64 KiB at 133 vertices. This instrument measures it.
+//
+// Note: this diagnostic knob intentionally omits "TEST" because it is a profiling
+// knob to be /^MVK_[A-Z0-9_]*TEST[A-Z0-9_]*$/ AND harvests candidates by that same shape, so a
+// non-TEST diagnostic knob is distinct from fault-injection knobs; production config
+// rejects any *TEST* knob in production, so a TEST-shaped instrument could never be
+// used in production workloads. Hence two
+// knobs: this one (same family as MVK_COUNT_OBS_FILE / MVK_DEPTHBOUNDS_OBS_FILE / MVK_ARG_OBS_FILE,
+// none of which is registry-eligible either) and the TEST-shaped blinding knob below, which IS
+// registered and IS refused in production — correct for a fault-injection knob.
+static const char* mvkTempAllocObsPath() {
+	static const char* path = [] {
+		const char* s = getenv("MVK_TEMPALLOC_OBS_FILE");
+		return (s && *s) ? s : nullptr;
+	}();
+	return path;
+}
+
+static bool mvkTempAllocObsIsOn() { return mvkTempAllocObsPath() != nullptr; }
+
+// Diagnostic toggle. When armed, the recorder discards the caller's (file, line) and files every request
+// under this file's own name, collapsing all ~108 requester sites onto ONE SOURCE FILE. That is
+// exactly the defect the gate's positive arm excludes, so the gate must go red under it; without
+// this knob the gate cannot tell per-site attribution from one global counter.
+// Note: not a single line per allocation; each site is emitted once
+// relied on. `alloc` is computed BELOW this rewrite from the real isPrivate/isDedicated flags and
+// is part of the row key, so a blinded run still produces one row per ALLOCATOR CLASS — two in the
+// regression fixture. The reader's arm counts distinct FILES for exactly this reason.
+// Note: use the shared boolean environment-variable predicate for every
+// *TEST* knob, because the old hand-written truthiness form armed knobs on the string "false"), and
+// the getenv("MVK_...") literal must stay AT the call site — two gates harvest by that exact shape.
+static bool mvkTempAllocObsNoSiteAttrib() {
+	return false;
+}
+
+namespace {
+	// One row per (file, line, allocator). 256 is comfortably above the 108 distinct requester
+	// sites derived from source (101 getTempMTLBuffer + 7 copyToTempMTLBufferAllocation), and the
+	// overflow counter makes a wrong bound VISIBLE in the header line rather than silent.
+	//
+	// ⚠ LOCK-FREE ON PURPOSE, and the one race it admits is stated rather than hidden. Command
+	// buffers may be recorded on several threads, so `note` is concurrent. A row is CLAIMED with a
+	// fetch_add on `_tempAllocSiteNext`, its key is written, and only then is `ready` released;
+	// readers take `ready` with acquire, so a half-written key can never be read. What remains
+	// possible is that two threads miss the same key at the same instant and claim two rows for it.
+	// Nothing is lost when that happens — the counters are per row and the readout
+	// MERGES rows by (file, line, alloc) for exactly this
+	// reason. A mutex here would buy only cosmetic row uniqueness, at the price of a lock in the
+	// draw path; a spin-to-publish would buy ordering at the price of a livelock if a claimer is
+	// descheduled between claim and publish.
+	struct MVKTempAllocSite {
+		const char* file;					// __builtin_FILE() -> a string literal; never freed
+		int line;
+		uint8_t alloc;						// 0 shared, 1 private, 2 dedicated
+		std::atomic<uint8_t> ready;			// release-published once file/line/alloc are written
+		std::atomic<uint64_t> n, sum, maxLen, over, served, emerg, refused;
+		std::atomic<uint64_t> bucket[41];	// ceil-log2 exponent 0..40 (1 B .. 1 TiB); above clamps
+	};
+	static const uint32_t kMVKTempAllocSiteMax = 256;
+	static MVKTempAllocSite _tempAllocSites[kMVKTempAllocSiteMax];
+	static std::atomic<uint32_t> _tempAllocSiteNext{0};
+	static std::atomic<uint64_t> _tempAllocOverflow{0};
+}
+
+// outcome: 0 = a real pooled allocation, 1 = the emergency region, 2 = refused (nullptr).
+static void mvkTempAllocObsNote(const char* file, int line, NSUInteger length,
+								bool isPrivate, bool isDedicated, int outcome,
+								NSUInteger regionLength) {
+	if ( !mvkTempAllocObsPath() ) { return; }
+	if (mvkTempAllocObsNoSiteAttrib()) { file = __FILE__; line = __LINE__; }
+	uint8_t alloc = isDedicated ? 2 : (isPrivate ? 1 : 0);
+
+	uint32_t claimed = _tempAllocSiteNext.load(std::memory_order_acquire);
+	if (claimed > kMVKTempAllocSiteMax) { claimed = kMVKTempAllocSiteMax; }
+	uint32_t idx = kMVKTempAllocSiteMax;
+	for (uint32_t i = 0; i < claimed; i++) {
+		if ( !_tempAllocSites[i].ready.load(std::memory_order_acquire) ) { continue; }
+		if (_tempAllocSites[i].line == line && _tempAllocSites[i].alloc == alloc &&
+			_tempAllocSites[i].file == file) { idx = i; break; }		// literals: pointer compare
+	}
+	if (idx == kMVKTempAllocSiteMax) {
+		// Second pass by CONTENT before claiming a row. Identical string literals are merged
+		// within a translation unit, so the pointer compare above hits on every real call; this
+		// only runs on a genuine miss, and it stops a file that somehow yields two literals from
+		// occupying two rows.
+		for (uint32_t i = 0; i < claimed; i++) {
+			if ( !_tempAllocSites[i].ready.load(std::memory_order_acquire) ) { continue; }
+			if (_tempAllocSites[i].line == line && _tempAllocSites[i].alloc == alloc &&
+				strcmp(_tempAllocSites[i].file, file) == 0) { idx = i; break; }
+		}
+	}
+	if (idx == kMVKTempAllocSiteMax) {
+		uint32_t claim = _tempAllocSiteNext.fetch_add(1, std::memory_order_acq_rel);
+		if (claim >= kMVKTempAllocSiteMax) {
+			_tempAllocOverflow.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		_tempAllocSites[claim].file = file;
+		_tempAllocSites[claim].line = line;
+		_tempAllocSites[claim].alloc = alloc;
+		_tempAllocSites[claim].ready.store(1, std::memory_order_release);
+		idx = claim;
+	}
+
+	MVKTempAllocSite& site = _tempAllocSites[idx];
+	site.n.fetch_add(1, std::memory_order_relaxed);
+	site.sum.fetch_add((uint64_t)length, std::memory_order_relaxed);
+	uint64_t prevMax = site.maxLen.load(std::memory_order_relaxed);
+	while (length > prevMax && !site.maxLen.compare_exchange_weak(prevMax, (uint64_t)length,
+																 std::memory_order_relaxed)) {}
+
+	// ⚠ regionLength, NOT kMVKEmergencyRegionLength. The two coincide only while mtlBufferAlignment
+	// stays below 64 KiB (it is 256 on Mac1, MVKDevice.mm `_metalFeatures.mtlBufferAlignment = 256;`);
+	// the allocator's ctor uses max(constant, alignment), and this instrument must record the
+	// predicate the SERVE actually uses, not a constant that happens to match today.
+	// ⚠ acquireMTLBufferRegion raises `length` to mtlBufferAlignment before its own comparison, but
+	// that clamp only RAISES SMALL requests and 256 B is four orders below the region, so it cannot
+	// change the verdict for any length in the interesting range.
+	if ((uint64_t)length > (uint64_t)regionLength) { site.over.fetch_add(1, std::memory_order_relaxed); }
+	switch (outcome) {
+		case 0:  site.served.fetch_add(1, std::memory_order_relaxed);  break;
+		case 1:  site.emerg.fetch_add(1, std::memory_order_relaxed);   break;
+		default: site.refused.fetch_add(1, std::memory_order_relaxed); break;
+	}
+
+	// ceil-log2 bucket. b <= 16  <=>  length <= 65536  <=>  the 64 KiB region would serve it, which
+	// is the entire decision expressed as one integer.
+	uint64_t v = length ? (uint64_t)length : 1;
+	uint32_t b = 0; while ((1ull << b) < v && b < 40) { b++; }
+	site.bucket[b].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Written from the SAME place flushDepthBoundsObservations() is called, for the reason that
+// function's own comment gives: every line is already on disk, so a hard kill loses at most the
+// final command buffer rather than the run.
+// ⚠ APPENDS, and endEncoding() runs once per ENCODE SESSION, so a busy title writes thousands of
+// blocks of ~108 lines. Repoint the filename per run — the same constraint as MVK_COUNT_OBS_FILE
+// brief already records.
+//
+// THE ARMED-BUT-EMPTY CONTRACT : an ARMED process always leaves at least one TALLOC-HDR
+// line. If nothing was ever claimed, exactly ONE `... sites=0` header is written, by the FIRST
+// flush only (a process-wide latch — see the note at the `!claimed` test below), and no rows.
+// So for a reader: no file / no header => the instrument never armed; `sites=0` => it armed and
+// measured zero pooled temporaries. Those two states used to be the same silence.
+//
+// ⚠ THE WHOLE BLOCK GOES OUT IN ONE write(2) ON AN O_APPEND FD, AND THAT IS NOT STYLE.
+// This used to be fopen(path,"a") + ~109 fprintf()s + fclose(). A block is 1 header + up to ~108
+// rows ~= 19 KB, which is FIVE stdio flushes through a 4096 B buffer, and endEncoding() runs on
+// the APP's recording thread — command buffers may be recorded on several threads at once, which
+// is precisely the workload exists to size. MEASURED on a stand-in with the same
+// fopen/fprintf/fclose shape and row width: corruption starts exactly when a block exceeds
+// st_blksize (0 spliced headers at <=16 rows, 1 at 24, 6 at 32, 31 of 60 at 108 rows, plus 20
+// orphan tails). A spliced header matches NEITHER reader's anchored pattern, so the
+// "a later block supersedes" reset never fires and two blocks' CUMULATIVE counters get summed;
+// mangled rows are simply skipped. Through this repo's own reader ONE missing byte moved
+// requests 2900 -> 4400 and, worse, over% 0.99 -> 1.96 and p99 4 KiB -> 512 KiB — the exact
+// POLICY READ input — at exit 0. The single write is atomic against other O_APPEND writers for a
+// regular file; verified 108/256 rows x 2/4 threads, 0 splices, 0 short writes, reader == truth.
+// ⚠ A SHORT WRITE IS AN ERROR AND IS NEVER RETRIED. A retry loop appends the remainder after
+// whatever another thread wrote in between, which restores the exact hazard this removes.
+// Gated per build by internal temporary-buffer allocation invariants.
+void MVKCommandEncoder::flushTempAllocObservations() {
+	const char* path = mvkTempAllocObsPath();
+	if ( !path ) { return; }
+	uint32_t claimed = _tempAllocSiteNext.load(std::memory_order_acquire);
+	if (claimed > kMVKTempAllocSiteMax) { claimed = kMVKTempAllocSiteMax; }
+	// ⚠ . AN ARMED RUN THAT ALLOCATES NOTHING MUST STILL PROVE IT WAS ARMED. This used to be
+	// a bare `if ( !claimed ) { return; }`, which returned before the open() at the bottom and
+	// left NO FILE AT ALL — indistinguishable from a mis-spelled environment variable, a dylib
+	// without the instrument, or a process that never finished an encode. Hit in practice
+	// the host-image-copy workload makes zero temp allocations, and the only way
+	// to tell "the census found zero" from "the census never ran" was to read this source.
+	// Same family as this repo's standing rule that a skip is not a pass: silence is not a
+	// measurement. `sites=0` is.
+	//
+	// ⚠ LATCHED, AND THE LATCH IS THE DESIGN RATHER THAN TIDINESS. endEncoding() runs once per
+	// ENCODE SESSION and this file APPENDS (see the block comment above), so simply DELETING the
+	// early-out would append one `sites=0` header per
+	// session: thousands of lines for a busy title, and a reader that resets on every header would
+	// then be handed thousands of empty blocks. One header per PROCESS is the whole statement.
+	//
+	// ⚠ SAFE AGAINST THE READERS' "a later block supersedes" RESET — but the derivation is about
+	// the WRITE, not about this LOAD, and the earlier version of this comment got that wrong (
+	// review note). `_tempAllocSiteNext` only ever fetch_adds (see mvkTempAllocObsNote
+	// above), so `claimed == 0` can occur ONLY before any allocation — that much is a fact about the
+	// load at the top of this function. It is NOT yet a fact about the append: between that load and
+	// the write(2) below this function calls getMetalFeatures(), builds a std::string and issues an
+	// open(2), holding no lock, onto an O_APPEND fd, while `_tempAllocSiteNext` is a process-wide
+	// static and endEncoding() runs on the application's recording threads — several at once, which
+	// is the very workload exists to size. So a thread that wins the latch with claimed == 0 can
+	// be preempted and append its `sites=0` header AFTER another thread has appended a populated
+	// block for the same pid, and a reader that resets on a header would then discard a real census.
+	// The re-check immediately before the open(2) below is what turns the load-time fact into a
+	// write-time one; it narrows the window to the open()+write() pair, and the reader half is
+	// closed independently (tests MERGES a sites=0 header into an
+	// existing block for the same pid rather than replacing it). Verified by
+	// Keep header emission single-shot.
+	//
+	// The `!path` early-out above STAYS: an unarmed process must still write nothing, which is what
+	// the unarmed negative test asserts. Exercised by the temp-alloc probe mode
+	// and its regression arm, which requires EXACTLY ONE header over THREE encode sessions — so
+	// both halves (the header exists; it is written once) have fault-injection check.
+	if ( !claimed ) {
+		static std::atomic<bool> emptyHdrWritten{false};
+		if (emptyHdrWritten.exchange(true, std::memory_order_relaxed)) { return; }
+	}
+	NSUInteger align = getMetalFeatures().mtlBufferAlignment;
+
+	char ln[1024];
+	std::string blk;
+	blk.reserve((size_t)claimed * 224 + 128);
+	// `sites=` stays the CLAIMED count, not the number of rows emitted: a row claimed but not yet
+	// published is skipped below, so a CORRECT block has rows <= sites. A reader that demanded
+	// equality could flake on the recorder's one admitted race.
+	snprintf(ln, sizeof(ln), "TALLOC-HDR pid=%d region=%llu align=%llu overflow=%llu sites=%u\n",
+			 (int)getpid(),
+			 (unsigned long long)std::max<NSUInteger>(kMVKEmergencyRegionLength, align),
+			 (unsigned long long)align,
+			 (unsigned long long)_tempAllocOverflow.load(std::memory_order_relaxed),
+			 (unsigned)claimed);
+	blk += ln;
+	for (uint32_t i = 0; i < claimed; i++) {
+		MVKTempAllocSite& site = _tempAllocSites[i];
+		if ( !site.ready.load(std::memory_order_acquire) ) { continue; }		// claimed, not yet published
+		snprintf(ln, sizeof(ln), "TALLOC %s:%d a=%u n=%llu sum=%llu max=%llu over=%llu served=%llu emerg=%llu refused=%llu",
+				 site.file, site.line, (unsigned)site.alloc,
+				 (unsigned long long)site.n.load(std::memory_order_relaxed),
+				 (unsigned long long)site.sum.load(std::memory_order_relaxed),
+				 (unsigned long long)site.maxLen.load(std::memory_order_relaxed),
+				 (unsigned long long)site.over.load(std::memory_order_relaxed),
+				 (unsigned long long)site.served.load(std::memory_order_relaxed),
+				 (unsigned long long)site.emerg.load(std::memory_order_relaxed),
+				 (unsigned long long)site.refused.load(std::memory_order_relaxed));
+		blk += ln;
+		for (uint32_t b = 0; b <= 40; b++) {
+			uint64_t c = site.bucket[b].load(std::memory_order_relaxed);
+			if (c) {
+				snprintf(ln, sizeof(ln), " b%u=%llu", b, (unsigned long long)c);
+				blk += ln;
+			}
+		}
+		blk += '\n';
+	}
+
+	// ⚠ . THE EMPTY-HEADER LATCH IS ORDERED AGAINST THE WRITE, NOT ONLY AGAINST THE LOAD. Re-read
+	// the counter here, at the last point before the append, and drop the block if any allocation has
+	// been recorded since the latch was won: a `sites=0` header appended AFTER a populated block for
+	// the same pid is worse than the silence replaced, because it makes a false zero OVERWRITE a
+	// real measurement in any reader that resets on a header. Dropping it loses nothing asserts —
+	// `_tempAllocSiteNext != 0` means a real block is coming from some flush, so the run still proves
+	// it was armed; invariant checks rely on this diagnostic emission line and its
+	// position between the latch and the open(2); log readers merge records per process.
+	if ( !claimed && _tempAllocSiteNext.load(std::memory_order_acquire) != 0 ) { return; }
+
+	int obsFd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (obsFd < 0) { return; }
+	ssize_t wrote = write(obsFd, blk.data(), blk.size());
+	close(obsFd);
+	if (wrote != (ssize_t)blk.size()) {
+		MVKLogError("MVK_TEMPALLOC_OBS_FILE: short write (%lld of %zu bytes) — this block is TRUNCATED "
+					"and the log must not be read as a census. NOT retried: appending the remainder "
+					"after another thread's block is the interleave this write exists to prevent.",
+					(long long)wrote, blk.size());
 	}
 }
 

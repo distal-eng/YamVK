@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -378,6 +379,13 @@ public:
 	/** Returns a new MTLComputePipelineState for converting a Uint8 index buffer to Uint16. */
 	id<MTLComputePipelineState> newConvertUint8IndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
+	/**
+	 * Returns the retained named function from the build-time internal-shader metallib
+	 * embedded in the dylib, or nil if this build carries no embedded metallib (the
+	 * caller must then compile the shader from its runtime MSL source).
+	 */
+	id<MTLFunction> newEmbeddedFunctionNamed(const char* funcName);
+
 
 #pragma mark Construction
 
@@ -401,5 +409,6 @@ protected:
 
 	id<MTLLibrary> _mtlLibrary;
 	MVKDeviceMemory* _transferImageMemory;
+	bool _mtlLibraryIsEmbedded = false;
 };
 

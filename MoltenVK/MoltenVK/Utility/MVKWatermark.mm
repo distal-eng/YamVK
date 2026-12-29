@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKEnvironment.h"
 #include "MVKWatermark.h"
 #include "MVKOSExtensions.h"
@@ -81,7 +82,7 @@ id<MTLRenderPipelineState> MVKWatermark::newRenderPipelineState() {
 
     plDesc.depthAttachmentPixelFormat = _mtlDepthFormat;
     plDesc.stencilAttachmentPixelFormat = _mtlStencilFormat;
-    plDesc.sampleCount = _sampleCount;
+    plDesc.rasterSampleCount = _sampleCount;
     plDesc.rasterizationEnabled = true;
 
     MTLRenderPipelineColorAttachmentDescriptor* colorDesc = plDesc.colorAttachments[0];
@@ -175,6 +176,9 @@ void MVKWatermark::updateRenderState(id<MTLTexture> mtlTexture) {
 }
 
 void MVKWatermark::render(id<MTLRenderCommandEncoder> mtlEncoder, double frameInterval) {
+    // A buffer refused in initBuffers() leaves the watermark inert: binding a nil index buffer is a
+    // Metal validation error and updateUniforms would write through nil (review).
+    if ( !_mtlVertexUniformBuffer || !_mtlVertexContentBuffer || !_mtlVertexIndexBuffer ) { return; }
 
     updateUniforms();
 
@@ -198,6 +202,7 @@ void MVKWatermark::render(id<MTLRenderCommandEncoder> mtlEncoder, double frameIn
 
 /** Updates the shader uniforms structure from the properties of this instance. */
 void MVKWatermark::updateUniforms() {
+    if ( !_mtlVertexUniformBuffer ) { return; }		// refused in initBuffers(); render() is inert too
     if ( !_isUniformsDirty ) { return; }
 
     MVKWatermarkUniforms* pUniforms = (MVKWatermarkUniforms*)_mtlVertexUniformBuffer.contents;
@@ -323,6 +328,10 @@ void MVKWatermark::initBuffers() {
 
     _mtlVertexContentBuffer = [_mtlDevice newBufferWithLength: kMVKWatermarkVertexContentBufferLength
                                                      options: MTLResourceOptionCPUCacheModeDefault];	// retained
+    _mtlVertexIndexBuffer = [_mtlDevice newBufferWithLength: kMVKWatermarkVertexIndexBufferLength
+                                                   options: MTLResourceOptionCPUCacheModeDefault];	// retained
+    // The watermark is cosmetic: with any buffer refused it simply does not draw.
+    if ( !_mtlVertexUniformBuffer || !_mtlVertexContentBuffer || !_mtlVertexIndexBuffer ) { return; }
 
     float* vtxContents = (float*)_mtlVertexContentBuffer.contents;
     uint32_t idx = 0;
@@ -351,8 +360,6 @@ void MVKWatermark::initBuffers() {
     vtxContents[idx++] =  1.0;		// TexCoord X
     vtxContents[idx++] =  0.0;		// TexCoord Y
 
-    _mtlVertexIndexBuffer = [_mtlDevice newBufferWithLength: kMVKWatermarkVertexIndexBufferLength
-                                                   options: MTLResourceOptionCPUCacheModeDefault];	// retained
     uint16_t* vtxIndices = (uint16_t*)_mtlVertexIndexBuffer.contents;
     idx = 0;
     vtxIndices[idx++] = 0;		// First face

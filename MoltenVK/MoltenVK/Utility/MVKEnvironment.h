@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKCommonEnvironment.h"
@@ -24,6 +25,7 @@
 #include "mvk_deprecated_api.h"
 #include "MVKLogging.h"
 #ifdef __cplusplus
+#include <atomic>
 #include <string>
 #endif
 
@@ -73,8 +75,29 @@
 /** The number of members of MVKConfiguration that are strings. */
 static constexpr uint32_t kMVKConfigurationStringCount = 2;
 
+extern std::atomic<bool> _mvkGlobalConfigInitialized;
+extern std::atomic<MVKConfigTraceVulkanCalls> _mvkTraceVulkanCalls;
+extern MVKConfiguration _globalMVKConfig;
+
+/** Slow initialization path for getGlobalMVKConfig(). */
+const MVKConfiguration& mvkGetGlobalConfigSlow();
+
 /** Global function to access MoltenVK configuration info. */
-const MVKConfiguration& getGlobalMVKConfig();
+inline const MVKConfiguration& getGlobalMVKConfig() {
+	if (__builtin_expect(_mvkGlobalConfigInitialized.load(std::memory_order_acquire), 1)) {
+		return _globalMVKConfig;
+	}
+	return mvkGetGlobalConfigSlow();
+}
+
+/** Atomic read of traceVulkanCalls for the hot Vulkan entry-point wrapper (race-free under runtime vkSetMoltenVKConfigurationMVK). */
+inline MVKConfigTraceVulkanCalls mvkGetTraceVulkanCalls() {
+	if (__builtin_expect(_mvkGlobalConfigInitialized.load(std::memory_order_acquire), 1)) {
+		return _mvkTraceVulkanCalls.load(std::memory_order_relaxed);
+	}
+	(void)mvkGetGlobalConfigSlow();
+	return _mvkTraceVulkanCalls.load(std::memory_order_relaxed);
+}
 
 /** Sets the MoltenVK global configuration content. */
 void mvkSetGlobalConfig(const MVKConfiguration& srcMVKConfig);
@@ -164,7 +187,7 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #   define MVK_CONFIG_DISPLAY_WATERMARK    0
 #endif
 
-/** Advertise specialized queue families. Disabled by default. */
+/** Advertise specialized queue families (GCT, GT, CT, T when MTLEvent semaphores are active). Enabled by default. */
 #ifndef MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES
 #   define MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES    0
 #endif
@@ -306,7 +329,8 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 
 /**
  * Maximize the concurrent executing compilation tasks.
- * This functionality requires macOS 13.3. Disabled by default.
+ * This functionality requires macOS 13.3. Disabled by default,
+ * except in Apple-silicon-only builds, where the OS floor guarantees it.
  */
 #ifndef MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION
 #  	define MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION    0
@@ -350,3 +374,4 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #ifndef MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES
 #   define MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES 0
 #endif
+

@@ -16,12 +16,14 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
 #include "MVKSmallVector.h"
 #include "MVKBitArray.h"
 #include "MVKInlineArray.h"
+#include <atomic>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -384,12 +386,22 @@ public:
 		return *_mtlArgumentEncoder;
 	}
 
-private:
 	enum class Flag {
-		IsPushDescriptorSetLayout,    /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
-		IsVariable,                   /**< Whether the descriptor set is variable length. */
-		IsSizeBufVariable,            /**< Whether the size buf is variable length. */
-		IsDynamicOffsetCountVariable, /**< Whether the dynamic offset buffer is variable length. */
+		IsPushDescriptorSetLayout,         /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`. */
+		IsVariable,                        /**< Whether the descriptor set is variable length. */
+		IsSizeBufVariable,                 /**< Whether the size buf is variable length. */
+		IsDynamicOffsetCountVariable,      /**< Whether the dynamic offset buffer is variable length. */
+		HasAccelStruct,                    /**< Whether any binding is an acceleration structure: such slots are pre-filled with the device's null range at set allocation . */
+		HasSamplerRecordBindings,          /**< Whether this layout has sampler bindings tracked for shader sampler emulation. */
+		HasNonZeroImmutableSamplerRecord,  /**< Whether this layout contains an immutable sampler with a non-zero emulation record. */
+		HasIOSurfaceCandidateBindings,     /**< Whether this layout has image bindings that can hold IOSurface-backed textures . */
+		HasUpdateAfterBindBindings,        /**< Whether any binding carries VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT . */
+		HasGeometryDirectBindBindings,     /**< Whether this Metal 3 layout retains host-side CPU descriptors for GS direct binding . */
+		IsMetalFXInteropLayout,            /**< MoltenVK (MetalFX): 3-binding NGX->MoltenVK interop layout. */
+		HasArgBufTwin,                     /**< Whether this push layout can lazily create a Metal-3 argument-buffer twin on first demand (`argBufTwin()`). */
+		PushUsesArgumentBuffer,            /**< Whether non-RT consumers read this push layout through `argBufTwin()` because it overflows discrete binding tables. */
+		IsDescriptorBuffer,                /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`. */
+		IsEmbeddedImmutableSamplers,       /**< Whether this was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT`. */
 		Count
 	};
 	/** A list of bindings sorted by binding number. */
@@ -485,6 +497,8 @@ struct MVKFreedDescriptorSet {
 union MVKDescriptorSetListItem {
 	MVKDescriptorSet allocated;
 	MVKFreedDescriptorSet freed;
+	MVKDescriptorSetListItem() noexcept : allocated() {}
+	~MVKDescriptorSetListItem() noexcept {}
 };
 
 /**

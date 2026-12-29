@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * mvk_datatypes.mm
  *
@@ -17,6 +18,7 @@
  */
 
 #include "MVKEnvironment.h"
+#include "MVKDevice.h"
 #include "mvk_datatypes.hpp"
 #include "MVKPixelFormats.h"
 #include "MVKFoundation.h"

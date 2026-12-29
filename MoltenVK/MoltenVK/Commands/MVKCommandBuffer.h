@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -29,6 +30,7 @@
 #include <unordered_map>
 
 class MVKCommandPool;
+class MVKQueue;
 class MVKQueueCommandBufferSubmission;
 class MVKCommandEncoder;
 class MVKCommandEncodingPool;
@@ -50,6 +52,191 @@ struct BarrierFenceSlots {
 	uint32_t updateDirtyBits = ~0;
 	int update[kMVKBarrierStageCount] = {};
 	int wait[kMVKBarrierStageCount][kMVKBarrierStageCount] = {};
+};
+
+/**
+ * Long command-buffer attribution (long command-buffer stall tracking, internal architecture
+ * step 4): while MVK_PRESENT_OBS_FILE is armed, every Metal encoder opened into a queue
+ * MTLCommandBuffer is journaled — kind, MoltenVK use, the barrier-fence slots it waits on and
+ * updates, and for a render pass its attachments — and the completed handler appends one X block
+ * per command buffer whose GPU span (GPUEndTime−GPUStartTime) exceeds MVK_LONG_CB_MS (default 200):
+ * one line per encoder, in encode order. The stalling pass is deterministic in position (#12 of
+ * the 93-encoder setup CB in the earlier profile), so a single record names its attachments
+ * and the fences it waited on. Costs one small struct per encoder while armed; nothing when not.
+ * A command buffer that ends in ERROR writes its block whatever its span, followed by Metal's
+ * per-encoder fault state joined to these entries (X.fs / X.f, MVKQueue.mm) — which is why arming
+ * the journal also requests MTLCommandBufferErrorOptionEncoderExecutionStatus on every command buffer.
+ */
+struct MVKEncoderJournalEntry {
+	struct Attachment { const void* mtlTexture; uint32_t mtlPixelFormat; uint32_t width, height; bool isSwapchain; };
+	char kind = '?';							/**< 'R' render, 'C' compute, 'B' blit, 'A' acceleration structure. */
+	MVKCommandUse use = kMVKCommandUseNone;
+	int waitSlots[3][kMVKBarrierStageCount] = {};	/**< Fence slots waited: render = [Vertex row, Fragment row, ObjectMesh row]; others = [own stage row, ...]. */
+	int updateSlots[3] = {};					/**< Fence slots updated at close: render = [Vertex, Fragment, ObjectMesh]; others = [own stage, ...]. */
+	MVKBarrierStage stages[3] = { kMVKBarrierStageNone, kMVKBarrierStageNone, kMVKBarrierStageNone };
+	MVKSmallVector<Attachment, 3> attachments;	/**< Render passes: color then depth/stencil, in subpass order. */
+	VkExtent2D renderArea = {};
+	/**
+	 * Compute entries: WHICH kernel ran, and how large its launch was. The X.e line names only the
+	 * Vulkan command, and the earlier workload path-tracing capture showed why that is not enough: it
+	 * attributed 422.9 ms to "one vkCmdDispatch" and could say nothing more — the title's modules are
+	 * name-stripped, and no dump existed to match against. shaderHash is the SAME key
+	 * MVK_CONFIG_SHADER_DUMP_DIR names its files by (shader-cs-<hash>.metal/.spv), so a long command
+	 * buffer's record joins straight to the source of the kernel that ran in it.
+	 * An encoder can hold several dispatches when compute barriers are consolidated: the first
+	 * kMaxDispatches are kept, dispatchCount counts them all.
+	 */
+	struct Dispatch { uint64_t shaderHash; uint32_t groups[3]; uint32_t threads[3]; bool indirect; };
+	static constexpr uint32_t kMaxDispatches = 16;
+	MVKSmallVector<Dispatch, 2> dispatches;
+	uint32_t dispatchCount = 0;
+	/**
+	 * Ray-tracing PIPELINE launches encoded into this compute entry (the X.r line). A launch takes
+	 * its encoder as kMVKCommandUseDispatch — deliberately, a command use of its own would move the
+	 * encoder-restart and barrier behaviour of the default path — so the X.e line prints it as
+	 * "vkCmdDispatch" and, until this existed, recorded no dispatch dimensions for compute telemetry
+	 * path-tracing captures were first read as "no vkCmdTraceRays in the frame" for exactly that
+	 * reason. raygenHashes are the code hashes of the bound pipeline's raygen stage modules, the SAME
+	 * key MVK_CONFIG_SHADER_DUMP_DIR names an RT stage file by (shader-<hash>, no stage tag). Which
+	 * of them runs is chosen by the shader binding table on the GPU, so a pipeline with several
+	 * lists them all; raygenCount counts them even past kMaxRaygen. afterDispatches is how many
+	 * X.d dispatches of this entry were encoded BEFORE the launch — the X.d lines print first, so
+	 * without it the order inside a shared encoder would be lost. tg is the threadgroup shape the
+	 * launch was dispatched with (the X.r line's `tg=`), known on the indirect path too: it is what
+	 */
+	struct RTLaunch {
+		static constexpr uint32_t kMaxRaygen = 4;
+		uint64_t raygenHashes[kMaxRaygen]; uint32_t raygenCount; uint32_t stageCount; uint32_t size[3]; uint32_t tg[3]; uint32_t afterDispatches; bool indirect;
+	};
+	static constexpr uint32_t kMaxRTLaunches = 8;
+	MVKSmallVector<RTLaunch, 1> rtLaunches;
+	uint32_t rtLaunchCount = 0;
+	/**
+	 * Which METAL encoder of the MTLCommandBuffer this entry lives in, counting every encoder opened
+	 * into it (MVKEncoderJournal::mtlEncoderCount). NOT the entry's own ordinal, in both directions:
+	 * a compute, blit or acceleration-structure encoder that is re-purposed for another command use
+	 * gets a second ENTRY in the same Metal encoder, and several paths open a Metal encoder the
+	 * journal never sees (the timestamp sampler, the image blit / resolve / clear render passes, the
+	 * closing fence sync). Metal's per-encoder fault list is indexed by this number, so the X.f
+	 * record joins through it — see tests for what that list holds.
+	 */
+	uint32_t mtlEncoder = UINT32_MAX;
+};
+
+/**
+ * One Metal event wait carried by a queue MTLCommandBuffer — either a CB-level semaphore wait
+ * encoded before any of its work (MVKQueueCommandBufferSubmission::execute) or a mid-CB
+ * vkCmdWaitEvents (MVKCmdWaitEvents::encode). This is what separates the two remaining monster
+ * hypotheses: a GPU idling because a wait is unsatisfied names its producer here, while a GPU
+ * idling with every wait already satisfied puts the stall below Metal.
+ */
+struct MVKEncoderJournalWait {
+	const void* mtlEvent = nullptr;	/**< The MTLEvent waited on — the ring key, and the X.w line's identity. */
+	uint64_t value = 0;				/**< The value waited for. */
+	uint64_t sigAtEnc = 0;			/**< The event's signaledValue when the wait was journaled — valid iff sharedEvent. >= value decides "already satisfied" without the signal ring. */
+	uint64_t encodeMs = 0;			/**< CLOCK_MONOTONIC_RAW ms at which the wait was encoded (the obs file's `t=` clock). */
+	uint32_t afterEncoder = 0;		/**< Journaled encoders already recorded: 0 = the command buffer's head. */
+	uint32_t blockedMs = 0;			/**< Host-blocking ('M') waits only: how long the submit thread was held. */
+	char kind = '?';				/**< As MVKSemaphoreJournalInfo::kind. */
+	bool sharedEvent = false;		/**< Whether signaledValue is readable at record time. */
+	bool encodesWait = false;		/**< False when the wait resolved without encoding anything. */
+};
+
+/** Per-MTLCommandBuffer attribution: the encoders opened into it, and the event waits it carries. */
+struct MVKEncoderJournal {
+	MVKSmallVector<MVKEncoderJournalEntry, 128> encoders;
+	MVKSmallVector<MVKEncoderJournalWait, 4> waits;
+	/** Metal encoders opened into this MTLCommandBuffer so far, journaled or not (see MVKEncoderJournalEntry::mtlEncoder). */
+	uint32_t mtlEncoderCount = 0;
+	/** Non-journaled 1x1 stage-timestamp sampling passes opened into this MTLCommandBuffer. */
+	uint32_t stageTimestampDummyPasses = 0;
+	/** MoltenVK (MetalFX): bracketed spans around opaque [MTLFXScaler encodeToCommandBuffer:] encoders. */
+	struct MVKMetalFXJournalSpan {
+		uint32_t spanId;
+		uint32_t journalOrdinal;
+		uint32_t preSpanBeginMtlEncoder;
+	};
+	uint32_t nextMetalFXSpanId = 0;
+	MVKSmallVector<MVKMetalFXJournalSpan, 4> metalFXSpans;
+};
+
+/** Whether the encoder journal + long-CB attribution record are armed (MVK_PRESENT_OBS_FILE set). */
+bool mvkEncoderJournalArmed();
+/** The obs file path (nullptr when unarmed) — the same file the P/C/D present records go to. */
+const char* mvkEncoderJournalObsPath();
+/** Threshold in ms above which a completed command buffer's journal is written (MVK_LONG_CB_MS, default 200). */
+double mvkLongCommandBufferThresholdMs();
+
+enum MVKEncoderCountKind : uint8_t {
+	kMVKEncoderCountOther   = 0,
+	kMVKEncoderCountRender  = 1,
+	kMVKEncoderCountCompute = 2,
+	kMVKEncoderCountBlit    = 3,
+	kMVKEncoderCountAccel   = 4,
+};
+
+enum MVKCBFaultSummaryFlags : uint8_t {
+	kMVKCBSummaryValid     = 1u << 0,
+	kMVKCBSummaryPrefilled = 1u << 1,
+	kMVKCBSummaryHadOOM    = 1u << 2,
+};
+
+struct MVKCommandBufferFaultSummary {
+	uint64_t peakRPTiles32        = 0;
+	uint32_t peakRPWidth          = 0;
+	uint32_t peakRPHeight         = 0;
+	uint32_t peakRPLayers         = 0;
+	uint32_t peakRPFBLayers       = 0;
+	uint32_t peakRPSamples        = 0;
+	uint32_t totalEncoders        = 0;
+	uint32_t renderEncoders       = 0;
+	uint32_t computeEncoders      = 0;
+	uint32_t blitEncoders         = 0;
+	uint32_t accelEncoders        = 0;
+	uint16_t failedRenderEncoders = 0;
+	uint8_t  peakRPFlags          = 0;
+	uint8_t  peakRPCommandUse     = 0;
+	uint8_t  cbFlags              = 0;
+	uint8_t  _pad[3]              = {};
+
+	void noteEncoder(MVKEncoderCountKind kind) {
+		totalEncoders++;
+		switch (kind) {
+			case kMVKEncoderCountRender:  renderEncoders++;  break;
+			case kMVKEncoderCountCompute: computeEncoders++; break;
+			case kMVKEncoderCountBlit:    blitEncoders++;    break;
+			case kMVKEncoderCountAccel:   accelEncoders++;   break;
+			default: break;
+		}
+	}
+};
+
+/** One deferred MTLCommandBuffer debug group push/pop recorded while inside a coalesced render pass gap. */
+struct MVKDeferredCmdBufDebugOp {
+	NSString* name = nil; // retained while queued under -fno-objc-arc; nil for pop
+	bool isPush = false;
+};
+
+/** Per-submission transient state for sequential dynamic rendering pass coalescing (0 bytes on MVKCommandEncoder). */
+struct MVKRenderPassCoalesceState {
+	MVKCommand* coalescedEndCmd = nullptr;
+	size_t prevConsumedTimestampCount = 0;
+	bool anyHoistCandidate = false;
+	bool disableEndTimestampLookAhead = false;
+	MVKSmallVector<MVKDeferredCmdBufDebugOp, 8> deferredDebugOps;
+
+	void clear(bool releaseNames = true) {
+		coalescedEndCmd = nullptr;
+		prevConsumedTimestampCount = 0;
+		anyHoistCandidate = false;
+		disableEndTimestampLookAhead = false;
+		if (__builtin_expect(!deferredDebugOps.empty(), 0)) {
+			if (releaseNames) {
+				for (auto& op : deferredDebugOps) { [op.name release]; }
+			}
+			deferredDebugOps.clear();
+		}
+	}
 };
 
 /** Context for tracking information across multiple encodings. */
@@ -127,6 +314,15 @@ public:
 
 	/** Submit the commands in this buffer as part of the queue submission. */
 	void submit(MVKQueueCommandBufferSubmission* cmdBuffSubmit, MVKCommandEncodingContext* pEncodingContext);
+
+	/**
+	 * Prepares this command buffer for a NEW submission cycle.
+	 *
+	 * ⚠ MUST be called BEFORE the submission samples getConfigurationResult(). Its only callers are
+	 * MVKQueueFullCommandBufferSubmission's two constructors, which is where that sample happens;
+	 * calling it any later (submit(), for one) is measurably too late. See the definition.
+	 */
+	void prepareForSubmissionCycle();
 
     /** Returns whether this command buffer can be submitted to a queue more than once. */
     bool getIsReusable() { return _isReusable; }
@@ -211,6 +407,8 @@ protected:
 	id<MTLCommandBuffer> _prefilledMTLCmdBuffer = nil;
     MVKCommandEncodingContext* _immediateCmdEncodingContext = nullptr;
     MVKCommandEncoder* _immediateCmdEncoder = nullptr;
+	MVKCommandBufferFaultSummary _prefillFaultSummary;
+	uint32_t _prefillAsyncCompletions = 0;
 	uint32_t _commandCount;
 	uint32_t _secondaryInheritanceDepthAttachmentInputIndex;
 	uint32_t _secondaryInheritanceStencilAttachmentInputIndex;
@@ -294,6 +492,15 @@ public:
 
 	/** Returns whether or not we are presently in a render pass. */
 	bool isInRenderPass() { return _pEncodingContext->getRenderPass() != nullptr; }
+
+	/**
+	 * set by noteEncodingOutOfMemory when a temporary-buffer allocation is refused INSIDE a
+	 * render pass; cleared by encodeCommandsImpl() when that pass ends. While set, every command in
+	 * the pass except the structural ones is skipped rather than encoded against a shared region.
+	 */
+	bool _oomSkipRestOfPass = false;
+	bool _renderPassFailed = false;
+	bool shouldSkipOOMPass() const { return _oomSkipRestOfPass && !false; }
 
 	/** Returns the render subpass that is currently active. */
 	MVKRenderSubpass* getSubpass();
@@ -438,6 +645,17 @@ public:
     /** Get a temporary MTLBuffer that will be returned to a pool after the command buffer is finished. */
     const MVKMTLBufferAllocation* getTempMTLBuffer(NSUInteger length, bool isPrivate = false, bool isDedicated = false);
 
+	/**
+	 * writes the temp-allocation size census block (MVK_TEMPALLOC_OBS_FILE) and does NOT
+	 * reset the counters — they are process-global and CUMULATIVE, so the LAST block written by
+	 * a pid is that pid's whole-run answer and every earlier block is a prefix of it.
+	 *
+	 * A member rather than a free function only so it can reach getMetalFeatures() for the
+	 * effective region, which is max(kMVKEmergencyRegionLength, mtlBufferAlignment) and NOT the
+	 * bare constant. No-op unless the env var names a log file.
+	 */
+	void flushTempAllocObservations();
+
 	/** Copy the bytes to a temporary MTLBuffer that will be returned to a pool after the command buffer is finished. */
 	const MVKMTLBufferAllocation* copyToTempMTLBufferAllocation(const void* bytes, NSUInteger length, bool isDedicated = false);
 
@@ -538,6 +756,7 @@ protected:
 
 	VkRect2D _renderArea;
 	MVKCommand* _lastMultiviewPassCmd;
+	MVKCommand* _currentEncodeCmd = nullptr;
     MVKActivatedQueries* _pActivatedQueries;
 	MVKSmallVector<GPUCounterQuery, 16> _timestampStageCounterQueries;
 	MVKSmallVector<VkClearValue, kMVKDefaultAttachmentCount> _clearValues;
@@ -551,8 +770,14 @@ protected:
 	uint32_t _multiviewPassIndex;
     uint32_t _flushCount;
 	MVKCommandUse _mtlComputeEncoderUse;
+	bool _mtlComputeEncoderIsConcurrent = false;	/**< MoltenVK : the live compute encoder was opened MTLDispatchTypeConcurrent. */
+	bool _computeEncoderHasInlinedQueryReset = false;	/**< MoltenVK : at least one vkCmdResetQueryPool has been inlined into the live compute encoder. */
+	bool _computeEncoderRelabeledForInlineReset = false;	/**< MoltenVK : live compute encoder label is vkCmdResetQueryPool or vkCmdCopyBuffer; next dispatch restores label + journal entry. */
+	uint32_t _mtlComputeEncoderStageMask = 0;		/**< MoltenVK : 1 << barrier stage of EVERY use the live compute encoder served; all are updated at close. */
 	MVKCommandUse _mtlBlitEncoderUse;
 	bool _isRenderingEntireAttachment;
+
+public:
 };
 
 

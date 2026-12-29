@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -25,6 +26,88 @@
 #include <unordered_set>
 
 class MVKFenceSitter;
+
+/**
+ * The EARLIEST surviving ring entry signalling mtlEvent to at least `value` — the signal the
+ * wait actually resolved on. Returns false when the ring holds none. `outRingOldestMs` receives
+ * the timestamp of the oldest entry the ring still holds (0 when empty): a miss is only
+ * evidence that nothing in this process signalled the wait if that timestamp is at or before
+ * the wait's own encode time — otherwise the signal may simply have been evicted, and the
+ * reader must say "unknown", not "unsignalled".
+ */
+bool mvkJournalFindSignal(const void* mtlEvent, uint64_t value, uint64_t* outMs, char* outSrc, const void** outMTLCmdBuff, uint64_t* outRingOldestMs);
+
+
+#pragma mark -
+#pragma mark Presenting-thread accounting (T records)
+
+/**
+ * Where a frame's WALL time went, from the driver's point of view.
+ *
+ * The open problem after earlier: a hitch class with no long GPU command buffer (no X record)
+ * and no compilation (no significant Y record), present in every session at 1.7-3.0/min up to
+ * ~1.3 s, under both semaphore styles. Those frames are late for a reason nothing in the driver
+ * has yet accounted for. This closes that: each thread accumulates the time it spends inside the
+ * Vulkan entry points that can BLOCK, and vkQueuePresentKHR emits one F record per frame for the
+ * presenting thread.
+ *
+ * The decisive number is derived, not stored: `frame_ms - acct_ms`. Time the driver accounts for
+ * names the call that blocked; time it does NOT account for is the game's or wine's, and that is
+ * an answer too — it would move the hunt out of MoltenVK entirely.
+ *
+ * ⚠ The per-thread fields CANNOT answer that in multi-threaded workloads: the
+ * gameplay swapchain is presented by a 14-thread round-robin pool, so a thread's `frame_ms` spans
+ * ~14 real frames while its `acct_ms` counts one thread. previously the record therefore
+ * ALSO carries global CUMULATIVE buckets summed across every thread (`g_*`, monotonic since
+ * process start) plus the swapchain (`sc=`) and an ns timestamp (`tns=`): the difference of `g_*`
+ * between two consecutive presents of the SAME swapchain is exactly "all threads' blocking inside
+ * that one frame" — the global accumulation reset on the gameplay swapchain's present, done as a
+ * delta so no per-swapchain state or reset is needed. Callers read the deltas; the
+ * per-thread fields stay for the single-presenting-thread case (the gate) and for "which thread".
+ *
+ * Only blocking entry points are instrumented. vkCmd* are thousands per frame and are deliberately
+ * left alone; two clock reads on each would cost more than the record is worth.
+ */
+enum MVKApiBucket : uint8_t {
+	kMVKApiSubmit = 0,	/**< vkQueueSubmit/2 */
+	kMVKApiPresent,		/**< vkQueuePresentKHR (the call itself, not the frame) */
+	kMVKApiAcquire,		/**< vkAcquireNextImageKHR */
+	kMVKApiWait,		/**< vkWaitForFences, vkWaitSemaphores, vkQueue/DeviceWaitIdle */
+	kMVKApiQuery,		/**< vkGetQueryPoolResults — a known id Tech spin point */
+	kMVKApiAlloc,		/**< vkAllocateMemory, vkMapMemory/2 */
+	kMVKApiPipeline,	/**< vkCreate{Graphics,Compute,RayTracing}Pipelines */
+	kMVKApiBucketCount
+};
+
+/** Whether T records are armed (MVK_PRESENT_OBS_FILE, same key as the X and Y records). */
+bool mvkApiAccountArmed();
+/**
+ * Emits this thread's F record and resets its per-thread buckets. Called from vkQueuePresentKHR
+ * with the (first) swapchain being presented, which the record carries as `sc=` so an analyzer can
+ * chain the records of ONE swapchain and difference their global `g_*` fields.
+ */
+void mvkApiAccountEmitPresent(const void* swapchain);
+
+/** Armed state cache for MVKApiScope fast path: -1 uninitialized, 0 unarmed, 1 armed. */
+extern std::atomic<int8_t> _mvkApiAcctArmedState;
+
+/** Slow-path helpers invoked by MVKApiScope only when accounting is uninitialized or armed. */
+uint64_t mvkApiScopeBeginSlow(MVKApiBucket bucket);
+void mvkApiScopeEndSlow(MVKApiBucket bucket, uint64_t startTicks);
+
+/** RAII scope for one blocking entry point. Costs one relaxed byte load when unarmed. */
+struct MVKApiScope {
+	MVKApiScope(MVKApiBucket bucket) : _startTicks(0), _bucket(bucket) {
+		int8_t st = _mvkApiAcctArmedState.load(std::memory_order_relaxed);
+		if (__builtin_expect(st != 0, 0)) { _startTicks = mvkApiScopeBeginSlow(bucket); }
+	}
+	~MVKApiScope() {
+		if (__builtin_expect(_startTicks != 0, 0)) { mvkApiScopeEndSlow(_bucket, _startTicks); }
+	}
+private:
+	uint64_t _startTicks;
+	MVKApiBucket _bucket;
+};
 
 
 #pragma mark -
@@ -198,7 +281,6 @@ public:
 
 protected:
 	void propagateDebugName() override {}
-
 };
 
 
@@ -422,12 +504,16 @@ public:
 	 *
 	 * Returns true if the required fences were triggered, or false if the timeout interval expired.
 	 */
-	bool wait(uint64_t timeout = UINT64_MAX) { return _blocker.wait(timeout); }
+	bool wait(uint64_t timeout = UINT64_MAX) { return hasSignaled() || _blocker.wait(timeout); }
+
+	/** Returns whether an any-wait sitter has already been signaled before or during registration. */
+	bool hasSignaled() const { return _anySignaled.load(std::memory_order_acquire); }
 
 
 #pragma mark Construction
 
-	MVKFenceSitter(bool waitAll) : _blocker(waitAll, 0) {}
+	MVKFenceSitter(bool waitAll, bool legacyWaitAny = false) :
+		_blocker(waitAll, 0), _waitAll(waitAll), _legacyWaitAny(legacyWaitAny) {}
 
 	~MVKFenceSitter() override { [_listener release]; }
 
@@ -438,10 +524,16 @@ private:
 	MTLSharedEventListener* getMTLSharedEventListener();
 
 	void await() { _blocker.reserve(); }
-	void signaled() { _blocker.release(); }
+	void signaled() {
+		if (!_waitAll && !_legacyWaitAny) { _anySignaled.store(true, std::memory_order_release); }
+		_blocker.release();
+	}
 
 	MVKSemaphoreImpl _blocker;
 	MTLSharedEventListener* _listener = nil;
+	std::atomic<bool> _anySignaled{false};
+	bool _waitAll = true;
+	bool _legacyWaitAny = false;
 };
 
 
@@ -537,6 +629,20 @@ VkResult mvkWaitForFences(MVKDevice* device,
 VkResult mvkWaitSemaphores(MVKDevice* device,
 						   const VkSemaphoreWaitInfo* pWaitInfo,
 						   uint64_t timeout = UINT64_MAX);
+
+
+#pragma mark -
+#pragma mark MVKMetalCompiler
+
+/**
+ * Appends one Y observation record produced by MVKMetalCompiler::compile() to the journal obs
+ * file (MVK_PRESENT_OBS_FILE). No-op for an empty record or an unarmed journal.
+ *
+ * ⚠ CALL THIS ONLY AFTER THE _completionLock SCOPE HAS ENDED. It does file I/O; compile() runs
+ * entirely under a lock the Metal compile-completion handler also takes, so the record is
+ * captured there and written here.
+ */
+void mvkEmitMetalCompileObs(const std::string& record);
 
 
 #pragma mark -

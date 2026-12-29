@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKQueue.h
  *
@@ -25,6 +26,7 @@
 #include "MVKSmallVector.h"
 #include <mutex>
 #include <condition_variable>
+#include <memory>
 
 #import <Metal/Metal.h>
 
@@ -264,6 +266,7 @@ protected:
 
 	id<MTLCommandBuffer> getActiveMTLCommandBuffer();
 	void setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff);
+	void clearActiveCBIsPrefilled() { _activeCBIsPrefilled = false; }
 	VkResult commitActiveMTLCommandBuffer(bool signalCompletion = false);
 	void finish() override;
 	virtual void submitCommandBuffers() {}
@@ -274,6 +277,7 @@ protected:
 	id<MTLCommandBuffer> _activeMTLCommandBuffer = nil;
 	MVKCommandUse _commandUse = kMVKCommandUseNone;
 	bool _emulatedWaitDone = false;		//Used to track if we've already waited for emulated semaphores.
+	bool _activeCBIsPrefilled = false;
 };
 
 

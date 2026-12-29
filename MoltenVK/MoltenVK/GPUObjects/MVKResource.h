@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKResource.h
  *
@@ -34,10 +35,10 @@ class MVKResource : public MVKVulkanAPIDeviceObject {
 public:
 
 	/** Returns the number of bytes required for the entire resource. */
-    VkDeviceSize getByteCount() { return _byteCount; }
+    VkDeviceSize getByteCount() const { return _byteCount; }
 
     /** Returns the byte offset in the bound device memory. */
-    VkDeviceSize getDeviceMemoryOffset() { return _deviceMemoryOffset; }
+    VkDeviceSize getDeviceMemoryOffset() const { return _deviceMemoryOffset; }
 
 	/** Binds this resource to the specified offset within the specified memory allocation. */
 	virtual VkResult bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset);

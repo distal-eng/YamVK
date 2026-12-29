@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -51,6 +52,7 @@ enum class MVKDescriptorBindOperationCode : uint8_t {
 	BindTexture,
 	BindSampler,
 	BindImmutableSampler,
+	BindAccelerationStructure,
 	BindBufferWithLiveCheck,
 	BindBufferDynamicWithLiveCheck,
 	BindTextureWithLiveCheck,
@@ -123,7 +125,9 @@ public:
 	~MVKPipelineLayout();
 
 private:
-	bool boundsCheckBindOp(uint32_t bind, uint32_t count, uint32_t limit, const char *type);
+	/** Rejects a Metal binding range that would exceed limit. Widened to uint64_t deliberately —
+	 *  see MVKPipeline.mm: with uint32_t parameters the range check is a modular sum. */
+	bool boundsCheckBindOp(uint64_t bind, uint64_t count, uint32_t limit, const char *type);
 	MVKInlineArray<MVKDescriptorSetLayout*> _descriptorSetLayouts;
 	MVKInlineArray<MVKShaderResourceBinding> _resourceIndexOffsets;
 	uint32_t _pushConstantsLength = 0;
@@ -170,6 +174,9 @@ public:
 	/** Returns the pipeline layout used by this pipeline. */
 	MVKPipelineLayout* getLayout() const { return _layout; }
 
+	/** Returns the Vulkan pipeline create flags (including VkPipelineCreateFlags2). */
+	VkPipelineCreateFlags2 getFlags() const { return _flags; }
+
 	/** Returns whether the pipeline creation fail if a pipeline compile is required. */
 	bool shouldFailOnPipelineCompileRequired() {
 		return (getEnabledPipelineCreationCacheControlFeatures().pipelineCreationCacheControl &&
@@ -208,7 +215,6 @@ protected:
 	uint32_t _descriptorSetCount;
 	bool _stageUsesPushConstants[kMVKShaderStageCount];
 	bool _hasValidMTLPipelineStates = true;
-
 };
 
 
@@ -234,6 +240,15 @@ struct MVKPipelineStageResourceInfo {
 	MVKImplicitBufferBindings implicitBuffers;
 	bool usesPhysicalStorageBufferAddresses;
 	MVKStageResourceBits resources;
+};
+
+/** Identifies which compiled variant slot of a pipeline is active. */
+enum class MVKSamplerLoweringSlot : uint8_t {
+	Primary = 0,
+	TwinC13 = 1,
+	TwinC13Wide = 2,
+	TwinRed = 3,
+	TwinRedWide = 4,
 };
 
 /** Represents an Vulkan graphics pipeline. */
@@ -463,9 +478,38 @@ protected:
 	bool _ownsModule = false;
 };
 
+/**
+ * Shared 16-byte GPU-written 2D/heavy-RayGen bitmask slot bridging a live
+ * MVKRayTracingPipeline and its MVKPipelineCache without raw cross-pointers.
+ * GPU thread (0,0,0) ORs Observed fnIndex[0] bits (< 64) on heavy launches (>= 4096 threads);
+ * MVKPipelineCache harvests bits on vkGetPipelineCacheData / vkMergePipelineCaches / lookup.
+ */
+struct MVKRTRaygenTelemetrySlot {
+	uint64_t pipelineKey = 0;
+	uint64_t validRaygenMask = 0;
+	id<MTLBuffer> mtlBuffer = nil;	// 16-byte (2 x atomic_uint) MTLResourceStorageModeShared, retained
+	std::atomic<bool> pipelineDestroyed{false};
 
-#pragma mark -
-#pragma mark MVKPipelineCache
+	MVKRTRaygenTelemetrySlot() = default;
+	MVKRTRaygenTelemetrySlot(const MVKRTRaygenTelemetrySlot&) = delete;
+	MVKRTRaygenTelemetrySlot& operator=(const MVKRTRaygenTelemetrySlot&) = delete;
+	MVKRTRaygenTelemetrySlot(MVKRTRaygenTelemetrySlot&&) = delete;
+	MVKRTRaygenTelemetrySlot& operator=(MVKRTRaygenTelemetrySlot&&) = delete;
+
+	~MVKRTRaygenTelemetrySlot() {
+		[mtlBuffer release];
+	}
+
+	uint64_t readObservedMask() const {
+		if (!mtlBuffer) { return 0; }
+		const void* rawPtr = mtlBuffer.contents;
+		if (!rawPtr || (reinterpret_cast<uintptr_t>(rawPtr) % alignof(uint32_t)) != 0) { return 0; }
+		const auto* words = static_cast<const uint32_t*>(rawPtr);
+		uint64_t lo = __atomic_load_n(&words[0], __ATOMIC_RELAXED);
+		uint64_t hi = __atomic_load_n(&words[1], __ATOMIC_RELAXED);
+		return (lo | (hi << 32)) & validRaygenMask;
+	}
+};
 
 /** Represents a Vulkan pipeline cache. */
 class MVKPipelineCache : public MVKVulkanAPIDeviceObject {
@@ -522,6 +566,14 @@ protected:
 	std::unordered_map<MVKShaderModuleKey, MVKShaderLibraryCache*> _shaderCache;
 	size_t _dataSize = 0;
 	std::mutex _shaderCacheLock;
+	// serializeMTLBinaryArchive runs three frames below writeData(size_t*, void*)'s
+	// _shaderCacheLock and CANNOT be moved out of it (see the comment on serialization budget in
+	// writeData(ostream&, bool) — the counting pass's snapshot must be installed atomically with
+	// the count it produced). Its failure WARNING can be, and must be: reportWarning() broadcasts
+	// to app-supplied VkDebugUtilsMessenger callbacks, i.e. arbitrary app code, under a lock
+	// vkGetPipelineCacheData/vkMergePipelineCaches also take. Written under the lock, drained and
+	// reported by writeData(size_t*, void*) after the scope ends.
+	std::string _deferredArchiveWarning;
 	bool _isExternallySynchronized = false;
 	bool _isMergeInternallySynchronized = false;
 };
@@ -561,6 +613,8 @@ protected:
 	bool compileComplete(id<MTLRenderPipelineState> pipelineState, NSError *error);
 
 	id<MTLRenderPipelineState> _mtlRenderPipelineState = nil;
+	id<MTLBinaryArchive> _asyncBinArch = nil;					// retained until ~MVKRenderPipelineCompiler
+	bool _asyncBinaryArchiveHit = false;
 };
 
 
@@ -598,6 +652,8 @@ protected:
 	bool compileComplete(id<MTLComputePipelineState> pipelineState, NSError *error);
 
 	id<MTLComputePipelineState> _mtlComputePipelineState = nil;
+	id<MTLBinaryArchive> _asyncBinArch = nil;
+	bool _asyncBinaryArchiveHit = false;
 };
 
 

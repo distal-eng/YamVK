@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #ifndef __SPIRVSupport_h_
 #define __SPIRVSupport_h_ 1
 
@@ -25,7 +26,7 @@
 namespace mvk {
 
 	/** Appends the SPIR-V in human-readable form to the specified log string. */
-	void logSPIRV(std::vector<uint32_t>& spirv, std::string& spvLog);
+	void logSPIRV(const std::vector<uint32_t>& spirv, std::string& spvLog);
 
 	/** Converts the SPIR-V code to an array of bytes (suitable for writing to a file). */
 	void spirvToBytes(const std::vector<uint32_t>& spv, std::vector<char>& bytes);

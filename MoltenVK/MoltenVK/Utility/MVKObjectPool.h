@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKBaseObject.h"
@@ -94,8 +95,12 @@ public:
 		if (_isPooling) { obj = nextObject(); }
 		if ( !obj ) {
 			obj = newObject();
-			_counts.created++;
-			_counts.alive++;
+			// A pool whose newObject can refuse (MVKMTLBufferAllocationPool) returns
+			// nullptr; count only what was actually created so alive/created stay reconcilable.
+			if (obj) {
+				_counts.created++;
+				_counts.alive++;
+			}
 		}
 
 		return obj;

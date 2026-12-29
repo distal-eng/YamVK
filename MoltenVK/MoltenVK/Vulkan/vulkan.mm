@@ -17,6 +17,7 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKLayers.h"
 #include "MVKInstance.h"
 #include "MVKDevice.h"
@@ -41,6 +42,7 @@
 #include "MVKSurface.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
+#include "mvk_datatypes.hpp"
 
 #include <pthread.h>
 
@@ -48,14 +50,15 @@
 #pragma mark -
 #pragma mark Vulkan call templates
 
-// Optionally log start of function calls to stderr
-static inline uint64_t MVKTraceVulkanCallStartImpl(const char* funcName) {
+// Slow path for MVKTraceVulkanCallStartImpl — out-of-line so char threadName[256] and fprintf
+// never bloat Vulkan entry-point stack frames or inhibit inlining when tracing is disabled.
+[[gnu::noinline]] static uint64_t MVKTraceVulkanCallStartSlow(const char* funcName, MVKConfigTraceVulkanCalls tvcMode) {
 
 	bool includeThread = false;
 	bool includeExit = false;
 	bool includeDuration = false;
 
-	switch (getGlobalMVKConfig().traceVulkanCalls) {
+	switch (tvcMode) {
 		case MVK_CONFIG_TRACE_VULKAN_CALLS_DURATION:
 			includeDuration = true;		// fallthrough
 		case MVK_CONFIG_TRACE_VULKAN_CALLS_ENTER_EXIT:
@@ -92,9 +95,9 @@ static inline uint64_t MVKTraceVulkanCallStartImpl(const char* funcName) {
 	return includeDuration ? mvkGetTimestamp() : 0;
 }
 
-// Optionally log end of function calls and timings to stderr
-static inline void MVKTraceVulkanCallEndImpl(const char* funcName, uint64_t startTime) {
-	switch(getGlobalMVKConfig().traceVulkanCalls) {
+// Slow path for MVKTraceVulkanCallEndImpl.
+[[gnu::noinline]] static void MVKTraceVulkanCallEndSlow(const char* funcName, MVKConfigTraceVulkanCalls tvcMode, uint64_t startTime) {
+	switch (tvcMode) {
 		case MVK_CONFIG_TRACE_VULKAN_CALLS_ENTER_EXIT:
 		case MVK_CONFIG_TRACE_VULKAN_CALLS_ENTER_EXIT_THREAD_ID:
 			fprintf(stderr, "[mvk-trace] } %s\n", funcName);
@@ -108,8 +111,25 @@ static inline void MVKTraceVulkanCallEndImpl(const char* funcName, uint64_t star
 	}
 }
 
-#define MVKTraceVulkanCallStart()	uint64_t tvcStartTime = MVKTraceVulkanCallStartImpl(__FUNCTION__)
-#define MVKTraceVulkanCallEnd()		MVKTraceVulkanCallEndImpl(__FUNCTION__, tvcStartTime)
+// Optionally log start of function calls to stderr
+static inline uint64_t MVKTraceVulkanCallStartImpl(const char* funcName, MVKConfigTraceVulkanCalls tvcMode) {
+	if (__builtin_expect(tvcMode == MVK_CONFIG_TRACE_VULKAN_CALLS_NONE, 1)) {
+		return 0;
+	}
+	return MVKTraceVulkanCallStartSlow(funcName, tvcMode);
+}
+
+// Optionally log end of function calls and timings to stderr
+static inline void MVKTraceVulkanCallEndImpl(const char* funcName, MVKConfigTraceVulkanCalls tvcMode, uint64_t startTime) {
+	if (__builtin_expect(tvcMode == MVK_CONFIG_TRACE_VULKAN_CALLS_NONE, 1)) {
+		return;
+	}
+	MVKTraceVulkanCallEndSlow(funcName, tvcMode, startTime);
+}
+
+#define MVKTraceVulkanCallStart()	const MVKConfigTraceVulkanCalls tvcMode = mvkGetTraceVulkanCalls(); \
+									uint64_t tvcStartTime = MVKTraceVulkanCallStartImpl(__FUNCTION__, tvcMode)
+#define MVKTraceVulkanCallEnd()		MVKTraceVulkanCallEndImpl(__FUNCTION__, tvcMode, tvcStartTime)
 
 // Create and configure a command of particular type.
 // If the command is configured correctly, add it to the buffer,

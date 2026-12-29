@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKInstance.h"
 #include "MVKDevice.h"
 #include "MVKQueue.h"
@@ -30,12 +31,15 @@
 #include "MVKRenderPass.h"
 #include "MVKSync.h"
 #include "MVKCommandPool.h"
+#include "MVKCommandBuffer.h"
+#include "mvk_datatypes.hpp"
+#include "MVKMTLBufferAllocation.h"		// mvkCreate/DestroyDeviceEmergencyRegions
 #include "MVKFoundation.h"
 #include "MVKStrings.h"
+#include "MVKDescriptorSet.h"
 #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
 
 #import "CAMetalLayer+MoltenVK.h"
-
 #include <sys/stat.h>
 #include <cmath>
 
@@ -3254,7 +3258,6 @@ bool MVKPhysicalDevice::isAMDRDNAGPU() {
 // Since this is a uint8_t array, use Big-Endian byte ordering,
 // so a hex dump of the array is human readable in its parts.
 void MVKPhysicalDevice::initPipelineCacheUUID() {
-
 	// Clear the UUID
 	mvkClear(&_properties.pipelineCacheUUID, VK_UUID_SIZE);
 
@@ -3275,7 +3278,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	// Next 4 bytes contains flags based on enabled Metal features that
 	// might affect the contents of the pipeline cache (mostly MSL content).
 	uint32_t mtlFeatures = 0;
-	mtlFeatures |= _isUsingMetalArgumentBuffers << 0;
+	mtlFeatures |= (_isUsingMetalArgumentBuffers ? 1u : 0u) << 0;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(mtlFeatures);
 	uuidComponentOffset += sizeof(mtlFeatures);
 }
@@ -4740,6 +4743,8 @@ void MVKDevice::logPerformanceSummary() {
 	logDuration(pipelineCache.readPipelineCache);
 	logDuration(pipelineCache.writePipelineCache);
 	logByteCount(device.gpuMemoryAllocated);
+	logDuration(device.commandPoolReleasingResets);
+	logDuration(device.mtlCommandBufferGPUExecution);
 #undef logDuration
 #undef logByteCount
 }
@@ -4767,6 +4772,8 @@ const char* MVKDevice::getActivityPerformanceDescription(MVKPerformanceTracker& 
 	ifActivityReturnName(queue.presentSwapchains,                  "Present swapchains in on GPU");
 	ifActivityReturnName(queue.frameInterval,                      "Frame interval");
 	ifActivityReturnName(device.gpuMemoryAllocated,                "GPU memory allocated");
+	ifActivityReturnName(device.commandPoolReleasingResets,        "vkResetCommandPool(RELEASE_RESOURCES)");
+	ifActivityReturnName(device.mtlCommandBufferGPUExecution,      "MTLCommandBuffer GPU execution span");
 	return                                                         "Unknown performance activity";
 #undef ifActivityReturnName
 }
@@ -4911,14 +4918,21 @@ id<MTLSamplerState> MVKDevice::getDefaultMTLSamplerState() {
 
 id<MTLBuffer> MVKDevice::getDummyBlitMTLBuffer() {
 	if ( !_dummyBlitMTLBuffer ) {
-
-		// Lock and check again in case another thread has created the buffer.
-		lock_guard<mutex> lock(_rezLock);
-		if ( !_dummyBlitMTLBuffer ) {
-			@autoreleasepool {
-				_dummyBlitMTLBuffer = [_physicalDevice->_mtlDevice newBufferWithLength: 1 options: MTLResourceStorageModePrivate];
+		bool refused = false;
+		{
+			// Lock and check again in case another thread has created the buffer.
+			lock_guard<mutex> lock(_rezLock);
+			if ( !_dummyBlitMTLBuffer ) {
+				@autoreleasepool {
+					_dummyBlitMTLBuffer = [_physicalDevice->_mtlDevice newBufferWithLength: 1 options: MTLResourceStorageModePrivate];
+				}
+				refused = !_dummyBlitMTLBuffer;
 			}
 		}
+		// Three callers bind this straight into acceleration-structure descriptors; a nil there is a
+		// Metal validation error, not a crash in this code, but it must be REPORTED — after the
+		// unlock, never under _rezLock.
+		if (refused) { reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Could not allocate the 1-byte dummy blit buffer."); }
 	}
 	return _dummyBlitMTLBuffer;
 }

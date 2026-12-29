@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -104,6 +105,28 @@ public:
                     _queryElementCount(queryElementCount) {}
 
 protected:
+	/**
+	 * Clamps [firstQuery, firstQuery + queryCount) to the pool's own query extent, in place.
+	 *
+	 * ⚠ THE SUBTRACTING FORM IS LOAD-BEARING, NOT STYLE. `firstQuery + queryCount > size` is a
+	 * uint32_t sum that WRAPS modulo 2^32 before the comparison, so firstQuery = 0xFFFFFFFF with
+	 * queryCount = 1 passes any summed guard. Clamping firstQuery FIRST makes the subtraction on
+	 * the second line total over every uint32_t input. This is the idiom getResults() and
+	 * writeHostResults() already use (MVKQueryPool.mm:87-88 and :126-127); the query-pool reset
+	 * and copy paths did not, and grew wild-memset and out-of-bounds-read defects as a result.
+	 *
+	 * Queries beyond the pool are invalid usage. Clamping keeps an application bug an application
+	 * bug rather than promoting it to a driver crash or an out-of-bounds read handed to the GPU.
+	 *
+	 * _availability is sized once by the constructor and never resized, so its size() is a
+	 * constant and needs no lock; callers that touch the elements still take _availabilityLock.
+	 */
+	void clampQueryRange(uint32_t& firstQuery, uint32_t& queryCount) {
+		uint32_t poolCount = (uint32_t)_availability.size();
+		if (firstQuery > poolCount) { firstQuery = poolCount; }
+		if (queryCount > poolCount - firstQuery) { queryCount = poolCount - firstQuery; }
+	}
+
 	bool areQueriesHostAvailable(uint32_t firstQuery, uint32_t endQuery);
 	virtual NSData* getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) { return nil; }
     VkResult getResult(uint32_t query, NSData* srcData, uint32_t srcDataQueryOffset, void* pDstData, VkQueryResultFlags flags);
@@ -129,6 +152,7 @@ protected:
 	};
 
 	MVKSmallVector<Status, kMVKDefaultQueryCount> _availability;
+	MVKSmallVector<uint32_t, kMVKDefaultQueryCount> _queryGenerations;
 	MVKSmallVector<DeferredCopy, 4> _deferredCopies;
 	uint32_t _queryElementCount;
 	std::mutex _availabilityLock;

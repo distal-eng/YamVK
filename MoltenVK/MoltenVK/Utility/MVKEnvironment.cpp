@@ -16,9 +16,11 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKEnvironment.h"
 #include "MVKOSExtensions.h"
 #include "MVKFoundation.h"
+#include <mutex>
 
 
 #pragma mark Support functions
@@ -96,14 +98,48 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 
 #pragma mark Load global configuration from environment variables
 
-static bool _mvkGlobalConfigInitialized = false;
+std::atomic<bool> _mvkGlobalConfigInitialized{false};
+std::atomic<MVKConfigTraceVulkanCalls> _mvkTraceVulkanCalls{MVK_CONFIG_TRACE_VULKAN_CALLS_NONE};
+MVKConfiguration _globalMVKConfig;
+static std::string _globalMVKConfigStringHolders[kMVKConfigurationStringCount] = {};
+static std::once_flag _mvkGlobalConfigInitOnce;
+static std::mutex _mvkGlobalConfigMutex;
+
+static void mvkSetGlobalConfigLocked(const MVKConfiguration& srcMVKConfig) {
+	mvkSetConfig(_globalMVKConfig, srcMVKConfig, _globalMVKConfigStringHolders);
+	_mvkTraceVulkanCalls.store(_globalMVKConfig.traceVulkanCalls, std::memory_order_relaxed);
+}
+
 static void mvkInitGlobalConfigFromEnvVars() {
 	static_assert(getExpectedMVKConfigurationSize() == sizeof(MVKConfiguration), "MVKConfigMembers.def does not match the members of MVKConfiguration.");
 
-	_mvkGlobalConfigInitialized = true;
-
 	MVKConfiguration evCfg;
-	std::string evGPUCapFileStrObj;
+
+	// the driver ⚠ ONE HOLDER PER STRING MEMBER — NOT ONE SHARED HOLDER.
+	// This used to pass a single std::string to every MVK_CONFIG_MEMBER_STRING expansion.
+	// mvkGetEnvVarString() returns holder.c_str() AFTER overwriting the holder, so with two
+	// or more string variables set, every earlier member ended up pointing at the LAST one's
+	// text — and, because reassigning a std::string can reallocate, the earlier pointers
+	// could dangle outright rather than merely read wrong.
+	//
+	// It stayed invisible upstream because upstream sets one string variable. This fork added
+	// three more (shaderDumpDir, shaderSubstDir, spoofDeviceName), and .def order puts
+	// spoofDeviceName LAST — so on a machine spoofing a device name, MVK_CONFIG_SHADER_SUBST_DIR
+	// read back as the spoofed name. The proof sat on disk unexplained for days: the shader
+	// substitution's marker files were written into a directory literally named
+	// "NVIDIA GeForce RTX 4080" under the game's install.
+	//
+	// This is the true cause of what this driver recorded as "getMVKConfig is empty under
+	// the translation layer". It was never the translation layer, never the
+	// environment delivery, and not environment-specific — it reproduces anywhere two string
+	// config variables are set at once. The getenv-based instruments those commits switched to
+	// still work and are staying, but their stated reason was wrong.
+	//
+	// mvkSetConfig() below already does this correctly, indexing a holder per member and
+	// asserting the count — this path simply did not follow it. Gated by regression
+	// "config strings do not alias".
+	std::string evStrHolders[kMVKConfigurationStringCount];
+	uint32_t evStrIdx = 0;
 
 #define STR(name) #name
 
@@ -111,9 +147,14 @@ static void mvkInitGlobalConfigFromEnvVars() {
 	evCfg.member = (mbrType)mvkGetEnvVarNumber(STR(MVK_CONFIG_##name), MVK_CONFIG_##name);
 
 #define MVK_CONFIG_MEMBER_STRING(member, mbrType, name) \
-	evCfg.member = mvkGetEnvVarString(STR(MVK_CONFIG_##name), evGPUCapFileStrObj, MVK_CONFIG_##name);
+	evCfg.member = mvkGetEnvVarString(STR(MVK_CONFIG_##name), evStrHolders[evStrIdx++], MVK_CONFIG_##name);
 
 #include "MVKConfigMembers.def"
+
+	// Same invariant mvkSetConfig() asserts: every string member got its own holder. If a new
+	// MVK_CONFIG_MEMBER_STRING is added without bumping kMVKConfigurationStringCount, this
+	// catches it here rather than through a member silently reading another's text.
+	assert(evStrIdx == kMVKConfigurationStringCount);
 
 	// At this point, debugMode has been set by env var MVK_CONFIG_DEBUG.
 	// MVK_CONFIG_DEBUG replaced the deprecataed MVK_DEBUG env var, so for 
@@ -141,23 +182,26 @@ static void mvkInitGlobalConfigFromEnvVars() {
 		evCfg.activityPerformanceLoggingStyle = MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_IMMEDIATE;
 	}
 
-	mvkSetGlobalConfig(evCfg);
+	{
+		std::lock_guard<std::mutex> lock(_mvkGlobalConfigMutex);
+		mvkSetGlobalConfigLocked(evCfg);
+	}
+	_mvkGlobalConfigInitialized.store(true, std::memory_order_release);
 }
-
-static MVKConfiguration _globalMVKConfig;
-static std::string _globalMVKConfigStringHolders[kMVKConfigurationStringCount] = {};
 
 // Returns the MoltenVK config, lazily initializing it if necessary.
 // We initialize lazily instead of in a library constructor function to
 // ensure the NSProcessInfo environment is available when called upon.
-const MVKConfiguration& getGlobalMVKConfig() {
-	if ( !_mvkGlobalConfigInitialized ) {
-		mvkInitGlobalConfigFromEnvVars();
-	}
+[[gnu::noinline]] const MVKConfiguration& mvkGetGlobalConfigSlow() {
+	std::call_once(_mvkGlobalConfigInitOnce, mvkInitGlobalConfigFromEnvVars);
 	return _globalMVKConfig;
 }
 
+// Runtime callers of deprecated vkSetMoltenVKConfigurationMVK must externally synchronize
+// with readers of full MVKConfiguration; traceVulkanCalls is mirrored atomically for hot entry points.
 void mvkSetGlobalConfig(const MVKConfiguration& srcMVKConfig) {
-	mvkSetConfig(_globalMVKConfig, srcMVKConfig, _globalMVKConfigStringHolders);
+	std::call_once(_mvkGlobalConfigInitOnce, mvkInitGlobalConfigFromEnvVars);
+	std::lock_guard<std::mutex> lock(_mvkGlobalConfigMutex);
+	mvkSetGlobalConfigLocked(srcMVKConfig);
 }
 

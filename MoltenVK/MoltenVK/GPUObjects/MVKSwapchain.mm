@@ -16,10 +16,12 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKSurface.h"
 #include "MVKSwapchain.h"
 #include "MVKImage.h"
 #include "MVKQueue.h"
+#include "MVKSync.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKWatermark.h"

@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 
@@ -26,7 +27,42 @@
 
 class MVKMTLBufferAllocationPool;
 
+/**
+ * The floor on the emergency region (DEVICE-owned since ). The region is sized
+ * max(this, mtlBufferAlignment) so an alignment-sized request always fits.
+ *
+ * 64 KiB is not arbitrary: it is the largest vkCmdUpdateBuffer this driver can be asked for
+ * (VUID-vkCmdUpdateBuffer-dataSize-00037 caps dataSize at 65536), so MVKCmdUpdateBuffer — the
+ * one direct consumer outside getTempMTLBuffer() — is ALWAYS servable. Requests above it are
+ * refused exactly as before and are registered residue; they cannot be bounded statically,
+ * because MVKCmdDraw.mm's vertex-output request alone is vertexCount x 4 x 124 bytes.
+ */
+static const NSUInteger kMVKEmergencyRegionLength = 64 * KIBI;
 
+
+#pragma mark -
+#pragma mark Emergency regions
+
+/**
+ * create the VkDevice's emergency temp-buffer regions, one per
+ * MVKEmergencyRegionRole, and report the region length. Called once, from MVKDevice's constructor
+ * -- i.e. at vkCreateDevice, EARLIER AND SAFER than the pool-creation moment it replaces, because
+ * The load-bearing property is that the region is obtained while memory is still available and
+ * not under the pressure that is refusing pool buffers.
+ *
+ * allocator allocates its own, restoring the shape on the same binary). `*pLength` is 0 in
+ * the last case. It lives here rather than in MVKDevice.mm so that the getenv-once knob statics,
+ * the two accounting atomics and the one newBufferWithLength site stay in one file.
+ */
+void mvkCreateDeviceEmergencyRegions(MVKDevice* device, id<MTLBuffer>* pBuffers, NSUInteger* pLength);
+
+/** the ~MVKDevice half of the above. Nil entries are skipped; every entry is nulled. */
+void mvkDestroyDeviceEmergencyRegions(MVKDevice* device, id<MTLBuffer>* pBuffers, NSUInteger length);
+
+/**
+ * of the emergency regions on the same binary for diagnostic comparison.
+ * diagnostic toggle -- a previous build is no control for behavior that shipped with the fix.
+ */
 #pragma mark -
 #pragma mark MVKMTLBufferAllocation
 
@@ -50,6 +86,15 @@ public:
     /** Returns the pool whence this object was created. */
     MVKMTLBufferAllocationPool* getPool() const { return _pool; }
 
+    /**
+     * Returns whether this is an allocator's shared EMERGENCY region rather than a
+     * pooled allocation. An emergency allocation is owned by the MVKMTLBufferAllocator, is
+     * never returned to a pool, and is handed out only after a real allocation was refused —
+     * so its contents are shared with whatever else was refused in the same submission, and
+     * that submission is reported VK_ERROR_OUT_OF_DEVICE_MEMORY.
+     */
+    bool isEmergency() const { return _isEmergency; }
+
 	/** Returns this object back to the pool that created it. */
     void returnToPool();
 
@@ -58,13 +103,15 @@ public:
                            id<MTLBuffer> mtlBuffer,
                            NSUInteger offset,
                            NSUInteger length,
-                           uint64_t poolIndex) : _mtlBuffer(mtlBuffer), _offset(offset), _length(length), _pool(pool), _poolIndex(poolIndex) {}
+                           uint64_t poolIndex,
+                           bool isEmergency = false) : _mtlBuffer(mtlBuffer), _offset(offset), _length(length), _pool(pool), _poolIndex(poolIndex), _isEmergency(isEmergency) {}
 
 protected:
     friend class MVKMTLBufferAllocationPool;
 
     MVKMTLBufferAllocationPool* _pool;
     uint64_t _poolIndex;
+    bool _isEmergency;
 };
 
 
@@ -103,7 +150,7 @@ protected:
     void returnAllocationUnlocked(MVKMTLBufferAllocation* ba);
     void returnAllocation(MVKMTLBufferAllocation* ba);
 	uint32_t calcMTLBufferAllocationCount();
-    void addMTLBuffer();
+    bool addMTLBuffer();	// false = Metal refused the allocation; the pool is left untouched
 
     NSUInteger _nextOffset;
     NSUInteger _allocationLength;
@@ -159,6 +206,22 @@ protected:
 	MVKSmallVector<MVKMTLBufferAllocationPool*, 32> _regionPools;
     NSUInteger _maxAllocationLength;
 	bool _isThreadSafe;
+
+	// the emergency region, obtained by a DIRECT MTLDevice buffer allocation — while memory
+	// is still available — and NOT through MVKMTLBufferAllocationPool::addMTLBuffer(),
+	// load-bearing: the region survives the pressure that is refusing pool buffers, and that one
+	// knob therefore produces the pre-fix crash and the post-fix survive in the SAME gate arm.
+	//
+	// the MTLBuffer is now owned by the MVKDevice and BORROWED here, so N command pools cost
+	// one region set instead of N. `_ownedEmergencyMTLBuffer` is non-nil ONLY in the two cases
+	// diagnostic) and a storage mode the device's role table does not carry — and it is the
+	// only one this destructor may release. `_emergencyAlloc` stays per-allocator either way: its
+	// `_pool` must be one of THIS allocator's region pools, because
+	// MVKMTLBufferAllocation::getVulkanAPIObject() dereferences it.
+	id<MTLBuffer> _ownedEmergencyMTLBuffer = nil;
+	uint32_t _emergencyOwnRole = 0;			// the MVKEmergencyRegionRole this allocator borrows or owns; accounting only
+	MVKMTLBufferAllocation* _emergencyAlloc = nullptr;
+	NSUInteger _emergencyRegionLength = 0;
 
 };
 

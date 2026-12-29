@@ -16,8 +16,13 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 
 
 #define CASE_STRINGIFY(V)  case V: return #V
@@ -55,11 +60,18 @@ const char* mvkVkCommandName(MVKCommandUse cmdUse) {
 		case kMVKCommandUseDispatch:                     return "vkCmdDispatch";
 		case kMVKCommandUseTessellationVertexTessCtl:    return "vkCmdDraw (vertex and tess control stages)";
 		case kMVKCommandUseDrawIndirectConvertBuffers:   return "vkCmdDrawIndirect (convert indirect buffers)";
+		case kMVKCommandUseIndirectCountPrep:            return "vkCmdDrawIndirectCount (prep hoisted to pass start)";
 		case kMVKCommandUseCopyQueryPoolResults:         return "vkCmdCopyQueryPoolResults";
 		case kMVKCommandUseAccumOcclusionQuery:          return "Post-render-pass occlusion query accumulation";
 		case kMVKCommandConvertUint8Indices:             return "Convert Uint8 indices to Uint16";
 		case kMVKCommandUseRecordGPUCounterSample:       return "Record GPU Counter Sample";
-		default:                                         return "Unknown Vulkan command";
+        case kMVKCommandUseBuildAccelerationStructureConvertBuffers: return "vkCmdBuildAccelerationStructure (convert instance buffers)";
+        case kMVKCommandUseBuildAccelerationStructure:               return "vkCmdBuildAccelerationStructure";
+        case kMVKCommandUseCopyAccelerationStructure:                return "vkCmdCopyAccelerationStructure";
+        case kMVKCommandUseCopyAccelerationStructureToMemory:        return "vkCmdCopyAccelerationStructureToMemory";
+        case kMVKCommandUseCopyMemoryToAccelerationStructure:        return "vkCmdCopyMemoryToAccelerationStructure";
+        case kMVKCommandUseWriteAccelerationStructuresProperties:    return "vkCmdWriteAccelerationStructureProperties";
+		default:                                                     return "Unknown Vulkan command";
 	}
 }
 
@@ -155,5 +167,123 @@ void mvkFlipVertically(void* rowMajorData, uint32_t rowCount, size_t bytesPerRow
 		memcpy(upperRow, lowerRow, bytesPerRow);
 		memcpy(lowerRow, tmpRow, bytesPerRow);
 	}
+}
+
+
+#pragma mark -
+#pragma mark Present-order observability file append helpers
+
+static int mvkOpenPresentObsAppendFD(const char* obsPath) {
+	int fd = -1;
+	do {
+		fd = ::open(obsPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
+
+static bool mvkWriteAllExactOrAbort(int fd, const char* data, size_t len) {
+	ssize_t written = -1;
+	do {
+		written = ::write(fd, data, len);
+	} while (written < 0 && errno == EINTR);
+	// Never retry a short write on an O_APPEND fd: retrying appends the remainder after another
+	// thread's concurrent write and recreates mid-line/mid-block splicing.
+	return written == (ssize_t)len;
+}
+
+void mvkAppendPresentObsBlock(const char* obsPath, const char* data, size_t len) {
+	if (!obsPath || !*obsPath || !data || len == 0u) { return; }
+	int fd = mvkOpenPresentObsAppendFD(obsPath);
+	if (fd < 0) { return; }
+	(void)mvkWriteAllExactOrAbort(fd, data, len);
+	::close(fd);
+}
+
+void mvkAppendPresentObsBytes(const char* obsPath, const char* data, size_t len) {
+	if (!obsPath || !*obsPath || !data || len == 0u) { return; }
+	int fd = mvkOpenPresentObsAppendFD(obsPath);
+	if (fd < 0) { return; }
+
+	size_t pos = 0;
+	while (pos < len) {
+		const size_t maxLimit = std::min<size_t>(pos + 512u, len);
+		size_t chunkEnd = std::string::npos;
+		for (size_t i = maxLimit; i > pos; i--) {
+			if (data[i - 1u] == '\n') {
+				chunkEnd = i;
+				break;
+			}
+		}
+		if (chunkEnd == std::string::npos) {
+			if (maxLimit < len) {
+				const void* nl = memchr(data + maxLimit, '\n', len - maxLimit);
+				chunkEnd = nl ? (size_t)((const char*)nl - data) + 1u : len;
+			} else {
+				chunkEnd = len;
+			}
+		}
+		if (!mvkWriteAllExactOrAbort(fd, data + pos, chunkEnd - pos)) {
+			::close(fd);
+			return;
+		}
+		pos = chunkEnd;
+	}
+	::close(fd);
+}
+
+void mvkAppendPresentObsVFmt(const char* obsPath, const char* fmt, va_list args) {
+	if (!obsPath || !*obsPath || !fmt) { return; }
+	char stackBuf[512];
+	va_list argsCopy;
+	va_copy(argsCopy, args);
+	int n = vsnprintf(stackBuf, sizeof(stackBuf), fmt, args);
+	if (n > 0) {
+		if ((size_t)n < sizeof(stackBuf)) {
+			va_end(argsCopy);
+			mvkAppendPresentObsBytes(obsPath, stackBuf, (size_t)n);
+			return;
+		}
+		std::string heapBuf((size_t)n + 1u, '\0');
+		int n2 = vsnprintf(&heapBuf[0], (size_t)n + 1u, fmt, argsCopy);
+		va_end(argsCopy);
+		if (n2 > 0) {
+			mvkAppendPresentObsBytes(obsPath, heapBuf.data(), std::min<size_t>((size_t)n2, (size_t)n));
+		}
+		return;
+	}
+	va_end(argsCopy);
+}
+
+void mvkAppendPresentObsFmt(const char* obsPath, const char* fmt, ...) {
+	if (!obsPath || !*obsPath || !fmt) { return; }
+	va_list args;
+	va_start(args, fmt);
+	mvkAppendPresentObsVFmt(obsPath, fmt, args);
+	va_end(args);
+}
+
+void mvkAppendStringFmt(std::string& dst, const char* fmt, ...) {
+	if (!fmt) { return; }
+	char stackBuf[512];
+	va_list args, argsCopy;
+	va_start(args, fmt);
+	va_copy(argsCopy, args);
+	int n = vsnprintf(stackBuf, sizeof(stackBuf), fmt, args);
+	va_end(args);
+	if (n > 0) {
+		if ((size_t)n < sizeof(stackBuf)) {
+			dst.append(stackBuf, (size_t)n);
+		} else {
+			size_t oldSize = dst.size();
+			dst.resize(oldSize + (size_t)n + 1u);
+			int n2 = vsnprintf(&dst[oldSize], (size_t)n + 1u, fmt, argsCopy);
+			if (n2 > 0) {
+				dst.resize(oldSize + std::min<size_t>((size_t)n2, (size_t)n));
+			} else {
+				dst.resize(oldSize);
+			}
+		}
+	}
+	va_end(argsCopy);
 }
 

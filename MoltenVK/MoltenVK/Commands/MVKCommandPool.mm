@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKCommandPool.h"
 #include "MVKCommandBuffer.h"
 #include "MVKImage.h"
@@ -83,7 +84,8 @@ id<MTLCommandBuffer> MVKCommandPool::getMTLCommandBuffer(MVKCommandUse cmdUse, u
 
 // Clear the command type pool member variables.
 void MVKCommandPool::trim() {
-#	define MVK_CMD_TYPE_POOL(cmdType)  _cmd ##cmdType ##Pool.clear();
+#	define MVK_CMD_TYPE_POOL(cmdType)       _cmd ##cmdType ##Pool.clear();
+#	define MVK_CMD_TYPE_POOL_TAIL(cmdType)  MVK_CMD_TYPE_POOL(cmdType)
 #	include "MVKCommandTypePools.def"
 }
 
@@ -103,6 +105,10 @@ MVKCommandPool::MVKCommandPool(MVKDevice* device,
 	_commandBufferPool(device, usePooling),
 	_commandEncodingPool(this),
 	_queueFamilyIndex(pCreateInfo->queueFamilyIndex)
+#	define MVK_CMD_TYPE_POOL(cmdType)
+#	define MVK_CMD_TYPE_POOL_LAST(cmdType)
+#	define MVK_CMD_TYPE_POOL_TAIL(cmdType)  , _cmd ##cmdType ##Pool(usePooling)
+#	include "MVKCommandTypePools.def"
 {}
 
 MVKCommandPool::~MVKCommandPool() {
@@ -120,6 +126,6 @@ MVKCommandPool::~MVKCommandPool() {
 MVKCommandTypePool<MVKCommand>* MVKCmd ##cmdType ::getTypePool(MVKCommandPool* cmdPool) {	\
 	return (MVKCommandTypePool<MVKCommand>*)&cmdPool->_cmd  ##cmdType ##Pool;				\
 }
+#define MVK_CMD_TYPE_POOL_TAIL(cmdType)  MVK_CMD_TYPE_POOL(cmdType)
+#define MVK_CMD_TYPE_POOL_TAIL_CUSTOM_GET(cmdType)
 #include "MVKCommandTypePools.def"
-
-

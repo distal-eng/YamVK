@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKBuffer.h
  *
@@ -22,6 +23,16 @@
 #include "MVKCommandBuffer.h"
 
 class MVKCommandEncoder;
+
+/**
+ * The sparse block size reported for buffers created with sparse binding/residency flags.
+ * For a sparse resource, VkMemoryRequirements::alignment IS the sparse block size — engines
+ * size their virtual-memory page pools from it, so reporting an ordinary buffer alignment
+ * (256 B) makes those pools thousands of times too small (id Tech 8 livelocked on exactly
+ * this). 64 KiB is the near-universal desktop value engines are tuned for.
+ * See internal architecture.
+ */
+static constexpr VkDeviceSize kMVKSparseBufferBlockSize = 64 * KIBI;
 
 
 #pragma mark MVKBuffer
@@ -95,11 +106,9 @@ protected:
 
 	VkBufferUsageFlags2 _usage;
 	id<MTLBuffer> _mtlBuffer = nil;
+	std::atomic<uint64_t> _gpuAddress{0};
     std::mutex _lock;
 };
-
-
-#pragma mark MVKBufferView
 
 /** Represents a Vulkan buffer view. */
 class MVKBufferView : public MVKVulkanAPIDeviceObject {

@@ -16,8 +16,11 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKSync.h"
 #include "MVKFoundation.h"
+#include "MVKOSExtensions.h"
+#include <mach/mach_time.h>
 
 using namespace std;
 
@@ -78,6 +81,93 @@ bool MVKSemaphoreImpl::wait(uint64_t timeout, bool reserveAgain) {
 MVKSemaphoreImpl::~MVKSemaphoreImpl() {
     // Acquire the lock to ensure proper ordering.
     lock_guard<mutex> lock(_lock);
+}
+
+
+#pragma mark -
+#pragma mark Presenting-thread accounting (T records)
+
+
+static const mach_timebase_info_data_t& mvkApiTimebase() {
+	static const mach_timebase_info_data_t tb = [] {
+		mach_timebase_info_data_t info = { 1, 1 };
+		mach_timebase_info(&info);
+		if (info.denom == 0) { info.numer = 1; info.denom = 1; }
+		return info;
+	}();
+	return tb;
+}
+
+static inline double mvkApiTicksToMs(uint64_t ticks, const mach_timebase_info_data_t& tb) {
+	return ((double)ticks * (double)tb.numer) / ((double)tb.denom * 1.0e6);
+}
+
+std::atomic<int8_t> _mvkApiAcctArmedState{-1};
+
+namespace {
+	// Per-thread 128B-aligned slot (one Apple Silicon cache line per writer) eliminating cross-core
+	// ldadd contention on hot polling entry points (e.g. 14-thread vkWaitForFences timeout=0).
+	// Slots are never freed while the dylib is loaded; retired threads flip `active` to false so
+	// future short-lived threads reclaim inactive slots without losing monotonic cumTicks/cumCalls.
+	struct alignas(128) MVKApiThreadSlot {
+		uint64_t frameTicks[kMVKApiBucketCount];
+		uint32_t frameCalls = 0;
+		uint64_t frameStartNs = 0;
+
+		std::atomic<uint64_t> cumTicks[kMVKApiBucketCount];
+		std::atomic<uint64_t> cumCalls{0};
+
+		std::atomic<bool> active{false};
+		MVKApiThreadSlot* next = nullptr;
+
+		MVKApiThreadSlot() {
+			for (int i = 0; i < kMVKApiBucketCount; i++) {
+				frameTicks[i] = 0;
+				cumTicks[i].store(0, std::memory_order_relaxed);
+			}
+		}
+	};
+
+	static std::atomic<MVKApiThreadSlot*> _mvkApiSlotHead{nullptr};
+
+	static MVKApiThreadSlot* mvkAcquireApiThreadSlot() {
+		MVKApiThreadSlot* cur = _mvkApiSlotHead.load(std::memory_order_acquire);
+		while (cur) {
+			bool expected = false;
+			if (!cur->active.load(std::memory_order_relaxed) &&
+			    cur->active.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+				// Reset only the per-thread presenting-frame window; cumTicks/cumCalls stay monotonic.
+				for (int i = 0; i < kMVKApiBucketCount; i++) { cur->frameTicks[i] = 0; }
+				cur->frameCalls = 0;
+				cur->frameStartNs = 0;
+				return cur;
+			}
+			cur = cur->next;
+		}
+		auto* slot = new MVKApiThreadSlot();
+		slot->active.store(true, std::memory_order_relaxed);
+		MVKApiThreadSlot* head = _mvkApiSlotHead.load(std::memory_order_relaxed);
+		do {
+			slot->next = head;
+		} while (!_mvkApiSlotHead.compare_exchange_weak(head, slot, std::memory_order_release, std::memory_order_relaxed));
+		return slot;
+	}
+
+	// Store slot pointer and retired flag in trivial POD thread_local scalars so any
+	// blocking Vulkan call made from another thread_local / pthread_key destructor after
+	// _mvkApiSlotGuard is destroyed never accesses a destroyed C++ object ([basic.life]).
+	static thread_local MVKApiThreadSlot* _mvkApiSlot = nullptr;
+	static thread_local bool _mvkApiSlotRetired = false;
+
+	struct MVKApiThreadSlotTeardown {
+		~MVKApiThreadSlotTeardown() {
+			_mvkApiSlotRetired = true;
+			if (_mvkApiSlot) {
+				_mvkApiSlot->active.store(false, std::memory_order_release);
+				_mvkApiSlot = nullptr;
+			}
+		}
+	};
 }
 
 

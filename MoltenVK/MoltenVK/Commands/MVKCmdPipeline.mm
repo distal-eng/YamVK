@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKCmdPipeline.mm
  *
@@ -17,6 +18,7 @@
  */
 
 #include "MVKCmdPipeline.h"
+#include "MVKCmdRendering.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCommandPool.h"
 #include "MVKImage.h"
@@ -595,3 +597,4 @@ void MVKCmdWaitEvents<N>::encode(MVKCommandEncoder* cmdEncoder) {
 
 template class MVKCmdWaitEvents<1>;
 template class MVKCmdWaitEvents<8>;
+

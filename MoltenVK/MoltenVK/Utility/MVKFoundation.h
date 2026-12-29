@@ -17,17 +17,93 @@
  */
 
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 
 #include "MVKEnvironment.h"
 #include <algorithm>
 #include <cassert>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <os/lock.h>
+#include <shared_mutex>
 #include <string>
 #include <cassert>
 #include <simd/simd.h>
 #include <type_traits>
+
+
+#pragma mark Test knobs
+
+/**
+ * Returns whether a `MVK_<AREA>_TEST_<WHAT>` knob's raw getenv() string arms it: NUMERIC
+ * semantics, so only a value that parses to a non-zero number is on. `1`, `0x2`, `07` arm it;
+ * unset, `0`, `0x0`, `00`, and every non-numeric string (`false`, `no`, `off`, `yes`, `true`)
+ * leave it off.
+ *
+ * WHY THIS EXISTS: the driver's boolean test knobs had grown TWO
+ * predicates that disagree:
+ *
+ *     s && *s && strcmp(s, "0") != 0     33 sites   "any non-empty string other than 0"
+ *     s && strtoul(s, nullptr, 0) != 0    5 sites   "a non-zero number"
+ *
+ * For `0x0`, `false`, `no` and `00` the first form returns TRUE. So
+ * 0xAB and faults the process. Using the strict predicate avoids accepting arbitrary non-empty
+ * strings as true, which is why the
+ * fix is a shared function rather than a corrected paragraph: a template can be copied wrong.
+ *
+ * The numeric semantics are the strictly safer of the two and cost nothing: re-measured before
+ * the conversion, EVERY value any knob is set to anywhere in Tests/ or Scripts/ is already
+ * numeric (1, 5, 7, 8, 10, 30), so no existing arm changed meaning.
+ *
+ * ⚠ KEEP THE getenv("MVK_...") STRING LITERAL AT THE CALL SITE. Two gates harvest knobs by that
+ * exact shape — production configuration builds the production
+ * deny list from the NAME, and tests keys its bijection on the CALL
+ * SITE. A helper taking the knob's name as a parameter would hide it from both. Pass the
+ * getenv() result in, never the name.
+ *
+ * ⚠ BOOLEAN KNOBS ONLY. Knobs whose value is a NUMBER (a count, an index, a delay) and the two
+ * that deliberately demand an exact "1" keep their own parses; they are enumerated, with
+ * reasons, in the value-knob exception table, which fails if one of them
+ * silently changes shape.
+ */
+static inline bool mvkTestKnobOn(const char* envValue) {
+	return envValue && strtoul(envValue, nullptr, 0) != 0;
+}
+
+
+#pragma mark Present-order observability file append helpers
+
+/**
+ * Appends newline-delimited observer bytes to `obsPath` via O_APPEND POSIX writes,
+ * chunking along newline boundaries (<= 512 bytes when possible, or a single complete
+ * line when one line exceeds 512 bytes) so concurrent threads never interleave mid-line.
+ * Aborts on short writes (retried only on EINTR). Must NOT be called while holding any lock.
+ */
+void mvkAppendPresentObsBytes(const char* obsPath, const char* data, size_t len);
+
+/**
+ * Appends a contiguous multi-line stateful observer block (e.g. X/X.e/X.d or L snapshot)
+ * to `obsPath` in a single O_APPEND POSIX write(2) syscall so concurrent writers cannot
+ * splice mid-block on regular files. Retried only on EINTR; aborts on any short write.
+ * Must NOT be called while holding any lock.
+ */
+void mvkAppendPresentObsBlock(const char* obsPath, const char* data, size_t len);
+
+/**
+ * Formats one or more newline-terminated observer lines into memory and appends them
+ * atomically via mvkAppendPresentObsBytes(). Must NOT be called while holding any lock.
+ */
+void mvkAppendPresentObsFmt(const char* obsPath, const char* fmt, ...) __printflike(2, 3);
+void mvkAppendPresentObsVFmt(const char* obsPath, const char* fmt, va_list args) __printflike(2, 0);
+
+/**
+ * Appends a printf-formatted fragment to an in-memory std::string buffer without any I/O.
+ */
+void mvkAppendStringFmt(std::string& dst, const char* fmt, ...) __printflike(2, 3);
 
 
 #pragma mark Math
@@ -52,6 +128,80 @@ typedef uint16_t MVKHalfFloat;
 #define GCC_CONST __attribute__((const))
 /** Indicates that a pointer does not alias any other pointers. */
 #define RESTRICT __restrict__
+
+#pragma mark -
+#pragma mark Thread-safety analysis annotations
+
+// Zero-overhead Clang Thread-Safety Analysis annotations (-Wthread-safety).
+#if defined(__clang__) && !defined(SWIG)
+#	define MVK_THREAD_ANNOTATION_ATTRIBUTE__(x) __attribute__((x))
+#else
+#	define MVK_THREAD_ANNOTATION_ATTRIBUTE__(x)
+#endif
+
+#define MVK_CAPABILITY(x)               MVK_THREAD_ANNOTATION_ATTRIBUTE__(capability(x))
+#define MVK_SCOPED_CAPABILITY           MVK_THREAD_ANNOTATION_ATTRIBUTE__(scoped_lockable)
+#define MVK_GUARDED_BY(x)               MVK_THREAD_ANNOTATION_ATTRIBUTE__(guarded_by(x))
+#define MVK_PT_GUARDED_BY(x)            MVK_THREAD_ANNOTATION_ATTRIBUTE__(pt_guarded_by(x))
+#define MVK_ACQUIRED_BEFORE(...)        MVK_THREAD_ANNOTATION_ATTRIBUTE__(acquired_before(__VA_ARGS__))
+#define MVK_ACQUIRED_AFTER(...)         MVK_THREAD_ANNOTATION_ATTRIBUTE__(acquired_after(__VA_ARGS__))
+#define MVK_REQUIRES(...)               MVK_THREAD_ANNOTATION_ATTRIBUTE__(requires_capability(__VA_ARGS__))
+#define MVK_REQUIRES_SHARED(...)        MVK_THREAD_ANNOTATION_ATTRIBUTE__(requires_shared_capability(__VA_ARGS__))
+#define MVK_ACQUIRE(...)                MVK_THREAD_ANNOTATION_ATTRIBUTE__(acquire_capability(__VA_ARGS__))
+#define MVK_ACQUIRE_SHARED(...)         MVK_THREAD_ANNOTATION_ATTRIBUTE__(acquire_shared_capability(__VA_ARGS__))
+#define MVK_RELEASE(...)                MVK_THREAD_ANNOTATION_ATTRIBUTE__(release_capability(__VA_ARGS__))
+#define MVK_RELEASE_SHARED(...)         MVK_THREAD_ANNOTATION_ATTRIBUTE__(release_shared_capability(__VA_ARGS__))
+#define MVK_EXCLUDES(...)               MVK_THREAD_ANNOTATION_ATTRIBUTE__(locks_excluded(__VA_ARGS__))
+#define MVK_RETURN_CAPABILITY(x)        MVK_THREAD_ANNOTATION_ATTRIBUTE__(lock_returned(x))
+#define MVK_ASSERT_CAPABILITY(x)        MVK_THREAD_ANNOTATION_ATTRIBUTE__(assert_capability(x))
+#define MVK_NO_THREAD_SAFETY_ANALYSIS   MVK_THREAD_ANNOTATION_ATTRIBUTE__(no_thread_safety_analysis)
+
+/**
+ * Trivially destructible 4-byte os_unfair_lock wrapper compatible with std::lock_guard,
+ * MVKUnfairLockGuard, and Clang -Wthread-safety.
+ */
+struct MVK_CAPABILITY("mutex") MVKUnfairLock {
+	os_unfair_lock _lock = OS_UNFAIR_LOCK_INIT;
+	void lock() MVK_ACQUIRE() { os_unfair_lock_lock(&_lock); }
+	void unlock() MVK_RELEASE() { os_unfair_lock_unlock(&_lock); }
+};
+static_assert(sizeof(MVKUnfairLock) == 4, "MVKUnfairLock must be a 4-byte os_unfair_lock wrapper.");
+static_assert(std::is_trivially_destructible_v<MVKUnfairLock>, "MVKUnfairLock must be trivially destructible.");
+
+/** Scoped guard for MVKUnfairLock with Clang thread-safety annotations. */
+struct MVK_SCOPED_CAPABILITY MVKUnfairLockGuard {
+	explicit MVKUnfairLockGuard(MVKUnfairLock& l) MVK_ACQUIRE(l) : _l(l) { _l.lock(); }
+	~MVKUnfairLockGuard() MVK_RELEASE() { _l.unlock(); }
+	MVKUnfairLockGuard(const MVKUnfairLockGuard&) = delete;
+	MVKUnfairLockGuard& operator=(const MVKUnfairLockGuard&) = delete;
+private:
+	MVKUnfairLock& _l;
+};
+
+/**
+ * Shared/exclusive mutex wrapper with Clang -Wthread-safety annotations, compatible with
+ * std::lock_guard<MVKSharedMutex>, std::shared_lock<MVKSharedMutex>, and lock/IO policy scanning.
+ */
+struct MVK_CAPABILITY("mutex") MVKSharedMutex {
+	std::shared_mutex _m;
+	void lock() MVK_ACQUIRE() { _m.lock(); }
+	bool try_lock() { return _m.try_lock(); }
+	void unlock() MVK_RELEASE() { _m.unlock(); }
+	void lock_shared() MVK_ACQUIRE_SHARED() { _m.lock_shared(); }
+	bool try_lock_shared() { return _m.try_lock_shared(); }
+	void unlock_shared() MVK_RELEASE_SHARED() { _m.unlock_shared(); }
+};
+
+/**
+ * Zero-cost Clang -Wthread-safety scoped shared-capability token paired with
+ * std::shared_lock<MVKSharedMutex> (which libc++ does not annotate as scoped_lockable).
+ */
+struct MVK_SCOPED_CAPABILITY MVKSharedLockCapability {
+	explicit MVKSharedLockCapability(std::shared_lock<MVKSharedMutex>&, MVKSharedMutex& m) MVK_ACQUIRE_SHARED(m) {}
+	~MVKSharedLockCapability() MVK_RELEASE() {}
+	MVKSharedLockCapability(const MVKSharedLockCapability&) = delete;
+	MVKSharedLockCapability& operator=(const MVKSharedLockCapability&) = delete;
+};
 
 #pragma mark -
 #pragma mark Vertex content structures
@@ -106,7 +256,14 @@ typedef enum : uint8_t {
 	kMVKCommandUseCopyQueryPoolResults,         /**< vkCmdCopyQueryPoolResults. */
 	kMVKCommandUseAccumOcclusionQuery,          /**< Any command terminating a Metal render pass with active visibility buffer. */
 	kMVKCommandConvertUint8Indices,             /**< Converting a Uint8 index buffer to Uint16. */
-	kMVKCommandUseRecordGPUCounterSample        /**< Any command triggering the recording of a GPU counter sample. */
+	kMVKCommandUseRecordGPUCounterSample,       /**< Any command triggering the recording of a GPU counter sample. */
+    kMVKCommandUseBuildAccelerationStructureConvertBuffers, /**< vkCmdBuildAccelerationStructure* convert instance buffers. */
+    kMVKCommandUseBuildAccelerationStructure,       /**< vkCmdBuiildAccelerationStructure - Builds an acceleration structure */
+    kMVKCommandUseCopyAccelerationStructure,        /**< vkCmdCopyAccelerationStructure- Copies an acceleration structure to another acceleration structure*/
+    kMVKCommandUseCopyAccelerationStructureToMemory,/**< vkCmdCopyAccelerationStructureToMemory - Copies and serializes an acceleration structure to a buffer*/
+    kMVKCommandUseCopyMemoryToAccelerationStructure,/**< vkCmdCopyMemoryToAccelerationStructure - Copies and deserializes an acceleration structure from a buffer*/
+    kMVKCommandUseWriteAccelerationStructuresProperties,
+	kMVKCommandUseIndirectCountPrep,            /**< vkCmdDraw*IndirectCount prep hoisted to the start of the render pass (blit ICB resets + clamp/ICB-build dispatches). */
 } MVKCommandUse;
 
 /** Represents a given stage of a graphics pipeline. */
@@ -153,13 +310,33 @@ static constexpr bool mvkIsPowerOfTwo(T value) {
  * Ensures the specified positive value is a power-of-two. Returns the specified value
  * if it is a power-of-two value. If it is not, returns the next power-of-two value
  * that is larger than the specified value is returned.
+ *
+ * ⚠ SATURATES rather than growing without bound. Above the largest power-of-two representable
+ * in T there is no larger power-of-two, so for such a value this returns that largest one —
+ * which is SMALLER than the input, the one case where the sentence above does not hold. The
+ * alternative is not a bigger answer, it is no answer: the loop used to spin forever there.
+ * A caller that indexes with the result must range-check it; maintaining power-of-two termination invariants.
  */
 template<typename T>
 static constexpr T mvkEnsurePowerOfTwo(T value) {
 	if (mvkIsPowerOfTwo(value)) { return value; }
 
+	// The largest power-of-two representable in T. Above it there IS no next power-of-two, and
+	// the loop below could not say so: `pot <<= 1` past this point wraps to zero for an unsigned
+	// T (and is undefined for a signed one), after which `pot <= value` stays true forever and
+	// the function NEVER RETURNS. That is a driver hang, not a bad answer, and it is reachable:
+	// MVKMTLBufferAllocator::acquireMTLBufferRegion (MVKMTLBufferAllocation.mm) passes an
+	// NSUInteger length that is an unclamped product of application values, guarded only by an
+	// MVKAssert that is a no-op in Release.
+	// Saturate instead. A bounded over-large result is something a call site can range-check;
+	// a hang is not. Callers must still bound the value before indexing with it.
+	constexpr T kMaxPowerOfTwo = T(1) << (std::numeric_limits<T>::digits - 1);
+
 	T pot = 1;
-	while(pot <= value) { pot <<= 1; };
+	while (pot <= value) {
+		if (pot >= kMaxPowerOfTwo) { return kMaxPowerOfTwo; }
+		pot <<= 1;
+	}
 	return pot;
 }
 
@@ -549,6 +726,40 @@ static constexpr std::size_t mvkHash(const N* pVals, std::size_t count = 1, std:
     std::size_t hash = seed;
     for (std::size_t i = 0; i < count; i++) { hash = ((hash << 5) + hash) ^ pVals[i]; }
     return hash;
+}
+
+/**
+ * Returns a 64-bit hash of a blob of bytes, using the MurmurHash64A algorithm, which
+ * consumes 8 bytes per round instead of one element. Measured ~1.5-2x faster than
+ * mvkHash() on megabyte-scale buffers on Apple M3 (8.0 vs 5.4 GB/s), with far stronger
+ * mixing than djb2's shift-xor. Use it for blob-sized keys such as shader code;
+ * mvkHash() remains preferable for tiny keys and constexpr contexts.
+ *
+ * Values from this function feed serialized pipeline-cache keys, so any change to the
+ * algorithm invalidates existing vkGetPipelineCacheData blobs; such blobs are rejected
+ * cleanly because the pipelineCacheUUID embeds the MoltenVK revision, but the change
+ * should still be made deliberately.
+ */
+static inline std::size_t mvkHashBlob(const void* pData, std::size_t byteCount, std::size_t seed = 5381) {
+	const uint64_t m = 0xc6a4a7935bd1e995ULL;
+	const int r = 47;
+	uint64_t h = seed ^ (byteCount * m);
+	const uint8_t* pBytes = (const uint8_t*)pData;
+	const uint8_t* pEnd = pBytes + (byteCount & ~(std::size_t)7);
+	while (pBytes != pEnd) {
+		uint64_t k;
+		memcpy(&k, pBytes, sizeof(k));	// alignment-safe; compiles to a single load
+		pBytes += sizeof(k);
+		k *= m; k ^= k >> r; k *= m;
+		h ^= k; h *= m;
+	}
+	uint64_t tail = 0;
+	if (std::size_t remCnt = byteCount & 7) {
+		memcpy(&tail, pBytes, remCnt);
+		h ^= tail; h *= m;
+	}
+	h ^= h >> r; h *= m; h ^= h >> r;
+	return h;
 }
 
 

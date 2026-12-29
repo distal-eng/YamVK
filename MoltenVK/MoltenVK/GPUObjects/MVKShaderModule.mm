@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKShaderModule.h"
 #include "MVKPipeline.h"
 #include "MVKFoundation.h"
@@ -23,6 +24,31 @@
 
 using namespace std;
 using namespace mvk;
+
+// Stage tag used in shader<tag>-<codeHash>.metal, shared by MVK_CONFIG_SHADER_DUMP_DIR,
+// MVK_CONFIG_SHADER_SUBST_DIR, and the substitution's cache-bypass check. Kept in ONE
+// place on purpose: if the dump and the substitution ever disagreed on the tag, a
+// hand-edited shader would land under a name nothing looks for and silently do nothing.
+// ⚠ previously — the ORIGINAL REASON RECORDED HERE WAS WRONG.
+// This used to say the config-system string member "comes back EMPTY in external loaders". It
+// does not, and the loader was never involved. The real defect was in the driver's own env
+// init: every MVK_CONFIG_MEMBER_STRING shared ONE std::string holder, and
+// mvkGetEnvVarString() returns holder.c_str() after overwriting it — so with two or more
+// string variables set, each earlier member pointed at the LAST one's text (and could
+// dangle, since reassigning a std::string may reallocate). .def order puts spoofDeviceName
+// last, so on a machine spoofing a device name this member read back as the spoofed NAME.
+// The unexplained proof sat on disk for days: this substitution's marker files were written
+// into a directory literally named "NVIDIA GeForce RTX 4080" under the game's install.
+// Fixed in MVKEnvironment.cpp (one holder per member) and gated by regression
+// "config strings do not alias", which reproduces the old behavior NATIVELY.
+// getenv is kept here anyway — it is the driver's convention for instruments, it is immune to
+// this class of bug by construction, and switching back would be churn for no gain. But the
+// config system is NOT untrustworthy, and no future instrument should avoid it for the
+// reason this comment used to give.
+static const char* mvkShaderSubstDir() {
+	static const std::string* dir = [] { const char* s = getenv("MVK_CONFIG_SHADER_SUBST_DIR"); return (s && *s) ? new std::string(s) : nullptr; }();
+	return dir ? dir->c_str() : nullptr;
+}
 
 MVKMTLFunction::MVKMTLFunction(id<MTLFunction> mtlFunc, const SPIRVToMSLConversionResultInfo scRslts, MTLSize tgSize) {
 	_mtlFunction = [mtlFunc retain];		// retained

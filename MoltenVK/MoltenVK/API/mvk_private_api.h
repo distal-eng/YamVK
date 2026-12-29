@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #ifndef __mvk_private_api_h_
 #define __mvk_private_api_h_ 1
 
@@ -44,7 +45,7 @@ typedef unsigned long MTLArgumentBuffersTier;
  */
 
 
-#define MVK_PRIVATE_API_VERSION   43
+#define MVK_PRIVATE_API_VERSION					48
 
 
 #pragma mark -
@@ -309,6 +310,8 @@ typedef struct {
 /** MoltenVK performance of device activities. */
 typedef struct {
 	MVKPerformanceTracker gpuMemoryAllocated;		/** GPU memory allocated, in kilobytes. */
+	MVKPerformanceTracker commandPoolReleasingResets;	/** vkResetCommandPool with VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT, in milliseconds. The count is what to read: a title that does this per frame pays for it per frame. the driver ; appended at the end of the structure, so an app built against an older header reads everything it knows about unchanged. */
+	MVKPerformanceTracker mtlCommandBufferGPUExecution;	/** Execute a MTLCommandBuffer on the GPU (GPUEndTime - GPUStartTime), in milliseconds. Appended at the end of the structure (MVK_PRIVATE_API_VERSION 44). */
 } MVKDevicePerformance;
 
 /**

@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "SPIRVSupport.h"
 #include "MVKStrings.h"
 #include <spirv.hpp>
@@ -79,7 +80,7 @@ bool mvk::ensureSPIRVEndianness(vector<uint32_t>& spv) {
 // Optionally exclude including SPIRV-Tools components.
 #ifdef MVK_EXCLUDE_SPIRV_TOOLS
 
-void mvk::logSPIRV(vector<uint32_t>& /*spirv*/, string& spvLog) {
+void mvk::logSPIRV(const vector<uint32_t>& /*spirv*/, string& spvLog) {
 	spvLog.append("\n");
 	spvLog.append("Decompiled SPIR-V is unavailable. To log decompiled SPIR-V code,\n");
 	spvLog.append("build MoltenVK without the MVK_EXCLUDE_SPIRV_TOOLS build setting.");
@@ -90,7 +91,7 @@ void mvk::logSPIRV(vector<uint32_t>& /*spirv*/, string& spvLog) {
 
 #include <spirv-tools/libspirv.h>
 
-void mvk::logSPIRV(vector<uint32_t>& spirv, string& spvLog) {
+void mvk::logSPIRV(const vector<uint32_t>& spirv, string& spvLog) {
 	if ( !((spirv.size() > 4) &&
 		   (spirv[0] == spv::MagicNumber) &&
 		   (spirv[4] == 0)) ) { return; }

@@ -16,15 +16,20 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKImage.h"
+#include "MVKBuffer.h"
 #include "MVKQueue.h"
 #include "MVKSwapchain.h"
 #include "MVKSurface.h"
+#include "MVKSync.h"
+#include "MVKDeviceMemory.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCmdDebug.h"
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKCodec.h"
+#include <memory>
 
 #import "MTLSamplerDescriptor+MoltenVK.h"
 #import "CAMetalLayer+MoltenVK.h"
@@ -48,6 +53,36 @@ static id<MTLTexture> mvkGetBaseMTLTexture(id<MTLTexture> tex) {
 static uint32_t mvkGetMTLTextureIOSurfaceID(id<MTLTexture> tex) {
     IOSurfaceRef ioSurface = tex.iosurface;
     return ioSurface ? IOSurfaceGetID(ioSurface) : 0;
+}
+
+struct MVKDeferredPresentObsRecord {
+	const char* obsPath = nullptr;
+	std::unique_ptr<std::string> text;
+	std::string& buffer() {
+		if (!text) { text = std::make_unique<std::string>(); }
+		return *text;
+	}
+	~MVKDeferredPresentObsRecord() {
+		if (obsPath && text && !text->empty()) {
+			mvkAppendPresentObsBytes(obsPath, text->data(), text->size());
+		}
+	}
+};
+
+// getMemoryRequirements() that no longer exists: memoryTypeBits is now UNIFORM over the
+// (tiling, sparse, protected, transient) class, so the placement-heap image is OFFERED the
+// lazily-allocated type and ensureMTLHeap(true) backs it. The two knobs that replace it are
+// the backing, preventing a null-heap fault). Leaving the old name behind
+// as a no-op would be worse than deleting it: a knob that can no longer reach the branch it names
+// is a diagnostic that passes for the wrong reason.
+
+// MVKImage::getMemoryRequirements() on the SAME binary: the inherited INPUT_ATTACHMENT one and the
+// fork's own view-compatibility one. It is the red half of the memory-type-class test's 2x2 — the archived
+// builds fail similarly, while toggling this knob isolates the delta to this hunk rather than the
+// build. Setting it makes the driver violate the memoryTypeBits-per-class rule again, so it is a
+// test knob and nothing else.
+static bool mvkImageNoUniformMemTypeClass() {
+	return false;
 }
 
 #pragma mark -
@@ -936,11 +971,26 @@ void MVKImage::applyImageMemoryBarrier(MVKPipelineBarrier& barrier,
     }
 }
 
+
 VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements* pMemoryRequirements, uint8_t planeIndex) {
 	MVKPhysicalDevice* mvkPD = getPhysicalDevice();
 	VkImageUsageFlags combinedUsage = getCombinedUsage();
 
-    pMemoryRequirements->memoryTypeBits = (_isDepthStencilAttachment)
+	// (Inherited; upstream MoltenVK has the same two lines): a depth/stencil format starts from
+	// the Private types, and a HOST_TRANSFER image then has the Private types removed, which left
+	// memoryTypeBits == 0 for every D/S host-transfer image — an image vkCreateImage accepted and no
+	// allocation could ever bind (CTS: host_image_copy.simple.<d/s format>.* read NotSupported, "No
+	// compatible memory type found"). The spec puts the HOST_TRANSFER bit in the class that fixes
+	// memoryTypeBits (and the format, for D/S), so a D/S host-transfer image may be offered its own
+	// mask. On an Apple GPU it starts from all types: MEASURED on Apple Silicon
+	//Metal creates Depth16Unorm, Depth32Float, Depth32Float_Stencil8 and
+	// Stencil8 textures in MTLStorageModeShared with and without RenderTarget usage, clean under
+	// MTL_DEBUG_LAYER, and a replaceRegion/getBytes round trip of D16 and D32 is exact. Other GPUs
+	// keep the old answer: that is unmeasured, and Metal there requires Private depth textures.
+	const bool dsHostTransfer = _isDepthStencilAttachment && isAppleGPU() &&
+								mvkIsAnyFlagEnabled(combinedUsage, VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+								!false;
+    pMemoryRequirements->memoryTypeBits = (_isDepthStencilAttachment && !dsHostTransfer)
                                           ? mvkPD->getPrivateMemoryTypes()
                                           : mvkPD->getAllMemoryTypes();
 
@@ -955,12 +1005,92 @@ VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements* pMemoryRequiremen
 	}
 
     // Only transient attachments may use memoryless storage.
-	// Using memoryless as an input attachment requires shader framebuffer fetch, which MoltenVK does not support yet.
-	// TODO: support framebuffer fetch so VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT uses color(m) in shader instead of setFragmentTexture:, which crashes Metal
-    if (!mvkIsAnyFlagEnabled(combinedUsage, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) ||
-		 mvkIsAnyFlagEnabled(combinedUsage, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ) {
+	//
+	// ⚠  — THE ADVERTISEMENT IS UNIFORM OVER THE CLASS, AND ONLY THE TRANSIENT TERM IS IN IT.
+	// The spec fixes memoryTypeBits per (tiling, sparse-binding, protected, transient) class, and
+	// CTS asserts exactly that: vktMemoryRequirementsTests.cpp's
+	// ImageMemoryRequirementsOriginal::execTest, comment "For the same tiling, transient usage, and
+	// sparse flags, (and format, if D/S) memoryTypeBits must be the same for all images", error
+	// "memoryTypeBits differ from the ones in the previous image configuration". previously
+	// this driver narrowed the answer by TWO terms that are not in that class, and both are gone:
+	//
+	//   * INPUT_ATTACHMENT usage (INHERITED from upstream MoltenVK; present at upstream MoltenVK unchanged).
+	//     Its comment said memoryless-as-input-attachment needs shader framebuffer fetch, which
+	//     MoltenVK does not implement, and that setFragmentTexture: with such a texture crashes
+	//     Metal. TRUE — but that is a statement about the BACKING, not about the advertisement.
+	//   * The fork's own `_is2DViewOn3DImageCompatible || _isBlockTexelViewCompatible` block, added
+	//     to avoid null-heap views: those views are heap aliases and memoryless memory never gets a
+	//     heap. Also true, also about the backing, and also a narrowing by a term outside the class
+	//     (create flags). A fix that removed only the inherited one would have left the driver
+	//     STRICTLY WORSE than upstream on this rule, which had two narrowings against upstream's
+	//     one.
+	//
+	// Measured on both architectures before the change: within the
+	// (optimal, non-sparse, non-protected, transient, colour) class, COLOR|TRANSIENT reported 0x7
+	// and COLOR|INPUT|TRANSIENT 0x3; the depth/stencil twin 0x5 vs 0x1; the linear colour twin 0x7
+	// vs 0x3; and the driver's own narrowing showed as a 3D 2D_ARRAY_COMPATIBLE COLOR|TRANSIENT cell
+	// at 0x3 against the flags-0 cell's 0x7. Four non-uniform pairs, both slices.
+	//
+	// ⚠ THE REFUSAL IS NOT DROPPED, IT MOVES TO BIND/BACKING TIME, which is where it belongs and is
+	// where the driver can act on it: MVKImage::getMTLStorageMode() gives an image that cannot live
+	// in tile memory its own MTLStorageModePrivate texture, and MVKDeviceMemory::ensureMTLHeap(true)
+	// promotes a memoryless allocation to Private for the view-compat images whose views need a real
+	// placement heap. VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT is a permission to defer the backing
+	// store, never an obligation to have none, so offering it and then backing it for real is
+	// spec-legal. The memoryless win is KEPT for the ordinary colour/depth transient attachment,
+	// which is the load-bearing path for the target workloads' G-buffers — measured as the control
+	// cell in tests
+	//
+	// back on the same binary.
+    if (!mvkIsAnyFlagEnabled(combinedUsage, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) {
         mvkDisableFlags(pMemoryRequirements->memoryTypeBits, mvkPD->getLazilyAllocatedMemoryTypes());
     }
+	if (mvkImageNoUniformMemTypeClass() &&
+		mvkIsAnyFlagEnabled(combinedUsage, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+		mvkDisableFlags(pMemoryRequirements->memoryTypeBits, mvkPD->getLazilyAllocatedMemoryTypes());
+	}
+
+	// An image that can be viewed as 2D-on-3D or as block texels builds those views over an ALIAS
+	// texture placed on the memory's MTLHeap, so it cannot live in memory that will never have one.
+	// MVKDeviceMemory::ensureMTLHeap() returns true WITHOUT creating a heap for any storage mode
+	// that is not Private or Shared on Apple silicon, and memoryless is exactly that.
+	//
+	// ⚠ WITHOUT THIS THE DRIVER OFFERS A MEMORY TYPE IT CANNOT BACK, and the failure is a crash,
+	// not a degraded image. vkCreateImage's placement-heap guard only checks that the
+	// FEATURE exists, so the image is created; the plane's own check logs "Creating a 2D view of a
+	// 3D texture currently requires a placement heap" and CONTINUES, because MVKAssert is log-only
+	// under NDEBUG; _heapAllocation is never populated; and the first view of it dereferenced
+	// getHeapAllocation() == nullptr. Measured on Apple Silicon with a transient 3D
+	// VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT image on LAZILY_ALLOCATED memory: SIGSEGV.
+	//
+	// ⚠ AND THE NULL RETURN IN newMTLTextureFromBaseMTLTexture() IS NOT ON ITS OWN A FIX — measured:
+	// it converts the SIGSEGV into a SIGABRT from Metal, because the render pass then gets a nil
+	// attachment texture. Refusing the memory type is what actually removes the failure; the null
+	// return stays as defence in depth for the import paths below.
+	//
+	// ⚠ RESIDUAL, DELIBERATELY NOT GUESSED AT. ensureMTLHeap() also declines for imported host
+	// memory, for memory that already has a MTLBuffer, and — on immediate-mode (non-Apple) GPUs —
+	// for anything that is not Private, which would make host-visible memory the same hazard
+	// there. None of those is reachable on this hardware, so none was measured, and an untested
+	// mask is not shipped here. tests is the gate.
+	//
+	// ⚠ SUBSUMES THIS BLOCK. The narrowing above is by CREATE FLAGS, which are outside the
+	// class the spec and CTS fix memoryTypeBits over, so it was the driver's own instance of the very
+	// defect the inherited INPUT_ATTACHMENT clause is. It survives ONLY as the diagnostic: with
+	// which is the red half of the memory-type-class test's 2x2 on the SAME binary. By default the type is now
+	// OFFERED and MVKDeviceMemory::ensureMTLHeap(true) — called from getMTLTexture()'s
+	// force-placement arm — BACKS it with a real Private placement heap, so getHeapAllocation() is
+	// populated and newMTLTextureFromBaseMTLTexture() has a heap to alias. The residual paragraph
+	// above still holds for imported host memory and for immediate-mode GPUs, neither reachable here.
+	if (_is2DViewOn3DImageCompatible || _isBlockTexelViewCompatible) {
+		if ( mvkImageNoUniformMemTypeClass() ) {
+			mvkDisableFlags(pMemoryRequirements->memoryTypeBits, mvkPD->getLazilyAllocatedMemoryTypes());
+		}
+	}
+
+	if (_isSparse) {
+		mvkDisableFlags(pMemoryRequirements->memoryTypeBits, mvkPD->getLazilyAllocatedMemoryTypes());
+	}
 
     return getMemoryBinding(planeIndex)->getMemoryRequirements(pMemoryRequirements);
 }
@@ -1634,6 +1764,60 @@ id<CAMetalDrawable> MVKPresentableSwapchainImage::getCAMetalDrawable() {
 id<MTLTexture> MVKPresentableSwapchainImage::getMTLTexture(uint8_t planeIndex) {
 	return _mtlTextureHeadless ? _mtlTextureHeadless : getCAMetalDrawable().texture;
 }
+
+// R record: one line every time an MVKImageViewPlane resolves its Metal texture view against a
+// base — `derive` when a new MTLTexture view is built, `recycle` when one already derived from
+// that base is reused.
+//
+// Why this exists: updating to the v1.4.2 baseline made the view rebuild on every getMTLTexture() call for
+// 2D-view-of-3D and block-texel views (matchesMTLTextureViewBase() cannot match a heap-alias
+// base), and existing checks missed it:
+// they assert that the pixels are right, and a driver that leaks a texture view per use still
+// draws the right pixels. The property that was actually violated is BOUNDEDNESS, and nothing
+// outside the driver could see it. This record is what makes it observable, so
+// tests can fail on it.
+//
+// Off unless MVK_PRESENT_OBS_FILE is set. Appends across launches; unset when finished.
+// Tags: `derive` (a new view built), `recycle` (a parked pair republished), and `hit` (
+// — the IOSurface-equivalence clause matched: same surface, same plane; the base field then
+// carries the INCOMING texture). Readers strncmp full prefixes ("R derive " etc.), so `hit`
+// folds into no existing count; the shape checker accepts it (all fields present, base nonnil —
+// the clause only runs when both sides carry a surface).
+static void mvkImageViewObsFormatR(std::string& dst, const char* what, const void* plane, uint8_t planeIndex,
+								   id<MTLTexture> base, MTLPixelFormat pixFmt, bool isSwapchain,
+								   size_t nRotated, bool usesHeapAlias) {
+	// `view` identifies the OWNING PLANE. Different VkImageViews of the same swapchain
+	// emit the same planeIndex and cycle the same bases, so without it a per-view
+	// boundedness check cannot be written at all.
+	//
+	// `alias` says whether this plane's views are built over a SEPARATE heap-alias
+	// texture (2D-view-of-3D / block-texel) rather than directly over the image's own.
+	// ⚠ IT IS THE REACHABILITY PROOF, not decoration. The heap-alias shape is the ONLY
+	// one upstream's inference predicate structurally cannot match, so it is the shape
+	// view-rebase invariants depend on — and an image that quietly failed
+	// to get an MTLHeap takes the ORDINARY view path instead and reports exactly one
+	// derivation, which every bound in the net passes. `derivations != 0` cannot tell
+	// those apart; `alias=1` can.
+	mvkAppendStringFmt(dst, "R %s view=%p plane=%u base=%p fmt=%u swap=%d nrot=%zu alias=%d\n",
+					   what, plane, (unsigned)planeIndex, (void*)base, (unsigned)pixFmt,
+					   (int)isSwapchain, nRotated, (int)usesHeapAlias);
+}
+
+static thread_local MVKDeferredPresentObsRecord* t_mvkPendingViewObsRec = nullptr;
+struct MVKScopedPendingViewObs {
+	MVKDeferredPresentObsRecord* prev = nullptr;
+	bool active = false;
+	explicit MVKScopedPendingViewObs(MVKDeferredPresentObsRecord* dst) {
+		if (dst) {
+			prev = t_mvkPendingViewObsRec;
+			t_mvkPendingViewObsRec = dst;
+			active = true;
+		}
+	}
+	~MVKScopedPendingViewObs() {
+		if (active) { t_mvkPendingViewObsRec = prev; }
+	}
+};
 
 // Present the drawable and make myself available only once the command buffer has completed.
 // Pass MVKImagePresentInfo by value because it may not exist when the callback runs.

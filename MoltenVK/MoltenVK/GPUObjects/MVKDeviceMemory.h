@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -165,6 +166,7 @@ protected:
 	MVKSmallVector<MVKBuffer*, 4> _buffers;
 	MVKSmallVector<MVKImageMemoryBinding*, 4> _imageMemoryBindings;
 	std::mutex _rezLock;
+	std::mutex _heapLock MVK_ACQUIRED_AFTER(_rezLock);
     VkDeviceSize _allocationSize = 0;
 	MVKMappedMemoryRange _mappedRange;
 	// Resource object that spans the whole VkDeviceMemory or supposedly does for the user.
@@ -184,6 +186,8 @@ protected:
 	MTLStorageMode _mtlStorageMode;
 	MTLCPUCacheMode _mtlCPUCacheMode;
 	bool _isDedicated = false;
+	bool _importsMetalBuffer = false;
+	bool _importsMetalTexture = false;
 	bool _isHostMemImported = false;
 	VkExternalMemoryHandleTypeFlags _externalMemoryHandleType = 0u;
 };

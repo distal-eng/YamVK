@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKDevice.h"
@@ -274,12 +275,18 @@ protected:
 	friend MVKShaderCacheIterator;
 
 	void propagateDebugName() override {}
-
 	MVKShaderLibraryCache _shaderLibraryCache;
 	mvk::SPIRVToMSLConverter _spvConverter;
 	MVKShaderLibrary* _directMSLLibrary;
 	MVKShaderModuleKey _key;
     std::mutex _accessLock;
+	std::shared_ptr<const std::vector<uint32_t>> _spirvSnapshot MVK_GUARDED_BY(_accessLock);
+	mutable std::mutex _compressedSPIRVLock MVK_ACQUIRED_AFTER(_accessLock);
+	MVKCompressor<std::vector<uint8_t>> _compressedSPIRV MVK_GUARDED_BY(_compressedSPIRVLock);
+	size_t _reservedSPIRVBytes MVK_GUARDED_BY(_compressedSPIRVLock) = 0;
+	uint32_t _lazyPipelineRetainCount MVK_GUARDED_BY(_compressedSPIRVLock) = 0;
+	uint32_t _libraryRetainCount MVK_GUARDED_BY(_compressedSPIRVLock) = 0;
+	bool _appDestroyed MVK_GUARDED_BY(_compressedSPIRVLock) = false;
 };
 
 

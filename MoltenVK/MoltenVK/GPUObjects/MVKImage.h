@@ -1,3 +1,4 @@
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 /*
  * MVKImage.h
  *
@@ -396,12 +397,14 @@ protected:
     bool _hasChromaSubsampling;
 	bool _isLinear;
 	bool _isAliasable;
+	std::atomic<bool> _hasMaterializedMemorylessBacking{false};
 	bool _hasExtendedUsage;
 	bool _hasMutableFormat;
 	bool _shouldSupportAtomics;
 	bool _isLinearForAtomics;
 	bool _is2DViewOn3DImageCompatible = false;
 	bool _isBlockTexelViewCompatible = false;
+	bool _isSparse = false;
 };
 
 

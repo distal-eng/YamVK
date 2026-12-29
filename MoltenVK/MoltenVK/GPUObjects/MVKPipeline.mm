@@ -16,8 +16,12 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKPipeline.h"
+#include "MVKCmdDispatch.h"
 #include "MVKCommandBuffer.h"
+#include "MVKCommandEncodingPool.h"
+#include "MVKCommandResourceFactory.h"
 #include "MVKInlineObjectConstructor.h"
 #include "MVKImage.h"
 #include "MVKFoundation.h"
@@ -36,6 +40,7 @@
 #include <cereal/archives/binary.hpp>
 #include <cereal/types/map.hpp>
 #include <cereal/types/string.hpp>
+#include <cereal/types/utility.hpp>
 #include <cereal/types/vector.hpp>
 #endif
 
@@ -250,13 +255,26 @@ static bool isWriteable(VkDescriptorType type) {
 	}
 }
 
-bool MVKPipelineLayout::boundsCheckBindOp(uint32_t bind, uint32_t count, uint32_t limit, const char *type) {
-	if (bind + count > limit) {
-		char desc[32];
+// ⚠ bind and count are uint64_t, and that is the whole point of this function's signature. Both
+// values reach here from application data — `count` is VkDescriptorSetLayoutBinding::
+// descriptorCount, and `bind` can be a msl_texture base plus a wrapping i*nbind product — so with
+// uint32_t parameters `bind + count > limit` is a modular sum: bind = 0xFFFFFFF0, count = 0x20
+// gives 0x10, which passes the guard whose ENTIRE PURPOSE is rejecting an out-of-range Metal
+// binding slot. Widening the parameters (rather than rewriting the comparison as
+// `bind > limit || count > limit - bind`) also makes the callers' own arithmetic exact, which the
+// subtracting form alone would not: see the (uint64_t) base computation in populateBindOperations.
+// The caller may cast a value back down to uint32_t only AFTER this returns true, since limit is
+// then an upper bound on it.
+bool MVKPipelineLayout::boundsCheckBindOp(uint64_t bind, uint64_t count, uint32_t limit, const char *type) {
+	// Subtracting form as well as the widening: total for every uint64_t pair, so no caller can
+	// reintroduce the wrap by growing its own arithmetic. The left disjunct short-circuits, so
+	// `limit - bind` is only evaluated when it cannot underflow.
+	if (bind > limit || count > limit - bind) {
+		char desc[48];
 		if (count > 1)
-			snprintf(desc, sizeof(desc), "%d-%d", bind, bind + count - 1);
+			snprintf(desc, sizeof(desc), "%llu-%llu", bind, bind + count - 1);
 		else
-			snprintf(desc, sizeof(desc), "%d", bind);
+			snprintf(desc, sizeof(desc), "%llu", bind);
 		MVKLogError("Pipeline wants to bind %s %s which goes above the limit %d, skipping...", type, desc, limit);
 		return false;
 	}
@@ -2907,12 +2925,40 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.check_discarded_frag_stores,
 				opt.sample_dref_lod_array_as_grad,
 				opt.readwrite_texture_fences,
+				// keyed, and it MUST be. The memory-model fences change the emitted MSL of every
+				// module with an ordered atomic or a texel availability/visibility operand, and their only
+				// entry made under the knob must never be served to a run without it.
 				opt.replace_recursive_inputs,
 				opt.agx_manual_cube_grad_fixup,
+				// keyed — the same vertex module converts with and without
+				// the vertex-input guard, and the guard's buffer index and table size are baked
+				// into the MSL, so all three belong in the cache key.
 				opt.force_fragment_with_side_effects_execution,
 				opt.input_attachment_is_ds_attachment,
 				opt.auto_disable_rasterization,
 				opt.use_fast_math_pragmas);
+				// keyed, and it MUST be. The null-record guard changes the emitted MSL,
+				// and its only "off" state is a test knob that reproduces a GPU hang — a
+				// cache entry made under the knob must never be served to a run without it.
+				// keyed, and it MUST be. The caller-ray-state policy changes the emitted
+				// MSL of every trace helper, and two of its three values are test knobs — one
+				// that reproduces the emission for an A/B and one that is a recursion
+				// defect on purpose. A cache entry made under either must never be served to a
+				// run without it.
+				// Keyed, and it must be, for the same reason as the payload
+				// capacity above — it changes the `ray_data spvTravPayload` layout every stage
+				// module of the pipeline is compiled against, and two pipelines with different
+				// way to move it.
+				// Transform feedback. These must be keyed: the same vertex module can be converted both
+				// with and without xfb capture (an xfb pipeline vs. a tessellation pipeline's vertex
+				// stage) at otherwise identical options, and would otherwise collide in the shader
+				// cache. mvkValidateCerealArchiveSize() also requires every member to be archived —
+				// an unarchived one has to be absorbed into a struct's "padding" count, which then
+				// silently drifts from the real padding.
+				// Cull-to-clip lowering: module-derived (the cull->clip pass reports them), but archived
+				// so the cache key is exact and the archive-size validator stays satisfied.
+				// Mesh shader slab dispatch: keyed — the same mesh module converts with the slab
+				// machinery in a mesh-only pipeline and without it under a task stage.
 	}
 
 	template<class Archive>
@@ -3020,6 +3066,11 @@ namespace mvk {
 				db.index);
 	}
 
+
+
+
+
+
 	template<class Archive>
 	void serialize(Archive & archive, SPIRVToMSLConversionConfiguration& cfg) {
 		archive(cfg.options,
@@ -3029,6 +3080,7 @@ namespace mvk {
 				cfg.discreteDescriptorSets,
 				cfg.dynamicBufferDescriptors);
 	}
+
 
 	template<class Archive>
 	void serialize(Archive & archive, SPIRVToMSLConversionResultInfo& scr) {
@@ -3190,20 +3242,20 @@ static size_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 }
 
 void mvkValidateCeralArchiveDefinitions() {
-	[[maybe_unused]] size_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(7);
+	[[maybe_unused]] int64_t missingBytes = 0;
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(7);		// sizeof 156, archive 149, pad 7
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);						// Contains string
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(29);			// Contains string
-	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);
-	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(29);		// sizeof 200, archive 171, pad 29 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 32, archive 29, pad 3
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(109);	// Contains collection
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(40);		// Contains collection
-	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);			// Contains string
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(109);		// sizeof 320, archive 211, pad 109 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(40);		// sizeof 104, archive 64, pad 40 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection
 	assert(missingBytes == 0 && "Cereal Archive definitions incomplete. See previous logged errors.");
