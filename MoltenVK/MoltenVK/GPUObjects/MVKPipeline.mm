@@ -5335,6 +5335,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	// Apple9's whole 64-bit atomic surface (void unsigned min/max on device memory) — lets
 	// the converter lower the InterlockedMax-without-return idiom instead of failing the
 	// pipeline. NOT the shaderBufferInt64Atomics feature (see MVKDevice.mm).
+	shaderConfig.options.mslOptions.supports_device_atomic64_min_max = getPhysicalDevice()->getMTLDeviceCapabilities().supportsApple9;
 	// full 64-bit atomic emulation (lock table; internal architecture).
 	// Keyed off the table's EXISTENCE, not the knob: that folds in the Apple7 and
 	// Xcode-16 gates and stays correct if the knob is toggled after device creation
@@ -7219,6 +7220,7 @@ void MVKRayTracingPipeline::initRTStageConversionConfig(SPIRVToMSLConversionConf
 	shaderConfig.options.mslOptions.pad_argument_buffer_resources = true;
 	shaderConfig.options.mslOptions.argument_buffers_tier = (SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::ArgumentBuffersTier)mtlFeats.argumentBuffersTier;
 	shaderConfig.options.mslOptions.replace_recursive_inputs = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
+	shaderConfig.options.mslOptions.supports_device_atomic64_min_max = getPhysicalDevice()->getMTLDeviceCapabilities().supportsApple9;
 	// full 64-bit atomic emulation (lock table; see the graphics-side note).
 	shaderConfig.options.mslOptions.safe_subgroup_reduce = mvkGetSafeSubgroupReduce();
 	shaderConfig.options.mslOptions.subgroup_op_barrier = mvkGetSubgroupOpBarrier();
@@ -10552,6 +10554,7 @@ namespace SPIRV_CROSS_NAMESPACE {
 				// keyed — the same vertex module converts with and without
 				// the vertex-input guard, and the guard's buffer index and table size are baked
 				// into the MSL, so all three belong in the cache key.
+				opt.supports_device_atomic64_min_max,
 				opt.safe_subgroup_reduce,
 				opt.subgroup_op_barrier,
 				opt.demote_fp64_to_fp32,
@@ -11359,13 +11362,13 @@ static int64_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
 // is the overwhelmingly likely shape, since nearly every new option is a bool.
 void mvkValidateCeralArchiveDefinitions() {
 	[[maybe_unused]] int64_t missingBytes = 0;
-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(11);		// sizeof 208, archive 197, pad 11
+	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(14);		// sizeof 212, archive 198, pad 14
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);		// sizeof 12, archive 9, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);		// sizeof 64, archive 44, pad 20 (contains string)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(67);		// sizeof 328, archive 261, pad 67 (contains strings)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(74);		// sizeof 336, archive 262, pad 74 (contains strings)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 44, archive 41, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
@@ -11373,7 +11376,7 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MVKGSRecordNode>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(211);		// sizeof 568, archive 357, pad 211 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(218);		// sizeof 576, archive 358, pad 218 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(57);		// sizeof 224, archive 167, pad 57 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
