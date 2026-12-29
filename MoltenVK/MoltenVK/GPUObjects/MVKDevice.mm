@@ -117,6 +117,7 @@ MVKMTLDeviceCapabilities::MVKMTLDeviceCapabilities(id<MTLDevice> mtlDev) {
 	supportsApple9 = supportsGPUFam(Apple9, mtlDev);
 #if MVK_XCODE_26
 	supportsApple10 = supportsGPUFam(Apple10, mtlDev);
+	supportsApple11 = [mtlDev supportsFamily: (MTLGPUFamily)1011];
 #endif
 	supportsMac1 = MVK_MACOS;
 	supportsMac2 = supportsGPUFam(Mac2, mtlDev) || supportsGPUFam(MacCatalyst2, mtlDev);
@@ -138,8 +139,57 @@ MVKMTLDeviceCapabilities::MVKMTLDeviceCapabilities(id<MTLDevice> mtlDev) {
 #if !MVK_OS_SIMULATOR
 	supportsRenderLinearTextures = supportsApple1;
 #endif
-#if MVK_XCODE_26 && !MVK_TVOS && !MVK_VISIONOS
-	supportsSamplerReduction = supportsApple10 && mvkOSVersionIsAtLeast(26.0);
+#if MVK_XCODE_26
+	bool hasReductionModeSelector = false;
+	if (supportsApple10 && mvkOSVersionIsAtLeast(26.0)) {
+		if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+			MTLSamplerDescriptor* sampDesc = [MTLSamplerDescriptor new];
+			hasReductionModeSelector = [sampDesc respondsToSelector: @selector(setReductionMode:)];
+			[sampDesc release];
+		}
+	}
+	supportsSamplerReduction = supportsApple10 && mvkOSVersionIsAtLeast(26.0) && hasReductionModeSelector;
+	// shown FLIPPING on hardware that does not have it. ⚠ It does NOT make min/max filtering work:
+	// measured on Metal below Apple10, `reductionMode` is SILENTLY INERT (a 4x4 R32Float sampled
+	// linearly at a texel corner returns avg/min/max all 2.5000 against a truth of 2.5/0.0/5.0),
+	// which is exactly why the real guard is a hardware check and not a version check.
+	supportsVertexValue = supportsApple10 && supportsMetal4 && mvkOSVersionIsAtLeast(26.0);
+	// PerVertexKHR lowering on < Apple10 hardware (where metal::vertex_value<T>::get() returns constant
+	// junk) for diagnostic testing; FORCE_UNSUPPORTED wins if both are set.
+	if (false) {
+		supportsVertexValue = true;
+	}
+	if (false) {
+		supportsVertexValue = false;
+	}
+#endif
+#if MVK_XCODE_26_4 && !MVK_OS_SIMULATOR
+	if (mvkOSVersionIsAtLeast(mvkMakeOSVersion(26, 4, 0))) {
+		if (@available(macOS 26.4, iOS 26.4, tvOS 26.4, visionOS 26.4, *)) {
+			if ([mtlDev respondsToSelector: @selector(supportsPlacementSparse)] &&
+				[mtlDev respondsToSelector: @selector(newMTL4CommandQueue)] &&
+				!false) {
+				supportsPlacementSparse = mtlDev.supportsPlacementSparse;
+			}
+		}
+	}
+#endif
+#if MVK_XCODE_27 && !MVK_OS_SIMULATOR
+	if (mvkOSVersionIsAtLeast(27.0)) {
+		if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, visionOS 27.0, *)) {
+			bool hasMinLodSelector = false;
+			if (supportsApple11) {
+				MTLTextureViewDescriptor* tvd = [MTLTextureViewDescriptor new];
+				hasMinLodSelector = [tvd respondsToSelector: @selector(setMinLOD:)];
+				[tvd release];
+			}
+			supportsTextureViewMinLOD = supportsApple11 && hasMinLodSelector;
+			supportsRGBTextureBuffers = supportsApple11;
+		}
+	}
+	if (false) {
+		supportsTextureViewMinLOD = true;
+	}
 #endif
 }
 
@@ -5257,7 +5307,9 @@ VkDeviceSize MVKDevice::getVkFormatTexelBufferAlignment(VkFormat format, MVKBase
 		// typically have stricter alignment requirements due to it being a 2-component format.
 		mtlPixFmt = mvkPixFmts->getChromaSubsamplingPlaneMTLPixelFormat(format, 1);
 	}
-	deviceAlignment = [mtlDev minimumLinearTextureAlignmentForPixelFormat: mtlPixFmt];
+	if (mtlPixFmt) {
+		deviceAlignment = [mtlDev minimumTextureBufferAlignmentForPixelFormat: mtlPixFmt];
+	}
 
 	return deviceAlignment ? deviceAlignment : _physicalDevice->_properties.limits.minTexelBufferOffsetAlignment;
 }

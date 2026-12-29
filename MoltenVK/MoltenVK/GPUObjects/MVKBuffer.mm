@@ -350,6 +350,28 @@ MVKBufferView::MVKBufferView(MVKDevice* device, const VkBufferViewCreateInfo* pC
 	_textureSize.width = uint32_t(blockCount * fmtBlockSize.width);
     _textureSize.height = 1;
     _mtlBytesPerRow = mvkAlignByteCount(byteCount, _device->getVkFormatTexelBufferAlignment(pCreateInfo->format, this));
+
+	// Metal requires a buffer-backed texture's offset to be a multiple of
+	// minimumLinearTextureAlignmentForPixelFormat: (16 bytes for EVERY format on Apple GPUs, measured
+	// in tests). A smaller offset is not rejected by the GPU -- the base
+	// address is silently truncated and the view reads/writes the texels BELOW the requested offset,
+	// so it is diagnosed here, once, at creation and outside getMTLTexture()'s lock.
+	//
+	// ⚠ REMOVED THE IMPLEMENTATION THAT MADE SUCH AN OFFSET LEGAL. created the texture at
+	// alignDown(mtlOffset, mtlAlign) with its width grown by the leftover texels and published that
+	// residual in the per-descriptor metadata, where the converter added it to every texel-buffer
+	// coordinate and subtracted it from textureSize/imageSize -- which is what let the device
+	// advertise storage/uniformTexelBufferOffsetSingleTexelAlignment = TRUE. That existed for ONE
+	// reader, vkd3d-proton, which requires single-texel alignment at device creation, and it never
+	// created a device here . Both properties are FALSE again, as upstream reports them, so a
+	// sub-alignment offset is a violation again and the warning is the whole of the response.
+	NSUInteger mtlAlign = _mtlPixelFormat ? [getMTLDevice() minimumTextureBufferAlignmentForPixelFormat: _mtlPixelFormat] : 0;
+	VkDeviceSize mtlOffset = _buffer->getMTLBufferOffset() + _offset;
+	VkDeviceSize residualBytes = (mtlAlign > 1) ? (mtlOffset % mtlAlign) : 0;
+	if (residualBytes) {
+		reportWarning(VK_ERROR_UNKNOWN, "vkCreateBufferView(): offset %llu (Metal buffer offset %llu) of format %s is not a multiple of Metal's %lu-byte texture buffer alignment; Metal truncates the base address, so this view reads and writes the wrong texels.",
+					  (unsigned long long)_offset, (unsigned long long)mtlOffset, pixFmts->getName(pCreateInfo->format), (unsigned long)mtlAlign);
+	}
 }
 
 // Memory detached in destructor too, as a fail-safe.

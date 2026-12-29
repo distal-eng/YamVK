@@ -3626,6 +3626,15 @@ MVKImageView::MVKImageView(MVKDevice* device, const VkImageViewCreateInfo* pCrea
 				if (mvkAreAllFlagsEnabled(_usage, newUsage)) { _usage = newUsage; }
 				break;
 			}
+			case VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT: {
+				auto* pMinLodInfo = (const VkImageViewMinLodCreateInfoEXT*)next;
+				if (getEnabledExtensions().vk_EXT_image_view_min_lod.enabled &&
+					getEnabledImageViewMinLodFeatures().minLod &&
+					getMetalFeatures().textureViewMinLOD) {
+					_minLod = std::max(0.0f, pMinLodInfo->minLod);
+				}
+				break;
+			}
             /* case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO_KHR: {
                 const VkSamplerYcbcrConversionInfoKHR* sampConvInfo = (const VkSamplerYcbcrConversionInfoKHR*)next;
                 break;

@@ -500,21 +500,41 @@ void MVKRenderSubpass::populatePipelineRenderingCreateInfo() {
 	}
 }
 
+static const VkAttachmentReference2 _unusedAttachment = {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED, 0};
+
+static size_t getRemappedColorSlotCount(size_t baseCnt,
+                                        const MVKArrayRef<uint32_t> colorAttLocs,
+                                        bool allowGrowth) {
+	size_t cnt = baseCnt;
+	if (!allowGrowth) { return cnt; }
+	for (uint32_t loc : colorAttLocs) {
+		if (loc != VK_ATTACHMENT_UNUSED && loc < kMVKMaxColorAttachmentCount && (size_t)loc + 1 > cnt) {
+			cnt = (size_t)loc + 1;
+		}
+	}
+	return cnt;
+}
+
 bool MVKRenderSubpass::isChangingColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs,
 														  const MVKArrayRef<MVKImageView*> attachments) {
 
+	size_t slotCnt = getRemappedColorSlotCount(_colorAttachments.size(), colorAttLocs, !false);
+
 	MVKSmallVector<VkAttachmentReference2, kMVKDefaultAttachmentCount> colorAtts;
 	colorAtts.assign(_colorAttachments.begin(), _colorAttachments.end());
+	if (colorAtts.size() < slotCnt) { colorAtts.resize(slotCnt, _unusedAttachment); }
 
 	MVKSmallVector<VkAttachmentReference2, kMVKDefaultAttachmentCount> resolveAtts;
 	resolveAtts.assign(_resolveAttachments.begin(), _resolveAttachments.end());
+	if (resolveAtts.size() < slotCnt) { resolveAtts.resize(slotCnt, _unusedAttachment); }
 
 	updateColorAttachmentLocations(colorAttLocs, attachments, colorAtts.contents(), resolveAtts.contents());
 
-	auto attCnt = colorAtts.size();
-	for (uint32_t attIdx = 0; attIdx < attCnt; attIdx++) {
-		if (colorAtts[attIdx].attachment != _colorAttachments[attIdx].attachment) { return true; }
-		if (resolveAtts[attIdx].attachment != _resolveAttachments[attIdx].attachment) { return true; }
+	for (uint32_t attIdx = 0; attIdx < slotCnt; attIdx++) {
+		uint32_t curClr = attIdx < _colorAttachments.size() ? _colorAttachments[attIdx].attachment : VK_ATTACHMENT_UNUSED;
+		uint32_t curRslv = attIdx < _resolveAttachments.size() ? _resolveAttachments[attIdx].attachment : VK_ATTACHMENT_UNUSED;
+		if (colorAtts[attIdx].attachment != curClr) { return true; }
+		if (resolveAtts[attIdx].attachment != curRslv) { return true; }
 	}
 	return false;
 }
@@ -537,19 +557,21 @@ void MVKRenderSubpass::updateColorAttachmentLocations(const MVKArrayRef<uint32_t
 	auto attCnt = colorAtts.size();
 	for (uint32_t attIdx = 0; attIdx < attCnt; attIdx++) {
 		colorAtts[attIdx].attachment = VK_ATTACHMENT_UNUSED;
-		resolveAtts[attIdx].attachment = VK_ATTACHMENT_UNUSED;
+		if (attIdx < resolveAtts.size()) {
+			resolveAtts[attIdx].attachment = VK_ATTACHMENT_UNUSED;
+		}
 	}
 
 	attCnt = colorAttLocs.size();
 	for (uint32_t attIdx = 0; attIdx < attCnt; attIdx++) {
 		auto attLoc = colorAttLocs[attIdx];
-		if (attLoc != VK_ATTACHMENT_UNUSED) {
+		if (attLoc != VK_ATTACHMENT_UNUSED && attLoc < colorAtts.size()) {
 			uint32_t clrAttIdx = attIdx * 2;
-			if (attachments[clrAttIdx]) {
+			if (clrAttIdx < attachments.size() && attachments[clrAttIdx]) {
 				colorAtts[attLoc].attachment = clrAttIdx;
 			}
 			uint32_t rslvAttIdx = clrAttIdx + 1;
-			if (attachments[rslvAttIdx]) {
+			if (attLoc < resolveAtts.size() && rslvAttIdx < attachments.size() && attachments[rslvAttIdx]) {
 				resolveAtts[attLoc].attachment = rslvAttIdx;
 			}
 		}
@@ -607,8 +629,6 @@ void MVKRenderSubpass::updateAttachmentInputIndices(const MVKArrayRef<uint32_t> 
 		inputAtts[clrAttIdx++].attachment = *pStencilInputAttachmentIndex;
 	}
 }
-
-static const VkAttachmentReference2 _unusedAttachment = {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED, 0};
 
 MVKRenderSubpass::MVKRenderSubpass(MVKRenderPass* renderPass, const VkSubpassDescription2* pCreateInfo) {
 

@@ -99,6 +99,23 @@ static constexpr uint32_t   kMVKMaxDescriptorSetCount = SPIRV_CROSS_NAMESPACE::k
 static constexpr uint32_t   kMVKMaxTextureCount = 128; // Maximum value across all GPUs in Metal feature set tables
 static constexpr uint32_t   kMVKMaxBufferCount = 31;
 static constexpr uint32_t   kMVKMaxVertexInputAttributes = 31;	// the device limit AND bindVertexInputBounds' table size
+/**
+ * MoltenVK : where the TEXTURE-indexed half of the `spvDescMeta` array starts when
+ * argument buffers are OFF.  The `BufferSize` implicit buffer is indexed by the Metal BUFFER index,
+ * and a texel buffer consumes a TEXTURE index instead (`perDescriptorResourceCount` gives it
+ * `count.buffer = 0` with native texture atomics), so it has no slot in that space at all.  Rather
+ * than spend one of Metal's 31 buffer slots on a second implicit buffer, the
+ * one array carries both: buffer records at `[0, kMVKMaxBufferCount)` — unmoved, so `OpArrayLength`
+ * and the robustBufferAccess2 clamps are untouched — and texture records at `[base + textureIndex]`.
+ *
+ * ⚠ It is a CONSTANT on purpose, not the pipeline layout's buffer count.  Vulkan lets a draw use a
+ * pipeline whose layout has MORE sets than the layout the descriptor sets were bound with (they need
+ * only be compatible for the sets in use), so a layout-derived base could differ between the fill
+ * and the read and put every texel record at the wrong index.  A descriptor buffer index is always
+ * below `kMVKMaxBufferCount`, so this base can never collide with one.  The converter is told the
+ * same number through `msl_options.texel_meta_index_base`.
+ */
+static constexpr uint32_t   kMVKTexelMetaIndexBase = kMVKMaxBufferCount;
 static constexpr uint32_t   kMVKMaxSamplerCount = 16;
 static constexpr uint32_t   kMVKMaxSampleCount = 8;
 static constexpr uint32_t   kMVKSampleLocationCoordinateGridSize = 16;
@@ -457,6 +474,9 @@ public:
 
 	/** Returns whether Metal mesh/object shaders (VK_EXT_mesh_shader & GS->Mesh) are supported on this physical device. */
 	bool supportsMeshShaders() const { return _supportsMeshShaders; }
+
+	/** Returns the texel-buffer offset alignment properties this device advertises. */
+	const VkPhysicalDeviceTexelBufferAlignmentProperties& getTexelBufferAlignmentProperties() const { return _texelBuffAlignProperties; }
 
 	/** Returns whether or not vertex instancing can be used to implement multiview. */
 	bool canUseInstancingForMultiview() { return _metalFeatures.layeredRendering; }

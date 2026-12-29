@@ -1299,6 +1299,26 @@ void MVKPixelFormats::initMTLPixelFormatCapabilities(const MVKMTLDeviceCapabilit
 	addMTLPixelFormatDesc    ( X24_Stencil8, Depth24_Stencil8, None, DRM );
 	addMTLPixelFormatDesc    ( X32_Stencil8, Depth32_Stencil8, DRM, DRM );
 
+#if MVK_XCODE_27 && !MVK_OS_SIMULATOR
+	if (gpuCaps.supportsRGBTextureBuffers && mvkOSVersionIsAtLeast(27.0)) {
+		if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, visionOS 27.0, *)) {
+			// TextureBuffer-only 3-component RGB formats (Apple11 + OS 27.0+; uniform texel buffer read only).
+			addMTLPixelFormatDesc( RGB8Unorm,  None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB8Snorm,  None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB8Uint,   None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB8Sint,   None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB16Unorm, None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB16Snorm, None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB16Uint,  None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB16Sint,  None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB16Float, None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB32Uint,  None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB32Sint,  None, TexelBufRead, None );
+			addMTLPixelFormatDesc( RGB32Float, None, TexelBufRead, None );
+		}
+	}
+#endif
+
 	_mtlPixelFormatDescriptions.shrink_to_fit();
 }
 
@@ -1542,6 +1562,24 @@ void MVKPixelFormats::modifyMTLFormatCapabilities(const MVKMTLDeviceCapabilities
 
 // Connects Vulkan and Metal pixel formats to one-another.
 void MVKPixelFormats::buildVkFormatMaps(const MVKMTLDeviceCapabilities& gpuCaps) {
+#if MVK_XCODE_27 && !MVK_OS_SIMULATOR
+	if (gpuCaps.supportsRGBTextureBuffers && mvkOSVersionIsAtLeast(27.0)) {
+		if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, visionOS 27.0, *)) {
+			_vkFormatDescriptions[VK_FORMAT_R8G8B8_UNORM].mtlPixelFormat     = MTLPixelFormatRGB8Unorm;
+			_vkFormatDescriptions[VK_FORMAT_R8G8B8_SNORM].mtlPixelFormat     = MTLPixelFormatRGB8Snorm;
+			_vkFormatDescriptions[VK_FORMAT_R8G8B8_UINT].mtlPixelFormat      = MTLPixelFormatRGB8Uint;
+			_vkFormatDescriptions[VK_FORMAT_R8G8B8_SINT].mtlPixelFormat      = MTLPixelFormatRGB8Sint;
+			_vkFormatDescriptions[VK_FORMAT_R16G16B16_UNORM].mtlPixelFormat  = MTLPixelFormatRGB16Unorm;
+			_vkFormatDescriptions[VK_FORMAT_R16G16B16_SNORM].mtlPixelFormat  = MTLPixelFormatRGB16Snorm;
+			_vkFormatDescriptions[VK_FORMAT_R16G16B16_UINT].mtlPixelFormat   = MTLPixelFormatRGB16Uint;
+			_vkFormatDescriptions[VK_FORMAT_R16G16B16_SINT].mtlPixelFormat   = MTLPixelFormatRGB16Sint;
+			_vkFormatDescriptions[VK_FORMAT_R16G16B16_SFLOAT].mtlPixelFormat = MTLPixelFormatRGB16Float;
+			_vkFormatDescriptions[VK_FORMAT_R32G32B32_UINT].mtlPixelFormat   = MTLPixelFormatRGB32Uint;
+			_vkFormatDescriptions[VK_FORMAT_R32G32B32_SINT].mtlPixelFormat   = MTLPixelFormatRGB32Sint;
+			_vkFormatDescriptions[VK_FORMAT_R32G32B32_SFLOAT].mtlPixelFormat = MTLPixelFormatRGB32Float;
+		}
+	}
+#endif
 	for (auto& vkDesc : _vkFormatDescriptions) {
 		// Populate the back reference from the Metal formats to the Vulkan format.
 		// Validate the corresponding Metal formats for the platform, and clear them

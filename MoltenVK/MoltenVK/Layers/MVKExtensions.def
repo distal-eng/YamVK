@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 // To use this file, define the macro MVK_EXTENSION(var, EXT, type, macos, ios, xros), then #include this file.
 // To add a new extension, simply add an MVK_EXTENSION line below. The macro takes the
 // portion of the extension name without the leading "VK_", both in lowercase and uppercase,
@@ -49,7 +50,6 @@ MVK_EXTENSION(KHR_calibrated_timestamps,                KHR_CALIBRATED_TIMESTAMP
 MVK_EXTENSION(KHR_copy_commands2,                       KHR_COPY_COMMANDS_2,                      DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_create_renderpass2,                   KHR_CREATE_RENDERPASS_2,                  DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_dedicated_allocation,                 KHR_DEDICATED_ALLOCATION,                 DEVICE,   10.11,  8.0,  1.0)
-MVK_EXTENSION(KHR_deferred_host_operations,             KHR_DEFERRED_HOST_OPERATIONS,             DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_depth_stencil_resolve,                KHR_DEPTH_STENCIL_RESOLVE,                DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_descriptor_update_template,           KHR_DESCRIPTOR_UPDATE_TEMPLATE,           DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_device_group,                         KHR_DEVICE_GROUP,                         DEVICE,   10.11,  8.0,  1.0)
@@ -98,7 +98,6 @@ MVK_EXTENSION(KHR_robustness2,                          KHR_ROBUSTNESS_2,       
 MVK_EXTENSION(KHR_sampler_mirror_clamp_to_edge,         KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE,         DEVICE,   10.11, 14.0,  1.0)
 MVK_EXTENSION(KHR_sampler_ycbcr_conversion,             KHR_SAMPLER_YCBCR_CONVERSION,             DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_separate_depth_stencil_layouts,       KHR_SEPARATE_DEPTH_STENCIL_LAYOUTS,       DEVICE,   10.11,  8.0,  1.0)
-MVK_EXTENSION(KHR_shader_atomic_int64,                  KHR_SHADER_ATOMIC_INT64,                  DEVICE,   MVK_NA, MVK_NA, MVK_NA)
 MVK_EXTENSION(KHR_shader_draw_parameters,               KHR_SHADER_DRAW_PARAMETERS,               DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_shader_expect_assume,                 KHR_SHADER_EXPECT_ASSUME,                 DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(KHR_shader_float_controls,                KHR_SHADER_FLOAT_CONTROLS,                DEVICE,   10.11,  8.0,  1.0)
@@ -151,6 +150,7 @@ MVK_EXTENSION(EXT_host_image_copy,                      EXT_HOST_IMAGE_COPY,    
 MVK_EXTENSION(EXT_host_query_reset,                     EXT_HOST_QUERY_RESET,                     DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(EXT_image_2d_view_of_3d,                  EXT_IMAGE_2D_VIEW_OF_3D,                  DEVICE,   10.15, 13.0,  1.0)
 MVK_EXTENSION(EXT_image_robustness,                     EXT_IMAGE_ROBUSTNESS,                     DEVICE,   10.11,  8.0,  1.0)
+MVK_EXTENSION(EXT_image_view_min_lod,                   EXT_IMAGE_VIEW_MIN_LOD,                   DEVICE,   27.0,  27.0, 27.0)
 MVK_EXTENSION(EXT_index_type_uint8,                     EXT_INDEX_TYPE_UINT8,                     DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(EXT_inline_uniform_block,                 EXT_INLINE_UNIFORM_BLOCK,                 DEVICE,   10.11,  8.0,  1.0)
 MVK_EXTENSION(EXT_layer_settings,                       EXT_LAYER_SETTINGS,                       INSTANCE, 10.11,  8.0,  1.0)
@@ -198,7 +198,7 @@ MVK_EXTENSION(INTEL_shader_integer_functions2,          INTEL_SHADER_INTEGER_FUN
 MVK_EXTENSION(MVK_ios_surface,                          MVK_IOS_SURFACE,                          INSTANCE, MVK_NA, 8.0, MVK_NA)
 MVK_EXTENSION(MVK_macos_surface,                        MVK_MACOS_SURFACE,                        INSTANCE, 10.11, MVK_NA, MVK_NA)
 MVK_EXTENSION(MVK_moltenvk,                             MVK_MOLTENVK,                             INSTANCE, 10.11,  8.0,  1.0)
-MVK_EXTENSION_LAST(NV_fragment_shader_barycentric,      NV_FRAGMENT_SHADER_BARYCENTRIC,           DEVICE,   10.15, 14.0,  1.0)
+MVK_EXTENSION_LAST(NV_fragment_shader_barycentric,           NV_FRAGMENT_SHADER_BARYCENTRIC,           DEVICE,   10.15, 14.0,  1.0)
 
 #undef MVK_EXTENSION
 #undef MVK_EXTENSION_LAST
