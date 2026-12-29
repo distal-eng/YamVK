@@ -3749,7 +3749,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	uuidComponentOffset += sizeof(mtlFeatures);
 
 	// Monotonic pipeline-cache schema version covering Cereal archive layout and runtime identity.
-	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 27;
+	constexpr uint32_t kMVKPipelineCacheSchemaVersion = 28;
 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(kMVKPipelineCacheSchemaVersion);
 	uuidComponentOffset += sizeof(kMVKPipelineCacheSchemaVersion);
 }
@@ -6263,7 +6263,9 @@ void MVKDevice::initPerformanceTracking() {
 
 void MVKDevice::initConfiguration() {
 	bool needsLiveTrackingForCopy = _physicalDevice->_isUsingMetalArgumentBuffers && _physicalDevice->_metalFeatures.needsArgumentBufferEncoders;
-	bool needsLiveTrackingForEncode = !hasResidencySet() && (getMVKConfig().liveCheckAllResources || _enabledDescriptorIndexingFeatures.descriptorBindingPartiallyBound);
+	// "No set" here means "no set covering the argument-buffer binds": a set created for ray tracing
+	// with argument buffers OFF leaves the direct-bind live tracking exactly as it was.
+	bool needsLiveTrackingForEncode = !residencySetCoversDirectBinds() && (getMVKConfig().liveCheckAllResources || _enabledDescriptorIndexingFeatures.descriptorBindingPartiallyBound);
 	_liveResources.enabled = needsLiveTrackingForCopy || needsLiveTrackingForEncode;
 }
 

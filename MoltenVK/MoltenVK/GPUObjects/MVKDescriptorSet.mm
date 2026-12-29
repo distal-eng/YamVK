@@ -794,7 +794,7 @@ MVKMTLArgumentEncoder& MVKDescriptorSetLayout::getVariableArgumentEncoder(uint32
 #pragma mark Descriptor Set Updates
 
 /** The type of data being supplied from a Vulkan descriptor update */
-enum class MVKDescriptorUpdateSourceType { Unsupported, Image, ImageSampler, Sampler, Buffer, TexelBuffer, InlineUniform };
+enum class MVKDescriptorUpdateSourceType { Unsupported, Image, ImageSampler, Sampler, Buffer, TexelBuffer, InlineUniform, AccelStruct };
 
 static MVKDescriptorUpdateSourceType getDescriptorUpdateSourceType(VkDescriptorType type) {
 	switch (type) {
@@ -822,8 +822,10 @@ static MVKDescriptorUpdateSourceType getDescriptorUpdateSourceType(VkDescriptorT
 		case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
 			return MVKDescriptorUpdateSourceType::InlineUniform;
 
-		case VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV:
 		case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+			return MVKDescriptorUpdateSourceType::AccelStruct;
+
+		case VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV:
 		case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV:
 		case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
 		case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
@@ -846,8 +848,18 @@ static const void* getDescriptorWriteSource(const VkWriteDescriptorSet& write, M
 			return write.pBufferInfo;
 		case MVKDescriptorUpdateSourceType::TexelBuffer:
 			return write.pTexelBufferView;
-		case MVKDescriptorUpdateSourceType::InlineUniform:
-			return mvkFindStructInChain<VkWriteDescriptorSetInlineUniformBlock>(&write, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK)->pData;
+		case MVKDescriptorUpdateSourceType::InlineUniform: {
+			// Null-tested like the acceleration-structure case below it. A write whose descriptorType
+			// says inline-uniform but whose chain carries no such structure is invalid input, not an
+			// impossible one, and this returned a dereference of nullptr for it. mvkPushDescriptorSet
+			// and writeDescriptorSetCPUBuffer both already treat a null source as "skip this write".
+			auto* pIUBWrite = mvkFindStructInChain<VkWriteDescriptorSetInlineUniformBlock>(&write, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+			return pIUBWrite ? pIUBWrite->pData : nullptr;
+		}
+		case MVKDescriptorUpdateSourceType::AccelStruct: {
+			auto* pASWrite = mvkFindStructInChain<VkWriteDescriptorSetAccelerationStructureKHR>(&write, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+			return pASWrite ? pASWrite->pAccelerationStructures : nullptr;
+		}
 		case MVKDescriptorUpdateSourceType::Unsupported:
 			return nullptr;
 	}
@@ -861,6 +873,7 @@ static uint32_t getDescriptorUpdateStride(MVKDescriptorUpdateSourceType type) {
 		case MVKDescriptorUpdateSourceType::Buffer:        return sizeof(VkDescriptorBufferInfo);
 		case MVKDescriptorUpdateSourceType::TexelBuffer:   return sizeof(VkBufferView);
 		case MVKDescriptorUpdateSourceType::InlineUniform: return 1;
+		case MVKDescriptorUpdateSourceType::AccelStruct:   return sizeof(VkAccelerationStructureKHR);
 		case MVKDescriptorUpdateSourceType::Unsupported:   return 0;
 	}
 }
@@ -1241,7 +1254,8 @@ static void writeDescriptorSetCPUBuffer(
 	const MVKDescriptorBinding& binding,
 	char* dst,
 	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
-	uint32_t start, uint32_t count)
+	uint32_t start, uint32_t count,
+	const MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
 {
 	MVKSampler*const* immutableSamplers = layout->getImmutableSampler(binding, start);
 	constexpr size_t dstStride = descriptorCPUSize(Layout);
@@ -1253,6 +1267,7 @@ static void writeDescriptorSetCPUBuffer(
 	} else if (Layout == MVKDescriptorCPULayout::None) {
 		return;
 	}
+	size_t ioSurfCacheIdx = 0;
 	for (uint32_t i = 0; i < count; i++) {
 		switch (Layout) {
 			case MVKDescriptorCPULayout::OneID: {
@@ -1262,7 +1277,7 @@ static void writeDescriptorSetCPUBuffer(
 					case MVKDescriptorUpdateSourceType::ImageSampler: {
 						// OneID ImageSampler is image + constexpr sampler
 						auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
-						*desc = img ? img->getMTLTexture() : nil;
+						*desc = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
 						break;
 					}
 					case MVKDescriptorUpdateSourceType::Sampler: {
@@ -1273,6 +1288,18 @@ static void writeDescriptorSetCPUBuffer(
 					case MVKDescriptorUpdateSourceType::TexelBuffer: {
 						auto* buf = *static_cast<MVKBufferView*const*>(src);
 						*desc = buf ? buf->getMTLTexture() : nil;
+						break;
+					}
+					case MVKDescriptorUpdateSourceType::AccelStruct: {
+						// inline-header layout: the CPU slot holds the
+						// MVKAccelerationStructure* — the same unretained-pointer lifetime class
+						// as the Metal object it replaces — because the Off-mode bind needs the
+						// (MTLBuffer, offset) pair only the object can supply, and every GPU-side
+						// write derives the address from it. The GPU never sees this slot: the
+						// acceleration-structure header validation proves the pointer stays host-side while
+						// the GPU slot carries the address.
+						auto* mvkAccStruct = reinterpret_cast<MVKAccelerationStructure*>(*static_cast<const VkAccelerationStructureKHR*>(src));
+						*reinterpret_cast<MVKAccelerationStructure**>(desc) = mvkAccStruct;
 						break;
 					}
 					default:
@@ -1290,28 +1317,39 @@ static void writeDescriptorSetCPUBuffer(
 						if (immutableSamplers) {
 							// Two planes
 							if (img) {
-								id<MTLTexture> tex = img->getMTLTexture(0);
+								id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
 								desc->a = tex;
 								if (immutableSamplers[i]->isYCBCR())
-									desc->b = img->getMTLTexture(1);
+									desc->b = resolveImageViewTexWithCache(img, 1, ioSurfCache, ioSurfCacheIdx);
 								else
-									desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+									desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
 							} else {
 								*desc = {};
 							}
 						} else {
 							// Texture, sampler
 							auto* samp = reinterpret_cast<MVKSampler*>(info->sampler);
-							desc->a = img  ? img->getMTLTexture()       : nil;
+							desc->a = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
 							desc->b = samp ? samp->getMTLSamplerState() : nil;
 						}
 						break;
 					}
 					case MVKDescriptorUpdateSourceType::Image:
 						if (auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView)) {
-							id<MTLTexture> tex = img->getMTLTexture();
+							id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
 							desc->a = tex;
-							desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+							desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
+						} else {
+							*desc = {};
+						}
+						break;
+					// a texel buffer lands here when the device implements single-texel
+					// alignment; the meta word is its view's residual texel offset.
+					case MVKDescriptorUpdateSourceType::TexelBuffer:
+						if (auto* view = *static_cast<MVKBufferView*const*>(src)) {
+							id<MTLTexture> tex = view->getMTLTexture();
+							desc->a = tex;
+							desc->meta.texel = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])) };
 						} else {
 							*desc = {};
 						}
@@ -1330,14 +1368,14 @@ static void writeDescriptorSetCPUBuffer(
 				if (immutableSamplers) {
 					// Three planes
 					if (img) {
-						id<MTLTexture> tex = img->getMTLTexture(0);
+						id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
 						desc->a = tex;
 						if (immutableSamplers[i]->isYCBCR()) {
-							desc->b = img->getMTLTexture(1);
-							desc->c = img->getMTLTexture(2);
+							desc->b = resolveImageViewTexWithCache(img, 1, ioSurfCache, ioSurfCacheIdx);
+							desc->c = resolveImageViewTexWithCache(img, 2, ioSurfCache, ioSurfCacheIdx);
 						} else {
 							desc->b = nullptr;
-							desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+							desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
 						}
 					} else {
 						*desc = {};
@@ -1346,9 +1384,9 @@ static void writeDescriptorSetCPUBuffer(
 					// Texture, sampler
 					auto* samp = reinterpret_cast<MVKSampler*>(info->sampler);
 					if (img) {
-						id<MTLTexture> tex = img->getMTLTexture();
+						id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
 						desc->a = tex;
-						desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+						desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
 					} else {
 						desc->a = nil;
 						desc->meta = {};
@@ -1365,7 +1403,7 @@ static void writeDescriptorSetCPUBuffer(
 				if (auto* buf = reinterpret_cast<MVKBuffer*>(info->buffer)) {
 					desc->a = buf->getMTLBuffer();
 					desc->offset = buf->getMTLBufferOffset() + info->offset;
-					desc->meta.buffer = static_cast<uint32_t>(info->range == VK_WHOLE_SIZE ? buf->getByteCount() - info->offset : info->range);
+					desc->meta.buffer = mvkClampDescriptorBufferByteSize(buf->getByteCount(), info->offset, info->range);
 				} else {
 					*desc = {};
 				}
@@ -1378,11 +1416,11 @@ static void writeDescriptorSetCPUBuffer(
 					case MVKDescriptorUpdateSourceType::Image: {
 						auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
 						if (img) {
-							id<MTLTexture> tex = img->getMTLTexture();
+							id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
 							desc->a = tex;
 							desc->b = [tex buffer];
 							desc->offset = [tex bufferOffset];
-							desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+							desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
 						} else {
 							*desc = {};
 						}
@@ -1395,7 +1433,7 @@ static void writeDescriptorSetCPUBuffer(
 							desc->a = tex;
 							desc->b = [tex buffer];
 							desc->offset = [tex bufferOffset];
-							desc->meta.texel = static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]);
+							desc->meta.texel = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])) };
 						} else {
 							*desc = {};
 						}
@@ -1893,6 +1931,48 @@ public:
 	}
 };
 
+static bool mvkDescriptorWriteHasSparseAliasedResource(MVKDevice* device,
+													   MVKDescriptorUpdateSourceType type,
+													   const void* src,
+													   size_t stride,
+													   uint32_t count) {
+	if (!device || !device->hasSparseAliasedResources() || !src || count == 0u) { return false; }
+	const char* p = static_cast<const char*>(src);
+	switch (type) {
+		case MVKDescriptorUpdateSourceType::Buffer:
+			for (uint32_t i = 0; i < count; ++i) {
+				const auto* info = reinterpret_cast<const VkDescriptorBufferInfo*>(p + i * stride);
+				auto* buf = reinterpret_cast<MVKBuffer*>(info->buffer);
+				if (buf && buf->isSparseAliased()) { return true; }
+			}
+			return false;
+		case MVKDescriptorUpdateSourceType::TexelBuffer:
+			for (uint32_t i = 0; i < count; ++i) {
+				VkBufferView bvHandle = *reinterpret_cast<const VkBufferView*>(p + i * stride);
+				auto* bv = reinterpret_cast<MVKBufferView*>(bvHandle);
+				if (bv && bv->getBuffer() && bv->getBuffer()->isSparseAliased()) { return true; }
+			}
+			return false;
+		case MVKDescriptorUpdateSourceType::Image:
+		case MVKDescriptorUpdateSourceType::ImageSampler:
+			for (uint32_t i = 0; i < count; ++i) {
+				const auto* info = reinterpret_cast<const VkDescriptorImageInfo*>(p + i * stride);
+				auto* iv = reinterpret_cast<MVKImageView*>(info->imageView);
+				if (iv && iv->getImage() && iv->getImage()->isSparseAliased()) { return true; }
+			}
+			return false;
+		case MVKDescriptorUpdateSourceType::AccelStruct:
+			for (uint32_t i = 0; i < count; ++i) {
+				VkAccelerationStructureKHR asHandle = *reinterpret_cast<const VkAccelerationStructureKHR*>(p + i * stride);
+				auto* as = reinterpret_cast<MVKAccelerationStructure*>(asHandle);
+				if (as && as->getBuffer() && as->getBuffer()->isSparseAliased()) { return true; }
+			}
+			return false;
+		default:
+			return false;
+	}
+}
+
 void mvkUpdateDescriptorSets(uint32_t numWrites, const VkWriteDescriptorSet* pDescriptorWrites,
                              uint32_t numCopies, const VkCopyDescriptorSet* pDescriptorCopies)
 {
@@ -1976,22 +2056,36 @@ void mvkUpdateDescriptorSetWithTemplate(VkDescriptorSet set, VkDescriptorUpdateT
 	auto* dstSet = reinterpret_cast<MVKDescriptorSet*>(set);
 	auto* pTemplate = reinterpret_cast<MVKDescriptorUpdateTemplate*>(updateTemplate);
 	auto* layout = dstSet->layout;
-	id<MTLArgumentEncoder> enc = nullptr;
-	DescriptorSetWriteLockTracker locks;
-	if (layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
-		enc = dstSet->argEnc->getEncoder();
-		locks.lockDst(dstSet->argEnc);
-		[enc setArgumentBuffer:dstSet->gpuBufferObject offset:dstSet->gpuBufferOffset];
+	MVKDevice* dvc = layout->getDevice();
+	if (dvc && dvc->hasSparseAliasedResources()) {
+		for (uint32_t i = 0; i < pTemplate->getNumberOfEntries(); i++) {
+			const VkDescriptorUpdateTemplateEntry* pEntry = pTemplate->getEntry(i);
+			const char* pCurData = static_cast<const char*>(pData) + pEntry->offset;
+			MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
+			if (mvkDescriptorWriteHasSparseAliasedResource(dvc, type, pCurData, pEntry->stride, pEntry->descriptorCount)) {
+				dvc->noteDescriptorSetSparseAliased(dstSet);
+				break;
+			}
+		}
 	}
+	{
+		id<MTLArgumentEncoder> enc = nullptr;
+		DescriptorSetWriteLockTracker locks;
+		if (layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder) {
+			enc = dstSet->argEnc->getEncoder();
+			locks.lockDst(dstSet->argEnc);
+			[enc setArgumentBuffer:dstSet->gpuBufferObject offset:dstSet->gpuBufferOffset];
+		}
 
-	// Perform the updates
-	for (uint32_t i = 0; i < pTemplate->getNumberOfEntries(); i++) {
-		const VkDescriptorUpdateTemplateEntry* pEntry = pTemplate->getEntry(i);
-		const char* pCurData = static_cast<const char*>(pData) + pEntry->offset;
+		// Perform the updates
+		for (uint32_t i = 0; i < pTemplate->getNumberOfEntries(); i++) {
+			const VkDescriptorUpdateTemplateEntry* pEntry = pTemplate->getEntry(i);
+			const char* pCurData = static_cast<const char*>(pData) + pEntry->offset;
 
-		const MVKDescriptorBinding* binding = layout->getBinding(pEntry->dstBinding);
-		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
-		writeDescriptorSetBinding(layout, binding, dstSet, enc, pCurData, type, pEntry->stride, pEntry->dstArrayElement, pEntry->descriptorCount);
+			const MVKDescriptorBinding* binding = layout->getBinding(pEntry->dstBinding);
+			MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
+			writeDescriptorSetBinding(layout, binding, dstSet, enc, pCurData, type, pEntry->stride, pEntry->dstArrayElement, pEntry->descriptorCount);
+		}
 	}
 }
 
