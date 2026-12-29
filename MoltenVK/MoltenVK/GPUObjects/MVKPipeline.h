@@ -115,6 +115,8 @@ public:
 	void populateShaderConversionConfig(mvk::SPIRVToMSLConversionConfiguration& shaderConfig) const;
 	/** Adds all used bindings to the given bind script. */
 	void populateBindOperations(MVKPipelineBindScript& script, const mvk::SPIRVToMSLConversionConfiguration& shaderConfig, spv::ExecutionModel execModel);
+	/** Returns whether any statically used descriptor binding for execModel is writable (or mutable/invalid fail-closed). */
+	bool stageUsesWritableDescriptor(const mvk::SPIRVToMSLConversionConfiguration& shaderConfig, spv::ExecutionModel execModel) const;
 	/** Does this pipeline layout have a push descriptor? */
 	bool hasPushDescriptor() const { return _pushDescriptor >= 0; }
 	/** If this pipeline layout has a push descriptor, returns the set ID of that descriptor. */
@@ -253,12 +255,24 @@ typedef std::pair<uint32_t, uint32_t> MVKZeroDivisorVertexBinding;
 typedef MVKSmallVector<MVKGraphicsStage, 4> MVKPiplineStages;
 
 
+struct MVKGSDirectBufferSizeOp {
+	uint8_t set = 0;
+	uint8_t mslBuffer = 0;
+	uint16_t descIdx = 0;
+};
+
 struct MVKPipelineStageResourceInfo {
 	MVKPipelineBindScript bindScript;
 	MVKImplicitBufferBindings implicitBuffers;
-	bool usesPhysicalStorageBufferAddresses;
+	bool usesPhysicalStorageBufferAddresses = false;
+	bool usesStageDirectBind = false;
+	uint8_t directBindBufferSizeCount = 0;
+	bool usesWritableResources = false;
 	MVKStageResourceBits resources;
+	MVKSmallVector<MVKGSDirectBufferSizeOp, 0> directBufferSizeOps;
 };
+
+struct MVKGraphicsCompileContext;
 
 /** Identifies which compiled variant slot of a pipeline is active. */
 enum class MVKSamplerLoweringSlot : uint8_t {
@@ -267,6 +281,20 @@ enum class MVKSamplerLoweringSlot : uint8_t {
 	TwinC13Wide = 2,
 	TwinRed = 3,
 	TwinRedWide = 4,
+};
+
+/** By-value snapshot of fused subpass / local-read framebuffer-fetch metadata (zero post-ctor MVKRenderPass* derefs). */
+struct MVKGraphicsPipelineFBFetchSnapshot {
+	mvk::MSLFramebufferFetchSlotMap fbFetchSlotMap;
+	VkFormat unifiedColorFormats[kMVKMaxColorAttachmentCount] = {};
+	VkFormat groupDepthFormat = VK_FORMAT_UNDEFINED;
+	VkFormat groupStencilFormat = VK_FORMAT_UNDEFINED;
+	uint8_t unifiedColorSlotCount = 0;
+	bool useFramebufferFetch = false;
+	bool subpassHasDepth = false;
+	bool subpassHasStencil = false;
+	bool requiresUnfusedSubpassSplit = false;
+	bool usesLocalReadAttIdxOrder = false;
 };
 
 /** Represents an Vulkan graphics pipeline. */
@@ -333,6 +361,18 @@ public:
 
 	/** Returns true if this pipeline uses remapped dynamic-rendering attachment locations. */
 	bool hasRemappedAttachmentLocations() const { return _hasRemappedAttachmentLocations; }
+
+	/** Returns the Vulkan color attachment locations configured on this pipeline. */
+	MVKArrayRef<uint32_t> getColorAttachmentLocations() { return _colorAttachmentLocations.contents(); }
+
+	/** Returns true if this pipeline requires an unfused per-subpass encoder inside a fused render pass group. */
+	bool requiresUnfusedSubpassSplit() const { return _fbFetchSnapshot.requiresUnfusedSubpassSplit; }
+
+	/** Returns true if this dynamic rendering pipeline uses attIdx-ordered in-encoder local-read slots. */
+	bool usesLocalReadAttIdxOrder() const { return _fbFetchSnapshot.usesLocalReadAttIdxOrder; }
+
+	/** Returns true if this pipeline compiles against a fused framebuffer-fetch subpass group. */
+	bool usesFramebufferFetch() const { return _fbFetchSnapshot.useFramebufferFetch; }
 
 	/**
 	 * For an xfb pipeline: the byte stride of transform-feedback buffer xfbBuffer, or 0 if this
@@ -404,6 +444,9 @@ public:
 
 	/** Returns info about the given stage's bindings. */
 	const MVKPipelineStageResourceInfo& getStageResources(MVKShaderStage stage) const { return _stageResources[stage]; }
+
+	/** Returns whether the fragment stage may write to non-attachment memory (SSBO/storage image/BDA/descbuf/direct MSL/mutable). */
+	bool fragmentMayWriteNonAttachmentMemory() const { return _stageResources[kMVKShaderStageFragment].usesWritableResources; }
 
 	/** Returns the list of state that is needed from the command encoder */
 	const MVKRenderStateFlags& getDynamicStateFlags() const { return _dynamicStateFlags; }
@@ -482,6 +525,8 @@ protected:
 	MVKSmallVector<MVKZeroDivisorVertexBinding> _zeroDivisorVertexBindings;
 	MVKSmallVector<MVKShaderStage> _stagesUsingPhysicalStorageBufferAddressesCapability;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _colorAttachmentLocations;
+	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _colorAttachmentInputIndices;
+	MVKGraphicsPipelineFBFetchSnapshot _fbFetchSnapshot;
 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> _multiviewMTLPipelineStates;
 	MVKStaticBitSet<kMVKMaxBufferCount> _vkVertexBuffers;
 	uint32_t _vkVertexBufferStrides[kMVKMaxBufferCount] = {};
@@ -536,6 +581,7 @@ protected:
 	uint32_t _xfbStrides[kMVKMaxTransformFeedbackBuffers] = {};
 	bool _inputAttachmentIsDSAttachment = false;
 	bool _hasRemappedAttachmentLocations = false;
+	bool _hasExplicitColorAttachmentInputIndices = false;
 };
 
 

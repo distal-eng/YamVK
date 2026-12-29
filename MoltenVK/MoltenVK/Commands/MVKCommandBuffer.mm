@@ -917,6 +917,13 @@ void MVKCommandEncoder::beginRenderpass(MVKCommand* passCmd,
 									mvkVkExtent2DsAreEqual(_renderArea.extent, getFramebufferExtent()));
 	_clearValues.assign(clearValues.begin(), clearValues.end());
 	_attachments.assign(attachments.begin(), attachments.end());
+	_subpassModeFlags = 0;
+	const bool isBatch1Coalesced = (_coalescedPassRemaining > 0u) || (getCoalescedEndCmd() != nullptr);
+	MVKRenderSubpass* firstSubpass = renderPass ? renderPass->getSubpass(0) : nullptr;
+	setInDynamicLocalReadAttIdxMode(!isBatch1Coalesced &&
+									firstSubpass &&
+									firstSubpass->canUseDynamicLocalReadAttIdxMode());
+	markSubpassModeNeedsSync();
 
 	setSubpass(passCmd, subpassContents, 0, cmdUse);
 }
@@ -1768,28 +1775,54 @@ MTLScissorRect MVKCommandEncoder::clipToRenderArea(MTLScissorRect scissor) {
 	return mvkMTLScissorRectFromVkRect2D(clipToRenderArea(mvkVkRect2DFromMTLScissorRect(scissor)));
 }
 
-// Attachment locations are changing. Need to store attachments and begin another Metal renderpass.
+// Attachment locations are changing. In attIdx local-read mode, record locations with 0 splits;
+// in legacy mode, store attachments and close so the next draw reopens with permuted Metal slots.
 void MVKCommandEncoder::updateColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs) {
-	if (_mtlRenderEncoder && isDynamicRendering()) {
-		auto atts = _pEncodingContext->getFramebuffer()->getAttachments();
+	if (isDynamicRendering()) {
 		auto* mvkSP = getSubpass();
-		if (mvkSP && mvkSP->isChangingColorAttachmentLocations(colorAttLocs, atts)) {
-			encodeStoreActions(true);
-			endMetalRenderEncoding();
-			mvkSP->updateColorAttachmentLocations(colorAttLocs, atts);
+		if (!mvkSP) { return; }
+		if (isInDynamicLocalReadAttIdxMode()) {
+			mvkSP->recordDynamicColorAttachmentLocations(colorAttLocs);
+			markSubpassModeNeedsSync();
+			return;
 		}
+		auto atts = _pEncodingContext->getFramebuffer()->getAttachments();
+		if (mvkSP->isChangingColorAttachmentLocations(colorAttLocs, atts)) {
+			if (_mtlRenderEncoder) {
+				encodeStoreActions(true);
+				endMetalRenderEncoding();
+			}
+			mvkSP->updateColorAttachmentLocations(colorAttLocs, atts);
+		} else {
+			mvkSP->recordDynamicColorAttachmentLocations(colorAttLocs);
+		}
+		markSubpassModeNeedsSync();
 	}
 }
 
-// Input attachments are changing. Need to store attachments and begin another Metal renderpass.
+// Input attachments are changing. In attIdx local-read mode, color input index changes stay in-encoder
+// (0 splits) and only D/S input index changes split; legacy mode splits on any input index change.
 void MVKCommandEncoder::updateAttachmentInputIndices(const MVKArrayRef<uint32_t> colorAttIdxs,
 													 const uint32_t* pDepthInputAttachmentIndex,
 													 const uint32_t* pStencilInputAttachmentIndex) {
-	if (_mtlRenderEncoder && isDynamicRendering()) {
+	if (isDynamicRendering()) {
 		auto* mvkSP = getSubpass();
-		if (mvkSP && mvkSP->isChangingAttachmentInputIndices(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex)) {
+		if (!mvkSP) { return; }
+		if (isInDynamicLocalReadAttIdxMode()) {
+			if (mvkSP->isChangingDynamicDSInputIndices(pDepthInputAttachmentIndex, pStencilInputAttachmentIndex)) {
+				if (_mtlRenderEncoder) {
+					encodeStoreActions(true);
+					endMetalRenderEncoding();
+				}
+			}
+			mvkSP->updateAttachmentInputIndices(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex);
+			return;
+		}
+		if (_mtlRenderEncoder && mvkSP->isChangingAttachmentInputIndices(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex)) {
 			encodeStoreActions(true);
 			endMetalRenderEncoding();
+			mvkSP->updateAttachmentInputIndices(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex);
+		} else if (!_mtlRenderEncoder) {
 			mvkSP->updateAttachmentInputIndices(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex);
 		}
 	}
@@ -1840,7 +1873,7 @@ void MVKCommandEncoder::finalizeDrawState(MVKGraphicsStage stage) {
 void MVKCommandEncoder::clearRenderArea(MVKCommandUse cmdUse) {
 
 	MVKClearAttachments clearAtts;
-	getSubpass()->populateClearAttachments(clearAtts, _clearValues.contents());
+	getSubpass()->populateClearAttachments(clearAtts, _clearValues.contents(), isInUnfusedSubpassEncoder());
 
 	uint32_t clearAttCnt = (uint32_t)clearAtts.size();
 
@@ -1969,6 +2002,35 @@ bool MVKCommandEncoder::canCoalesceIndirectPrepIntoLiveCompute() const {
 		   !false;
 }
 
+id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareCoalescedIndirectCountPrep() {
+	if ( !canCoalesceIndirectPrepIntoLiveCompute() ) { return nil; }
+	barrierWait(kMVKBarrierStageVertex, _mtlComputeEncoder);
+	_mtlComputeEncoderStageMask |= (1u << kMVKBarrierStageVertex);
+	_mtlComputeEncoderUse = kMVKCommandUseIndirectCountPrep;
+	_computeEncoderRelabeledForInlineReset = false;
+	_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(kMVKCommandUseIndirectCountPrep));
+	journalEncoder('C', kMVKCommandUseIndirectCountPrep);
+	const bool hasPendingVertexTarget = hasPendingBarrierDstStage(kMVKBarrierStageVertex);
+	const bool emitMemBar = (_mtlComputeEncoderIsConcurrent || hasPendingVertexTarget) && !false;
+	if (emitMemBar) {
+		const MTLBarrierScope scope = hasPendingVertexTarget
+			? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+			: MTLBarrierScopeBuffers;
+		[_mtlComputeEncoder memoryBarrierWithScope: scope];
+		_pendingInEncoderCopyBarrierScope &= ~static_cast<uint8_t>(scope);
+	}
+	static const bool occObsArmed = [] {
+		const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
+		return path && *path;
+	}();
+	if (occObsArmed) {
+		mvkLogOccupancyObs("PREPCOALESCE conc=%u membar=%u\n",
+						   _mtlComputeEncoderIsConcurrent ? 1u : 0u,
+						   emitMemBar ? 1u : 0u);
+	}
+	return _mtlComputeEncoder;
+}
+
 bool MVKCommandEncoder::canInlineComputeQueryReset(size_t byteCount) const {
 	return byteCount > 0 &&
 		   byteCount <= 65536 &&
@@ -1983,6 +2045,45 @@ bool MVKCommandEncoder::canInlineComputeQueryReset(size_t byteCount) const {
 		   !false;
 }
 
+id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareInlineComputeQueryReset() {
+	if (!mvkIsAnyFlagEnabled(_mtlComputeEncoderStageMask, 1u << kMVKBarrierStageCopy)) {
+		barrierWait(kMVKBarrierStageCopy, _mtlComputeEncoder);
+		_mtlComputeEncoderStageMask |= (1u << kMVKBarrierStageCopy);
+	}
+	const bool hasPendingCopyTarget = hasPendingBarrierDstStage(kMVKBarrierStageCopy);
+	const MTLBarrierScope scope = hasPendingCopyTarget
+		? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+		: MTLBarrierScopeBuffers;
+	const bool emitMemBar = (_computeEncoderHasInlinedQueryReset || _computeEncoderHasInlinedCopy ||
+							 _mtlComputeEncoderIsConcurrent || hasPendingCopyTarget) &&
+							!false;
+	if (emitMemBar) {
+		[_mtlComputeEncoder memoryBarrierWithScope: scope];
+		_pendingInEncoderCopyBarrierScope &= ~static_cast<uint8_t>(scope);
+	}
+	// Keep _mtlComputeEncoderUse == kMVKCommandUseDispatch so later
+	// dispatches/ray-launches keep consolidating in the live compute encoder.
+	_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(kMVKCommandUseResetQueryPool));
+	_computeEncoderRelabeledForInlineReset = true;
+	journalEncoder('C', kMVKCommandUseResetQueryPool);
+	_computeEncoderHasInlinedQueryReset = true;
+	auto& mtlComputeState = getMtlCompute();
+	mtlComputeState._exists.buffers.clear(0);
+	mtlComputeState._exists.buffers.clear(1);
+	static const bool occObsArmed = [] {
+		const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
+		return path && *path;
+	}();
+	if (occObsArmed) {
+		mvkLogOccupancyObs("RESETINLINE conc=%u pending=%u membar=%u scope=%u\n",
+						   _mtlComputeEncoderIsConcurrent ? 1u : 0u,
+						   hasPendingCopyTarget ? 1u : 0u,
+						   emitMemBar ? 1u : 0u,
+						   (unsigned)scope);
+	}
+	return _mtlComputeEncoder;
+}
+
 bool MVKCommandEncoder::canInlineComputeCopyBuffer() const {
 	return _mtlComputeEncoder != nil &&
 		   _pEncodingContext && _pEncodingContext->mvkQueue != nullptr &&
@@ -1992,6 +2093,42 @@ bool MVKCommandEncoder::canInlineComputeCopyBuffer() const {
 		   !hasPendingStageTimestamps() &&
 		   _device->getEncoderSerialFence() == nil &&
 		   !false;
+}
+
+id<MTLComputeCommandEncoder> MVKCommandEncoder::prepareInlineComputeCopyBuffer() {
+	if (!(_mtlComputeEncoderStageMask & (1u << kMVKBarrierStageCopy))) {
+		barrierWait(kMVKBarrierStageCopy, _mtlComputeEncoder);
+		_mtlComputeEncoderStageMask |= (1u << kMVKBarrierStageCopy);
+	}
+	const uint8_t pendingScopeBits = _pendingInEncoderCopyBarrierScope;
+	const bool hasPendingCopyTarget = hasPendingBarrierDstStage(kMVKBarrierStageCopy);
+	const bool forceBarrier = false;
+	const bool emitMemBar = (pendingScopeBits != 0u || (forceBarrier && _mtlComputeEncoderIsConcurrent)) && !false;
+	const MTLBarrierScope scope = (pendingScopeBits != 0u)
+		? static_cast<MTLBarrierScope>(pendingScopeBits)
+		: (hasPendingCopyTarget ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures) : MTLBarrierScopeBuffers);
+	if (emitMemBar) {
+		[_mtlComputeEncoder memoryBarrierWithScope: scope];
+		_pendingInEncoderCopyBarrierScope &= ~static_cast<uint8_t>(scope);
+	}
+	// Keep _mtlComputeEncoderUse == kMVKCommandUseDispatch so later
+	// dispatches/ray-launches/barriers keep consolidating in the live compute encoder.
+	_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(kMVKCommandUseCopyBuffer));
+	_computeEncoderRelabeledForInlineReset = true;
+	journalEncoder('C', kMVKCommandUseCopyBuffer);
+	_computeEncoderHasInlinedCopy = true;
+	static const bool occObsArmed = [] {
+		const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
+		return path && *path;
+	}();
+	if (occObsArmed) {
+		mvkLogOccupancyObs("COPYINLINE conc=%u pending=%u membar=%u scope=%u\n",
+						   _mtlComputeEncoderIsConcurrent ? 1u : 0u,
+						   hasPendingCopyTarget ? 1u : 0u,
+						   emitMemBar ? 1u : 0u,
+						   (unsigned)scope);
+	}
+	return _mtlComputeEncoder;
 }
 
 uint64_t MVKCommandEncoder::inEncoderComputeBarrierSrcMask() const {
@@ -2043,13 +2180,41 @@ bool MVKCommandEncoder::canConsolidateInlinedCopyBarrier(uint64_t totalSrcStages
 	return totalSrcStages != 0 && (totalSrcStages & ~inEncSrc) == 0;
 }
 
-static MTLDispatchType getDispatchType(MVKCommandUse use) {
+// `concurrentAppCompute` (MVKDevice:concurrentAppCompute, MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH)
+// moves app dispatches to MTLDispatchTypeConcurrent. `concurrentInternalCompute` moves only the two disjoint-output
+// internal prep uses (AS instance/vertex/AABB conversion and multi-draw IndirectCount prep/ICB build) to MTLDispatchTypeConcurrent;
+// single-draw IndirectCount prep and serial internal uses (indirect draw buffer convert, tessellation stages, AS header copy batching) stay serial.
+static MTLDispatchType getDispatchType(MVKCommandUse use, bool concurrentAppCompute,
+									   bool concurrentInternalCompute, bool allowConcurrentPrep = true) {
 	switch (use) {
 		case kMVKCommandUseAccumOcclusionQuery:
 			return MTLDispatchTypeConcurrent;
+		case kMVKCommandUseDispatch:
+			return concurrentAppCompute ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+		case kMVKCommandUseBuildAccelerationStructureConvertBuffers:
+			return (concurrentInternalCompute && !false) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+		case kMVKCommandUseIndirectCountPrep:
+			return (concurrentInternalCompute && allowConcurrentPrep && !false) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
 		default:
 			return MTLDispatchTypeSerial;
 	}
+}
+
+bool MVKCommandEncoder::canCoalesceASConvertIntoLiveCompute() const {
+	if (!_mtlComputeEncoder ||
+		!_pEncodingContext || !_pEncodingContext->mvkQueue ||
+		!_device->getMVKConfig().coalesceASConvertCompute ||
+		!_device->barriersUseFences() ||
+		_mtlComputeEncoderUse != kMVKCommandUseDispatch ||
+		hasPendingStageTimestamps() ||
+		_device->getEncoderSerialFence() != nil ||
+		false) {
+		return false;
+	}
+	const MTLDispatchType wantType = getDispatchType(kMVKCommandUseBuildAccelerationStructureConvertBuffers,
+													 _device->concurrentAppCompute(),
+													 _device->concurrentInternalCompute());
+	return _mtlComputeEncoderIsConcurrent == (wantType == MTLDispatchTypeConcurrent);
 }
 
 // Diagnostic test knobs of MVK_CONFIG_CONCURRENT_COMPUTE_DISPATCH, default off, each read once per process.
@@ -2071,48 +2236,140 @@ static bool wantsSeparateComputeEncoder(MVKCommandUse use) {
 	}
 }
 
-static bool shouldStartNewEncoder(MVKCommandUse prev, MVKCommandUse next) {
+static bool shouldStartNewEncoder(MVKCommandUse prev, bool prevIsConcurrent, MVKCommandUse next,
+								  bool concurrentAppCompute, bool concurrentInternalCompute,
+								  bool allowConcurrentPrep = true) {
+	MTLDispatchType prevType = prevIsConcurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;	// what the live encoder WAS opened with
+	if (prevType != getDispatchType(next, concurrentAppCompute, concurrentInternalCompute, allowConcurrentPrep))
+		return true;
 	if (prev == next)
 		return false;
-	if (getDispatchType(prev) != getDispatchType(next))
-		return true;
 	return wantsSeparateComputeEncoder(prev) || wantsSeparateComputeEncoder(next);
 }
 
-id<MTLComputeCommandEncoder> MVKCommandEncoder::getMTLComputeEncoder(MVKCommandUse cmdUse) {
-	bool needWaits = false;
-	if (!_mtlComputeEncoder || shouldStartNewEncoder(_mtlComputeEncoderUse, cmdUse)) {
-		needWaits = true;
+id<MTLComputeCommandEncoder> MVKCommandEncoder::getMTLComputeEncoder(MVKCommandUse cmdUse, bool allowConcurrentPrep) {
+	if (__builtin_expect(_mtlComputeEncoder != nil &&
+	                     cmdUse == kMVKCommandUseDispatch &&
+	                     _mtlComputeEncoderUse == kMVKCommandUseDispatch &&
+	                     !_computeEncoderRelabeledForInlineReset, 1)) {
+		return _mtlComputeEncoder;
+	}
+	if (_mtlComputeEncoder && hasPendingBarriers()) {
+		const MVKBarrierStage reqStage = commandUseToBarrierStage(cmdUse);
+		// Exempt same-use re-entry into an already-coalesced stage (e.g., inline copy
+		// ASConvert after Compute->AS pending barrier). evalComputeBarrierConsolidation
+		// forbids adding new pending barriers after _mtlComputeEncoderUse leaves Compute,
+		// and shouldStartNewEncoder() below still splits if allowConcurrentPrep/dispatchType changes.
+		const bool alreadyCoalescedSameUse =
+			(_mtlComputeEncoderUse == cmdUse) &&
+			(reqStage != kMVKBarrierStageNone) &&
+			((_mtlComputeEncoderStageMask & (1u << reqStage)) != 0u);
+		if (reqStage != kMVKBarrierStageCompute && reqStage != kMVKBarrierStageCopy && !alreadyCoalescedSameUse) {
+			endCurrentMetalEncoding();
+		}
+	}
+	bool openedNew = false;
+	bool concurrentAppCompute = getDevice()->concurrentAppCompute();
+	bool concurrentInternalCompute = getDevice()->concurrentInternalCompute();
+	if (!_mtlComputeEncoder || shouldStartNewEncoder(_mtlComputeEncoderUse, _mtlComputeEncoderIsConcurrent, cmdUse, concurrentAppCompute, concurrentInternalCompute, allowConcurrentPrep)) {
+		openedNew = true;
 		endCurrentMetalEncoding();
-		_mtlComputeEncoder = [_mtlCmdBuffer computeCommandEncoderWithDispatchType:getDispatchType(cmdUse)];
+		MTLDispatchType dispatchType = getDispatchType(cmdUse, concurrentAppCompute, concurrentInternalCompute, allowConcurrentPrep);
+		MVKBarrierStage passStage = commandUseToBarrierStage(cmdUse);
+		if (passStage == kMVKBarrierStageNone) { passStage = kMVKBarrierStageCompute; }
+		MTLComputePassDescriptor* mtlCPDesc = [MTLComputePassDescriptor computePassDescriptor];
+		mtlCPDesc.dispatchType = dispatchType;
+		attachStageTimestampsToPassDescriptor(mtlCPDesc, passStage, 'C', dispatchType, cmdUse);
+		_mtlComputeEncoder = [_mtlCmdBuffer computeCommandEncoderWithDescriptor: mtlCPDesc];
+		noteMTLEncoderOpened(kMVKEncoderCountCompute);
+		waitPendingStageCountersFence(_mtlComputeEncoder);
+		// Recorded at open, never inferred later: a reuse under another use keeps the type it was opened with.
+		_mtlComputeEncoderIsConcurrent = (dispatchType == MTLDispatchTypeConcurrent);
+		if (cmdUse == kMVKCommandUseDispatch && _mtlComputeEncoderIsConcurrent) {
+			getDevice()->noteConcurrentComputeEncoderOpened();	// one info line per device
+		}
+		static const bool occObsArmed = [] {
+			const char* path = getenv("MVK_OCCUPANCY_OBS_FILE");
+			return path && *path;
+		}();
+		if (occObsArmed) {
+			mvkLogOccupancyObs("ENCOPEN use=%u conc=%u name=%s\n",
+							   (unsigned)cmdUse, _mtlComputeEncoderIsConcurrent ? 1u : 0u,
+							   mvkVkCommandName(cmdUse));
+		}
 		retainIfImmediatelyEncoding(_mtlComputeEncoder);
 		beginMetalComputeEncoding(cmdUse);
+		if (barrierStatsEnabled()) { _barrierStats.computeEncoderOpens++; }
 	}
 	if (_mtlComputeEncoderUse != cmdUse) {
-		needWaits = true;
+		const MVKBarrierStage newStage = commandUseToBarrierStage(cmdUse);
+		const uint32_t newStageBit = commandUseToBarrierStageBit(cmdUse);
+		const bool wasInStageMask = (_mtlComputeEncoderStageMask & newStageBit) != 0u;
 		_mtlComputeEncoderUse = cmdUse;
+		_computeEncoderRelabeledForInlineReset = false;
+		_mtlComputeEncoderStageMask |= newStageBit;	// every stage this encoder serves
 		_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(cmdUse));
+		if (!openedNew) {
+			journalEncoder('C', cmdUse);
+			if (newStage != kMVKBarrierStageNone && !wasInStageMask) {
+				barrierWait(newStage, _mtlComputeEncoder);
+			}
+		}
 	}
-	if (needWaits) {
+	if (openedNew) {
+		journalEncoder('C', cmdUse);	// one entry per (encoder, use) — snapshot wait slots before barrierWait clears them
 		encodeBarrierWaits(cmdUse);
+	} else if (_computeEncoderRelabeledForInlineReset) {
+		_computeEncoderRelabeledForInlineReset = false;
+		_cmdBuffer->setMetalObjectLabel(_mtlComputeEncoder, mvkMTLComputeCommandEncoderLabel(cmdUse));
+		journalEncoder('C', cmdUse);
+	}
+	// Flush pending in-encoder Copy barrier scope on any Copy-stage
+	// compute encoder reuse (including same-cmdUse re-entry). Strictly outside
+	// `if (_mtlComputeEncoderUse != cmdUse)` so same-cmdUse re-entry cannot bypass it.
+	if (!openedNew &&
+		__builtin_expect(_pendingInEncoderCopyBarrierScope != 0u, 0) &&
+		commandUseToBarrierStage(cmdUse) == kMVKBarrierStageCopy &&
+		!false) {
+		[_mtlComputeEncoder memoryBarrierWithScope: static_cast<MTLBarrierScope>(_pendingInEncoderCopyBarrierScope)];
+		_pendingInEncoderCopyBarrierScope = 0u;
 	}
 	return _mtlComputeEncoder;
 }
 
 id<MTLBlitCommandEncoder> MVKCommandEncoder::getMTLBlitEncoder(MVKCommandUse cmdUse) {
-	bool needWaits = false;
-	if ( !_mtlBlitEncoder ) {
-		needWaits = true;
+	if (_mtlBlitEncoder && hasPendingBarriers() && commandUseToBarrierStage(cmdUse) != kMVKBarrierStageCopy) {
 		endCurrentMetalEncoding();
-		_mtlBlitEncoder = [_mtlCmdBuffer blitCommandEncoder];
+	}
+	bool openedNew = false;
+	if ( !_mtlBlitEncoder ) {
+		openedNew = true;
+		endCurrentMetalEncoding();
+		MVKBarrierStage passStage = commandUseToBarrierStage(cmdUse);
+		if (passStage == kMVKBarrierStageNone) { passStage = kMVKBarrierStageCopy; }
+		MTLBlitPassDescriptor* mtlBPDesc = [MTLBlitPassDescriptor blitPassDescriptor];
+		attachStageTimestampsToPassDescriptor(mtlBPDesc, passStage, 'B', MTLDispatchTypeSerial, cmdUse);
+		_mtlBlitEncoder = [_mtlCmdBuffer blitCommandEncoderWithDescriptor: mtlBPDesc];
+		noteMTLEncoderOpened(kMVKEncoderCountBlit);
+		waitPendingStageCountersFence(_mtlBlitEncoder);
 		retainIfImmediatelyEncoding(_mtlBlitEncoder);
 	}
-    if (_mtlBlitEncoderUse != cmdUse) {
-		needWaits = true;
-        _mtlBlitEncoderUse = cmdUse;
+	if (_mtlBlitEncoderUse != cmdUse) {
+		const MVKBarrierStage newStage = commandUseToBarrierStage(cmdUse);
+		const uint32_t newStageBit = commandUseToBarrierStageBit(cmdUse);
+		const bool wasInStageMask = (_mtlBlitEncoderStageMask & newStageBit) != 0u;
+		_mtlBlitEncoderUse = cmdUse;
+		_mtlBlitEncoderStageMask |= newStageBit;	// every stage this encoder serves
 		_cmdBuffer->setMetalObjectLabel(_mtlBlitEncoder, mvkMTLBlitCommandEncoderLabel(cmdUse));
-    }
-	if (needWaits) {
+		if (!openedNew) {
+			journalEncoder('B', cmdUse);
+			if (newStage != kMVKBarrierStageNone && !wasInStageMask) {
+				barrierWait(newStage, _mtlBlitEncoder);
+			}
+		}
+	}
+	if (openedNew) {
+		journalEncoder('B', cmdUse);
 		encodeBarrierWaits(cmdUse);
 	}
 	return _mtlBlitEncoder;
@@ -2141,6 +2398,62 @@ void MVKCommandEncoder::journalDispatch(uint64_t shaderHash, MTLSize groups, MTL
 							 { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth },
 							 { (uint32_t)threadsPerGroup.width, (uint32_t)threadsPerGroup.height, (uint32_t)threadsPerGroup.depth },
 							 indirect });
+}
+
+void MVKCommandEncoder::journalEncoder(char kind, MVKCommandUse cmdUse) {
+	MVKEncoderJournal* j = _pEncodingContext->journal();
+	if ( !j ) { return; }
+	MVKEncoderJournalEntry& e = j->encoders.emplace_back();
+	e.kind = kind;
+	e.use = cmdUse;
+	// The encoder this entry describes is the one most recently opened: either the getter created
+	// it a few lines up, or it is a still-open encoder being re-purposed — and Metal allows one
+	// open encoder per command buffer, so nothing can have been opened since. A zero count means a
+	// getter journaled without counting; leave the sentinel so the X.fs line reports a broken join.
+	if (j->mtlEncoderCount) { e.mtlEncoder = j->mtlEncoderCount - 1; }
+	auto& fs = _pEncodingContext->fenceSlots;
+	if (kind == 'R') {
+		e.stages[0] = kMVKBarrierStageVertex;
+		e.stages[1] = kMVKBarrierStageFragment;
+		e.stages[2] = kMVKBarrierStageObjectMesh;
+		for (int i = 0; i < kMVKBarrierStageCount; i++) {
+			e.waitSlots[0][i] = fs.wait[kMVKBarrierStageVertex][i];
+			e.waitSlots[1][i] = fs.wait[kMVKBarrierStageFragment][i];
+			e.waitSlots[2][i] = _subpassMayHaveObjectMeshWork ? fs.wait[kMVKBarrierStageObjectMesh][i] : -1;
+		}
+		e.updateSlots[0] = fs.update[kMVKBarrierStageVertex];
+		e.updateSlots[1] = fs.update[kMVKBarrierStageFragment];
+		e.updateSlots[2] = fs.update[kMVKBarrierStageObjectMesh];
+		e.renderArea = _renderArea.extent;
+		if (MVKRenderSubpass* sp = getSubpass()) {
+			// Color attachments in subpass order, then depth, then stencil — the same order
+			// populateMTLRenderPassDescriptor binds them.
+			auto addAtt = [&](uint32_t rpAttIdx) {
+				if (rpAttIdx == VK_ATTACHMENT_UNUSED || rpAttIdx >= _attachments.size()) { return; }
+				MVKImageView* iv = _attachments[rpAttIdx];
+				if ( !iv ) { return; }
+				id<MTLTexture> tex = iv->getMTLTexture();
+				MVKImage* img = iv->getImage();
+				e.attachments.push_back({ (__bridge const void*)tex, (uint32_t)(tex ? tex.pixelFormat : 0),
+										  (uint32_t)(tex ? tex.width : 0), (uint32_t)(tex ? tex.height : 0),
+										  img ? img->getIsSwapchainImage() : false });
+			};
+			const bool useUnifiedJournal = sp->usesUnifiedGroupLayout(isInUnfusedSubpassEncoder());
+			uint32_t caCnt = useUnifiedJournal ? sp->getUnifiedColorSlotCount() : sp->getColorAttachmentCount();
+			for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
+				addAtt(useUnifiedJournal ? sp->getUnifiedColorAttachmentIndex(caIdx) : sp->getColorAttachmentIndex(caIdx));
+			}
+			addAtt(useUnifiedJournal ? sp->getGroupDepthAttachmentIndex() : sp->getDepthAttachmentIndex());
+			addAtt(useUnifiedJournal ? sp->getGroupStencilAttachmentIndex() : sp->getStencilAttachmentIndex());
+		}
+	} else {
+		MVKBarrierStage stage = commandUseToBarrierStage(cmdUse);
+		e.stages[0] = stage;
+		if (stage != kMVKBarrierStageNone) {
+			for (int i = 0; i < kMVKBarrierStageCount; i++) { e.waitSlots[0][i] = fs.wait[stage][i]; }
+			e.updateSlots[0] = fs.update[stage];
+		}
+	}
 }
 
 // the closing encoder's update slots, AFTER the rotation. getBarrierStageFence rotates
@@ -3006,6 +3319,169 @@ void MVKCommandEncoder::flushPendingStageTimestamps() {
 	if (!_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder) {
 		encodeTimestampStageCounterSamples();
 	}
+}
+
+
+bool MVKCommandEncoder::initialRenderStateMayRestartMetalRenderPass(VkSampleCountFlagBits rpSamples,
+																	bool subpassStartsWithBindGfxPipe) {
+	if (mvkForceFullStateReissueEvery() != 0) { return true; }
+	if (_occlusionQueryState.hasPendingRenderPassQueries()) { return true; }
+	if (getState().mtlGraphics()._numSamplePositions > 0 ||
+		getVkGraphics().getSamplePositions().size() > 0 ||
+		getVkGraphics()._renderState.enable.has(MVKRenderStateEnableFlag::SampleLocations)) {
+		return true;
+	}
+	if (rpSamples > VK_SAMPLE_COUNT_1_BIT &&
+		(getVkGraphics().isBresenhamLines() ||
+		 getVkGraphics()._renderState.lineRasterizationMode == MVKLineRasterizationMode::Bresenham)) {
+		return true;
+	}
+	// Always check dynamic primitive topology unconditionally! A pipeline bound later
+	// with VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY + static TRIANGLE_LIST inherits an earlier
+	// vkCmdSetPrimitiveTopology(TRIANGLE_FAN / adjacency) and expands via compute at draw time.
+	if (getVkGraphics()._dynamicVkPrimitiveTopology != VK_PRIMITIVE_TOPOLOGY_MAX_ENUM &&
+		mvkTopologyNeedsComputeExpansion(getVkGraphics()._dynamicVkPrimitiveTopology)) {
+		return true;
+	}
+	if (!subpassStartsWithBindGfxPipe) {
+		if (MVKGraphicsPipeline* curGfxPipe = getGraphicsPipeline()) {
+			if (curGfxPipe->isTessellationPipeline() ||
+				curGfxPipe->isGeometryPipeline() ||
+				curGfxPipe->isXfbPipeline() ||
+				curGfxPipe->requiresUnfusedSubpassSplit() ||
+				(isInDynamicLocalReadAttIdxMode() && !curGfxPipe->usesLocalReadAttIdxOrder())) {
+				return true;
+			}
+			if (mvkTopologyNeedsComputeExpansion(getVkGraphics().getVkPrimitiveTopology())) { return true; }
+		}
+	}
+	if (getVkGraphics()._indexBuffer.vkIndexType == VK_INDEX_TYPE_UINT8) { return true; }
+	return false;
+}
+
+bool MVKCommandEncoder::commandMayRestartMetalRenderPass(const MVKCommand* cmd,
+														 VkSampleCountFlagBits rpSamples,
+														 bool subpassHasInputOverlap,
+														 bool forTimestampLookAhead) {
+	if (cmd->mayRestartMetalRenderPass()) { return true; }
+	const MVKCommandKind k = cmd->getKind();
+	if (k == kMVKCommandKindSyncInsidePass ||
+		k == kMVKCommandKindDrawIndirectCount ||
+		k == kMVKCommandKindDrawIndexedIndirectCount ||
+		k == kMVKCommandKindDrawMeshTasksIndirectCount ||
+		k == kMVKCommandKindTransformFeedbackRestart ||
+		k == kMVKCommandKindRenderingAttachmentMap) {
+		return true;
+	}
+	if (k == kMVKCommandKindDrawIndirect || k == kMVKCommandKindDrawIndexedIndirect) {
+		if (forTimestampLookAhead) { return true; }
+		MVKRenderSubpass* sp = getSubpass();
+		if (sp && sp->isMultiview() && getPhysicalDevice()->canUseInstancingForMultiview()) {
+			return true;
+		}
+		const uint32_t drawCount = (k == kMVKCommandKindDrawIndexedIndirect)
+			? static_cast<const MVKCmdDrawIndexedIndirect*>(cmd)->getIndirectParams().maxDrawCount
+			: static_cast<const MVKCmdDrawIndirect*>(cmd)->getIndirectParams().maxDrawCount;
+		if (drawCount > kMVKICBMinDrawCount && !hasPlannedHoistedICB(cmd)) {
+			return true;
+		}
+		return false;
+	}
+	if (k == kMVKCommandKindClearAttachments && (forTimestampLookAhead || subpassHasInputOverlap)) {
+		return true;
+	}
+	if (k == kMVKCommandKindBindGraphicsPipeline) {
+		auto* bp = static_cast<const MVKCmdBindGraphicsPipeline*>(cmd);
+		if (bp->isTessellationPipeline() ||
+			bp->isGeometryPipeline() ||
+			bp->isXfbPipeline() ||
+			mvkTopologyNeedsComputeExpansion(bp->getVkPrimitiveTopology())) {
+			return true;
+		}
+		if (auto* gp = static_cast<const MVKGraphicsPipeline*>(bp->getPipeline())) {
+			if (gp->requiresUnfusedSubpassSplit() ||
+				(isInDynamicLocalReadAttIdxMode() && !gp->usesLocalReadAttIdxOrder())) { return true; }
+			const auto& sd = gp->getStaticStateData();
+			const auto& dyn = gp->getDynamicStateFlags();
+			const bool staticSampleLoc = !dyn.has(MVKRenderStateFlag::SampleLocationsEnable) &&
+										 sd.enable.has(MVKRenderStateEnableFlag::SampleLocations);
+			const bool staticBres = (rpSamples > VK_SAMPLE_COUNT_1_BIT) &&
+									!dyn.has(MVKRenderStateFlag::LineRasterizationMode) &&
+									(sd.lineRasterizationMode == MVKLineRasterizationMode::Bresenham);
+			if (staticSampleLoc || staticBres) { return true; }
+		}
+	} else if (k == kMVKCommandKindBindIndexBuffer) {
+		if (static_cast<const MVKCmdBindIndexBuffer*>(cmd)->getVkIndexType() == VK_INDEX_TYPE_UINT8) {
+			return true;
+		}
+	} else if (k == kMVKCommandKindSetPrimitiveTopology) {
+		VkPrimitiveTopology topo = static_cast<const MVKCmdSetPrimitiveTopology*>(cmd)->getValue();
+		if (mvkTopologyNeedsComputeExpansion(topo)) { return true; }
+		if (rpSamples > VK_SAMPLE_COUNT_1_BIT && mvkIsLinePrimitiveTopology(topo)) { return true; }
+	} else if (k == kMVKCommandKindSetPolygonMode) {
+		if (rpSamples > VK_SAMPLE_COUNT_1_BIT &&
+			static_cast<const MVKCmdSetPolygonMode*>(cmd)->getValue() == VK_POLYGON_MODE_LINE) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool MVKCommandEncoder::doesSubpassRangeMayRestartMetalRenderPass(MVKCommand* startCmd,
+																  VkSampleCountFlagBits rpSamples,
+																  bool subpassHasInputOverlap,
+																  uint32_t depth,
+																  MVKCommand* coalescedEndCmd,
+																  uint32_t inGroupNextSubpassRemaining) {
+	if (depth > 8u) { return true; }
+	bool sawEnd = (depth > 0u);
+	bool inCoalescedGap = false;
+	for (MVKCommand* scan = startCmd; scan; scan = scan->_next) {
+		const MVKCommandKind k = scan->getKind();
+		if (depth == 0u && inCoalescedGap) {
+			if (k == kMVKCommandKindBeginRendering) {
+				inCoalescedGap = false;
+				continue;
+			}
+			if (scan->isPipelineBarrier()) {
+				// Verified zero-source gap barrier inside coalesced chain: never splits or materializes memoryless.
+				continue;
+			}
+		}
+		if (depth == 0u &&
+			(k == kMVKCommandKindNextSubpass ||
+			 k == kMVKCommandKindEndRenderPass ||
+			 k == kMVKCommandKindEndRendering)) {
+			if (k == kMVKCommandKindNextSubpass && inGroupNextSubpassRemaining > 0u) {
+				inGroupNextSubpassRemaining--;
+				continue;
+			}
+			if (k == kMVKCommandKindEndRendering && coalescedEndCmd && scan != coalescedEndCmd) {
+				inCoalescedGap = true;
+				continue;
+			}
+			sawEnd = true;
+			break;
+		}
+		if (k == kMVKCommandKindExecuteCommands) {
+			auto secCBs = scan->getSecondaryCommandBuffers();
+			if (secCBs.size() == 0) { return true; }
+			for (const MVKCommandBuffer* secCB : secCBs) {
+				if (!secCB || secCB->hasSecondaryInheritanceRenderingRemap()) { return true; }
+				if (doesSubpassRangeMayRestartMetalRenderPass(secCB->getHeadCommand(),
+															  rpSamples,
+															  subpassHasInputOverlap,
+															  depth + 1u)) {
+					return true;
+				}
+			}
+			continue;
+		}
+		if (commandMayRestartMetalRenderPass(scan, rpSamples, subpassHasInputOverlap, false)) {
+			return true;
+		}
+	}
+	return !sawEnd;
 }
 
 template <typename TPassDesc>

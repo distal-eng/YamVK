@@ -42,6 +42,46 @@ using namespace std;
 
 MVKVulkanAPIObject* MVKRenderSubpass::getVulkanAPIObject() { return _renderPass->getVulkanAPIObject(); };
 
+const MVKFusedSubpassGroup& MVKRenderSubpass::getFusedSubpassGroup() const {
+	return _renderPass->getFusedSubpassGroup(_fusedGroupIndex);
+}
+
+VkFormat MVKRenderSubpass::getUnifiedColorAttachmentFormat(uint32_t unifiedSlot) const {
+	uint32_t rpAttIdx = getUnifiedColorAttachmentIndex(unifiedSlot);
+	if (rpAttIdx == VK_ATTACHMENT_UNUSED || rpAttIdx >= _renderPass->_attachments.size()) {
+		return VK_FORMAT_UNDEFINED;
+	}
+	return _renderPass->_attachments[rpAttIdx].getFormat();
+}
+
+bool MVKRenderSubpass::isColorAttachmentFramebufferFetchedInGroup(uint32_t unifiedSlot) const {
+	const MVKFusedSubpassGroup& group = getFusedSubpassGroup();
+	if (!group.usesFramebufferFetch || unifiedSlot >= group.unifiedColorSlotCount) { return false; }
+	for (uint32_t spIdx = group.firstSubpass; spIdx <= group.lastSubpass; ++spIdx) {
+		const MVKRenderSubpass& sp = _renderPass->_subpasses[spIdx];
+		for (uint8_t slot : sp._inputAttToUnifiedSlot) {
+			if (slot == unifiedSlot) { return true; }
+		}
+	}
+	return false;
+}
+
+VkFormat MVKRenderSubpass::getGroupDepthFormat() const {
+	uint32_t rpAttIdx = getGroupDepthAttachmentIndex();
+	if (rpAttIdx == VK_ATTACHMENT_UNUSED || rpAttIdx >= _renderPass->_attachments.size()) {
+		return VK_FORMAT_UNDEFINED;
+	}
+	return _renderPass->_attachments[rpAttIdx].getFormat();
+}
+
+VkFormat MVKRenderSubpass::getGroupStencilFormat() const {
+	uint32_t rpAttIdx = getGroupStencilAttachmentIndex();
+	if (rpAttIdx == VK_ATTACHMENT_UNUSED || rpAttIdx >= _renderPass->_attachments.size()) {
+		return VK_FORMAT_UNDEFINED;
+	}
+	return _renderPass->_attachments[rpAttIdx].getFormat();
+}
+
 bool MVKRenderSubpass::hasColorAttachments() {
 	for (auto& ca : _colorAttachments) {
 		if (ca.attachment != VK_ATTACHMENT_UNUSED) { return true; }
@@ -325,29 +365,34 @@ void MVKRenderSubpass::encodeStoreActions(MVKCommandEncoder* cmdEncoder,
 }
 
 void MVKRenderSubpass::populateClearAttachments(MVKClearAttachments& clearAtts,
-												MVKArrayRef<const VkClearValue> clearValues) {
-	uint32_t caCnt = getColorAttachmentCount();
+												MVKArrayRef<const VkClearValue> clearValues,
+												bool useUnfusedSubpass) {
+	const bool useUnified = usesUnifiedGroupLayout(useUnfusedSubpass);
+	const MVKFusedSubpassGroup& group = getFusedSubpassGroup();
+	uint32_t caCnt = useUnified ? group.unifiedColorSlotCount : getColorAttachmentCount();
 	for (uint32_t caIdx = 0; caIdx < caCnt; caIdx++) {
-		uint32_t attIdx = _colorAttachments[caIdx].attachment;
-		if ((attIdx != VK_ATTACHMENT_UNUSED) && _renderPass->_attachments[attIdx].shouldClearAttachment(this, false)) {
+		uint32_t attIdx = useUnified ? group.unifiedColorRPAtts[caIdx] : _colorAttachments[caIdx].attachment;
+		if ((attIdx != VK_ATTACHMENT_UNUSED) && _renderPass->_attachments[attIdx].shouldClearAttachment(this, false, useUnified)) {
 			clearAtts.push_back( { VK_IMAGE_ASPECT_COLOR_BIT, caIdx, clearValues[attIdx] } );
 		}
 	}
 
 	// If depth and stencil both need clearing and are the same attachment, just clear once, otherwise, clear them separately.
-	bool shouldClearDepth = (_depthAttachment.attachment != VK_ATTACHMENT_UNUSED &&
-							 _renderPass->_attachments[_depthAttachment.attachment].shouldClearAttachment(this, false));
-	bool shouldClearStencil = (_stencilAttachment.attachment != VK_ATTACHMENT_UNUSED &&
-							   _renderPass->_attachments[_stencilAttachment.attachment].shouldClearAttachment(this, true));
+	uint32_t depthRPAttIdx = useUnified ? group.depthRPAtt : _depthAttachment.attachment;
+	uint32_t stencilRPAttIdx = useUnified ? group.stencilRPAtt : _stencilAttachment.attachment;
+	bool shouldClearDepth = (depthRPAttIdx != VK_ATTACHMENT_UNUSED &&
+							 _renderPass->_attachments[depthRPAttIdx].shouldClearAttachment(this, false, useUnified));
+	bool shouldClearStencil = (stencilRPAttIdx != VK_ATTACHMENT_UNUSED &&
+							   _renderPass->_attachments[stencilRPAttIdx].shouldClearAttachment(this, true, useUnified));
 
-	if (shouldClearDepth && shouldClearStencil && _depthAttachment.attachment == _stencilAttachment.attachment) {
-		clearAtts.push_back( { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, clearValues[_depthAttachment.attachment] } );
+	if (shouldClearDepth && shouldClearStencil && depthRPAttIdx == stencilRPAttIdx) {
+		clearAtts.push_back( { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, clearValues[depthRPAttIdx] } );
 	} else {
 		if (shouldClearDepth) {
-			clearAtts.push_back( { VK_IMAGE_ASPECT_DEPTH_BIT, 0, clearValues[_depthAttachment.attachment] } );
+			clearAtts.push_back( { VK_IMAGE_ASPECT_DEPTH_BIT, 0, clearValues[depthRPAttIdx] } );
 		}
 		if (shouldClearStencil) {
-			clearAtts.push_back( { VK_IMAGE_ASPECT_STENCIL_BIT, 0, clearValues[_stencilAttachment.attachment] } );
+			clearAtts.push_back( { VK_IMAGE_ASPECT_STENCIL_BIT, 0, clearValues[stencilRPAttIdx] } );
 		}
 	}
 }
@@ -541,8 +586,87 @@ bool MVKRenderSubpass::isChangingColorAttachmentLocations(const MVKArrayRef<uint
 
 void MVKRenderSubpass::updateColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs,
 													  const MVKArrayRef<MVKImageView*> attachments) {
+	recordDynamicColorAttachmentLocations(colorAttLocs);
+	size_t slotCnt = getRemappedColorSlotCount(_dynamicOrigColorAttCount, colorAttLocs, !false);
+	_colorAttachments.resize(slotCnt, _unusedAttachment);
+	_resolveAttachments.resize(slotCnt, _unusedAttachment);
 	updateColorAttachmentLocations(colorAttLocs, attachments, _colorAttachments.contents(), _resolveAttachments.contents());
 	_renderPass->linkAttachments();
+}
+
+void MVKRenderSubpass::recordDynamicColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs) {
+	_savedDynamicColorAttLocs.assign(colorAttLocs.begin(), colorAttLocs.end());
+	_hasSavedDynamicColorAttLocs = true;
+}
+
+void MVKRenderSubpass::applyDynamicColorAttachmentSlotMode(bool attIdxMode, const MVKArrayRef<MVKImageView*> attachments) {
+	if (attIdxMode) {
+		MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> identityLocs;
+		identityLocs.reserve(_dynamicOrigColorAttCount);
+		for (uint32_t i = 0; i < _dynamicOrigColorAttCount; ++i) { identityLocs.push_back(i); }
+		_colorAttachments.resize(_dynamicOrigColorAttCount, _unusedAttachment);
+		_resolveAttachments.resize(_dynamicOrigColorAttCount, _unusedAttachment);
+		updateColorAttachmentLocations(identityLocs.contents(), attachments, _colorAttachments.contents(), _resolveAttachments.contents());
+		_renderPass->linkAttachments();
+	} else if (_hasSavedDynamicColorAttLocs) {
+		size_t slotCnt = getRemappedColorSlotCount(_dynamicOrigColorAttCount, _savedDynamicColorAttLocs.contents(), !false);
+		_colorAttachments.resize(slotCnt, _unusedAttachment);
+		_resolveAttachments.resize(slotCnt, _unusedAttachment);
+		updateColorAttachmentLocations(_savedDynamicColorAttLocs.contents(), attachments, _colorAttachments.contents(), _resolveAttachments.contents());
+		_renderPass->linkAttachments();
+	} else {
+		applyDynamicColorAttachmentSlotMode(true, attachments);
+	}
+}
+
+bool MVKRenderSubpass::isChangingDynamicDSInputIndices(const uint32_t* pDepthInputAttachmentIndex,
+													   const uint32_t* pStencilInputAttachmentIndex) const {
+	const bool hasD = (pDepthInputAttachmentIndex != nullptr);
+	const bool hasS = (pStencilInputAttachmentIndex != nullptr);
+	const uint32_t dIdx = hasD ? *pDepthInputAttachmentIndex : VK_ATTACHMENT_UNUSED;
+	const uint32_t sIdx = hasS ? *pStencilInputAttachmentIndex : VK_ATTACHMENT_UNUSED;
+	return (hasD != _hasDynamicDepthInput) || (hasD && dIdx != _dynamicDepthInputIdx) ||
+		   (hasS != _hasDynamicStencilInput) || (hasS && sIdx != _dynamicStencilInputIdx);
+}
+
+bool MVKRenderSubpass::computeCanUseDynamicLocalReadAttIdxMode() const {
+	MVKDevice* device = _renderPass ? _renderPass->getDevice() : nullptr;
+	if (!_isDynamicRendering || !device) { return false; }
+	if (!device->getPhysicalDevice()->supportsFramebufferFetchSubpasses() ||
+		false ||
+		false) {
+		return false;
+	}
+	if (isMultiview()) { return false; }
+	if (_dynamicOrigColorAttCount == 0u || _dynamicOrigColorAttCount > kMVKMaxColorAttachmentCount) { return false; }
+
+	MVKPixelFormats* pixFmts = _renderPass->getPixelFormats();
+	const auto gpuCaps = _renderPass->getPhysicalDevice()->getMTLDeviceCapabilities();
+	const uint32_t maxColorTileBytes = gpuCaps.supportsApple9 ? 128u : 32u;
+	uint32_t totalTileBytes = 0u;
+	for (uint32_t i = 0; i < _dynamicOrigColorAttCount; ++i) {
+		uint32_t rpAtt = i * 2u;
+		if (rpAtt >= _renderPass->_attachments.size()) { continue; }
+		auto& att = _renderPass->_attachments[rpAtt];
+		VkFormat fmt = att.getFormat();
+		if (fmt == VK_FORMAT_UNDEFINED) { continue; }
+		if (att.getSampleCount() != VK_SAMPLE_COUNT_1_BIT) { return false; }
+		if (pixFmts->getChromaSubsamplingPlaneCount(fmt) > 1u) { return false; }
+		MTLPixelFormat mtlFmt = pixFmts->getMTLPixelFormat(fmt);
+		if (mtlFmt == MTLPixelFormatInvalid || pixFmts->isDepthFormat(mtlFmt) || pixFmts->isStencilFormat(mtlFmt)) { return false; }
+		if (!mvkAreAllFlagsEnabled(pixFmts->getCapabilities(mtlFmt), kMVKMTLFmtCapsColorAtt)) { return false; }
+		VkExtent2D blk = pixFmts->getBlockTexelSize(mtlFmt);
+		uint32_t bpp = pixFmts->getBytesPerBlock(mtlFmt);
+		if (blk.width != 1u || blk.height != 1u || bpp == 0u) { return false; }
+		totalTileBytes += bpp;
+	}
+	if (isDepthAttachmentUsed() && _renderPass->_attachments[_depthAttachment.attachment].getSampleCount() != VK_SAMPLE_COUNT_1_BIT) {
+		return false;
+	}
+	if (isStencilAttachmentUsed() && _renderPass->_attachments[_stencilAttachment.attachment].getSampleCount() != VK_SAMPLE_COUNT_1_BIT) {
+		return false;
+	}
+	return totalTileBytes <= maxColorTileBytes;
 }
 
 // Update the dynamic attachment value of the existing color attachments.
@@ -608,6 +732,15 @@ bool MVKRenderSubpass::isChangingAttachmentInputIndices(const MVKArrayRef<uint32
 void MVKRenderSubpass::updateAttachmentInputIndices(const MVKArrayRef<uint32_t> colorAttIdxs,
 													const uint32_t* pDepthInputAttachmentIndex,
 													const uint32_t* pStencilInputAttachmentIndex) {
+	_hasDynamicDepthInput = (pDepthInputAttachmentIndex != nullptr);
+	_dynamicDepthInputIdx = _hasDynamicDepthInput ? *pDepthInputAttachmentIndex : VK_ATTACHMENT_UNUSED;
+	_hasDynamicStencilInput = (pStencilInputAttachmentIndex != nullptr);
+	_dynamicStencilInputIdx = _hasDynamicStencilInput ? *pStencilInputAttachmentIndex : VK_ATTACHMENT_UNUSED;
+	if (_isDynamicRendering) {
+		_isInputAttachmentDepthStencilAttachment =
+			(_hasDynamicDepthInput && _dynamicDepthInputIdx != VK_ATTACHMENT_UNUSED) ||
+			(_hasDynamicStencilInput && _dynamicStencilInputIdx != VK_ATTACHMENT_UNUSED);
+	}
 	_inputAttachments.resize(getAttachmentCount(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex));
 	updateAttachmentInputIndices(colorAttIdxs, pDepthInputAttachmentIndex, pStencilInputAttachmentIndex, _inputAttachments.contents());
 }
@@ -809,12 +942,17 @@ MVKRenderSubpass::MVKRenderSubpass(MVKRenderPass* renderPass, const VkRenderingI
 	_stencilResolveAttachment = _unusedAttachment;
 
 	uint32_t attIdx = 0;
+	_dynamicHasOnlyStrictColorLayouts = true;
 	MVKRenderingAttachmentIterator attIter(pRenderingInfo);
 	attIter.iterate([&](const VkRenderingAttachmentInfo* pAttInfo, VkImageAspectFlagBits aspect, MVKImageView* imgView, bool isResolveAttachment)->void {
 		uint32_t atchmt = imgView ? attIdx : VK_ATTACHMENT_UNUSED;
-		VkAttachmentReference2 attRef = { VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, atchmt, pAttInfo->imageLayout, aspect };
+		VkImageLayout attLayout = isResolveAttachment ? pAttInfo->resolveImageLayout : pAttInfo->imageLayout;
+		VkAttachmentReference2 attRef = { VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, atchmt, attLayout, aspect };
 		switch (aspect) {
 			case VK_IMAGE_ASPECT_COLOR_BIT:
+				if (atchmt != VK_ATTACHMENT_UNUSED && !mvkIsStrictColorAttachmentOnlyLayout(attLayout)) {
+					_dynamicHasOnlyStrictColorLayouts = false;
+				}
 				if (isResolveAttachment) {
 					_resolveAttachments.push_back(attRef);
 				} else {
@@ -845,7 +983,47 @@ MVKRenderSubpass::MVKRenderSubpass(MVKRenderPass* renderPass, const VkRenderingI
 		attIdx++;
 	});
 
+	_dynamicOrigColorAttCount = uint32_t(_colorAttachments.size());
+	_canUseDynamicLocalReadAttIdxMode = computeCanUseDynamicLocalReadAttIdxMode();
 	populatePipelineRenderingCreateInfo();
+}
+
+bool MVKRenderSubpass::hasSameSubpassColorInputOverlap() const {
+	for (const auto& ca : _colorAttachments) {
+		if (ca.attachment == VK_ATTACHMENT_UNUSED) { continue; }
+		for (const auto& ia : _inputAttachments) {
+			if (ia.attachment == ca.attachment &&
+				mvkIsAnyFlagEnabled(ia.aspectMask, VK_IMAGE_ASPECT_COLOR_BIT)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool MVKRenderSubpass::hasOnlyStrictColorAndReadOnlyDSLayouts(bool requireFBFetchForColorSelfInput, bool inFBFetchEncoder) const {
+	if (isDepthAttachmentUsed() && !mvkIsReadOnlyAttachmentLayout(getDepthStencilLayout(false), false)) { return false; }
+	if (isStencilAttachmentUsed() && !mvkIsReadOnlyAttachmentLayout(getDepthStencilLayout(true), true)) { return false; }
+	if (_depthResolveAttachment.attachment != VK_ATTACHMENT_UNUSED ||
+		_stencilResolveAttachment.attachment != VK_ATTACHMENT_UNUSED) { return false; }
+
+	if (_isDynamicRendering) {
+		return _dynamicHasOnlyStrictColorLayouts;
+	}
+	for (const auto& ca : _colorAttachments) {
+		if (ca.attachment != VK_ATTACHMENT_UNUSED && !mvkIsStrictColorAttachmentOnlyLayout(ca.layout)) {
+			return false;
+		}
+	}
+	for (const auto& ra : _resolveAttachments) {
+		if (ra.attachment != VK_ATTACHMENT_UNUSED && !mvkIsStrictColorAttachmentOnlyLayout(ra.layout)) {
+			return false;
+		}
+	}
+	if (requireFBFetchForColorSelfInput && !inFBFetchEncoder && hasSameSubpassColorInputOverlap()) {
+		return false;
+	}
+	return true;
 }
 
 
@@ -857,6 +1035,34 @@ MVKVulkanAPIObject* MVKAttachmentDescription::getVulkanAPIObject() { return _ren
 VkFormat MVKAttachmentDescription::getFormat() { return _info.format; }
 
 VkSampleCountFlagBits MVKAttachmentDescription::getSampleCount() { return _info.samples; }
+
+bool MVKAttachmentDescription::requiresPersistentAttachmentBacking(MVKRenderSubpass* subpass,
+																	   MVKImageView* attachment,
+																	   bool isRenderingEntireAttachment,
+																	   bool loadOverride,
+																	   bool useUnifiedGroup) {
+	const bool hasStencil = attachment && _renderPass->getPixelFormats()->isStencilFormat(attachment->getMTLPixelFormat());
+	bool hasSelfDep = _renderPass->hasSelfDependency(subpass->_subpassIndex);
+	if (useUnifiedGroup && !hasSelfDep) {
+		const MVKFusedSubpassGroup& group = subpass->getFusedSubpassGroup();
+		for (uint32_t spIdx = group.firstSubpass; spIdx <= group.lastSubpass; ++spIdx) {
+			if (_renderPass->hasSelfDependency(spIdx)) { hasSelfDep = true; break; }
+		}
+	}
+	return mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT) ||
+		   loadOverride ||
+		   !isRenderingEntireAttachment ||
+		   !isFirstUseOfAttachment(subpass, useUnifiedGroup) ||
+		   !isLastUseOfAttachment(subpass, useUnifiedGroup) ||
+		   _info.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+		   _info.loadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+		   _info.storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
+		   (hasStencil && (_info.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+						   _info.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+						   _info.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE)) ||
+		   (subpass->isMultiview() && subpass->getMultiviewMetalPassCount() > 1) ||
+		   hasSelfDep;
+}
 
 bool MVKAttachmentDescription::populateMTLRenderPassAttachmentDescriptor(MTLRenderPassAttachmentDescriptor* mtlAttDesc,
 																		 MVKRenderSubpass* subpass,
@@ -944,17 +1150,25 @@ void MVKAttachmentDescription::populateMultiviewClearRects(MVKSmallVector<VkClea
 	} while (clearMask);
 }
 
-bool MVKAttachmentDescription::isFirstUseOfAttachment(MVKRenderSubpass* subpass) {
+bool MVKAttachmentDescription::isFirstUseOfAttachment(MVKRenderSubpass* subpass, bool useUnifiedGroup) {
 	if ( subpass->isMultiview() ) {
 		return _firstUseViewMasks[subpass->_subpassIndex] == subpass->_pipelineRenderingCreateInfo.viewMask;
+	} else if (useUnifiedGroup) {
+		const MVKFusedSubpassGroup& group = subpass->getFusedSubpassGroup();
+		return subpass->_subpassIndex == group.firstSubpass &&
+		       _firstUseSubpassIdx >= group.firstSubpass &&
+		       _firstUseSubpassIdx <= group.lastSubpass;
 	} else {
 		return _firstUseSubpassIdx == subpass->_subpassIndex;
 	}
 }
 
-bool MVKAttachmentDescription::isLastUseOfAttachment(MVKRenderSubpass* subpass) {
+bool MVKAttachmentDescription::isLastUseOfAttachment(MVKRenderSubpass* subpass, bool useUnifiedGroup) {
 	if ( subpass->isMultiview() ) {
 		return _lastUseViewMasks[subpass->_subpassIndex] == subpass->_pipelineRenderingCreateInfo.viewMask;
+	} else if (useUnifiedGroup) {
+		const MVKFusedSubpassGroup& group = subpass->getFusedSubpassGroup();
+		return _lastUseSubpassIdx <= group.lastSubpass;
 	} else {
 		return _lastUseSubpassIdx == subpass->_subpassIndex;
 	}
@@ -966,7 +1180,18 @@ MTLStoreAction MVKAttachmentDescription::getMTLStoreAction(MVKRenderSubpass* sub
 														   bool hasResolveAttachment,
 														   bool canResolveFormat,
 														   bool isStencil,
-														   bool storeOverride) {
+														   bool storeOverride,
+														   const MVKCommandEncoder* cmdEncoder,
+														   MVKImageView* attachment,
+														   bool useUnifiedGroup) {
+
+	// Memoryless can't be stored (and must not resolve prematurely on a suspending or split pass).
+	if (isMemorylessAttachment) {
+		if (storeOverride || mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT)) {
+			return MTLStoreActionDontCare;
+		}
+		return (hasResolveAttachment && canResolveFormat) ? MTLStoreActionMultisampleResolve : MTLStoreActionDontCare;
+	}
 
 	// If the renderpass is going to be suspended, and resumed later, store the contents to preserve them until then.
 	if (mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_SUSPENDING_BIT)) {
@@ -977,21 +1202,72 @@ MTLStoreAction MVKAttachmentDescription::getMTLStoreAction(MVKRenderSubpass* sub
     if (hasResolveAttachment && canResolveFormat && !_renderPass->getMetalFeatures().combinedStoreResolveAction) {
         return MTLStoreActionMultisampleResolve;
     }
-	// Memoryless can't be stored.
-	if (isMemorylessAttachment) {
-		return hasResolveAttachment ? MTLStoreActionMultisampleResolve : MTLStoreActionDontCare;
-	}
 
 	// Only allow the attachment to be discarded if we're actually
-	// rendering to the entire attachment and we're in the last subpass.
-	if (storeOverride || !isRenderingEntireAttachment || !isLastUseOfAttachment(subpass)) {
+	// rendering to the entire attachment and we're at the last use of the attachment.
+	const bool isAtLastUse = useUnifiedGroup
+		? (subpass->_subpassIndex == subpass->getFusedSubpassGroup().lastSubpass && isLastUseOfAttachment(subpass, true))
+		: isLastUseOfAttachment(subpass, false);
+	if (storeOverride || !isRenderingEntireAttachment || !isAtLastUse) {
 		return hasResolveAttachment && canResolveFormat ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore;
 	}
+
+	VkAttachmentLoadOp loadOp = isStencil ? _info.stencilLoadOp : _info.loadOp;
 	VkAttachmentStoreOp storeOp = isStencil ? _info.stencilStoreOp : _info.storeOp;
+	MVKImage* img = attachment ? attachment->getImage() : nullptr;
+
+	// Proposal A (Apple Silicon TBDR declarative MTLStoreActionDontCare elision):
+	// On Apple Silicon TBDR, Load + DontCare preserves unmodified Private attachment tiles bit-exactly
+	// (verified across 2D/2DArray/3D, Standalone/HeapAuto/HeapPlaced, Tracked/Untracked, Lossless,
+	// and split-aspect D32S8 in tests).
+	// Strictly fail-closed to 1x, non-resolve, non-imported Private non-swapchain non-IOSurface
+	// attachments with loadOp != CLEAR:
+	//  - Explicit VK_ATTACHMENT_STORE_OP_NONE (color, depth, stencil).
+	//  - Declarative Vulkan read-only D/S layouts (VUID-vkCmdDraw-None-06886/06887,
+	//            VUID-vkCmdDraw-imageView-06172..06177) with zero vkCmdClearAttachments on that aspect.
+	if (cmdEncoder && attachment && img &&
+		_renderPass->getMetalFeatures().tileBasedDeferredRendering &&
+		!hasResolveAttachment &&
+		_info.samples == VK_SAMPLE_COUNT_1_BIT &&
+		!img->getIsSwapchainImage() &&
+		!attachment->mayHaveIOSurface() &&
+		!img->importsMetalTexture() &&
+		img->getMTLStorageMode() == MTLStorageModePrivate &&
+		loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) {
+		MTLPixelFormat mtlFmt = attachment->getMTLPixelFormat();
+		MVKPixelFormats* pixFmts = _renderPass->getPixelFormats();
+		const bool isDepthOrStencilAspect = isStencil
+			? pixFmts->isStencilFormat(mtlFmt)
+			: pixFmts->isDepthFormat(mtlFmt);
+		const bool isReadOnlyDSLayout = useUnifiedGroup
+			? (isStencil ? subpass->getFusedSubpassGroup().isStencilReadOnlyAcrossGroup
+						 : subpass->getFusedSubpassGroup().isDepthReadOnlyAcrossGroup)
+			: mvkIsReadOnlyAttachmentLayout(subpass->getDepthStencilLayout(isStencil), isStencil);
+		const char* elideKind = nullptr;
+		if (storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
+			!false) {
+			elideKind = "none";
+		} else if (isDepthOrStencilAspect &&
+				   storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
+				   isReadOnlyDSLayout &&
+				   !cmdEncoder->didClearDSAspectInPass(isStencil) &&
+				   !false) {
+			elideKind = "ro_layout";
+		}
+		if (elideKind) {
+			if (__builtin_expect(false, 0)) {
+				const char aspectCh = isStencil ? 'S' : (isDepthOrStencilAspect ? 'D' : 'C');
+				fprintf(stderr, "TBDR_STORE_ELIDE kind=%s aspect=%c\n", elideKind, aspectCh);
+				fflush(stderr);
+			}
+			return MTLStoreActionDontCare;
+		}
+	}
+
 	return mvkMTLStoreActionFromVkAttachmentStoreOp(storeOp, hasResolveAttachment, canResolveFormat);
 }
 
-bool MVKAttachmentDescription::shouldClearAttachment(MVKRenderSubpass* subpass, bool isStencil) {
+bool MVKAttachmentDescription::shouldClearAttachment(MVKRenderSubpass* subpass, bool isStencil, bool useUnifiedGroup) {
 
 	// If the renderpass is being resumed after being suspended, don't clear this attachment.
 	if (mvkIsAnyFlagEnabled(_renderPass->getRenderingFlags(), VK_RENDERING_RESUMING_BIT)) { return false; }
@@ -999,6 +1275,11 @@ bool MVKAttachmentDescription::shouldClearAttachment(MVKRenderSubpass* subpass, 
 	// If the subpass is not the first subpass to use this attachment, don't clear this attachment.
 	if (subpass->isMultiview()) {
 		if (_firstUseViewMasks[subpass->_subpassIndex] == 0) { return false; }
+	} else if (useUnifiedGroup) {
+		const MVKFusedSubpassGroup& group = subpass->getFusedSubpassGroup();
+		if (subpass->_subpassIndex != group.firstSubpass ||
+			_firstUseSubpassIdx < group.firstSubpass ||
+			_firstUseSubpassIdx > group.lastSubpass) { return false; }
 	} else {
 		if (subpass->_subpassIndex != _firstUseSubpassIdx) { return false; }
 	}
@@ -1195,6 +1476,37 @@ static bool mvkSubpassDependencyNeedsSparseAliasSplit(const MVKSubpassDependency
 	return aliasTouched;
 }
 
+bool MVKRenderPass::needsSparseAliasSplitForSubpass(MVKCommandEncoder* cmdEncoder, uint32_t dstSubpass) const {
+	for (const auto& spDep : _subpassDependencies) {
+		if (spDep.dstSubpass != dstSubpass) { continue; }
+		if (mvkSubpassDependencyNeedsSparseAliasSplit(spDep, cmdEncoder)) { return true; }
+	}
+	return false;
+}
+
+bool MVKRenderPass::hasInternalSparseAliasRiskForGroup(MVKCommandEncoder* cmdEncoder, const MVKFusedSubpassGroup& group) const {
+	if (!group.usesFramebufferFetch || group.lastSubpass <= group.firstSubpass) { return false; }
+	MVKDevice* mvkDvc = cmdEncoder->getDevice();
+	MVKCommandEncodingContext* ctx = cmdEncoder->_pEncodingContext;
+	const bool conservativePendingWait = mvkDvc && ctx && ctx->submissionHasPendingWait && mvkDvc->hasSparseAliasedResources();
+	const bool canHitSparseAlias = mvkDvc && !false &&
+								   (mvkDvc->hasActiveSparsePhysicalAliases() ||
+									conservativePendingWait ||
+									(false && mvkDvc->hasSparseAliasedResources()));
+	if (!canHitSparseAlias) { return false; }
+	for (const auto& spDep : _subpassDependencies) {
+		if (spDep.srcSubpass != VK_SUBPASS_EXTERNAL &&
+			spDep.dstSubpass != VK_SUBPASS_EXTERNAL &&
+			spDep.srcSubpass >= group.firstSubpass &&
+			spDep.dstSubpass > group.firstSubpass &&
+			spDep.dstSubpass <= group.lastSubpass &&
+			spDep.srcSubpass != spDep.dstSubpass) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void MVKRenderPass::encodeSubpassDependencyBarriers(MVKCommandEncoder* cmdEncoder, uint32_t dstSubpass) {
 	for (auto& spDep : _subpassDependencies) {
 		if (spDep.dstSubpass != dstSubpass || spDep.srcSubpass == spDep.dstSubpass) { continue; }
@@ -1203,6 +1515,31 @@ void MVKRenderPass::encodeSubpassDependencyBarriers(MVKCommandEncoder* cmdEncode
 		uint64_t destStageMask = mvkBarrierStagesFromPipelineStageFlags(spDep.dstStageMask);
 		cmdEncoder->setBarrier(sourceStageMask, destStageMask);
 	}
+}
+
+bool MVKRenderPass::hasSubpassDependenciesFor(uint32_t dstSubpass) const {
+	bool hoistGroupExternalDeps = false;
+	uint32_t hoistGroupLastSp = dstSubpass;
+	if (dstSubpass != VK_SUBPASS_EXTERNAL && dstSubpass < _subpasses.size()) {
+		const MVKFusedSubpassGroup& grp = _subpasses[dstSubpass].getFusedSubpassGroup();
+		if (grp.usesFramebufferFetch && grp.lastSubpass > grp.firstSubpass && dstSubpass == grp.firstSubpass) {
+			hoistGroupExternalDeps = true;
+			hoistGroupLastSp = grp.lastSubpass;
+		}
+	}
+	for (const auto& spDep : _subpassDependencies) {
+		const bool matchesDirect = (spDep.dstSubpass == dstSubpass);
+		const bool matchesHoistedExternal = hoistGroupExternalDeps &&
+											(spDep.srcSubpass == VK_SUBPASS_EXTERNAL) &&
+											(spDep.dstSubpass > dstSubpass) &&
+											(spDep.dstSubpass <= hoistGroupLastSp);
+		if ((matchesDirect || matchesHoistedExternal) &&
+			mvkBarrierStagesFromPipelineStageFlags(spDep.srcStageMask, _device) != 0 &&
+			mvkBarrierStagesFromPipelineStageFlags(spDep.dstStageMask, _device) != 0) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool MVKRenderPass::hasSelfDependency(uint32_t subpassIndex) const {
@@ -1324,6 +1661,723 @@ MVKRenderPass::MVKRenderPass(MVKDevice* device, const VkRenderingInfo* pRenderin
 void MVKRenderPass::linkAttachments() {
 	for (auto& att : _attachments) {
 		att.linkToSubpasses();
+	}
+	planFusedSubpassGroups();
+}
+
+void MVKRenderPass::initSingletonFusedSubpassGroups() {
+	_fusedSubpassGroups.clear();
+	_fusedSubpassGroups.reserve(_subpasses.size());
+	for (uint32_t spIdx = 0; spIdx < _subpasses.size(); ++spIdx) {
+		MVKRenderSubpass& sp = _subpasses[spIdx];
+		MVKFusedSubpassGroup group;
+		group.firstSubpass = spIdx;
+		group.lastSubpass = spIdx;
+		const uint32_t caCnt = uint32_t(sp._colorAttachments.size());
+		group.unifiedColorSlotCount = std::min(caCnt, kMVKMaxColorAttachmentCount);
+		sp._colorAttToUnifiedSlot.clear();
+		sp._colorAttToUnifiedSlot.resize(caCnt, 0xFFu);
+		for (uint32_t caIdx = 0; caIdx < group.unifiedColorSlotCount; ++caIdx) {
+			uint32_t rpAtt = sp._colorAttachments[caIdx].attachment;
+			group.unifiedColorRPAtts[caIdx] = rpAtt;
+			if (rpAtt != VK_ATTACHMENT_UNUSED) {
+				sp._colorAttToUnifiedSlot[caIdx] = static_cast<uint8_t>(caIdx);
+			}
+		}
+		sp._inputAttToUnifiedSlot.clear();
+		sp._inputAttToUnifiedSlot.resize(sp._inputAttachments.size(), 0xFFu);
+		group.depthRPAtt = sp._depthAttachment.attachment;
+		group.stencilRPAtt = sp._stencilAttachment.attachment;
+		group.sampleCount = sp.getSampleCount();
+		group.usesFramebufferFetch = false;
+		group.isDepthReadOnlyAcrossGroup = sp.isDepthAttachmentUsed() &&
+			mvkIsReadOnlyAttachmentLayout(sp._depthAttachment.layout, false);
+		group.isStencilReadOnlyAcrossGroup = sp.isStencilAttachmentUsed() &&
+			mvkIsReadOnlyAttachmentLayout(sp._stencilAttachment.layout, true);
+		group.hasDepthOrStencilInputAttachment = sp._isInputAttachmentDepthStencilAttachment;
+		sp._fusedGroupIndex = uint32_t(_fusedSubpassGroups.size());
+		_fusedSubpassGroups.push_back(group);
+	}
+}
+
+static inline void mvkLogFBFetchReject(uint32_t firstSp, uint32_t candSp, const char* reason) {
+	if (__builtin_expect(false, 0)) {
+		fprintf(stderr, "FBFETCH_REJECT first=%u cand=%u reason=%s\n", firstSp, candSp, reason);
+		fflush(stderr);
+	}
+}
+
+void MVKRenderPass::planFusedSubpassGroups() {
+	// Rule 1 & device preconditions: legacy render pass only on Apple Silicon TBDR (MSL >= 2.3).
+	if (_subpasses.empty() ||
+		_subpasses[0].isDynamicRendering() ||
+		!_device ||
+		!_device->getPhysicalDevice()->supportsFramebufferFetchSubpasses() ||
+		false) {
+		initSingletonFusedSubpassGroups();
+		return;
+	}
+
+	MVKPixelFormats* pixFmts = getPixelFormats();
+	const auto gpuCaps = getPhysicalDevice()->getMTLDeviceCapabilities();
+	const uint32_t maxColorTileBytes = gpuCaps.supportsApple9 ? 128u : 32u;
+	const bool noSlotRemap = false;
+
+	constexpr VkPipelineStageFlags2 kMVKFBFetchRenderStages =
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	constexpr VkAccessFlags2 kMVKFBFetchTileAccesses =
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+		VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+
+	auto isValidColorAtt = [&](uint32_t rpAttIdx, uint32_t* outBpp = nullptr) -> bool {
+		if (rpAttIdx == VK_ATTACHMENT_UNUSED || rpAttIdx >= _attachments.size()) { return false; }
+		MVKAttachmentDescription& att = _attachments[rpAttIdx];
+		if (att.getSampleCount() != VK_SAMPLE_COUNT_1_BIT) { return false; }
+		VkFormat vkFmt = att.getFormat();
+		if (pixFmts->getChromaSubsamplingPlaneCount(vkFmt) > 1u) { return false; }
+		MTLPixelFormat mtlFmt = pixFmts->getMTLPixelFormat(vkFmt);
+		if (mtlFmt == MTLPixelFormatInvalid ||
+			pixFmts->isDepthFormat(mtlFmt) ||
+			pixFmts->isStencilFormat(mtlFmt)) { return false; }
+		if (!mvkAreAllFlagsEnabled(pixFmts->getCapabilities(mtlFmt), kMVKMTLFmtCapsColorAtt)) { return false; }
+		VkExtent2D blk = pixFmts->getBlockTexelSize(mtlFmt);
+		uint32_t bpp = pixFmts->getBytesPerBlock(mtlFmt);
+		if (blk.width != 1u || blk.height != 1u || bpp == 0u) { return false; }
+		if (outBpp) { *outBpp = bpp; }
+		return true;
+	};
+
+	auto isColorAspectRPAtt = [&](uint32_t rpAttIdx) -> bool {
+		if (rpAttIdx == VK_ATTACHMENT_UNUSED || rpAttIdx >= _attachments.size()) { return false; }
+		MTLPixelFormat mtlFmt = pixFmts->getMTLPixelFormat(_attachments[rpAttIdx].getFormat());
+		return mtlFmt != MTLPixelFormatInvalid && !pixFmts->isDepthFormat(mtlFmt) && !pixFmts->isStencilFormat(mtlFmt);
+	};
+
+	auto subpassHasResolves = [&](const MVKRenderSubpass& sp) -> bool {
+		for (const auto& ra : sp._resolveAttachments) {
+			if (ra.attachment != VK_ATTACHMENT_UNUSED) { return true; }
+		}
+		return (sp._depthResolveAttachment.attachment != VK_ATTACHMENT_UNUSED && sp._depthResolveMode != VK_RESOLVE_MODE_NONE) ||
+		       (sp._stencilResolveAttachment.attachment != VK_ATTACHMENT_UNUSED && sp._stencilResolveMode != VK_RESOLVE_MODE_NONE);
+	};
+
+	auto subpassBaseEligible = [&](MVKRenderSubpass& sp, const char** outReason) -> bool {
+		if (sp.isMultiview()) { *outReason = "multiview"; return false; }
+		if (!sp.hasColorAttachments() && !sp.isDepthAttachmentUsed() && !sp.isStencilAttachmentUsed()) {
+			*outReason = "attachmentless";
+			return false;
+		}
+		if (sp.getSampleCount() != VK_SAMPLE_COUNT_1_BIT) { *outReason = "msaa"; return false; }
+		if (sp.isDepthAttachmentUsed() && _attachments[sp._depthAttachment.attachment].getSampleCount() != VK_SAMPLE_COUNT_1_BIT) {
+			*outReason = "msaa";
+			return false;
+		}
+		if (sp.isStencilAttachmentUsed() && _attachments[sp._stencilAttachment.attachment].getSampleCount() != VK_SAMPLE_COUNT_1_BIT) {
+			*outReason = "msaa";
+			return false;
+		}
+		if (subpassHasResolves(sp)) { *outReason = "resolve_attachment"; return false; }
+		for (const auto& ca : sp._colorAttachments) {
+			if (ca.attachment != VK_ATTACHMENT_UNUSED && !isValidColorAtt(ca.attachment)) {
+				*outReason = "unsupported_color_fmt";
+				return false;
+			}
+		}
+		return true;
+	};
+
+	auto internalDepIsTilePure = [&](const MVKSubpassDependency& dep, const char** outReason) -> bool {
+		if (!mvkIsAnyFlagEnabled(dep.dependencyFlags, VK_DEPENDENCY_BY_REGION_BIT)) {
+			*outReason = "no_by_region_dep";
+			return false;
+		}
+		if ((dep.srcStageMask & ~kMVKFBFetchRenderStages) != 0u ||
+			(dep.dstStageMask & ~kMVKFBFetchRenderStages) != 0u) {
+			*outReason = "non_tile_internal_dep";
+			return false;
+		}
+		if (mvkIsAnyFlagEnabled(dep.srcStageMask, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
+			!mvkIsAnyFlagEnabled(dep.srcAccessMask, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)) {
+			*outReason = "exec_only_frag_dep";
+			return false;
+		}
+		if (mvkIsAnyFlagEnabled(dep.dstStageMask, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
+			!mvkIsAnyFlagEnabled(dep.dstAccessMask, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)) {
+			*outReason = "exec_only_frag_dep";
+			return false;
+		}
+		if ((dep.srcAccessMask & ~kMVKFBFetchTileAccesses) != 0u ||
+			(dep.dstAccessMask & ~kMVKFBFetchTileAccesses) != 0u) {
+			*outReason = "non_tile_internal_dep";
+			return false;
+		}
+		return true;
+	};
+
+	auto selfDepIsElidableRODS = [](const MVKSubpassDependency& dep, const MVKRenderSubpass& sp) -> bool {
+		return mvkIsAnyFlagEnabled(dep.dependencyFlags, VK_DEPENDENCY_BY_REGION_BIT) &&
+			   dep.srcStageMask != 0u && (dep.srcStageMask & ~kMVKRODSPureRARSrcStages) == 0u &&
+			   dep.dstStageMask == kMVKRODSPureRARDstStages &&
+			   dep.srcAccessMask != 0u && (dep.srcAccessMask & ~kMVKRODSPureRARSrcAccesses) == 0u &&
+			   dep.dstAccessMask != 0u && (dep.dstAccessMask & ~kMVKRODSPureRARDstAccesses) == 0u &&
+			   sp.hasOnlyStrictColorAndReadOnlyDSLayouts(/*requireFBFetchForColorSelfInput=*/false, /*inFBFetchEncoder=*/false);
+	};
+
+	auto findInArray = [](const uint32_t* arr, uint32_t cnt, uint32_t rpAtt) -> int32_t {
+		for (uint32_t i = 0; i < cnt; ++i) {
+			if (arr[i] == rpAtt) { return int32_t(i); }
+		}
+		return -1;
+	};
+
+	auto subpassRefsAttachment = [](const MVKRenderSubpass& sp, uint32_t rpAtt) -> bool {
+		for (const auto& ca : sp._colorAttachments) {
+			if (ca.attachment == rpAtt) { return true; }
+		}
+		for (const auto& ia : sp._inputAttachments) {
+			if (ia.attachment == rpAtt) { return true; }
+		}
+		for (uint32_t pa : sp._preserveAttachments) {
+			if (pa == rpAtt) { return true; }
+		}
+		return false;
+	};
+
+	_fusedSubpassGroups.clear();
+	_fusedSubpassGroups.reserve(_subpasses.size());
+
+	const uint32_t spCount = uint32_t(_subpasses.size());
+	uint32_t firstSp = 0u;
+	while (firstSp < spCount) {
+		MVKRenderSubpass& sp0 = _subpasses[firstSp];
+		MVKFusedSubpassGroup group;
+		group.firstSubpass = firstSp;
+		group.lastSubpass = firstSp;
+		group.sampleCount = sp0.getSampleCount();
+		group.depthRPAtt = sp0._depthAttachment.attachment;
+		group.stencilRPAtt = sp0._stencilAttachment.attachment;
+		group.isDepthReadOnlyAcrossGroup = sp0.isDepthAttachmentUsed() &&
+			mvkIsReadOnlyAttachmentLayout(sp0._depthAttachment.layout, false);
+		group.isStencilReadOnlyAcrossGroup = sp0.isStencilAttachmentUsed() &&
+			mvkIsReadOnlyAttachmentLayout(sp0._stencilAttachment.layout, true);
+		group.hasDepthOrStencilInputAttachment = sp0._isInputAttachmentDepthStencilAttachment;
+
+		const char* baseFailReason = nullptr;
+		const bool sp0Eligible = subpassBaseEligible(sp0, &baseFailReason) &&
+			(sp0._colorAttachments.size() <= kMVKMaxColorAttachmentCount);
+
+		// Populate initial unified color slots strictly from sp0._colorAttachments.
+		uint32_t initCaCnt = uint32_t(sp0._colorAttachments.size());
+		group.unifiedColorSlotCount = std::min(initCaCnt, kMVKMaxColorAttachmentCount);
+		for (uint32_t u = 0; u < group.unifiedColorSlotCount; ++u) {
+			group.unifiedColorRPAtts[u] = sp0._colorAttachments[u].attachment;
+		}
+
+		uint32_t groupTileBytes = 0u;
+		bool sp0TileOk = sp0Eligible;
+		if (sp0TileOk) {
+			for (uint32_t u = 0; u < group.unifiedColorSlotCount; ++u) {
+				if (group.unifiedColorRPAtts[u] != VK_ATTACHMENT_UNUSED) {
+					uint32_t bpp = 0u;
+					if (!isValidColorAtt(group.unifiedColorRPAtts[u], &bpp)) { sp0TileOk = false; baseFailReason = "unsupported_color_fmt"; break; }
+					groupTileBytes += bpp;
+				}
+			}
+			if (sp0TileOk && groupTileBytes > maxColorTileBytes) {
+				sp0TileOk = false;
+				baseFailReason = "tile_bytes_exceeded";
+			}
+		}
+
+		if (sp0TileOk) {
+			// Greedily try to join s_next = firstSp + 1, ...
+			for (uint32_t sNext = firstSp + 1u; sNext < spCount; ++sNext) {
+				MVKRenderSubpass& candSp = _subpasses[sNext];
+				const char* rejectReason = nullptr;
+
+				// Rules 2, 3, 4, 5 (format): base subpass eligibility.
+				if (!subpassBaseEligible(candSp, &rejectReason)) {
+					mvkLogFBFetchReject(firstSp, sNext, rejectReason);
+					break;
+				}
+				// Rule 13: legacy dithering parity.
+				if (candSp._isDitheringEnabled != sp0._isDitheringEnabled) {
+					mvkLogFBFetchReject(firstSp, sNext, "dithering_mismatch");
+					break;
+				}
+				// Rule 10a & 10b: synchronization & dependency soundness.
+				bool depOk = true;
+				bool candUsedElidableRODSSelfDep = false;
+				for (const auto& dep : _subpassDependencies) {
+					if (dep.dstSubpass == sNext) {
+						if (dep.srcSubpass == VK_SUBPASS_EXTERNAL) {
+							if (dep.srcStageMask == 0u || dep.dstStageMask == 0u ||
+								(dep.srcStageMask & ~kMVKFBFetchRenderStages) != 0u ||
+								(dep.dstStageMask & ~kMVKFBFetchRenderStages) != 0u) {
+								rejectReason = "external_non_render_dep";
+								depOk = false;
+								break;
+							}
+						} else if (dep.srcSubpass < firstSp) {
+							rejectReason = "earlier_group_dep";
+							depOk = false;
+							break;
+						}
+					}
+					if (dep.srcSubpass != VK_SUBPASS_EXTERNAL &&
+						dep.dstSubpass != VK_SUBPASS_EXTERNAL &&
+						dep.srcSubpass >= firstSp && dep.srcSubpass <= sNext &&
+						dep.dstSubpass >= firstSp && dep.dstSubpass <= sNext) {
+						if (dep.srcSubpass < dep.dstSubpass) {
+							if (!internalDepIsTilePure(dep, &rejectReason)) {
+								depOk = false;
+								break;
+							}
+						} else if (dep.srcSubpass == dep.dstSubpass) {
+							const char* selfDepReject = nullptr;
+							if (!internalDepIsTilePure(dep, &selfDepReject)) {
+								const MVKRenderSubpass& selfSp = _subpasses[dep.srcSubpass];
+								if (selfDepIsElidableRODS(dep, selfSp) && !selfSp.hasSameSubpassColorInputOverlap()) {
+									candUsedElidableRODSSelfDep = true;
+								} else {
+									rejectReason = selfDepReject;
+									depOk = false;
+									break;
+								}
+							}
+						}
+					}
+				}
+				if (!depOk) {
+					mvkLogFBFetchReject(firstSp, sNext, rejectReason);
+					break;
+				}
+
+				// Rule 5: tentative unified color slots strictly from _colorAttachments.
+				uint32_t candSlots[kMVKMaxColorAttachmentCount];
+				for (uint32_t u = 0; u < kMVKMaxColorAttachmentCount; ++u) {
+					candSlots[u] = (u < group.unifiedColorSlotCount) ? group.unifiedColorRPAtts[u] : VK_ATTACHMENT_UNUSED;
+				}
+				uint32_t candSlotCnt = group.unifiedColorSlotCount;
+				bool introducedNewColor = false;
+				bool slotOk = true;
+				for (uint32_t caIdx = 0; caIdx < candSp._colorAttachments.size(); ++caIdx) {
+					uint32_t rpAtt = candSp._colorAttachments[caIdx].attachment;
+					if (rpAtt == VK_ATTACHMENT_UNUSED) { continue; }
+					int32_t existing = findInArray(candSlots, candSlotCnt, rpAtt);
+					uint32_t assignedSlot = 0u;
+					if (existing >= 0) {
+						assignedSlot = uint32_t(existing);
+					} else {
+						// Reuse any empty UNUSED slot only if caIdx itself is UNUSED? Keep deterministic append
+						// (or slot caIdx if unused and < candSlotCnt? No: append keeps earlier subpass slot indices stable!).
+						if (candSlotCnt >= kMVKMaxColorAttachmentCount) {
+							rejectReason = "color_slot_overflow";
+							slotOk = false;
+							break;
+						}
+						assignedSlot = candSlotCnt++;
+						candSlots[assignedSlot] = rpAtt;
+						introducedNewColor = true;
+					}
+					if (noSlotRemap && assignedSlot != caIdx) {
+						rejectReason = "no_slot_remap_knob";
+						slotOk = false;
+						break;
+					}
+				}
+				if (!slotOk) {
+					mvkLogFBFetchReject(firstSp, sNext, rejectReason);
+					break;
+				}
+
+				// Rule 12: positive color tile-sharing requirement with [firstSp..sNext-1].
+				bool sharesColorWithPrev = false;
+				for (const auto& ca : candSp._colorAttachments) {
+					if (ca.attachment != VK_ATTACHMENT_UNUSED &&
+						findInArray(group.unifiedColorRPAtts, group.unifiedColorSlotCount, ca.attachment) >= 0) {
+						sharesColorWithPrev = true;
+						break;
+					}
+				}
+				if (!sharesColorWithPrev) {
+					for (const auto& ia : candSp._inputAttachments) {
+						if (ia.attachment != VK_ATTACHMENT_UNUSED &&
+							findInArray(group.unifiedColorRPAtts, group.unifiedColorSlotCount, ia.attachment) >= 0) {
+							sharesColorWithPrev = true;
+							break;
+						}
+					}
+				}
+				if (!sharesColorWithPrev) {
+					mvkLogFBFetchReject(firstSp, sNext, "disjoint_subpasses");
+					break;
+				}
+
+				// Rule 6: Apple Silicon color tile-memory cap (D/S accounted separately).
+				uint32_t candTileBytes = 0u;
+				for (uint32_t u = 0; u < candSlotCnt; ++u) {
+					if (candSlots[u] != VK_ATTACHMENT_UNUSED) {
+						uint32_t bpp = 0u;
+						if (!isValidColorAtt(candSlots[u], &bpp)) {
+							rejectReason = "unsupported_color_fmt";
+							break;
+						}
+						candTileBytes += bpp;
+					}
+				}
+				if (rejectReason) {
+					mvkLogFBFetchReject(firstSp, sNext, rejectReason);
+					break;
+				}
+				if (candTileBytes > maxColorTileBytes) {
+					mvkLogFBFetchReject(firstSp, sNext, "tile_bytes_exceeded");
+					break;
+				}
+
+				// Rule 7: compatible depth & stencil attachments + combined D32S8 RW-depth -> RO-stencil guard.
+				uint32_t candDepthAtt = group.depthRPAtt;
+				uint32_t candStencilAtt = group.stencilRPAtt;
+				if (candSp.isDepthAttachmentUsed()) {
+					if (candDepthAtt != VK_ATTACHMENT_UNUSED && candDepthAtt != candSp._depthAttachment.attachment) {
+						mvkLogFBFetchReject(firstSp, sNext, "ds_mismatch");
+						break;
+					}
+					candDepthAtt = candSp._depthAttachment.attachment;
+				}
+				if (candSp.isStencilAttachmentUsed()) {
+					if (candStencilAtt != VK_ATTACHMENT_UNUSED && candStencilAtt != candSp._stencilAttachment.attachment) {
+						mvkLogFBFetchReject(firstSp, sNext, "ds_mismatch");
+						break;
+					}
+					candStencilAtt = candSp._stencilAttachment.attachment;
+				}
+				bool anyDepthUsed = false;
+				bool candDepthRO = true;
+				bool anyStencilUsed = false;
+				bool candStencilRO = true;
+				bool sawRWDepthBefore = false;
+				bool combinedRWDepthToROStencil = false;
+				for (uint32_t spIdx = firstSp; spIdx <= sNext; ++spIdx) {
+					const MVKRenderSubpass& sp = _subpasses[spIdx];
+					if (sp.isDepthAttachmentUsed()) {
+						anyDepthUsed = true;
+						bool ro = mvkIsReadOnlyAttachmentLayout(sp._depthAttachment.layout, false);
+						if (!ro) {
+							candDepthRO = false;
+							sawRWDepthBefore = true;
+						}
+					}
+					if (sp.isStencilAttachmentUsed()) {
+						anyStencilUsed = true;
+						bool ro = mvkIsReadOnlyAttachmentLayout(sp._stencilAttachment.layout, true);
+						if (!ro) { candStencilRO = false; }
+						if (candDepthAtt != VK_ATTACHMENT_UNUSED && candDepthAtt == candStencilAtt &&
+							sawRWDepthBefore && ro) {
+							combinedRWDepthToROStencil = true;
+						}
+					}
+				}
+				candDepthRO = anyDepthUsed && candDepthRO;
+				candStencilRO = anyStencilUsed && candStencilRO;
+				if (combinedRWDepthToROStencil) {
+					mvkLogFBFetchReject(firstSp, sNext, "combined_ds_rw_to_ro_stencil");
+					break;
+				}
+				if (candUsedElidableRODSSelfDep) {
+					bool roDSGroupOk = (candDepthAtt == VK_ATTACHMENT_UNUSED || candDepthRO) &&
+									   (candStencilAtt == VK_ATTACHMENT_UNUSED || candStencilRO);
+					for (uint32_t spIdx = firstSp; spIdx <= sNext && roDSGroupOk; ++spIdx) {
+						if (!_subpasses[spIdx].hasOnlyStrictColorAndReadOnlyDSLayouts(/*requireFBFetchForColorSelfInput=*/false, /*inFBFetchEncoder=*/false)) {
+							roDSGroupOk = false;
+						}
+					}
+					if (!roDSGroupOk) {
+						mvkLogFBFetchReject(firstSp, sNext, "ro_ds_selfdep_group_mismatch");
+						break;
+					}
+				}
+
+				// Rule 8 & Rule 9: D/S input attachment guard + color input eligibility + <= 8 inputs & iaIdx <= 254.
+				bool candHasDSInput = false;
+				bool candHasDepthInput = false;
+				bool candHasStencilInput = false;
+				bool inputsOk = true;
+				for (uint32_t spIdx = firstSp; spIdx <= sNext && inputsOk; ++spIdx) {
+					const MVKRenderSubpass& sp = _subpasses[spIdx];
+					uint32_t mappedColorInputs = 0u;
+					for (uint32_t inIdx = 0; inIdx < sp._inputAttachments.size(); ++inIdx) {
+						const auto& inRef = sp._inputAttachments[inIdx];
+						uint32_t rpAtt = inRef.attachment;
+						if (rpAtt == VK_ATTACHMENT_UNUSED) { continue; }
+						if (rpAtt >= _attachments.size()) {
+							rejectReason = "invalid_input_att";
+							inputsOk = false;
+							break;
+						}
+						MTLPixelFormat mtlFmt = pixFmts->getMTLPixelFormat(_attachments[rpAtt].getFormat());
+						bool isDepthIn = pixFmts->isDepthFormat(mtlFmt) && mvkIsAnyFlagEnabled(inRef.aspectMask, VK_IMAGE_ASPECT_DEPTH_BIT);
+						bool isStencilIn = pixFmts->isStencilFormat(mtlFmt) && mvkIsAnyFlagEnabled(inRef.aspectMask, VK_IMAGE_ASPECT_STENCIL_BIT);
+						if (isDepthIn || isStencilIn) {
+							if (isDepthIn && rpAtt == candDepthAtt) {
+								candHasDepthInput = true;
+								candHasDSInput = true;
+							}
+							if (isStencilIn && rpAtt == candStencilAtt) {
+								candHasStencilInput = true;
+								candHasDSInput = true;
+							}
+							continue;
+						}
+						int32_t slot = findInArray(candSlots, candSlotCnt, rpAtt);
+						if (slot >= 0) {
+							if (inIdx > 254u || mappedColorInputs >= kMVKMaxColorAttachmentCount) {
+								rejectReason = "input_count_or_index_overflow";
+								inputsOk = false;
+								break;
+							}
+							mappedColorInputs++;
+						} else if (spIdx > firstSp) {
+							rejectReason = "unattached_color_input";
+							inputsOk = false;
+							break;
+						}
+					}
+				}
+				if (!inputsOk) {
+					mvkLogFBFetchReject(firstSp, sNext, rejectReason);
+					break;
+				}
+				const bool combinedDS = (candDepthAtt != VK_ATTACHMENT_UNUSED && candDepthAtt == candStencilAtt);
+				if (candHasDepthInput) {
+					if (!candDepthRO || (combinedDS && !candStencilRO)) {
+						mvkLogFBFetchReject(firstSp, sNext, combinedDS && candDepthRO ? "writable_combined_ds_input" : "writable_ds_input");
+						break;
+					}
+					if (_attachments[candDepthAtt]._info.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+						(combinedDS && _attachments[candDepthAtt]._info.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+						mvkLogFBFetchReject(firstSp, sNext, "clear_ro_ds_input");
+						break;
+					}
+				}
+				if (candHasStencilInput) {
+					if (!candStencilRO || (combinedDS && !candDepthRO)) {
+						mvkLogFBFetchReject(firstSp, sNext, combinedDS && candStencilRO ? "writable_combined_ds_input" : "writable_ds_input");
+						break;
+					}
+					if (_attachments[candStencilAtt]._info.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+						(combinedDS && _attachments[candStencilAtt]._info.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+						mvkLogFBFetchReject(firstSp, sNext, "clear_ro_ds_input");
+						break;
+					}
+				}
+
+				// Rule 11: Strengthened anti-VkFramebuffer-aliasing invariant.
+				// If sNext introduces any new color attachment, EVERY color-aspect attachment
+				// previously referenced in [firstSp..sNext-1] (_color U color _input U color _preserve)
+				// MUST remain referenced in sNext.
+				if (introducedNewColor) {
+					bool aliasSafe = true;
+					for (uint32_t spIdx = firstSp; spIdx < sNext && aliasSafe; ++spIdx) {
+						const MVKRenderSubpass& prevSp = _subpasses[spIdx];
+						for (const auto& ca : prevSp._colorAttachments) {
+							if (isColorAspectRPAtt(ca.attachment) && !subpassRefsAttachment(candSp, ca.attachment)) {
+								aliasSafe = false;
+								break;
+							}
+						}
+						if (!aliasSafe) { break; }
+						for (const auto& ia : prevSp._inputAttachments) {
+							if (isColorAspectRPAtt(ia.attachment) && !subpassRefsAttachment(candSp, ia.attachment)) {
+								aliasSafe = false;
+								break;
+							}
+						}
+						if (!aliasSafe) { break; }
+						for (uint32_t pa : prevSp._preserveAttachments) {
+							if (isColorAspectRPAtt(pa) && !subpassRefsAttachment(candSp, pa)) {
+								aliasSafe = false;
+								break;
+							}
+						}
+					}
+					if (!aliasSafe) {
+						mvkLogFBFetchReject(firstSp, sNext, "fb_alias_risk");
+						break;
+					}
+				}
+
+				// All 13 rules passed — commit sNext into group!
+				group.lastSubpass = sNext;
+				group.unifiedColorSlotCount = candSlotCnt;
+				for (uint32_t u = 0; u < kMVKMaxColorAttachmentCount; ++u) {
+					group.unifiedColorRPAtts[u] = candSlots[u];
+				}
+				group.depthRPAtt = candDepthAtt;
+				group.stencilRPAtt = candStencilAtt;
+				group.isDepthReadOnlyAcrossGroup = candDepthRO;
+				group.isStencilReadOnlyAcrossGroup = candStencilRO;
+				group.hasDepthOrStencilInputAttachment = candHasDSInput;
+				groupTileBytes = candTileBytes;
+			}
+		} else if (baseFailReason && firstSp + 1u < spCount) {
+			mvkLogFBFetchReject(firstSp, firstSp + 1u, baseFailReason);
+		}
+
+		if (group.lastSubpass > group.firstSubpass) {
+			group.usesFramebufferFetch = true;
+		} else if (sp0TileOk) {
+			// Single-subpass color self-dependency [s..s]: enable FB-fetch if sp0 reads one of its own color outputs
+			// and satisfies Rules 5/6/8/10b.
+			bool hasColorSelfOverlap = false;
+			uint32_t mappedColorInputs = 0u;
+			bool selfInputOk = true;
+			bool hasDepthInput = false;
+			bool hasStencilInput = false;
+			for (uint32_t inIdx = 0; inIdx < sp0._inputAttachments.size(); ++inIdx) {
+				const auto& inRef = sp0._inputAttachments[inIdx];
+				uint32_t rpAtt = inRef.attachment;
+				if (rpAtt == VK_ATTACHMENT_UNUSED) { continue; }
+				if (rpAtt >= _attachments.size()) { selfInputOk = false; break; }
+				MTLPixelFormat mtlFmt = pixFmts->getMTLPixelFormat(_attachments[rpAtt].getFormat());
+				bool isDepthIn = pixFmts->isDepthFormat(mtlFmt) && mvkIsAnyFlagEnabled(inRef.aspectMask, VK_IMAGE_ASPECT_DEPTH_BIT);
+				bool isStencilIn = pixFmts->isStencilFormat(mtlFmt) && mvkIsAnyFlagEnabled(inRef.aspectMask, VK_IMAGE_ASPECT_STENCIL_BIT);
+				if (isDepthIn || isStencilIn) {
+					if (isDepthIn && rpAtt == group.depthRPAtt) { hasDepthInput = true; }
+					if (isStencilIn && rpAtt == group.stencilRPAtt) { hasStencilInput = true; }
+					continue;
+				}
+				int32_t slot = findInArray(group.unifiedColorRPAtts, group.unifiedColorSlotCount, rpAtt);
+				if (slot >= 0) {
+					if (inIdx > 254u || mappedColorInputs >= kMVKMaxColorAttachmentCount) {
+						selfInputOk = false;
+						break;
+					}
+					mappedColorInputs++;
+					hasColorSelfOverlap = true;
+				}
+			}
+			if (hasColorSelfOverlap && selfInputOk) {
+				bool dsOk = true;
+				const bool combinedDS = (group.depthRPAtt != VK_ATTACHMENT_UNUSED && group.depthRPAtt == group.stencilRPAtt);
+				if (hasDepthInput && (!group.isDepthReadOnlyAcrossGroup || (combinedDS && !group.isStencilReadOnlyAcrossGroup) ||
+									  _attachments[group.depthRPAtt]._info.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+									  (combinedDS && _attachments[group.depthRPAtt]._info.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))) {
+					dsOk = false;
+					const bool allRO = group.isDepthReadOnlyAcrossGroup && (!combinedDS || group.isStencilReadOnlyAcrossGroup);
+					mvkLogFBFetchReject(firstSp, firstSp, allRO ? "clear_ro_ds_input" : (combinedDS && group.isDepthReadOnlyAcrossGroup ? "writable_combined_ds_input" : "writable_ds_input"));
+				}
+				if (dsOk && hasStencilInput && (!group.isStencilReadOnlyAcrossGroup || (combinedDS && !group.isDepthReadOnlyAcrossGroup) ||
+												_attachments[group.stencilRPAtt]._info.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+												(combinedDS && _attachments[group.stencilRPAtt]._info.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))) {
+					dsOk = false;
+					const bool allRO = group.isStencilReadOnlyAcrossGroup && (!combinedDS || group.isDepthReadOnlyAcrossGroup);
+					mvkLogFBFetchReject(firstSp, firstSp, allRO ? "clear_ro_ds_input" : (combinedDS && group.isStencilReadOnlyAcrossGroup ? "writable_combined_ds_input" : "writable_ds_input"));
+				}
+				bool selfDepOk = dsOk;
+				bool hasSelfDep = false;
+				const char* selfDepReject = nullptr;
+				for (const auto& dep : _subpassDependencies) {
+					if (!selfDepOk) { break; }
+					if (dep.srcSubpass == firstSp && dep.dstSubpass == firstSp) {
+						hasSelfDep = true;
+						if (!internalDepIsTilePure(dep, &selfDepReject)) {
+							selfDepOk = false;
+							mvkLogFBFetchReject(firstSp, firstSp, selfDepReject);
+						}
+					}
+				}
+				if (selfDepOk && hasSelfDep) {
+					group.usesFramebufferFetch = true;
+					group.hasDepthOrStencilInputAttachment = (hasDepthInput || hasStencilInput);
+				}
+			}
+		}
+
+		const uint32_t groupIdx = uint32_t(_fusedSubpassGroups.size());
+		_fusedSubpassGroups.push_back(group);
+
+		for (uint32_t spIdx = group.firstSubpass; spIdx <= group.lastSubpass; ++spIdx) {
+			MVKRenderSubpass& sp = _subpasses[spIdx];
+			sp._fusedGroupIndex = groupIdx;
+			const uint32_t caCnt = uint32_t(sp._colorAttachments.size());
+			sp._colorAttToUnifiedSlot.clear();
+			sp._colorAttToUnifiedSlot.resize(caCnt, 0xFFu);
+			for (uint32_t caIdx = 0; caIdx < caCnt; ++caIdx) {
+				uint32_t rpAtt = sp._colorAttachments[caIdx].attachment;
+				if (rpAtt == VK_ATTACHMENT_UNUSED) { continue; }
+				int32_t u = findInArray(group.unifiedColorRPAtts, group.unifiedColorSlotCount, rpAtt);
+				if (u >= 0) {
+					sp._colorAttToUnifiedSlot[caIdx] = static_cast<uint8_t>(u);
+				}
+			}
+			sp._inputAttToUnifiedSlot.clear();
+			sp._inputAttToUnifiedSlot.resize(sp._inputAttachments.size(), 0xFFu);
+			if (group.usesFramebufferFetch) {
+				for (uint32_t inIdx = 0; inIdx < sp._inputAttachments.size(); ++inIdx) {
+					const auto& inRef = sp._inputAttachments[inIdx];
+					uint32_t rpAtt = inRef.attachment;
+					if (rpAtt == VK_ATTACHMENT_UNUSED || !isColorAspectRPAtt(rpAtt)) { continue; }
+					int32_t u = findInArray(group.unifiedColorRPAtts, group.unifiedColorSlotCount, rpAtt);
+					if (u >= 0) {
+						sp._inputAttToUnifiedSlot[inIdx] = static_cast<uint8_t>(u);
+					}
+				}
+			}
+		}
+
+		if (group.usesFramebufferFetch && __builtin_expect(false, 0)) {
+			fprintf(stderr, "FBFETCH_GROUP first=%u last=%u span=%u slots=%u tileBytes=%u roD=%u roS=%u dsIn=%u\n",
+					group.firstSubpass, group.lastSubpass,
+					group.lastSubpass - group.firstSubpass + 1u,
+					group.unifiedColorSlotCount, groupTileBytes,
+					group.isDepthReadOnlyAcrossGroup ? 1u : 0u,
+					group.isStencilReadOnlyAcrossGroup ? 1u : 0u,
+					group.hasDepthOrStencilInputAttachment ? 1u : 0u);
+			fflush(stderr);
+		}
+
+		firstSp = group.lastSubpass + 1u;
+	}
+
+	if (_subpasses.size() > 1u && __builtin_expect(false, 0)) {
+		fprintf(stderr, "FBFETCH_RP_INFO subpasses=%zu attachments=%zu deps=%zu groups=%zu\n",
+				_subpasses.size(), _attachments.size(), _subpassDependencies.size(), _fusedSubpassGroups.size());
+		for (size_t aIdx = 0; aIdx < _attachments.size(); ++aIdx) {
+			const auto& a = _attachments[aIdx]._info;
+			fprintf(stderr, "  FBFETCH_RP_ATT[%zu] fmt=%d samples=%u load=%d store=%d sLoad=%d sStore=%d initL=%d finL=%d\n",
+					aIdx, int(a.format), uint32_t(a.samples), int(a.loadOp), int(a.storeOp),
+					int(a.stencilLoadOp), int(a.stencilStoreOp), int(a.initialLayout), int(a.finalLayout));
+		}
+		for (size_t spIdx = 0; spIdx < _subpasses.size(); ++spIdx) {
+			const auto& sp = _subpasses[spIdx];
+			fprintf(stderr, "  FBFETCH_RP_SP[%zu] colors=%zu inputs=%zu preserves=%zu depth=%u(L=%d) stencil=%u(L=%d)\n",
+					spIdx, sp._colorAttachments.size(), sp._inputAttachments.size(), sp._preserveAttachments.size(),
+					sp._depthAttachment.attachment, int(sp._depthAttachment.layout),
+					sp._stencilAttachment.attachment, int(sp._stencilAttachment.layout));
+			for (size_t cIdx = 0; cIdx < sp._colorAttachments.size(); ++cIdx) {
+				fprintf(stderr, "    color[%zu]=%u(L=%d)\n", cIdx, sp._colorAttachments[cIdx].attachment, int(sp._colorAttachments[cIdx].layout));
+			}
+			for (size_t iIdx = 0; iIdx < sp._inputAttachments.size(); ++iIdx) {
+				fprintf(stderr, "    input[%zu]=%u(L=%d aspect=0x%x)\n", iIdx, sp._inputAttachments[iIdx].attachment,
+						int(sp._inputAttachments[iIdx].layout), uint32_t(sp._inputAttachments[iIdx].aspectMask));
+			}
+		}
+		for (size_t dIdx = 0; dIdx < _subpassDependencies.size(); ++dIdx) {
+			const auto& dep = _subpassDependencies[dIdx];
+			fprintf(stderr, "  FBFETCH_RP_DEP[%zu] src=%u dst=%u srcStage=0x%llx dstStage=0x%llx srcAccess=0x%llx dstAccess=0x%llx flags=0x%x\n",
+					dIdx, dep.srcSubpass, dep.dstSubpass,
+					(unsigned long long)dep.srcStageMask, (unsigned long long)dep.dstStageMask,
+					(unsigned long long)dep.srcAccessMask, (unsigned long long)dep.dstAccessMask,
+					uint32_t(dep.dependencyFlags));
+		}
+		fflush(stderr);
 	}
 }
 

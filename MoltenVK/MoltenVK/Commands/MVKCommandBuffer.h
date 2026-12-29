@@ -1122,7 +1122,7 @@ public:
 	 * optionally be marked dirty. Otherwise, if the current encoder is not a compute
 	 * encoder, this function ends the current encoder before beginning compute encoding.
 	 */
-	id<MTLComputeCommandEncoder> getMTLComputeEncoder(MVKCommandUse cmdUse);
+	id<MTLComputeCommandEncoder> getMTLComputeEncoder(MVKCommandUse cmdUse, bool allowConcurrentPrep = true);
 
 	/** Clears the cached acceleration-structure convert fence pointer so the next conversion gets a fresh fence. */
 	void resetAccelConvertMTLFence() { _accelConvertMTLFence = nil; }
@@ -1692,6 +1692,13 @@ public:
 
     /** Flushes any pending stage-timestamp samples whose start could not attach to a following Metal pass. */
     void flushPendingStageTimestamps();
+	bool initialRenderStateMayRestartMetalRenderPass(VkSampleCountFlagBits rpSamples, bool subpassStartsWithBindGfxPipe);
+	bool commandMayRestartMetalRenderPass(const MVKCommand* cmd, VkSampleCountFlagBits rpSamples,
+										  bool subpassHasInputOverlap, bool forTimestampLookAhead);
+	bool doesSubpassRangeMayRestartMetalRenderPass(MVKCommand* startCmd, VkSampleCountFlagBits rpSamples,
+												   bool subpassHasInputOverlap, uint32_t depth,
+												   MVKCommand* coalescedEndCmd = nullptr,
+												   uint32_t inGroupNextSubpassRemaining = 0u);
     void endRawRenderPassBarriers(id<MTLRenderCommandEncoder> mtlRendEnc, MTLRenderPassDescriptor* mtlRPDesc = nil, MVKBarrierStage stage = kMVKBarrierStageCopy);
 
     /** Reset a range of queries. */
@@ -2056,6 +2063,9 @@ protected:
 	// Uses [18020..18024) tail padding so sizeof(MVKCommandEncoder) remains unchanged.
 	uint16_t _rtCompactIFBRingCursor = 0;
 	uint16_t _rtCompactIFBRingCap = 0;
+
+	// Long-CB attribution: journal one opened/re-purposed encoder (see MVKEncoderJournalEntry).
+	void journalEncoder(char kind, MVKCommandUse cmdUse);
 	void journalEncoderClose();	// rewrites the closing encoder's update slots after the rotation
 
 public:
@@ -2070,8 +2080,21 @@ public:
 	bool isInCoalescedRenderGap() const { return _inCoalescedRenderGap; }
 	bool isInUnfusedSubpassEncoder() const { return (_subpassModeFlags & kMVKSubpassModeUnfused) != 0u; }
 	bool isInDynamicLocalReadAttIdxMode() const { return (_subpassModeFlags & kMVKSubpassModeDynLocalReadAtt) != 0u; }
+	bool hasElidedRODSBarrierInPass() const { return (_subpassModeFlags & kMVKSubpassModeElidedRODS) != 0u; }
+	bool hasPendingRODSChainGuard() const { return (_subpassModeFlags & kMVKSubpassModePendingRODSChain) != 0u; }
+	void setInUnfusedSubpassEncoder(bool unfused) {
+		if (unfused) { _subpassModeFlags |= kMVKSubpassModeUnfused; }
+		else         { _subpassModeFlags &= uint8_t(~kMVKSubpassModeUnfused); }
+	}
+	void setInDynamicLocalReadAttIdxMode(bool attIdx) {
+		if (attIdx) { _subpassModeFlags |= kMVKSubpassModeDynLocalReadAtt; }
+		else        { _subpassModeFlags &= uint8_t(~kMVKSubpassModeDynLocalReadAtt); }
+	}
+	void noteElidedRODSBarrierInPass() { _subpassModeFlags |= kMVKSubpassModeElidedRODS; }
+	void latchPendingRODSChainGuard() { _subpassModeFlags |= (kMVKSubpassModePendingRODSChain | kMVKSubpassModeNeedsSync); }
 	void clearRODSPassState() { _subpassModeFlags &= uint8_t(~(kMVKSubpassModeElidedRODS | kMVKSubpassModePendingRODSChain)); }
 	void markSubpassModeNeedsSync() { _subpassModeFlags |= kMVKSubpassModeNeedsSync; }
+	MVKSmallVector<MVKImageView*, kMVKDefaultAttachmentCount>& getAttachments() { return _attachments; }
 	MVKCommand* getCoalescedEndCmd() const { return _pEncodingContext ? _pEncodingContext->rpCoalesce.coalescedEndCmd : nullptr; }
 	bool hasCoalescedHoistCandidate() const { return _pEncodingContext && _pEncodingContext->rpCoalesce.anyHoistCandidate; }
 	const MVKCommandEncodingContext* getEncodingContext() const { return _pEncodingContext; }
@@ -2081,9 +2104,13 @@ public:
 	void abortCoalescedRenderPassChain(bool rollbackTimestamps);
 	void resetCoalescedRenderPassState();
 	bool canCoalesceIndirectPrepIntoLiveCompute() const;
+	id<MTLComputeCommandEncoder> prepareCoalescedIndirectCountPrep();
 	bool canInlineComputeQueryReset(size_t byteCount) const;
+	id<MTLComputeCommandEncoder> prepareInlineComputeQueryReset();
 	bool canInlineComputeCopyBuffer() const;
+	id<MTLComputeCommandEncoder> prepareInlineComputeCopyBuffer();
 	bool canConsolidateInlinedCopyBarrier(uint64_t totalSrcStages) const;
+	bool canCoalesceASConvertIntoLiveCompute() const;
 };
 static_assert(std::is_trivially_destructible_v<MVKCommandEncoder::MVKHoistedCountDraw>,
               "MVKHoistedCountDraw must stay trivially destructible");

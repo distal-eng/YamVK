@@ -80,6 +80,68 @@ public:
 	/** Returns the number of color attachments, which may be zero for depth-only rendering. */
 	uint32_t getColorAttachmentCount() { return uint32_t(_colorAttachments.size()); }
 
+	/** Returns the number of input attachments declared by this subpass. */
+	uint32_t getInputAttachmentCount() const { return uint32_t(_inputAttachments.size()); }
+
+	/** Returns the input attachment reference at inputAttIdx. */
+	const VkAttachmentReference2& getInputAttachment(uint32_t inputAttIdx) const { return _inputAttachments[inputAttIdx]; }
+
+	/** Returns whether legacy dithering is enabled on this subpass. */
+	bool isDitheringEnabled() const { return _isDitheringEnabled; }
+
+	/** Returns the fused subpass group owning this subpass (1:1 singleton [s..s] when unfused). */
+	const MVKFusedSubpassGroup& getFusedSubpassGroup() const;
+
+	/** Returns whether this subpass belongs to a framebuffer-fetch fused group. */
+	bool isFusedSubpass() const { return getFusedSubpassGroup().usesFramebufferFetch; }
+
+	/** Returns whether the unified group layout should be used for Metal descriptor/store/clear routing. */
+	bool usesUnifiedGroupLayout(bool useUnfusedSubpass = false) const {
+		return !useUnfusedSubpass && (getFusedSubpassGroup().usesFramebufferFetch || _colorAttachments.size() <= kMVKMaxColorAttachmentCount);
+	}
+
+	/** Returns the unified color slot count of this subpass's group. */
+	uint32_t getUnifiedColorSlotCount() const { return getFusedSubpassGroup().unifiedColorSlotCount; }
+
+	/** Returns the render-pass attachment index bound at the given unified color slot (or VK_ATTACHMENT_UNUSED). */
+	uint32_t getUnifiedColorAttachmentIndex(uint32_t unifiedSlot) const {
+		const MVKFusedSubpassGroup& grp = getFusedSubpassGroup();
+		return unifiedSlot < grp.unifiedColorSlotCount ? grp.unifiedColorRPAtts[unifiedSlot] : VK_ATTACHMENT_UNUSED;
+	}
+
+	/** Returns the Vulkan format of the attachment bound at the given unified color slot. */
+	VkFormat getUnifiedColorAttachmentFormat(uint32_t unifiedSlot) const;
+
+	/** Returns the unified Metal color slot for subpass color attachment caIdx (or 0xFF if unused/unmapped). */
+	uint8_t getUnifiedColorSlotForColorAttachment(uint32_t colorAttIdx) const {
+		return colorAttIdx < _colorAttToUnifiedSlot.size() ? _colorAttToUnifiedSlot[colorAttIdx] : 0xFFu;
+	}
+
+	/** Returns the unified Metal color slot for subpass input attachment inputAttIdx (or 0xFF if not FB-fetched). */
+	uint8_t getUnifiedColorSlotForInputAttachment(uint32_t inputAttIdx) const {
+		return inputAttIdx < _inputAttToUnifiedSlot.size() ? _inputAttToUnifiedSlot[inputAttIdx] : 0xFFu;
+	}
+
+	/** Returns whether subpass input attachment inputAttIdx is read via framebuffer fetch [[color(N)]]. */
+	bool isInputAttachmentFramebufferFetched(uint32_t inputAttIdx) const {
+		return getUnifiedColorSlotForInputAttachment(inputAttIdx) < kMVKMaxColorAttachmentCount;
+	}
+
+	/** Returns whether the attachment at unified color slot u is read via framebuffer fetch by any subpass in this group. */
+	bool isColorAttachmentFramebufferFetchedInGroup(uint32_t unifiedSlot) const;
+
+	/** Returns the unified depth attachment render-pass index for this subpass's group. */
+	uint32_t getGroupDepthAttachmentIndex() const { return getFusedSubpassGroup().depthRPAtt; }
+
+	/** Returns the unified stencil attachment render-pass index for this subpass's group. */
+	uint32_t getGroupStencilAttachmentIndex() const { return getFusedSubpassGroup().stencilRPAtt; }
+
+	/** Returns the Vulkan format of the unified depth attachment for this subpass's group. */
+	VkFormat getGroupDepthFormat() const;
+
+	/** Returns the Vulkan format of the unified stencil attachment for this subpass's group. */
+	VkFormat getGroupStencilFormat() const;
+
 	/** Render-pass attachment index of the color attachment at colorAttIdx (VK_ATTACHMENT_UNUSED if none). Long-CB attribution journal. */
 	uint32_t getColorAttachmentIndex(uint32_t colorAttIdx) { return colorAttIdx < _colorAttachments.size() ? _colorAttachments[colorAttIdx].attachment : VK_ATTACHMENT_UNUSED; }
 
@@ -170,7 +232,8 @@ public:
 	 * when the render area is smaller than the full framebuffer size.
 	 */
 	void populateClearAttachments(MVKClearAttachments& clearAtts,
-								  MVKArrayRef<const VkClearValue> clearValues);
+								  MVKArrayRef<const VkClearValue> clearValues,
+								  bool useUnfusedSubpass = false);
 
 	/**
 	 * Populates the specified vector with VkClearRects for clearing views of a specified multiview
@@ -201,6 +264,33 @@ public:
 	/** Change the color attachment locations. */
 	void updateColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs,
 										const MVKArrayRef<MVKImageView*> attachments);
+
+	/** Records the active Vulkan dynamic color attachment locations without mutating Metal slots. */
+	void recordDynamicColorAttachmentLocations(const MVKArrayRef<uint32_t> colorAttLocs);
+
+	/** Returns whether explicit dynamic color attachment locations were recorded for this pass. */
+	bool hasSavedDynamicColorAttachmentLocations() const { return _hasSavedDynamicColorAttLocs; }
+
+	/** Switches dynamic rendering color attachment slots between attIdx order (true) and saved Vulkan locations (false). */
+	void applyDynamicColorAttachmentSlotMode(bool attIdxMode, const MVKArrayRef<MVKImageView*> attachments);
+
+	/** Returns whether dynamic rendering D/S input attachment indices are changing (ignoring color input indices). */
+	bool isChangingDynamicDSInputIndices(const uint32_t* pDepthInputAttachmentIndex,
+										 const uint32_t* pStencilInputAttachmentIndex) const;
+
+	/** Returns whether this dynamic rendering subpass is eligible for in-encoder attIdx-ordered local read. */
+	bool canUseDynamicLocalReadAttIdxMode() const { return _canUseDynamicLocalReadAttIdxMode; }
+
+	/** Returns whether any active color attachment of this subpass is also referenced as a color input attachment. */
+	bool hasSameSubpassColorInputOverlap() const;
+
+	/**
+	 * Returns whether all active depth/stencil attachments of this subpass are strictly read-only (with unused
+	 * D/S resolve targets) and all active color/resolve attachments use strict color-attachment-only layouts
+	 * (forbidding texture2d SHADER_READ feedback loops). When requireFBFetchForColorSelfInput is true on a
+	 * classic render pass, also requires inFBFetchEncoder if any color attachment is read as a color input.
+	 */
+	bool hasOnlyStrictColorAndReadOnlyDSLayouts(bool requireFBFetchForColorSelfInput, bool inFBFetchEncoder) const;
 
 	/**
 	 * Returns whether the input attachment indexes are different than the current attachment indexes.
@@ -253,6 +343,9 @@ protected:
 	MVKSmallVector<VkAttachmentReference2, kMVKDefaultAttachmentCount> _resolveAttachments;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _preserveAttachments;
 	MVKSmallVector<VkFormat, kMVKDefaultAttachmentCount> _colorAttachmentFormats;
+	MVKSmallVector<uint8_t, kMVKDefaultAttachmentCount> _colorAttToUnifiedSlot;
+	MVKSmallVector<uint8_t, kMVKDefaultAttachmentCount> _inputAttToUnifiedSlot;
+	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _savedDynamicColorAttLocs;
 	VkPipelineRenderingCreateInfo _pipelineRenderingCreateInfo;
 	VkAttachmentReference2 _depthAttachment;
 	VkAttachmentReference2 _stencilAttachment;
@@ -262,10 +355,19 @@ protected:
 	VkResolveModeFlagBits _stencilResolveMode = VK_RESOLVE_MODE_NONE;
 	VkSampleCountFlagBits _defaultSampleCount = VK_SAMPLE_COUNT_1_BIT;
 	uint32_t _subpassIndex;
+	uint32_t _fusedGroupIndex = 0;
 	uint32_t _dynamicOrigColorAttCount = 0;
+	uint32_t _dynamicDepthInputIdx = VK_ATTACHMENT_UNUSED;
+	uint32_t _dynamicStencilInputIdx = VK_ATTACHMENT_UNUSED;
+	bool computeCanUseDynamicLocalReadAttIdxMode() const;
 	bool _isDitheringEnabled = false;
 	bool _isInputAttachmentDepthStencilAttachment = false;
 	bool _isDynamicRendering = false;
+	bool _hasSavedDynamicColorAttLocs = false;
+	bool _hasDynamicDepthInput = false;
+	bool _hasDynamicStencilInput = false;
+	bool _canUseDynamicLocalReadAttIdxMode = false;
+	bool _dynamicHasOnlyStrictColorLayouts = true;
 };
 
 
@@ -299,6 +401,12 @@ public:
                                                    bool isStencil,
                                                    bool loadOverride);
 
+	bool requiresPersistentAttachmentBacking(MVKRenderSubpass* subpass,
+											 MVKImageView* attachment,
+											 bool isRenderingEntireAttachment,
+											 bool loadOverride,
+											 bool useUnifiedGroup = false);
+
 	/** If a render encoder is active, sets the store action for this attachment to it. */
 	void encodeStoreAction(MVKCommandEncoder* cmdEncoder,
 						   MVKRenderSubpass* subpass,
@@ -314,7 +422,7 @@ public:
 	void populateMultiviewClearRects(MVKSmallVector<VkClearRect, 1>& clearRects, MVKCommandEncoder* cmdEncoder);
 
     /** Returns whether this attachment should be cleared in the subpass. */
-    bool shouldClearAttachment(MVKRenderSubpass* subpass, bool isStencil);
+    bool shouldClearAttachment(MVKRenderSubpass* subpass, bool isStencil, bool useUnifiedGroup = false);
 
 	MVKAttachmentDescription(MVKRenderPass* renderPass,
 							const VkAttachmentDescription* pCreateInfo);
@@ -330,15 +438,18 @@ protected:
 	friend class MVKRenderPass;
 	friend class MVKRenderSubpass;
 
-	bool isFirstUseOfAttachment(MVKRenderSubpass* subpass);
-	bool isLastUseOfAttachment(MVKRenderSubpass* subpass);
+	bool isFirstUseOfAttachment(MVKRenderSubpass* subpass, bool useUnifiedGroup = false);
+	bool isLastUseOfAttachment(MVKRenderSubpass* subpass, bool useUnifiedGroup = false);
 	MTLStoreAction getMTLStoreAction(MVKRenderSubpass* subpass,
 									 bool isRenderingEntireAttachment,
 									 bool isMemorylessAttachment,
 									 bool hasResolveAttachment,
 									 bool canResolveFormat,
 									 bool isStencil,
-									 bool storeOverride);
+									 bool storeOverride = false,
+									 const MVKCommandEncoder* cmdEncoder = nullptr,
+									 MVKImageView* attachment = nullptr,
+									 bool useUnifiedGroup = false);
 	void linkToSubpasses();
 
 	VkAttachmentDescription2 _info;
@@ -390,11 +501,32 @@ public:
 	/** Returns the subpass at the specified index. */
 	MVKRenderSubpass* getSubpass(uint32_t subpassIndex) { return &_subpasses[subpassIndex]; }
 
+	/** Returns the fused subpass group at the specified index. */
+	const MVKFusedSubpassGroup& getFusedSubpassGroup(uint32_t groupIndex) const { return _fusedSubpassGroups[groupIndex]; }
+
+	/** Returns whether two subpasses belong to the same framebuffer-fetch fused group. */
+	bool isSubpassInSameFusedGroup(uint32_t spA, uint32_t spB) const {
+		if (spA >= _subpasses.size() || spB >= _subpasses.size()) { return false; }
+		uint32_t gA = _subpasses[spA]._fusedGroupIndex;
+		return gA == _subpasses[spB]._fusedGroupIndex &&
+		       gA < _fusedSubpassGroups.size() &&
+		       _fusedSubpassGroups[gA].usesFramebufferFetch;
+	}
+
 	/** Returns whether or not this render pass is a multiview render pass. */
 	bool isMultiview() const;
 
 	/** Encodes barriers for subpass dependencies with the specified destination subpass. */
 	void encodeSubpassDependencyBarriers(MVKCommandEncoder* cmdEncoder, uint32_t dstSubpass);
+
+	/** Returns whether entering dstSubpass inside a fused group requires a sparse-alias CB split. */
+	bool needsSparseAliasSplitForSubpass(MVKCommandEncoder* cmdEncoder, uint32_t dstSubpass) const;
+
+	/** Returns whether any internal transition inside group may hit a sparse-alias CB split. */
+	bool hasInternalSparseAliasRiskForGroup(MVKCommandEncoder* cmdEncoder, const MVKFusedSubpassGroup& group) const;
+
+	/** Returns whether any subpass dependency (including subpass self-dependencies) with non-host device barrier stages targets dstSubpass. */
+	bool hasSubpassDependenciesFor(uint32_t dstSubpass) const;
 
 	/** Returns whether subpassIndex has any self-dependency (srcSubpass == dstSubpass). */
 	bool hasSelfDependency(uint32_t subpassIndex) const;
@@ -418,6 +550,8 @@ protected:
 
 	void propagateDebugName() override {}
 	void linkAttachments();
+	void initSingletonFusedSubpassGroups();
+	void planFusedSubpassGroups();
 
 	MVKSmallVector<MVKAttachmentDescription> _attachments;
 	MVKSmallVector<MVKRenderSubpass> _subpasses;
@@ -486,6 +620,36 @@ static inline bool mvkIsReadOnlyAttachmentLayout(VkImageLayout layout, bool isSt
 		default:
 			return false;
 	}
+}
+
+/**
+ * Shared Vulkan §7.1 / §13.1.1 masks for elidable BY_REGION read-only D/S pure-RAR barriers
+ * (single source of truth shared between MVKRenderPass Rule 10b and MVKCmdPipelineBarrier).
+ */
+static constexpr VkPipelineStageFlags2 kMVKRODSPureRARSrcStages =
+	VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+	VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+static constexpr VkPipelineStageFlags2 kMVKRODSPureRARDstStages =
+	VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+static constexpr VkAccessFlags2 kMVKRODSPureRARSrcAccesses =
+	VK_ACCESS_2_SHADER_READ_BIT |
+	VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+	VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+	VK_ACCESS_2_UNIFORM_READ_BIT |
+	VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+	VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+static constexpr VkAccessFlags2 kMVKRODSPureRARDstAccesses =
+	VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+	VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+/**
+ * Returns whether the layout strictly permits color attachment writes only (forbidding texture2d
+ * SHADER_READ feedback loops: rejects GENERAL, ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+ * RENDERING_LOCAL_READ, SHARED_PRESENT_KHR).
+ */
+static inline bool mvkIsStrictColorAttachmentOnlyLayout(VkImageLayout layout) {
+	return layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+		   layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
 }
 
 /** Returns whether the attachment is being used. */

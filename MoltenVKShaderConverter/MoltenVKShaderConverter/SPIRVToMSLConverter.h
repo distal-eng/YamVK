@@ -144,6 +144,40 @@ namespace mvk {
 	} DescriptorBinding;
 
 	/**
+	 * Maps one SPIR-V InputAttachmentIndex (0..254) to a Metal [[color(N)]] slot (0..7)
+	 * for multi-subpass color framebuffer fetch and VK_KHR_dynamic_rendering_local_read.
+	 *
+	 * THIS STRUCT IS STREAMED OUT AS PART OF THE PIPELINE CACHE.
+	 * CHANGES TO THIS STRUCT SHOULD BE CAPTURED IN THE STREAMING LOGIC OF THE PIPELINE CACHE.
+	 */
+	typedef struct MSLSubpassInputColorEntry {
+		uint8_t inputIndex = 0;
+		uint8_t metalColorIndex = 0;
+	} MSLSubpassInputColorEntry;
+	static_assert(sizeof(MSLSubpassInputColorEntry) == 2, "MSLSubpassInputColorEntry layout changed; update Cereal archive padding.");
+
+	/**
+	 * Compact 25 B inline POD carrying fragment output [[color(N)]] remaps and mapped color
+	 * subpass input [[color(N)]] slots (zero heap allocations).
+	 * - fragOutputColorSlots[loc]: default identity {0..7}; trailing [caCnt..7] stay identity
+	 *   {caCnt..7}; 0xFF = explicit VK_ATTACHMENT_UNUSED inside [0..caCnt-1].
+	 * - subpassInputs[0..subpassInputCount-1]: canonically sorted by inputIndex; unused tail
+	 *   [subpassInputCount..7] strictly zeroed {0,0} for deterministic comparison.
+	 *
+	 * THIS STRUCT IS STREAMED OUT AS PART OF THE PIPELINE CACHE.
+	 * CHANGES TO THIS STRUCT SHOULD BE CAPTURED IN THE STREAMING LOGIC OF THE PIPELINE CACHE.
+	 */
+	typedef struct MSLFramebufferFetchSlotMap {
+		uint8_t fragOutputColorSlots[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+		uint8_t subpassInputCount = 0;
+		MSLSubpassInputColorEntry subpassInputs[8] = {};
+
+		bool isIdentity() const;
+		bool matches(const MSLFramebufferFetchSlotMap& other) const;
+	} MSLFramebufferFetchSlotMap;
+	static_assert(sizeof(MSLFramebufferFetchSlotMap) == 25, "MSLFramebufferFetchSlotMap layout changed; update Cereal archive padding.");
+
+	/**
 	 * Configuration passed to the SPIRVToMSLConverter.
 	 *
 	 * THIS STRUCT IS STREAMED OUT AS PART OF THE PIEPLINE CACHE.
@@ -157,6 +191,7 @@ namespace mvk {
 		std::vector<uint32_t> discreteDescriptorSets;
 		std::vector<DescriptorBinding> dynamicBufferDescriptors;
 
+		MSLFramebufferFetchSlotMap fbFetchSlotMap;
 
 
 		/** Returns whether the pipeline stage being converted supports vertex attributes. */
@@ -268,6 +303,7 @@ namespace mvk {
 		bool needsDrawId = false;
 		bool usesPhysicalStorageBufferAddressesCapability = false;
 
+		bool hasDemotedFramebufferFetchInput = false;
 		std::map<uint32_t, MSLSpecializationMacroInfo> specializationMacros;
 
 	} SPIRVToMSLConversionResultInfo;

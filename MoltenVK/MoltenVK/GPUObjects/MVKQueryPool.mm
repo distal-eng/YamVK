@@ -349,6 +349,58 @@ void MVKQueryPool::encodeDirectCopyResults(MVKCommandEncoder* cmdEncoder,
 							 size: stride * queryCount];
 }
 
+void MVKQueryPool::encodeResetBufferRange(MVKCommandEncoder* cmdEncoder,
+										  id<MTLBuffer> dstMTLBuff,
+										  NSUInteger loOffset,
+										  size_t byteCount) {
+	if (!dstMTLBuff || byteCount == 0) { return; }
+
+	if ((loOffset & 3u) == 0 && cmdEncoder->canInlineComputeQueryReset(byteCount)) {
+		id<MTLComputePipelineState> cps = cmdEncoder->getCommandEncodingPool()->getCmdFillBufferMTLComputePipelineState();
+		if (cps) {
+			id<MTLComputeCommandEncoder> mtlComputeEnc = cmdEncoder->prepareInlineComputeQueryReset();
+			MVKMetalComputeCommandEncoderState& state = cmdEncoder->getMtlCompute();
+			state.bindPipeline(mtlComputeEnc, cps);
+			state.bindBuffer(mtlComputeEnc, dstMTLBuff, loOffset, 0);
+			uint32_t fillValue = 0u;
+			state.bindStructBytes(mtlComputeEnc, &fillValue, 1);
+
+			NSUInteger wordCount = byteCount >> 2;
+			NSUInteger tgWidth = std::min<NSUInteger>(cps.maxTotalThreadsPerThreadgroup,
+													  cmdEncoder->getMTLDevice().maxThreadsPerThreadgroup.width);
+			if (cmdEncoder->getMetalFeatures().nonUniformThreadgroups) {
+				NSUInteger grpWidth = std::min<NSUInteger>(wordCount, tgWidth);
+				[mtlComputeEnc dispatchThreads: MTLSizeMake(wordCount, 1, 1)
+						 threadsPerThreadgroup: MTLSizeMake(grpWidth, 1, 1)];
+			} else {
+				NSUInteger tgCount = wordCount / tgWidth;
+				if (tgCount > 0) {
+					[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(tgCount, 1, 1)
+								  threadsPerThreadgroup: MTLSizeMake(tgWidth, 1, 1)];
+				}
+				NSUInteger remainderWordCount = wordCount % tgWidth;
+				if (remainderWordCount > 0) {
+					if (tgCount > 0) {
+						state.bindBuffer(mtlComputeEnc, dstMTLBuff, loOffset + tgCount * tgWidth * sizeof(fillValue), 0);
+					}
+					[mtlComputeEnc dispatchThreadgroups: MTLSizeMake(1, 1, 1)
+								  threadsPerThreadgroup: MTLSizeMake(remainderWordCount, 1, 1)];
+				}
+			}
+			if ( !false ) {
+				state._exists.descriptorSetData.clear(0);
+				state._exists.descriptorSetData.clear(1);
+			}
+			return;
+		}
+	}
+
+	id<MTLBlitCommandEncoder> blitEncoder = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseResetQueryPool);
+	[blitEncoder fillBuffer: dstMTLBuff
+					  range: NSMakeRange(loOffset, byteCount)
+					  value: 0];
+}
+
 bool MVKQueryPool::deferCopyResultsIfUnavailable(uint32_t firstQuery,
 												 uint32_t queryCount,
 												 MVKBuffer* destBuffer,
@@ -391,20 +443,28 @@ void MVKOcclusionQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncod
 }
 
 void MVKOcclusionQueryPool::resetResults(uint32_t firstQuery, uint32_t queryCount, MVKCommandEncoder* cmdEncoder) {
+    // Clamp BEFORE the base call and before any offset arithmetic: the parameters are by value,
+    // so the base's own clamp cannot reach the offsets computed here.
+    clampQueryRange(firstQuery, queryCount);
     MVKQueryPool::resetResults(firstQuery, queryCount, cmdEncoder);
+    id<MTLBuffer> vizBuff = getVisibilityResultMTLBuffer();
+    if ( !vizBuff ) { return; }
 
     NSUInteger firstOffset = getVisibilityResultOffset(firstQuery);
     NSUInteger lastOffset = getVisibilityResultOffset(firstQuery + queryCount);
+    // ⚠ BOTH ends are clamped to the buffer, not just the high one. Clamping only lastOffset
+    // and then subtracting an unclamped firstOffset underflows NSUInteger to ~2^64 whenever
+    // firstOffset exceeds the buffer (a nil buffer's length is 0, and an allocation may be
+    // shorter than the pool's nominal extent), which is an unbounded memset from a valid
+    // pointer. The subtraction below cannot underflow for any input.
+    NSUInteger buffLen = vizBuff.length;
+    NSUInteger loOffset = std::min(firstOffset, buffLen);
+    size_t byteCount = std::min(lastOffset, buffLen) - loOffset;
+    if (byteCount == 0) { return; }
     if (cmdEncoder) {
-        id<MTLBlitCommandEncoder> blitEncoder = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseResetQueryPool);
-
-        [blitEncoder fillBuffer: getVisibilityResultMTLBuffer()
-                          range: NSMakeRange(firstOffset, lastOffset - firstOffset)
-                          value: 0];
+        encodeResetBufferRange(cmdEncoder, vizBuff, loOffset, byteCount);
     } else {  // Host-side reset
-        id<MTLBuffer> vizBuff = getVisibilityResultMTLBuffer();
-        size_t byteCount = std::min(lastOffset, vizBuff.length) - firstOffset;
-        mvkClear((char *)[vizBuff contents] + firstOffset, byteCount);
+        mvkClear((char *)[vizBuff contents] + loOffset, byteCount);
     }
 }
 

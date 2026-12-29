@@ -384,3 +384,16 @@ uint32_t mvkTrimCoalescedChainForIndirectCountPrep(MVKCommandEncoder* cmdEncoder
 												   const MVKCmdBeginRenderingBase* const* passes,
 												   uint32_t passCount,
 												   uint32_t maxHoistedDraws);
+
+void mvkPlanIndirectCountPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* passCmd,
+							  VkSubpassContents contents, MVKPrePassComputeSession& prePass);
+
+/**
+ * Called by MVKCommandEncoder::setSubpass right after mvkPlanIndirectCountPrep
+ * (sharing the same MVKPrePassComputeSession and single unconditional finalize block): looks ahead over
+ * the recorded subpass commands, batches eligible direct GS Feeder VS + Gather dispatches into Phase 0/1/2
+ * before beginMetalRenderPass(), and publishes verified MVKHoistedGSDraw slices so multi-draw GS subpasses
+ * execute in a single Metal render encoder without mid-pass TBDR restarts.
+ */
+void mvkPlanSubpassGSPrep(MVKCommandEncoder* cmdEncoder, MVKCommand* subpassCmd,
+						  VkSubpassContents contents, MVKPrePassComputeSession& prePass);

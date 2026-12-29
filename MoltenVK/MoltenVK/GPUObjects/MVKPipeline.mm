@@ -396,6 +396,27 @@ bool MVKPipelineLayout::boundsCheckBindOp(uint64_t bind, uint64_t count, uint32_
 	return true;
 }
 
+bool MVKPipelineLayout::stageUsesWritableDescriptor(const SPIRVToMSLConversionConfiguration& shaderConfig, spv::ExecutionModel execModel) const {
+	for (const auto& mslBinding : shaderConfig.resourceBindings) {
+		if (mslBinding.resourceBinding.stage != execModel || !mslBinding.outIsUsedByShader) { continue; }
+		uint32_t set = mslBinding.resourceBinding.desc_set;
+		uint32_t binding = mslBinding.resourceBinding.binding;
+		if (set == kPushConstDescSet) { continue; }
+		if (set >= _descriptorSetLayouts.size()) { return true; }
+		if (binding == kBufferSizeBufferBinding) { continue; }
+		MVKDescriptorSetLayout* layout = _descriptorSetLayouts[set];
+		if (!layout) { return true; }
+		uint32_t descIdx = layout->getBindingIndex(binding);
+		if (descIdx >= layout->bindings().size()) { return true; }
+		const MVKDescriptorBinding& desc = layout->bindings()[descIdx];
+		if (desc.descriptorCount == 0u) { continue; }
+		if (isWriteable(desc.descriptorType) || desc.descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void MVKPipelineLayout::populateBindOperations(MVKPipelineBindScript& script, const SPIRVToMSLConversionConfiguration& shaderConfig, spv::ExecutionModel execModel) {
 	assert(script.ops.empty());
 
@@ -1195,19 +1216,40 @@ void MVKGraphicsPipeline::initDynamicState(const VkGraphicsPipelineCreateInfo* p
 	}
 }
 
+static inline bool mvkBlendFactorUsesDualSource(VkBlendFactor factor) {
+	switch (factor) {
+		case VK_BLEND_FACTOR_SRC1_COLOR:
+		case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:
+		case VK_BLEND_FACTOR_SRC1_ALPHA:
+		case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA:
+			return true;
+		default:
+			return false;
+	}
+}
+
 void MVKGraphicsPipeline::populateRenderingAttachmentInfo(const VkGraphicsPipelineCreateInfo* pCreateInfo) {
 	const uint32_t* pColorAttLocs = nullptr;
+	uint32_t colorAttLocCnt = 0;
+	const uint32_t* pColorAttInpIdxs = nullptr;
+	uint32_t colorAttInpIdxCnt = 0;
+	MVKRenderSubpass* legacySubpass = nullptr;
 	if (pCreateInfo->renderPass) {
-		MVKRenderSubpass* subpass = ((MVKRenderPass*)pCreateInfo->renderPass)->getSubpass(pCreateInfo->subpass);
-		_inputAttachmentIsDSAttachment = subpass->isInputAttachmentDepthStencilAttachment();
+		legacySubpass = ((MVKRenderPass*)pCreateInfo->renderPass)->getSubpass(pCreateInfo->subpass);
+		_inputAttachmentIsDSAttachment = legacySubpass->isInputAttachmentDepthStencilAttachment();
 	} else {
 		for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
 			switch (next->sType) {
-				case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO:
-					pColorAttLocs = ((VkRenderingAttachmentLocationInfo*)next)->pColorAttachmentLocations;
+				case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO: {
+					const auto* pRendAttLocInfo = (VkRenderingAttachmentLocationInfo*)next;
+					pColorAttLocs = pRendAttLocInfo->pColorAttachmentLocations;
+					colorAttLocCnt = pRendAttLocInfo->colorAttachmentCount;
 					break;
+				}
 				case VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO: {
 					const auto* pRendInpAttIdxInfo = (VkRenderingInputAttachmentIndexInfo*)next;
+					pColorAttInpIdxs = pRendInpAttIdxInfo->pColorAttachmentInputIndices;
+					colorAttInpIdxCnt = pRendInpAttIdxInfo->colorAttachmentCount;
 					_inputAttachmentIsDSAttachment = ((pRendInpAttIdxInfo->pDepthInputAttachmentIndex && *pRendInpAttIdxInfo->pDepthInputAttachmentIndex != VK_ATTACHMENT_UNUSED) ||
 													  (pRendInpAttIdxInfo->pStencilInputAttachmentIndex && *pRendInpAttIdxInfo->pStencilInputAttachmentIndex != VK_ATTACHMENT_UNUSED));
 					break;
@@ -1220,11 +1262,210 @@ void MVKGraphicsPipeline::populateRenderingAttachmentInfo(const VkGraphicsPipeli
 
 	// Map the attachment locations from the collection defined by VkRenderingAttachmentLocationInfo.
 	// If there is no VkRenderingAttachmentLocationInfo, this is just a basic copy to _colorAttachmentFormats.
-	auto attCnt = getRenderingCreateInfo(pCreateInfo)->colorAttachmentCount;
+	const VkPipelineRenderingCreateInfo* pRendInfo = getRenderingCreateInfo(pCreateInfo);
+	auto attCnt = pRendInfo->colorAttachmentCount;
 	for (uint32_t attIdx = 0; attIdx < attCnt; attIdx++) {
-		_colorAttachmentLocations.push_back(pColorAttLocs ? pColorAttLocs[attIdx] : attIdx);
+		_colorAttachmentLocations.push_back((pColorAttLocs && attIdx < colorAttLocCnt) ? pColorAttLocs[attIdx] : attIdx);
 	}
-	_hasRemappedAttachmentLocations = (attCnt && pColorAttLocs);
+	_hasRemappedAttachmentLocations = (attCnt && pColorAttLocs && colorAttLocCnt > 0);
+
+	if (pColorAttInpIdxs && colorAttInpIdxCnt > 0) {
+		_colorAttachmentInputIndices.assign(pColorAttInpIdxs, pColorAttInpIdxs + colorAttInpIdxCnt);
+		_hasExplicitColorAttachmentInputIndices = true;
+	}
+
+	// Snapshot unified/group attachment metadata by value (zero post-ctor MVKRenderPass* derefs).
+	MVKPixelFormats* pixFmts = getPixelFormats();
+	_fbFetchSnapshot = {};
+	_fbFetchSnapshot.subpassHasDepth = pixFmts->isDepthFormat(pixFmts->getMTLPixelFormat(pRendInfo->depthAttachmentFormat));
+	_fbFetchSnapshot.subpassHasStencil = pixFmts->isStencilFormat(pixFmts->getMTLPixelFormat(pRendInfo->stencilAttachmentFormat));
+	_fbFetchSnapshot.groupDepthFormat = pRendInfo->depthAttachmentFormat;
+	_fbFetchSnapshot.groupStencilFormat = pRendInfo->stencilAttachmentFormat;
+	_fbFetchSnapshot.unifiedColorSlotCount = static_cast<uint8_t>(std::min(attCnt, kMVKMaxColorAttachmentCount));
+	for (uint32_t u = 0; u < _fbFetchSnapshot.unifiedColorSlotCount; ++u) {
+		_fbFetchSnapshot.unifiedColorFormats[u] = pRendInfo->pColorAttachmentFormats ? pRendInfo->pColorAttachmentFormats[u] : VK_FORMAT_UNDEFINED;
+	}
+
+	// Phase 1: Legacy multi-subpass color framebuffer-fetch fusion snapshot & requiresUnfusedSubpassSplit() predicate.
+	if (legacySubpass && legacySubpass->isFusedSubpass()) {
+		const MVKFusedSubpassGroup& group = legacySubpass->getFusedSubpassGroup();
+		mvk::MSLFramebufferFetchSlotMap slotMap;
+		const uint32_t caCnt = std::min(legacySubpass->getColorAttachmentCount(), kMVKMaxColorAttachmentCount);
+		for (uint32_t caIdx = 0; caIdx < caCnt; ++caIdx) {
+			uint8_t u = legacySubpass->getUnifiedColorSlotForColorAttachment(caIdx);
+			slotMap.fragOutputColorSlots[caIdx] = (u < kMVKMaxColorAttachmentCount) ? u : 0xFFu;
+		}
+		// Trailing [caCnt..7] stay identity {caCnt..7} for canonical Subpass-0 shader-cache sharing.
+		const uint32_t inCnt = legacySubpass->getInputAttachmentCount();
+		for (uint32_t inIdx = 0; inIdx < inCnt; ++inIdx) {
+			uint8_t u = legacySubpass->getUnifiedColorSlotForInputAttachment(inIdx);
+			if (u < kMVKMaxColorAttachmentCount && inIdx <= 254u && slotMap.subpassInputCount < kMVKMaxColorAttachmentCount) {
+				slotMap.subpassInputs[slotMap.subpassInputCount++] = { static_cast<uint8_t>(inIdx), u };
+			}
+		}
+
+		const bool hasA2C = _isRasterizing && pCreateInfo->pMultisampleState && pCreateInfo->pMultisampleState->alphaToCoverageEnable;
+		const bool hasA2O = _isRasterizing && pCreateInfo->pMultisampleState && pCreateInfo->pMultisampleState->alphaToOneEnable;
+		bool hasDualSrc = false;
+		if (_isRasterizingColor && pCreateInfo->pColorBlendState && pCreateInfo->pColorBlendState->pAttachments) {
+			for (uint32_t caIdx = 0; caIdx < pCreateInfo->pColorBlendState->attachmentCount; ++caIdx) {
+				const VkPipelineColorBlendAttachmentState& ca = pCreateInfo->pColorBlendState->pAttachments[caIdx];
+				if (mvkBlendFactorUsesDualSource(ca.srcColorBlendFactor) ||
+					mvkBlendFactorUsesDualSource(ca.dstColorBlendFactor) ||
+					mvkBlendFactorUsesDualSource(ca.srcAlphaBlendFactor) ||
+					mvkBlendFactorUsesDualSource(ca.dstAlphaBlendFactor)) {
+					hasDualSrc = true;
+					break;
+				}
+			}
+		}
+		const bool loc0NotSlotZero = (caCnt == 0u) || (slotMap.fragOutputColorSlots[0] != 0u);
+		// Locked per empirical hardware measurements:
+		//  - alphaToCoverage & alphaToOne strictly operate on [[color(0)]] -> split when Loc0 -> slot != 0.
+		//  - dualSrcBlend rejects slot > 0 and SIGABRTs on > 1 color attachment -> split when slots > 1 || Loc0 -> slot != 0.
+		//  - logicOpEnable stays fused (writeMask=None protects other slots cleanly).
+		const bool needsUnfused = (hasA2C && loc0NotSlotZero) ||
+								  (hasA2O && loc0NotSlotZero) ||
+								  (hasDualSrc && (group.unifiedColorSlotCount > 1u || loc0NotSlotZero));
+
+		_fbFetchSnapshot.useFramebufferFetch = true;
+		_fbFetchSnapshot.requiresUnfusedSubpassSplit = needsUnfused;
+		if (!needsUnfused) {
+			_fbFetchSnapshot.fbFetchSlotMap = slotMap;
+			_fbFetchSnapshot.unifiedColorSlotCount = static_cast<uint8_t>(group.unifiedColorSlotCount);
+			for (uint32_t u = 0; u < group.unifiedColorSlotCount; ++u) {
+				_fbFetchSnapshot.unifiedColorFormats[u] = legacySubpass->getUnifiedColorAttachmentFormat(u);
+			}
+			_fbFetchSnapshot.groupDepthFormat = legacySubpass->getGroupDepthFormat();
+			_fbFetchSnapshot.groupStencilFormat = legacySubpass->getGroupStencilFormat();
+		}
+	} else if (!legacySubpass &&
+			   _device &&
+			   getPhysicalDevice()->supportsFramebufferFetchSubpasses() &&
+			   !false &&
+			   !false &&
+			   !mvkIsMultiview(pRendInfo->viewMask) &&
+			   attCnt > 0u && attCnt <= kMVKMaxColorAttachmentCount &&
+			   (!_isRasterizing || !pCreateInfo->pMultisampleState ||
+			    pCreateInfo->pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_1_BIT)) {
+		// Phase 2: VK_KHR_dynamic_rendering_local_read in-encoder attIdx-ordered color FB-fetch eligibility.
+		const auto gpuCaps = getPhysicalDevice()->getMTLDeviceCapabilities();
+		const uint32_t maxColorTileBytes = gpuCaps.supportsApple9 ? 128u : 32u;
+		const bool noSlotRemap = false;
+		bool canUseAttIdx = true;
+		uint32_t totalTileBytes = 0u;
+
+		mvk::MSLFramebufferFetchSlotMap slotMap;
+		bool mappedLocUsed[kMVKMaxColorAttachmentCount] = {};
+		bool hasNonIdentityRemap = false;
+		for (uint32_t attIdx = 0; attIdx < attCnt; ++attIdx) {
+			VkFormat fmt = pRendInfo->pColorAttachmentFormats ? pRendInfo->pColorAttachmentFormats[attIdx] : VK_FORMAT_UNDEFINED;
+			uint32_t caLoc = _colorAttachmentLocations[attIdx];
+			if (caLoc == VK_ATTACHMENT_UNUSED) {
+				// In attIdx mode, the Metal render pass keeps attIdx attached, so UNUSED slots
+				// MUST carry a concrete VkFormat (VK_FORMAT_UNDEFINED falls back cleanly to legacy mode).
+				if (fmt == VK_FORMAT_UNDEFINED) {
+					canUseAttIdx = false;
+					break;
+				}
+				hasNonIdentityRemap = true;
+			} else {
+				if (caLoc >= kMVKMaxColorAttachmentCount || mappedLocUsed[caLoc]) {
+					canUseAttIdx = false;
+					break;
+				}
+				if (caLoc != attIdx) { hasNonIdentityRemap = true; }
+				slotMap.fragOutputColorSlots[caLoc] = static_cast<uint8_t>(attIdx);
+				mappedLocUsed[caLoc] = true;
+			}
+			if (fmt != VK_FORMAT_UNDEFINED) {
+				if (pixFmts->getChromaSubsamplingPlaneCount(fmt) > 1u) { canUseAttIdx = false; break; }
+				MTLPixelFormat mtlFmt = pixFmts->getMTLPixelFormat(fmt);
+				if (mtlFmt == MTLPixelFormatInvalid || pixFmts->isDepthFormat(mtlFmt) || pixFmts->isStencilFormat(mtlFmt)) {
+					canUseAttIdx = false;
+					break;
+				}
+				if (!mvkAreAllFlagsEnabled(pixFmts->getCapabilities(mtlFmt), kMVKMTLFmtCapsColorAtt)) {
+					canUseAttIdx = false;
+					break;
+				}
+				VkExtent2D blk = pixFmts->getBlockTexelSize(mtlFmt);
+				uint32_t bpp = pixFmts->getBytesPerBlock(mtlFmt);
+				if (blk.width != 1u || blk.height != 1u || bpp == 0u) { canUseAttIdx = false; break; }
+				totalTileBytes += bpp;
+			}
+		}
+		if (totalTileBytes > maxColorTileBytes) { canUseAttIdx = false; }
+		if (noSlotRemap && hasNonIdentityRemap) { canUseAttIdx = false; }
+
+		if (canUseAttIdx) {
+			for (uint32_t loc = 0; loc < attCnt; ++loc) {
+				if (!mappedLocUsed[loc]) { slotMap.fragOutputColorSlots[loc] = 0xFFu; }
+			}
+		}
+
+		// Explicit pColorAttachmentInputIndices -> canonically sorted subpassInputs (D/S stay unmapped on texture2d).
+		if (canUseAttIdx && _hasExplicitColorAttachmentInputIndices) {
+			uint32_t lim = std::min(uint32_t(_colorAttachmentInputIndices.size()), attCnt);
+			for (uint32_t attIdx = 0; attIdx < lim; ++attIdx) {
+				uint32_t inIdx = _colorAttachmentInputIndices[attIdx];
+				if (inIdx == VK_ATTACHMENT_UNUSED) { continue; }
+				if (inIdx > 254u || slotMap.subpassInputCount >= kMVKMaxColorAttachmentCount) {
+					canUseAttIdx = false;
+					break;
+				}
+				VkFormat fmt = pRendInfo->pColorAttachmentFormats ? pRendInfo->pColorAttachmentFormats[attIdx] : VK_FORMAT_UNDEFINED;
+				if (fmt == VK_FORMAT_UNDEFINED) { continue; }
+				slotMap.subpassInputs[slotMap.subpassInputCount++] = {
+					static_cast<uint8_t>(inIdx), static_cast<uint8_t>(attIdx)
+				};
+			}
+			// Sort by inputIndex for deterministic memcmp cache keys and reject duplicate inputIndex.
+			if (canUseAttIdx && slotMap.subpassInputCount > 1u) {
+				std::sort(slotMap.subpassInputs, slotMap.subpassInputs + slotMap.subpassInputCount,
+					[](const mvk::MSLSubpassInputColorEntry& a, const mvk::MSLSubpassInputColorEntry& b) {
+						return a.inputIndex < b.inputIndex;
+					});
+				for (uint32_t i = 1u; i < slotMap.subpassInputCount; ++i) {
+					if (slotMap.subpassInputs[i].inputIndex == slotMap.subpassInputs[i - 1u].inputIndex) {
+						canUseAttIdx = false;
+						break;
+					}
+				}
+			}
+		}
+
+		// Hardware quirk guards (alphaToCoverage/alphaToOne on Loc0->attIdx!=0, dualSrcBlend on slots>1||Loc0!=0;
+		// logicOpEnable stays in attIdx mode).
+		if (canUseAttIdx) {
+			const bool hasA2C = _isRasterizing && pCreateInfo->pMultisampleState && pCreateInfo->pMultisampleState->alphaToCoverageEnable;
+			const bool hasA2O = _isRasterizing && pCreateInfo->pMultisampleState && pCreateInfo->pMultisampleState->alphaToOneEnable;
+			bool hasDualSrc = false;
+			if (_isRasterizingColor && pCreateInfo->pColorBlendState && pCreateInfo->pColorBlendState->pAttachments) {
+				for (uint32_t caIdx = 0; caIdx < pCreateInfo->pColorBlendState->attachmentCount; ++caIdx) {
+					const VkPipelineColorBlendAttachmentState& ca = pCreateInfo->pColorBlendState->pAttachments[caIdx];
+					if (mvkBlendFactorUsesDualSource(ca.srcColorBlendFactor) ||
+						mvkBlendFactorUsesDualSource(ca.dstColorBlendFactor) ||
+						mvkBlendFactorUsesDualSource(ca.srcAlphaBlendFactor) ||
+						mvkBlendFactorUsesDualSource(ca.dstAlphaBlendFactor)) {
+						hasDualSrc = true;
+						break;
+					}
+				}
+			}
+			const bool loc0NotSlotZero = (slotMap.fragOutputColorSlots[0] != 0u);
+			if ((hasA2C && loc0NotSlotZero) ||
+				(hasA2O && loc0NotSlotZero) ||
+				(hasDualSrc && (attCnt > 1u || loc0NotSlotZero))) {
+				canUseAttIdx = false;
+			}
+		}
+
+		if (canUseAttIdx) {
+			_fbFetchSnapshot.usesLocalReadAttIdxOrder = true;
+			_fbFetchSnapshot.fbFetchSlotMap = slotMap;
+		}
+	}
 }
 
 // Either returns an existing pipeline state or compiles a new one.
@@ -3451,7 +3692,18 @@ namespace mvk {
 
 
 
+	template<class Archive>
+	void serialize(Archive & archive, MSLSubpassInputColorEntry& entry) {
+		archive(entry.inputIndex,
+				entry.metalColorIndex);
+	}
 
+	template<class Archive>
+	void serialize(Archive & archive, MSLFramebufferFetchSlotMap& fm) {
+		archive(fm.fragOutputColorSlots,
+				fm.subpassInputCount,
+				fm.subpassInputs);
+	}
 
 	template<class Archive>
 	void serialize(Archive & archive, SPIRVToMSLConversionConfiguration& cfg) {
@@ -3460,7 +3712,8 @@ namespace mvk {
 				cfg.shaderOutputs,
 				cfg.resourceBindings,
 				cfg.discreteDescriptorSets,
-				cfg.dynamicBufferDescriptors);
+				cfg.dynamicBufferDescriptors,
+				cfg.fbFetchSlotMap);
 	}
 
 
@@ -3479,7 +3732,8 @@ namespace mvk {
 				scr.needsDispatchBaseBuffer,
 				scr.needsViewRangeBuffer,
 				scr.needsDrawId,
-				scr.usesPhysicalStorageBufferAddressesCapability);
+				scr.usesPhysicalStorageBufferAddressesCapability,
+				scr.hasDemotedFramebufferFetchInput);
 	}
 
 	template<class Archive>
@@ -3635,8 +3889,10 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);		// sizeof 32, archive 29, pad 3
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);		// sizeof 136, archive 134, pad 2
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(109);		// sizeof 328, archive 219, pad 109 (contains collections)
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(40);		// sizeof 104, archive 64, pad 40 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSubpassInputColorEntry>();
+	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLFramebufferFetchSlotMap>();
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(116);		// sizeof 360, archive 244, pad 116 (contains collections)
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(39);		// sizeof 104, archive 65, pad 39 (contains collections)
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);		// sizeof 32, archive 10, pad 22 (contains string)
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection

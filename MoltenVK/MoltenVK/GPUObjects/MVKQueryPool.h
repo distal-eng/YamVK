@@ -179,6 +179,7 @@ protected:
 	virtual id<MTLComputeCommandEncoder> encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) { return nil; }
 	virtual void encodeDirectCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount,
 										 MVKBuffer* destBuffer, VkDeviceSize destOffset, VkDeviceSize stride);
+	void encodeResetBufferRange(MVKCommandEncoder* cmdEncoder, id<MTLBuffer> dstMTLBuff, NSUInteger loOffset, size_t byteCount);
 
 	struct DeferredCopy {
 		uint32_t firstQuery;

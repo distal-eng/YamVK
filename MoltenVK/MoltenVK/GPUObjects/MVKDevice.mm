@@ -3603,6 +3603,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
 	mtlFeatures |= (_isUsingMetalArgumentBuffers ? 1u : 0u) << 0;
 	mtlFeatures |= (supportsFragmentShaderBarycentric() ? 1u : 0u) << 3;
 	mtlFeatures |= (getMVKConfig().forcePositionInvariant ? 1u : 0u) << 5;
+	mtlFeatures |= ((supportsFramebufferFetchSubpasses()) ? 1u : 0u) << 6;
 	mtlFeatures |= ((_gpuCapabilities.isAppleGPU) ? 1u : 0u) << 7;
 	mtlFeatures |= 1u << 8;
 	mtlFeatures |= 1u << 9;

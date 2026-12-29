@@ -472,6 +472,9 @@ public:
 	/** Returns whether VK_{KHR,NV}_fragment_shader_barycentric (including PerVertexKHR via Metal 4 vertex_value<T>) is supported. */
 	bool supportsFragmentShaderBarycentric() const { return _metalFeatures.shaderBarycentricCoordinates && _gpuCapabilities.supportsVertexValue && (_metalFeatures.mslVersion >= 40000); }
 
+	/** Returns whether this device supports Apple Silicon TBDR framebuffer-fetch subpasses (MSL >= 2.3). */
+	bool supportsFramebufferFetchSubpasses() const { return _metalFeatures.tileBasedDeferredRendering && (_metalFeatures.mslVersion >= 20300); }
+
 	/** MoltenVK : returns the detected Apple Silicon GPU core count (0 for non-Apple GPUs). */
 	uint32_t getGPUCoreCount() const { return _gpuCoreCount; }
 

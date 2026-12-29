@@ -141,6 +141,26 @@ MVK_PUBLIC_SYMBOL bool mvk::DescriptorBinding::matches(const mvk::DescriptorBind
 }
 
 
+MVK_PUBLIC_SYMBOL bool mvk::MSLFramebufferFetchSlotMap::isIdentity() const {
+	if (subpassInputCount != 0) { return false; }
+	for (uint8_t i = 0; i < 8; i++) {
+		if (fragOutputColorSlots[i] != i) { return false; }
+	}
+	return true;
+}
+
+MVK_PUBLIC_SYMBOL bool mvk::MSLFramebufferFetchSlotMap::matches(const mvk::MSLFramebufferFetchSlotMap& other) const {
+	if (subpassInputCount != other.subpassInputCount) { return false; }
+	if (memcmp(fragOutputColorSlots, other.fragOutputColorSlots, sizeof(fragOutputColorSlots)) != 0) { return false; }
+	const uint8_t cnt = (subpassInputCount <= 8) ? subpassInputCount : 8;
+	for (uint8_t i = 0; i < cnt; i++) {
+		if (subpassInputs[i].inputIndex != other.subpassInputs[i].inputIndex ||
+			subpassInputs[i].metalColorIndex != other.subpassInputs[i].metalColorIndex) {
+			return false;
+		}
+	}
+	return true;
+}
 
 MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::stageSupportsVertexAttributes() const {
 	return (options.entryPointStage == ExecutionModelVertex ||
@@ -203,6 +223,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
 
     if ( !options.matches(other.options) ) { return false; }
 
+	if ( !fbFetchSlotMap.matches(other.fbFetchSlotMap) ) { return false; }
 
 	const ExecutionModel srStage = mvkEffectiveResourceStage(options.entryPointStage);
 
@@ -424,7 +445,27 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 		}
 
 
+		// Forward fragment framebuffer-fetch color input and output slot remappings.
+		if (compiledStage == ExecutionModelFragment) {
+			const auto& fbMap = shaderConfig.fbFetchSlotMap;
+			for (uint32_t loc = 0; loc < 8; loc++) {
+				uint8_t slot = fbMap.fragOutputColorSlots[loc];
+				if (slot == 0xFFu) {
+					pMSLCompiler->add_msl_fragment_output_color_attachment_mapping(loc, ~0u);
+				} else if (slot != loc) {
+					pMSLCompiler->add_msl_fragment_output_color_attachment_mapping(loc, slot);
+				}
+			}
+			const uint32_t inCnt = (fbMap.subpassInputCount <= 8u) ? fbMap.subpassInputCount : 8u;
+			for (uint32_t i = 0; i < inCnt; i++) {
+				pMSLCompiler->add_msl_subpass_input_color_attachment_mapping(
+					fbMap.subpassInputs[i].inputIndex,
+					fbMap.subpassInputs[i].metalColorIndex);
+			}
+		}
+
 		conversionResult.msl = pMSLCompiler->compile();
+		conversionResult.resultInfo.hasDemotedFramebufferFetchInput = pMSLCompiler->has_demoted_msl_framebuffer_fetch_subpass_input();
 
         if (shouldLogMSL) { logSource(conversionResult.resultLog, conversionResult.msl, "MSL", "Converted"); }
 

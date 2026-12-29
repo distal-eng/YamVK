@@ -372,6 +372,12 @@ public:
 	 */
 	bool mayUseRayQuery() const { return _mayUseRayQuery; }
 
+	/**
+	 * Returns true if this module's SPIR-V declares an OpTypeImage with DimSubpassData.
+	 * Computed once at creation; immutable thereafter (lock-free, zero LZFSE decompression).
+	 */
+	bool hasSubpassInput() const { return _hasSubpassInput; }
+
     /** Sets the number of threads in a single compute kernel workgroup, per dimension. */
     void setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z);
     
@@ -423,6 +429,7 @@ protected:
 	uint32_t _libraryRetainCount MVK_GUARDED_BY(_compressedSPIRVLock) = 0;
 	bool _appDestroyed MVK_GUARDED_BY(_compressedSPIRVLock) = false;
 	bool _mayUseRayQuery = true;
+	bool _hasSubpassInput = false;
 };
 
 
