@@ -23,6 +23,7 @@
 #include "MVKStrings.h"
 #include "FileSupport.h"
 #include "SPIRVSupport.h"
+#include "CullDistanceToClipTransform.h"
 #include "StageControlInlineTransform.h"
 #include "FragmentInterfaceHarmonizeTransform.h"
 #include <fstream>
@@ -658,11 +659,40 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 #ifndef SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
 	try {
 #endif
+		// Cull-to-clip lowering tier A: for plain (non-geometry) graphics stages, lower BuiltIn
+		// CullDistance onto the hardware clip path — Metal has no cull distance, and the stock
+		// backend's vertex-stage cull codegen does not compile. The geometry path deliberately
+		// does NOT use this: a GS's gl_CullDistance rides the mesh transform's per-primitive
+		// CullPrimitiveEXT above (correct Vulkan cull semantics) — and therefore EVERY stage of
+		// an emulated-geometry pipeline skips the merge (gsSuppressCullToClipLowering): the
+		// feeder VS captures, and the fragment stage consumes, the raw unmerged clip/cull
+		// interface the GS declares (gl_in plumb-through + raw user(cull) mesh varyings).
+		// A raw-decoration scan keeps the common no-cull module near-free; an unsupported shape
+		// is a structured conversion error (-> pipeline error), never garbage.
+		// The app mesh stage joins the plain stages here: its per-vertex CullDistance members
+		// otherwise ride inert user(cullN) varyings and nothing ever culls
+		// (mesh_shader.ext.builtin.cull_distance render mismatch). The merged module's saturation
+		// runs in the mesh copy-out's [[clip_distance]] twin store, not the raster epilogue.
+		if ((shaderConfig.options.entryPointStage == ExecutionModelVertex ||
+				  shaderConfig.options.entryPointStage == ExecutionModelTessellationControl ||
+				  shaderConfig.options.entryPointStage == ExecutionModelTessellationEvaluation ||
+				  shaderConfig.options.entryPointStage == ExecutionModelMeshEXT ||
+				  shaderConfig.options.entryPointStage == ExecutionModelFragment)) {
+			if (mvk::hasCullDistanceDecoration(activeSpirv())) {
+				std::string c2cErr;
+				if (mvk::transformCullDistanceToClip(activeSpirv(), mutableSpirv, c2cErr,
+													 &cullSatFirst, &cullSatEnd,
+													 &shaderConfig.fixedSpecConstants) == mvk::CullToClipResult::Error) {
+					conversionResult.resultLog += "\nCull-distance lowering failed: " + c2cErr + "\n";
+					return false;
+				}
+			}
+		}
 		// a trace/execute-callable/report/ignore/terminate op in a non-inlined
 		// helper cannot be lowered (it needs entry-scope dispatch state, and ignore/terminate
 		// must return from the stage) — inline the module's calls first. Every other RT module
 		// keeps its helpers non-inlined (real DXR modules can be large).
-		if (shaderConfig.options.entryPointStage == ExecutionModelRayGenerationKHR ||
+		else if (shaderConfig.options.entryPointStage == ExecutionModelRayGenerationKHR ||
 				 shaderConfig.options.entryPointStage == ExecutionModelIntersectionKHR ||
 				 shaderConfig.options.entryPointStage == ExecutionModelAnyHitKHR ||
 				 shaderConfig.options.entryPointStage == ExecutionModelClosestHitKHR ||
@@ -819,7 +849,20 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 
 		// Establish the MSL options for the compiler
 		// This needs to be done in two steps...for CompilerMSL and its superclass.
-		pMSLCompiler->set_msl_options(shaderConfig.options.mslOptions);
+		{
+			auto mslOpts = shaderConfig.options.mslOptions;
+			// Cull-to-clip lowering: hand the cull->clip pass's cull-born element range to the MSL
+			// saturation hook on raster stages and to collect_merged_clip_xfb_capture() on XFB
+			// capture stages (non-XFB capture_output_to_buffer refuses cull saturation).
+			if (!mslOpts.capture_output_to_buffer) {
+				mslOpts.cull_clip_saturate_first = cullSatFirst;
+				mslOpts.cull_clip_saturate_end = cullSatEnd;
+			} else {
+				mslOpts.cull_clip_saturate_first = 0xFFFFFFFFu;
+				mslOpts.cull_clip_saturate_end = 0;
+			}
+			pMSLCompiler->set_msl_options(mslOpts);
+		}
 
 		auto scOpts = pMSLCompiler->get_common_options();
 		scOpts.vertex.flip_vert_y = shaderConfig.options.shouldFlipVertexY;
