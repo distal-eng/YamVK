@@ -946,7 +946,12 @@ protected:
 	std::mutex _lock;
 	MVKSmallVector<void*, kMVKMaxDeferredFunctionParameters>  _functionParameters;
 	MVKDeferredOperationFunctionPointer _functionPointer = {};
-	MVKDeferredOperationFunctionType _functionType;
+	// ⚠ THIS INITIALIZER IS LOAD-BEARING AND WAS MISSING. join() switches on _functionType, its
+	// only writer is deferOperation(), and deferOperation() has ZERO callers in the whole repo —
+	// so every vkDeferredOperationJoinKHR read an INDETERMINATE value. Benign in effect today
+	// (MVKDeferredOperationFunctionType is an empty enum and the switch has only a default arm)
+	// but it is UB on a path any application can reach, and it is one word to close.
+	MVKDeferredOperationFunctionType _functionType = {};
 	VkResult _operationResult = VK_SUCCESS;
     uint32_t _maxConcurrency = 0;
 

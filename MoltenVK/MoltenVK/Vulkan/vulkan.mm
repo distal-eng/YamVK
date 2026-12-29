@@ -3472,6 +3472,16 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateDeferredOperationKHR(
     MVKDeferredOperation* mvkDeferredOperation = mvkDev->createDeferredOperation(pAllocator);
     *pDeferredOperation = (VkDeferredOperationKHR)mvkDeferredOperation;
     VkResult rslt = mvkDeferredOperation->getConfigurationResult();
+    // Index-for-index against vkCreateAccelerationStructureKHR above, and `rslt < 0` rather than
+    // `!= VK_SUCCESS` to match that peer exactly. ⚠ This block is UNREACHABLE at HEAD and is
+    // hardening, not a bug fix: nothing in MVKDeferredOperation's construction chain calls
+    // setConfigurationResult(), so getConfigurationResult() always returns VK_SUCCESS here.
+    // It exists so that the day the constructor grows a failure path, this entry point does not
+    // hand the application an error code together with a non-NULL handle to a destroyed object.
+    if (rslt < 0) {
+        *pDeferredOperation = VK_NULL_HANDLE;
+        mvkDev->destroyDeferredOperation(mvkDeferredOperation, pAllocator);
+    }
     MVKTraceVulkanCallEnd();
     return rslt;
 }
