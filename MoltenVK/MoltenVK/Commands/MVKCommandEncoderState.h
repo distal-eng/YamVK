@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #pragma once
 
 #include "MVKMTLResourceBindings.h"
@@ -24,7 +25,7 @@
 #include "MVKPipeline.h"
 #include "MVKSmallVector.h"
 #include "MVKBitArray.h"
-#include <unordered_map>
+#include "MVKPointerGenTable.h"
 #include <objc/message.h>
 
 class MVKCommandEncoder;
@@ -37,6 +38,8 @@ struct MVKShaderImplicitRezBinding;
 enum class MVKMetalGraphicsStage {
 	Vertex,
 	Fragment,
+	Mesh,		/**< The mesh stage of an emulated geometry pipeline (Emulated geometry shader) or an app mesh shader. */
+	Object,		/**< The object stage of an app VK_EXT_mesh_shader task shader (VK_EXT_mesh_shader). */
 	Count
 };
 
@@ -130,6 +133,8 @@ struct MVKImplicitBufferData {
 enum class MVKResourceUsageStages : uint8_t {
 	Vertex   = static_cast<uint32_t>(MVKMetalGraphicsStage::Vertex),
 	Fragment = static_cast<uint32_t>(MVKMetalGraphicsStage::Fragment),
+	Mesh     = static_cast<uint32_t>(MVKMetalGraphicsStage::Mesh),
+	Object   = static_cast<uint32_t>(MVKMetalGraphicsStage::Object),
 	All      = static_cast<uint32_t>(MVKMetalGraphicsStage::Count),
 	Count,
 	Compute  = 0, // Aliases with Render stages
@@ -227,6 +232,14 @@ struct MVKVulkanComputeCommandEncoderState: public MVKVulkanCommonEncoderState {
 	                        const uint32_t* dynamicOffsets);
 };
 
+/**
+ * Tracks the state of the Vulkan ray tracing bind point (VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR).
+ * Trace dispatches execute on the Metal compute encoder through the pipeline's scheduler
+ * kernel; all state here is gathered into the scheduler params at vkCmdTraceRaysKHR encode.
+ */
+struct MVKVulkanRayTracingCommandEncoderState: public MVKVulkanCommonEncoderState {
+};
+
 struct MVKMetalSharedCommandEncoderState {
 	/** Storage space for use by various methods to reduce alloc/free. */
 	MVKSmallVector<uint32_t, 8> _scratch;
@@ -240,6 +253,30 @@ struct MVKMetalSharedCommandEncoderState {
 	void reset() {
 		_gpuAddressableResourceStages = MVKResourceUsageStages::None;
 		_useResource.used.clear();
+	}
+};
+
+#pragma mark - MVKMetalRenderCommandEncoderState
+
+/**
+ * what the vertex-input bounds table last uploaded through ONE Metal encoder
+ * state was built from.  The table is re-built and re-uploaded only when this key moved, or when
+ * the Metal buffer slot no longer holds it — which the slot's own record says (a new Metal encoder
+ * clears `_exists`; any other bind at that index, another pipeline's included, overwrites the
+ * ImplicitBuffer(VertexRobustness) marker).  The key cannot see a slot, and the marker cannot see
+ * an input, so bindVertexInputBounds() requires BOTH.
+ *
+ * ⚠ It lives INSIDE the memset-reset region of both Metal encoder states on purpose: a fresh Metal
+ * encoder starts with no key, so `pipeline != nullptr` means "a table went through THIS encoder",
+ * of an encoder (that would leave the guard reading an unbound slot: a GPU fault, not a value).
+ */
+struct MVKVertexBoundsKey {
+	MVKGraphicsPipeline* pipeline;
+	uint32_t viewCount;
+	uint32_t vertexBuffersGeneration;
+	bool operator==(const MVKVertexBoundsKey& other) const {
+		return pipeline == other.pipeline && viewCount == other.viewCount &&
+		       vertexBuffersGeneration == other.vertexBuffersGeneration;
 	}
 };
 
@@ -420,6 +457,7 @@ class MVKCommandEncoderState {
 	MVKVulkanSharedCommandEncoderState   _vkShared;
 	MVKVulkanGraphicsCommandEncoderState _vkGraphics;
 	MVKVulkanComputeCommandEncoderState  _vkCompute;
+	MVKVulkanRayTracingCommandEncoderState _vkRayTracing;
 	MVKMetalSharedCommandEncoderState    _mtlShared;
 	MVKMetalGraphicsCommandEncoderState  _mtlGraphics;
 	MVKMetalComputeCommandEncoderState   _mtlCompute;

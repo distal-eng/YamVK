@@ -265,6 +265,12 @@ public:
 	/** Returns whether this pipeline has tessellation shaders. */
 	bool isTessellationPipeline() { return _isTessellationPipeline; }
 
+	/** Returns whether this pipeline drives the Metal mesh stage (emulated GS OR app mesh shader). */
+	bool isAnyMeshRasterPipeline() const { return _isGeometryPipeline || _isMeshShaderPipeline; }
+
+	/** Returns the fixed post-pre-rasterization output topology class, or MTLPrimitiveTopologyClassUnspecified if IA-driven. */
+	MTLPrimitiveTopologyClass getOutputPrimitiveTopologyClass() const { return _outputPrimitiveTopologyClass; }
+
 	/** Returns the number of output tessellation patch control points. */
 	uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
 
@@ -411,6 +417,7 @@ protected:
 
 	MVKShaderImplicitRezBinding _reservedVertexAttributeBufferCount;
 	VkPrimitiveTopology _vkPrimitiveTopology;
+	MTLPrimitiveTopologyClass _outputPrimitiveTopologyClass = MTLPrimitiveTopologyClassUnspecified;
 	uint32_t _outputControlPointCount;
 
 	MVKShaderModule* _vertexModule = nullptr;
@@ -426,6 +433,8 @@ protected:
 	bool _isRasterizing = false;
 	bool _isRasterizingColor = false;
 	bool _isTessellationPipeline = false;
+	bool _isGeometryPipeline = false;
+	bool _isMeshShaderPipeline = false;
 	bool _inputAttachmentIsDSAttachment = false;
 	bool _hasRemappedAttachmentLocations = false;
 };

@@ -323,6 +323,10 @@
 		A9AB952C2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */ = {isa = PBXBuildFile; fileRef = A9AB95292B3EDFCC00C4E967 /* MVKInflectionMap.h */; };
 		A9AB952D2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */ = {isa = PBXBuildFile; fileRef = A9AB95292B3EDFCC00C4E967 /* MVKInflectionMap.h */; };
 		A9AB952E2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */ = {isa = PBXBuildFile; fileRef = A9AB95292B3EDFCC00C4E967 /* MVKInflectionMap.h */; };
+		AB12CD34EF5601000000A002 /* MVKPointerGenTable.h in Headers */ = {isa = PBXBuildFile; fileRef = AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */; };
+		AB12CD34EF5601000000A003 /* MVKPointerGenTable.h in Headers */ = {isa = PBXBuildFile; fileRef = AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */; };
+		AB12CD34EF5601000000A004 /* MVKPointerGenTable.h in Headers */ = {isa = PBXBuildFile; fileRef = AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */; };
+		AB12CD34EF5601000000A005 /* MVKPointerGenTable.h in Headers */ = {isa = PBXBuildFile; fileRef = AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */; };
 		A9B3D73B29F9B3B100745CD4 /* mvk_deprecated_api.h in Headers */ = {isa = PBXBuildFile; fileRef = A9B3D73829F9B3B100745CD4 /* mvk_deprecated_api.h */; };
 		A9B3D73C29F9B3B100745CD4 /* mvk_deprecated_api.h in Headers */ = {isa = PBXBuildFile; fileRef = A9B3D73829F9B3B100745CD4 /* mvk_deprecated_api.h */; };
 		A9B3D73D29F9B3B100745CD4 /* mvk_deprecated_api.h in Headers */ = {isa = PBXBuildFile; fileRef = A9B3D73829F9B3B100745CD4 /* mvk_deprecated_api.h */; };
@@ -723,6 +727,7 @@
 		A99C91012295FAC500A061DA /* MVKVulkanAPIObject.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKVulkanAPIObject.h; sourceTree = "<group>"; };
 		A9A5E9C525C0822700E9085E /* MVKEnvironment.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = MVKEnvironment.cpp; sourceTree = "<group>"; };
 		A9AB95292B3EDFCC00C4E967 /* MVKInflectionMap.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKInflectionMap.h; sourceTree = "<group>"; };
+		AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MVKPointerGenTable.h; sourceTree = "<group>"; };
 		A9AD67C72054DD6C00ED3C08 /* vulkan */ = {isa = PBXFileReference; lastKnownFileType = folder; path = vulkan; sourceTree = "<group>"; };
 		A9B3D73829F9B3B100745CD4 /* mvk_deprecated_api.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = mvk_deprecated_api.h; sourceTree = "<group>"; };
 		A9B3D73A29F9B3B100745CD4 /* mvk_config.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = mvk_config.h; sourceTree = "<group>"; };
@@ -999,6 +1004,7 @@
 				A98149451FB6A3F7005F00B4 /* MVKFoundation.cpp */,
 				A98149441FB6A3F7005F00B4 /* MVKFoundation.h */,
 				A9AB95292B3EDFCC00C4E967 /* MVKInflectionMap.h */,
+				AB12CD34EF5601000000A001 /* MVKPointerGenTable.h */,
 				1667EB802D5BDEF500ECF248 /* MVKInlineArray.h */,
 				1667EB822D5BDEF500ECF248 /* MVKInlineObjectConstructor.h */,
 				A9F0429E1FB4CF82009FCCB8 /* MVKLogging.h */,
@@ -1147,6 +1153,7 @@
 				2FEA0A5A24902F9F00EEF3AD /* MVKSmallVector.h in Headers */,
 				2FEA0A5C24902F9F00EEF3AD /* MVKCommandPool.h in Headers */,
 				A9AB952C2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */,
+				AB12CD34EF5601000000A003 /* MVKPointerGenTable.h in Headers */,
 				A9B3D74329F9BDEE00745CD4 /* mvk_private_api.h in Headers */,
 				2FEA0A5D24902F9F00EEF3AD /* MVKShaderModule.h in Headers */,
 				2FEA0A5E24902F9F00EEF3AD /* MVKVulkanAPIObject.h in Headers */,
@@ -1231,6 +1238,7 @@
 				A94FB7D41C7DFB4800632CA3 /* MVKCommandPool.h in Headers */,
 				A94FB80C1C7DFB4800632CA3 /* MVKShaderModule.h in Headers */,
 				A9AB952B2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */,
+				AB12CD34EF5601000000A002 /* MVKPointerGenTable.h in Headers */,
 				A99C91042295FAC600A061DA /* MVKVulkanAPIObject.h in Headers */,
 				A94FB7C01C7DFB4800632CA3 /* MVKCmdQueries.h in Headers */,
 				A9B3D73B29F9B3B100745CD4 /* mvk_deprecated_api.h in Headers */,
@@ -1308,6 +1316,7 @@
 				A94FB80D1C7DFB4800632CA3 /* MVKShaderModule.h in Headers */,
 				A99C91052295FAC600A061DA /* MVKVulkanAPIObject.h in Headers */,
 				A9AB952D2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */,
+				AB12CD34EF5601000000A004 /* MVKPointerGenTable.h in Headers */,
 				A94FB7C11C7DFB4800632CA3 /* MVKCmdQueries.h in Headers */,
 				A94FB7CD1C7DFB4800632CA3 /* MVKCommand.h in Headers */,
 				A9B3D73D29F9B3B100745CD4 /* mvk_deprecated_api.h in Headers */,
@@ -1434,6 +1443,7 @@
 				DCFD7F142A45BC6E007BBBF7 /* MVKCmdTransfer.h in Headers */,
 				DCFD7F162A45BC6E007BBBF7 /* MVKCmdDraw.h in Headers */,
 				A9AB952E2B3EDFCC00C4E967 /* MVKInflectionMap.h in Headers */,
+				AB12CD34EF5601000000A005 /* MVKPointerGenTable.h in Headers */,
 				DCFD7F172A45BC6E007BBBF7 /* MVKCommandBuffer.h in Headers */,
 				DCFD7F192A45BC6E007BBBF7 /* MVKCmdDebug.h in Headers */,
 				DCFD7F1A2A45BC6E007BBBF7 /* MVKWatermarkTextureContent.h in Headers */,

@@ -348,6 +348,18 @@ static void bindImplicitBufferData(uint32_t* target, MVKDescriptorSetLayout* lay
 	}
 }
 
+static inline bool descriptorSetsHaveOffModeSet(MVKPipelineLayout* layout, uint32_t firstSet, uint32_t setCount) {
+	if (!layout) { return true; }
+	const size_t layoutSetCount = layout->getDescriptorSetCount();
+	for (uint32_t i = 0; i < setCount; i++) {
+		MVKDescriptorSetLayout* dsl = (firstSet + i < layoutSetCount) ? layout->getDescriptorSetLayout(firstSet + i) : nullptr;
+		if (!dsl || dsl->argBufMode() == MVKArgumentBufferMode::Off) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void bindDescriptorSets(MVKImplicitBufferData& target,
                                MVKShaderStage stage,
                                MVKPipelineLayout* layout,
