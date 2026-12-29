@@ -475,6 +475,15 @@ public:
 														  MVKVulkanAPIDeviceObject* owner) MVK_EXCLUDES(_noOpFragmentLock);
 
 	/**
+	 * Mesh shader slab dispatch: returns the retained one-thread object stub of the mesh-only
+	 * slab-companion PSO (mvkMeshSlabObjectStub in the static command shader source). It slices
+	 * an over-cap mesh grid into per-spawn slabs under Metal's maxTotalThreadgroupsPerMeshGrid.
+	 * Cached per device under leaf _meshStubLock. Returns nil on devices whose runtime-compiled
+	 * static library predates MSL 3.0 — such devices have no mesh shaders, so no caller exists there.
+	 */
+	id<MTLFunction> newMeshSlabObjectStubFunction() MVK_EXCLUDES(_meshStubLock);
+
+	/**
 	 * Returns the retained buffer-free one-thread object stub of the mesh-only ICB
 	 * companion PSO (mvkMeshICBObjectStub in the static command shader source). Cached per device
 	 * under leaf _meshStubLock. Each object threadgroup spawns a (1,1,1) mesh grid and forwards

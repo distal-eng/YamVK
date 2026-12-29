@@ -1202,6 +1202,15 @@ void MVKMetalCompiler::compile(unique_lock<mutex>& lock, std::string& obsOut, di
 	mvkFormatMetalCompileObs(obsOut, _compilerType, compObsStartNs, _compileError != nil);
 }
 
+void MVKMetalCompiler::beginAsyncCompile(dispatch_block_t block) {
+	MVKAssert( _startTime == 0, "%s compile occurred already in this instance. Instances of %s should only be used for a single compile activity.", _compilerType.c_str(), getClassName().c_str());
+
+	_startTime = getPerformanceTimestamp();
+	_compObsStartNs = mvkJournalObsPath() ? mvkGetRuntimeNanoseconds() : 0;
+
+	dispatch_async(getMVKCompileInitQueue(), ^{ @autoreleasepool { block(); } });
+}
+
 void MVKMetalCompiler::awaitCompile(unique_lock<mutex>& lock, std::string& obsOut, MVKDeferredCompileDiagnostics& deferredDiag) {
 	chrono::nanoseconds nanoTimeout(min(getMVKConfig().metalCompileTimeout, kMVKUndefinedLargeUInt64));
 	_blocker.wait_for(lock, nanoTimeout, [this]{ return _isCompileDone; });

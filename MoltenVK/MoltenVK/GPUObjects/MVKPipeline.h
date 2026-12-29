@@ -975,6 +975,22 @@ public:
 	bool isExternallySynchronized() { return _isExternallySynchronized; }
 
 	/**
+	 * Snapshots this cache's general MTLBinaryArchive and its reader/writer gate in < 1 us under
+	 * _shaderCacheLock (no XPC compile under the lock). Any creation warning is deferred into
+	 * `deferredDiag`. Returns an empty snapshot when binary archives are disabled or Metal capture
+	 * is active.
+	 */
+	MVKBinaryArchiveSnapshot snapshotMTLBinaryArchive(MVKDeferredCompileDiagnostics& deferredDiag,
+													  MVKVulkanAPIDeviceObject* warningTarget = nullptr) MVK_EXCLUDES(_shaderCacheLock);
+
+	/**
+	 * Records in < 1 us under _shaderCacheLock whether any unlocked add* landed past
+	 * `_mtlBinaryArchiveSerializedGen` (reconciling concurrent serializations and await timeouts),
+	 * marking the cache dirty and arming serialization only when unserialized adds remain.
+	 */
+	void commitMTLBinaryArchiveAdd() MVK_EXCLUDES(_shaderCacheLock);
+
+	/**
 	 * Drains all pending asynchronous `_archiveAddQueue` insertions before serialization,
 	 * merge, or teardown. Must be called strictly outside `_shaderCacheLock`.
 	 */
@@ -1004,6 +1020,9 @@ protected:
 	VkResult writeDataImpl(size_t* pDataSize, void* pData);
 	VkResult mergePipelineCachesImpl(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
 	id<MTLBinaryArchive> getMTLBinaryArchive(std::string& outWarning);
+	void applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning);
+	void applyMTLBinaryArchiveImpl(MTLRenderPipelineDescriptor* plDesc, std::string& outWarning);
+	void applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor* plDesc, std::string& outWarning);
 	void recordAsyncArchiveWarning(std::string&& warning) MVK_EXCLUDES(_archiveWarningLock);
 	std::string takeAsyncArchiveWarning() MVK_EXCLUDES(_archiveWarningLock);
 	void markDirty();
@@ -1075,6 +1094,15 @@ public:
 	 */
 	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLMeshRenderPipelineDescriptor* mtlRPLDesc,
 														 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+
+	/**
+	 * Awaits a mesh render pipeline compilation initiated by beginAsyncMTLRenderPipelineState.
+	 * Buffers all errors and observation lines into `deferredDiag` strictly without I/O under locks.
+	 * Sets `*pOutBinaryArchiveHit = true` when the PSO was served directly from the binary archive
+	 * via MTLPipelineOptionFailOnBinaryArchiveMiss (skipping redundant post-compile archive add*).
+	 */
+	id<MTLRenderPipelineState> awaitMTLRenderPipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
+														   bool* pOutBinaryArchiveHit = nullptr);
 
 
 #pragma mark Construction

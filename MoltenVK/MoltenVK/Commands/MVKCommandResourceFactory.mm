@@ -866,6 +866,31 @@ id<MTLFunction> MVKCommandResourceFactory::newEmbeddedFunctionNamed(const char* 
 	return _mtlLibraryIsEmbedded ? newFunctionNamed(funcName) : nil;
 }
 
+id<MTLFunction> MVKCommandResourceFactory::newMeshSlabObjectStubFunction() {
+	{
+		std::lock_guard<std::mutex> lock(_meshStubLock);
+		if (_meshSlabObjectStubMTLFunction) {
+			return [_meshSlabObjectStubMTLFunction retain];	// +1 owned by caller
+		}
+	}
+	id<MTLFunction> created = _mtlLibrary ? newFunctionNamed("mvkMeshSlabObjectStub") : nil;	// +1 outside _meshStubLock
+	if ( !created ) { return nil; }
+	id<MTLFunction> winner = nil;
+	id<MTLFunction> duplicate = nil;
+	{
+		std::lock_guard<std::mutex> lock(_meshStubLock);
+		if ( !_meshSlabObjectStubMTLFunction ) {
+			_meshSlabObjectStubMTLFunction = created;			// +1 owned by cache
+			winner = [created retain];							// +1 owned by caller
+		} else {
+			winner = [_meshSlabObjectStubMTLFunction retain];	// +1 owned by caller
+			duplicate = created;								// release race loser outside _meshStubLock
+		}
+	}
+	if (duplicate) { releaseMetalObjects(duplicate); }
+	return winner;
+}
+
 id<MTLFunction> MVKCommandResourceFactory::newMeshICBObjectStubFunction() {
 	{
 		std::lock_guard<std::mutex> lock(_meshStubLock);

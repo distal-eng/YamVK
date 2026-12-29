@@ -791,6 +791,7 @@ public:
 
 	MVKCommand* getHeadCommand() const { return _head; }
 	inline MVKCmdBeginRenderingBase* getActiveDynamicRenderingCmd() const { return _activeDynamicRenderingCmd; }
+	bool hasHoistCandidate() const { return _hasHoistCandidate; }
 	bool hasHoistStopper() const { return _hasHoistStopper; }
 	bool mayBindObjectMeshPipeline() const { return _hasObjectMeshPipelineBind; }
 	bool hasSecondaryInheritanceRenderingRemap() const {
@@ -1734,6 +1735,7 @@ public:
 
 	/** Secondary-CB execution lookahead context (0 B inline bloat via DeferredEncodeState + padding). */
 	MVKCommand* getOuterPrimaryEncodeCmd() const { return _pDeferredEncodeState ? _pDeferredEncodeState->outerPrimaryEncodeCmd : nullptr; }
+	bool remainingSecondaryCBsMayHaveObjectMesh() const { return _remainingSecondaryCBsMayHaveObjectMesh; }
 
 #pragma mark Queries
 

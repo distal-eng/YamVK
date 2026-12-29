@@ -842,6 +842,18 @@ struct MVKDeviceDrawICBPool {
 };
 
 static_assert(MVKDeviceDrawICBPool::slotCapForBucket(9, false) == 0, "b0..b9 plain stay strictly L1-only");
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(9, true) == 0, "b0..b9 mesh stay strictly L1-only");
+#if MVK_MACOS
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(10, false) == 24, "b10 plain L2 cap");
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(16, false) == 24, "b16 plain L2 cap fits 1280 MiB ceiling");
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(16, true) == 16, "b16 mesh L2 cap fits 1280 MiB ceiling (16 * 80 MiB)");
+#else
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(10, false) == 6, "b10 plain mobile L2 cap");
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(16, false) == 5, "b16 plain mobile L2 cap fits 256 MiB ceiling");
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(16, true) == 3, "b16 mesh mobile L2 cap fits 256 MiB ceiling (3 * 80 MiB)");
+#endif
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(17, false) == 0, "b17+ plain stay strictly L1-only");
+static_assert(MVKDeviceDrawICBPool::slotCapForBucket(17, true) == 0, "b17+ mesh stay strictly L1-only");
 static_assert(MVKDeviceDrawICBPool::kMaxSlotsPerBucket <= UINT8_MAX, "counts[] is uint8");
 
 /** Represents a Vulkan logical GPU device, associated with a physical device. */

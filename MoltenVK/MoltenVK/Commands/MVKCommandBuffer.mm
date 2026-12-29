@@ -574,11 +574,21 @@ MVKCommandBuffer::~MVKCommandBuffer() {
 	reset(0);
 }
 
-// Promote the initial visibility buffer and indication of timestamp use from the secondary buffers.
+// Promote visibility buffer, timestamp use, hoist candidates, and object/mesh pipeline binds from secondary CBs.
 void MVKCommandBuffer::recordExecuteCommands(MVKArrayRef<MVKCommandBuffer*const> secondaryCommandBuffers) {
 	for (MVKCommandBuffer* cmdBuff : secondaryCommandBuffers) {
+		if (!cmdBuff) {
+			_hasObjectMeshPipelineBind = true;
+			continue;
+		}
 		if (cmdBuff->_needsVisibilityResultMTLBuffer) { _needsVisibilityResultMTLBuffer = true; }
 		if (cmdBuff->_hasStageCounterTimestampCommand) { _hasStageCounterTimestampCommand = true; }
+		if (cmdBuff->_hasHoistCandidate) {
+			_hasHoistCandidate = true;
+			if (_activeSubpassCmd) { _activeSubpassCmd->setHasHoistCandidate(true); }
+		}
+		if (cmdBuff->_hasObjectMeshPipelineBind) { _hasObjectMeshPipelineBind = true; }
+		if (cmdBuff->_hasMetalFXUpscaleCommand) { _hasMetalFXUpscaleCommand = true; }
 	}
 }
 
@@ -5765,6 +5775,7 @@ NSString* mvkMTLRenderCommandEncoderLabel(MVKCommandUse cmdUse) {
         case kMVKCommandUseResolveExpandImage:              return @"vkCmdResolveImage (expand stage) RenderEncoder";
         case kMVKCommandUseClearColorImage:                 return @"vkCmdClearColorImage RenderEncoder";
         case kMVKCommandUseClearDepthStencilImage:          return @"vkCmdClearDepthStencilImage RenderEncoder";
+		case kMVKCommandUseRecordGPUCounterSample:          return @"Record GPU Counter Sample RenderEncoder";
         default:                                            return @"Unknown Use RenderEncoder";
     }
 }

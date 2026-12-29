@@ -5060,6 +5060,35 @@ MVKBinaryArchiveGate::~MVKBinaryArchiveGate() {
 	}
 }
 
+MVKBinaryArchiveSnapshot MVKPipelineCache::snapshotMTLBinaryArchive(MVKDeferredCompileDiagnostics& deferredDiag,
+																	MVKVulkanAPIDeviceObject* warningTarget) {
+	MVKBinaryArchiveSnapshot snap;
+	std::string warning;
+	auto captureLocked = [&]() {
+		@autoreleasepool {
+			id<MTLBinaryArchive> arch = getMTLBinaryArchive(warning);
+			if (arch) {
+				snap.gate = _binaryArchiveGate;
+				snap.archive = [arch retain];
+				snap.hasContent = _mtlBinaryArchiveHasContent ||
+					(_binaryArchiveGate && _binaryArchiveGate->addGeneration.load(std::memory_order_acquire) > 0);
+			}
+			std::string asyncWarn = takeAsyncArchiveWarning();
+			if (warning.empty() && !asyncWarn.empty()) { warning = std::move(asyncWarn); }
+		}
+	};
+	if (_isExternallySynchronized) {
+		captureLocked();
+	} else {
+		lock_guard<mutex> lock(_shaderCacheLock);
+		captureLocked();
+	}
+	if (!warning.empty()) {
+		deferredDiag.recordWarning(warningTarget ? warningTarget : this, std::move(warning));
+	}
+	return snap;
+}
+
 void MVKPipelineCache::recordAsyncArchiveWarning(std::string&& warning) {
 	if (warning.empty()) { return; }
 	lock_guard<mutex> lock(_archiveWarningLock);
@@ -5078,6 +5107,26 @@ std::string MVKPipelineCache::takeAsyncArchiveWarning() {
 void MVKPipelineCache::drainArchiveAddQueue() {
 	if (_archiveAddQueue) {
 		dispatch_sync(_archiveAddQueue, ^{});
+	}
+}
+
+void MVKPipelineCache::commitMTLBinaryArchiveAdd() {
+	auto commitLocked = [&]() {
+		if (!_binaryArchiveGate) { return; }
+		const uint64_t curGen = _binaryArchiveGate->addGeneration.load(std::memory_order_acquire);
+		if (curGen > 0) {
+			_mtlBinaryArchiveHasContent = true;
+		}
+		if (curGen > 0 && curGen != _mtlBinaryArchiveSerializedGen) {
+			_mtlBinaryArchiveChanged = true;
+			markDirty();
+		}
+	};
+	if (_isExternallySynchronized) {
+		commitLocked();
+	} else {
+		lock_guard<mutex> lock(_shaderCacheLock);
+		commitLocked();
 	}
 }
 
@@ -5152,6 +5201,78 @@ id<MTLBinaryArchive> MVKPipelineCache::getMTLBinaryArchive(std::string& outWarni
 		}
 	}
 	return _mtlBinaryArchive;
+}
+
+void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning) {
+	@autoreleasepool {
+		if ( !getMTLBinaryArchive(outWarning) ) { return; }
+		// Compiles the pipeline into the archive when absent (the archive-attached
+		// PSO creation that follows then reuses it, so the cold cost stays a single
+		// compile), or returns quickly when already archived.
+		NSError* err = nil;
+		bool added = false;
+		{
+			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
+			added = [_mtlBinaryArchive addComputePipelineFunctionsWithDescriptor: plDesc error: &err];
+			if (added) {
+				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
+			}
+		}
+		if (added) {
+			plDesc.binaryArchives = @[ _mtlBinaryArchive ];
+			_mtlBinaryArchiveHasContent = true;
+			_mtlBinaryArchiveChanged = true;		// re-arms one serialization; see writeData(ostream&, bool)
+			markDirty();
+		} else {
+			mvkCaptureArchiveWarning(outWarning, "Could not add compute pipeline to pipeline cache MTLBinaryArchive", err);
+		}
+	}
+}
+
+void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLRenderPipelineDescriptor* plDesc, std::string& outWarning) {
+	@autoreleasepool {
+		if ( !getMTLBinaryArchive(outWarning) ) { return; }
+		NSError* err = nil;
+		bool added = false;
+		{
+			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
+			added = [_mtlBinaryArchive addRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
+			if (added) {
+				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
+			}
+		}
+		if (added) {
+			plDesc.binaryArchives = @[ _mtlBinaryArchive ];
+			_mtlBinaryArchiveHasContent = true;
+			_mtlBinaryArchiveChanged = true;		// re-arms one serialization; see writeData(ostream&, bool)
+			markDirty();
+		} else {
+			mvkCaptureArchiveWarning(outWarning, "Could not add render pipeline to pipeline cache MTLBinaryArchive", err);
+		}
+	}
+}
+
+void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor* plDesc, std::string& outWarning) {
+	@autoreleasepool {
+		if ( !getMTLBinaryArchive(outWarning) ) { return; }
+		NSError* err = nil;
+		bool added = false;
+		{
+			std::unique_lock<std::shared_mutex> ioLk(_binaryArchiveGate->ioLock);
+			added = [_mtlBinaryArchive addMeshRenderPipelineFunctionsWithDescriptor: plDesc error: &err];
+			if (added) {
+				_binaryArchiveGate->addGeneration.fetch_add(1, std::memory_order_release);
+			}
+		}
+		if (added) {
+			plDesc.binaryArchives = @[ _mtlBinaryArchive ];
+			_mtlBinaryArchiveHasContent = true;
+			_mtlBinaryArchiveChanged = true;		// re-arms one serialization; see writeData(ostream&, bool)
+			markDirty();
+		} else {
+			mvkCaptureArchiveWarning(outWarning, "Could not add mesh render pipeline to pipeline cache MTLBinaryArchive", err);
+		}
+	}
 }
 
 VkResult MVKPipelineCache::mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches) {
@@ -5611,6 +5732,56 @@ id<MTLRenderPipelineState> MVKRenderPipelineCompiler::newMTLRenderPipelineState(
 		mvkEmitMetalCompileObs(compObs);
 		mvkWriteProbeObsLine(mvkOccupancyObsFile(), occObs);
 	}
+	return rps;
+}
+
+id<MTLRenderPipelineState> MVKRenderPipelineCompiler::awaitMTLRenderPipelineState(MVKDeferredCompileDiagnostics& deferredDiag,
+																				  bool* pOutBinaryArchiveHit) {
+	if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = false; }
+	std::string compObs;
+	std::string occObs;
+	id<MTLRenderPipelineState> rps = nil;
+	{
+		unique_lock<mutex> lock(_completionLock);
+
+		awaitCompile(lock, compObs, deferredDiag);
+
+		// Only read worker-written state when _isCompileDone == true (formal happens-before edge
+		// via compileComplete -> _completionLock). On timeout (!_isCompileDone) the worker may
+		// still be executing on getMVKCompileInitQueue().
+		if (_isCompileDone) {
+			if (pOutBinaryArchiveHit) { *pOutBinaryArchiveHit = _asyncBinaryArchiveHit; }
+			if (!_asyncSuppressOccupancyObs && mvkOccupancyObsFile() && _asyncMeshDescCopy) {
+				id<MTLRenderPipelineState> ps = _mtlRenderPipelineState;
+				NSUInteger objTEW = 0, meshTEW = 0, objCap = 0, meshCap = 0;
+				if (ps) {
+					if (@available(macOS 13.0, iOS 16.0, *)) {
+						objTEW = _asyncMeshDescCopy.objectFunction ? ps.objectThreadExecutionWidth : 0;
+						meshTEW = ps.meshThreadExecutionWidth;
+						objCap = _asyncMeshDescCopy.objectFunction ? ps.maxTotalThreadsPerObjectThreadgroup : 0;
+						meshCap = ps.maxTotalThreadsPerMeshThreadgroup;
+					}
+				}
+				char line[512];
+				int n = snprintf(line, sizeof(line),
+								 "mesh payload=%lu obj_tg=%lu mesh_tg=%lu obj_mult=%d mesh_mult=%d obj_tew=%lu mesh_tew=%lu obj_cap=%lu mesh_cap=%lu\n",
+								 (unsigned long)_asyncMeshDescCopy.payloadMemoryLength,
+								 (unsigned long)_asyncMeshDescCopy.maxTotalThreadsPerObjectThreadgroup,
+								 (unsigned long)_asyncMeshDescCopy.maxTotalThreadsPerMeshThreadgroup,
+								 _asyncMeshDescCopy.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+								 _asyncMeshDescCopy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1 : 0,
+								 (unsigned long)objTEW,
+								 (unsigned long)meshTEW,
+								 (unsigned long)objCap,
+								 (unsigned long)meshCap);
+				mvkAppendBoundedObsLine(occObs, line, n, sizeof(line));
+			}
+		}
+
+		rps = [_mtlRenderPipelineState retain];
+	}
+	if (!compObs.empty()) { deferredDiag.compileObs.push_back(std::move(compObs)); }
+	if (!occObs.empty()) { deferredDiag.fileObs.emplace_back(mvkOccupancyObsFile(), std::move(occObs)); }
 	return rps;
 }
 

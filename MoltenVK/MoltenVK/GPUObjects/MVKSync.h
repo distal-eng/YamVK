@@ -837,6 +837,7 @@ protected:
 	void compile(std::unique_lock<std::mutex>& lock, dispatch_block_t block) { std::string unused; compile(lock, unused, block); }
 	void compile(std::unique_lock<std::mutex>& lock, std::string& obsOut, dispatch_block_t block,
 				 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+	void beginAsyncCompile(dispatch_block_t block);
 	void awaitCompile(std::unique_lock<std::mutex>& lock, std::string& obsOut,
 					  MVKDeferredCompileDiagnostics& deferredDiag);
 	virtual void handleError();
