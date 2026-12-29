@@ -322,7 +322,7 @@ id<MTLCommandBuffer> MVKQueue::getMTLCommandBuffer(MVKCommandUse cmdUse, bool re
 	uint64_t startTime = getPerformanceTimestamp();
 
 	MTLCommandBufferDescriptor* mtlCmdBuffDesc = [MTLCommandBufferDescriptor new];	// temp retain
-	mtlCmdBuffDesc.retainedReferences = retainRefs || false;
+	mtlCmdBuffDesc.retainedReferences = retainRefs || getMVKConfig().retainCbReferences;
 	// mvkEncoderJournalArmed(): the long-command-buffer journal writes Metal's per-encoder fault
 	// state into the obs FILE (the X.f lines below), because the MVKLogInfo report this knob was
 	// added for goes to stderr, which GUI launches discard — the earlier
@@ -1260,7 +1260,7 @@ void MVKQueue::commitMTL3CommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool has
 
 id<MTLCommandBuffer> MVKQueue::createPreDrainMTLCommandBuffer() {
 	MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
-	desc.retainedReferences = false;
+	desc.retainedReferences = getMVKConfig().retainCbReferences;
 	id<MTLCommandBuffer> mtlCmdBuff = [_mtlQueue commandBufferWithDescriptor: desc];
 	[desc release];
 	if (mtlCmdBuff) {
@@ -1465,7 +1465,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
 
 void MVKQueueCommandBufferSubmission::armRetainTicket() {
 	if (_retainTicket == 0 && _queue && _device &&
-		_device->hasResidencySet() && false &&
+		_device->hasResidencySet() && _device->getMVKConfig().retainCbReferences &&
 		!false) {
 		_retainTicket = _queue->acquireRetainTicket();
 	}
@@ -1670,7 +1670,7 @@ MVKQueueBindSparseSubmission::MVKQueueBindSparseSubmission(MVKQueue* queue,
 
 void MVKQueueBindSparseSubmission::armRetainTicket() {
 	if (_retainTicket == 0 && _queue && _device &&
-		_device->hasResidencySet() && false &&
+		_device->hasResidencySet() && _device->getMVKConfig().retainCbReferences &&
 		!false) {
 		_retainTicket = _queue->acquireRetainTicket();
 	}

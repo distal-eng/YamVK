@@ -1245,7 +1245,7 @@ static void bindVertexInputBounds(id<MTLCommandEncoder> encoder,
                                   const MVKResourceBinder& binder) {
 	if ( !pipeline->needsVertexInputBounds() ) { return; }
 
-	const MVKImplicitBufferBindings& ib = ((void)slot, pipeline->getImplicitBuffers(kMVKShaderStageVertex));
+	const MVKImplicitBufferBindings& ib = pipeline->getImplicitBuffers(kMVKShaderStageVertex, slot);
 	if ( !ib.needed.has(MVKImplicitBuffer::VertexRobustness) ) { return; }
 	uint32_t idx = ib.ids[MVKImplicitBuffer::VertexRobustness];
 	if (idx >= kMVKMaxBufferCount) { return; }
@@ -1825,6 +1825,7 @@ static uint32_t getSampleCount(VkSampleCountFlags vk) {
 
 void MVKMetalGraphicsCommandEncoderState::reset(VkSampleCountFlags sampleCount) {
 	memset(static_cast<MVKMetalGraphicsCommandEncoderStateQuickReset*>(this), 0, offsetof(MVKMetalGraphicsCommandEncoderStateQuickReset, MEMSET_RESET_LINE));
+	_depthBounds = { 0.0f, 1.0f };
 	_lineWidth = 1;
 	_sampleCount = getSampleCount(sampleCount);
 	_depthStencil.reset();
@@ -2049,17 +2050,23 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 	if (anyStateNeeded.hasAny(FlagsWithSpecialHandling)) {
 		// Special handling, static can override dynamic due to Metal not supporting full dynamic topology
 		_stateReady.addAll(FlagsWithSpecialHandling);
-		uint8_t prim = PICK_STATE(PrimitiveTopology)->primitiveType;
+		uint8_t prim = static_cast<uint8_t>(pipeline->getEffectiveOutputPrimitiveType(vk));
 		MVKPolygonMode fill = PICK_STATE(PolygonMode)->polygonMode;
 		if (fill == MVKPolygonMode::Point) {
 			MTLPrimitiveTopologyClass topologyClass = pipeline->getPrimitiveTopologyClass();
 			if (topologyClass == MTLPrimitiveTopologyClassPoint || topologyClass == MTLPrimitiveTopologyClassUnspecified) {
 				// Supported by pipeline, yay
 				prim = MTLPrimitiveTypePoint;
-			} else {
+			} else if (topologyClass == MTLPrimitiveTopologyClassTriangle) {
 				// Not supported, lines are probably closer than fill
 				fill = MVKPolygonMode::Lines;
-				mvkEncoder.reportWarning(VK_ERROR_FEATURE_NOT_PRESENT, "vkCmdSetPolygonMode(): Metal does not support setting VK_POLYGON_MODE_POINT dynamically.");
+				if (pipeline->isAnyMeshRasterPipeline() && !dynamicStateFlags.has(MVKRenderStateFlag::PolygonMode)) {
+					mvkEncoder.reportWarning(VK_ERROR_FEATURE_NOT_PRESENT,
+						"Metal does not support VK_POLYGON_MODE_POINT on mesh or emulated geometry pipelines; degrading fill mode to lines.");
+				} else {
+					mvkEncoder.reportWarning(VK_ERROR_FEATURE_NOT_PRESENT,
+						"vkCmdSetPolygonModeEXT(): Metal does not support setting VK_POLYGON_MODE_POINT dynamically.");
+				}
 			}
 		}
 		_primitiveType = prim;
@@ -2077,7 +2084,7 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 		}
 
 		MVKRenderStateEnableFlags dynEnable = dynamicStateData.enable;
-		bool dynRasterizationDisable = isTriangle && dynamicStateFlags.has(MVKRenderStateFlag::CullMode) && dynEnable.has(MVKRenderStateEnableFlag::CullBothFaces);
+		bool dynRasterizationDisable = isTriangle && PICK_STATE(CullMode)->enable.has(MVKRenderStateEnableFlag::CullBothFaces);
 		dynRasterizationDisable |= dynamicStateFlags.has(MVKRenderStateFlag::RasterizerDiscardEnable) && dynEnable.has(MVKRenderStateEnableFlag::RasterizerDiscard);
 		bool staticRasterizationDisable = pipeline->isRasterizationDisabled();
 
@@ -2137,9 +2144,11 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 	};
 	if (anyStateNeeded.hasAny(FlagsWithEnable)) {
 		_stateReady.addAll(anyStateNeeded & FlagsWithEnable);
+		MVKRenderSubpass* subpass = mvkEncoder.getSubpass();
+		const bool depthAttachmentUsed = subpass && subpass->isDepthAttachmentUsed();
 		if (anyStateNeeded.hasAny({ MVKRenderStateFlag::DepthBias, MVKRenderStateFlag::DepthBiasEnable })) {
 			bool wasEnabled = _flags.has(MVKMetalRenderEncoderStateFlag::DepthBiasEnable);
-			if (PICK_STATE(DepthBiasEnable)->enable.has(MVKRenderStateEnableFlag::DepthBias)) {
+			if (depthAttachmentUsed && PICK_STATE(DepthBiasEnable)->enable.has(MVKRenderStateEnableFlag::DepthBias)) {
 				const MVKDepthBias& src = PICK_STATE(DepthBias)->depthBias;
 				if (!wasEnabled || !mvkAreEqual(&src, &_depthBias)) {
 					_flags.add(MVKMetalRenderEncoderStateFlag::DepthBiasEnable);
@@ -2150,24 +2159,44 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 				}
 			} else if (wasEnabled) {
 				_flags.remove(MVKMetalRenderEncoderStateFlag::DepthBiasEnable);
-				[encoder setDepthBias:0 slopeScale:0 clamp:0];
+				if (_depthBias.depthBiasConstantFactor != 0.0f ||
+					_depthBias.depthBiasSlopeFactor != 0.0f ||
+					_depthBias.depthBiasClamp != 0.0f) {
+					_depthBias = { 0.0f, 0.0f, 0.0f };
+					[encoder setDepthBias:0 slopeScale:0 clamp:0];
+				}
 			}
 		}
 #if MVK_XCODE_26
-		if (anyStateNeeded.hasAny({ MVKRenderStateFlag::DepthBounds, MVKRenderStateFlag::DepthBoundsTestEnable }) &&
-		    mvkEncoder.getMetalFeatures().depthBoundsTest)
-		{
-			bool wasEnabled = _flags.has(MVKMetalRenderEncoderStateFlag::DepthBoundsEnable);
-			if (PICK_STATE(DepthBoundsTestEnable)->enable.has(MVKRenderStateEnableFlag::DepthBoundsTest)) {
-				const MVKDepthBounds& src = PICK_STATE(DepthBounds)->depthBounds;
-				if (!wasEnabled || !mvkAreEqual(&src, &_depthBounds)) {
-					_flags.add(MVKMetalRenderEncoderStateFlag::DepthBoundsEnable);
-					_depthBounds = src;
-					[encoder setDepthTestMinBound:src.minDepthBound maxBound:src.maxDepthBound];
+		if (anyStateNeeded.hasAny({ MVKRenderStateFlag::DepthBounds, MVKRenderStateFlag::DepthBoundsTestEnable })) {
+			if (mvkEncoder.getMetalFeatures().depthBoundsTest) {
+				if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+					bool wasEnabled = _flags.has(MVKMetalRenderEncoderStateFlag::DepthBoundsEnable);
+					if (depthAttachmentUsed && PICK_STATE(DepthBoundsTestEnable)->enable.has(MVKRenderStateEnableFlag::DepthBoundsTest)) {
+						const MVKDepthBounds& src = PICK_STATE(DepthBounds)->depthBounds;
+						// Without VK_EXT_depth_range_unrestricted, Vulkan confines attachment depths
+						// to [0.0, 1.0]; sanitize NaN/-0.0/out-of-range/inverted bounds before Metal
+						// validation rejects them.
+						float minBound = (src.minDepthBound > 0.0f) ? ((src.minDepthBound <= 1.0f) ? src.minDepthBound : 1.0f) : 0.0f;
+						float maxBound = (src.maxDepthBound > 0.0f) ? ((src.maxDepthBound <= 1.0f) ? src.maxDepthBound : 1.0f) : 0.0f;
+						if (maxBound < minBound) { maxBound = minBound; }
+						if (!wasEnabled || (minBound != _depthBounds.minDepthBound) || (maxBound != _depthBounds.maxDepthBound)) {
+							_flags.add(MVKMetalRenderEncoderStateFlag::DepthBoundsEnable);
+							_depthBounds = { minBound, maxBound };
+							[encoder setDepthTestMinBound:minBound maxBound:maxBound];
+						}
+					} else if (wasEnabled) {
+						_flags.remove(MVKMetalRenderEncoderStateFlag::DepthBoundsEnable);
+						_depthBounds = { 0.0f, 1.0f };
+						[encoder setDepthTestMinBound:0.0f maxBound:1.0f];
+					}
 				}
-			} else if (wasEnabled) {
-				_flags.remove(MVKMetalRenderEncoderStateFlag::DepthBoundsEnable);
-				[encoder setDepthTestMinBound:0.0f maxBound:1.0f];
+			} else if (depthAttachmentUsed && mvkEncoder.getMVKConfig().forceDepthBounds &&
+			           PICK_STATE(DepthBoundsTestEnable)->enable.has(MVKRenderStateEnableFlag::DepthBoundsTest)) {
+				const MVKDepthBounds& src = PICK_STATE(DepthBounds)->depthBounds;
+				if (src.minDepthBound > 0.0f || src.maxDepthBound < 1.0f) {
+					mvkEncoder.getDevice()->warnForcedDepthBoundsSkipped(src.minDepthBound, src.maxDepthBound);
+				}
 			}
 		}
 #endif

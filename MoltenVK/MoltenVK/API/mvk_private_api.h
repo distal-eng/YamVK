@@ -254,15 +254,27 @@ typedef struct {
 	float timestampPeriodLowPassAlpha;                                         /**< MVK_CONFIG_TIMESTAMP_PERIOD_LOWPASS_ALPHA */
 	VkBool32 useMetalPrivateAPI;                                               /**< MVK_CONFIG_USE_METAL_PRIVATE_API */
 	const char* shaderDumpDir;                                                 /**< MVK_CONFIG_SHADER_DUMP_DIR */
+	const char* shaderSubstDir;                                                /**< MVK_CONFIG_SHADER_SUBST_DIR */
 	VkBool32 shaderLogEstimatedGLSL;                                           /**< MVK_CONFIG_SHADER_LOG_ESTIMATED_GLSL */
 	VkBool32 liveCheckAllResources;                                            /**< MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES */
 	VkBool32 enableRayTracingPipeline;                                         /**< MVK_CONFIG_ENABLE_RAY_TRACING_PIPELINE */
+	uint32_t spoofVendorID;                                                    /**< MVK_CONFIG_SPOOF_VENDOR_ID */
+	uint32_t spoofDeviceID;                                                    /**< MVK_CONFIG_SPOOF_DEVICE_ID */
+	uint32_t spoofDriverVersion;                                               /**< MVK_CONFIG_SPOOF_DRIVER_VERSION */
+	VkBool32 suppressDeviceLUID;                                               /**< MVK_CONFIG_SUPPRESS_DEVICE_LUID */
+	VkBool32 forceDepthBounds;                                                 /**< MVK_CONFIG_FORCE_DEPTH_BOUNDS */
+	uint32_t spoofSubgroupStages;                                              /**< MVK_CONFIG_SPOOF_SUBGROUP_STAGES */
+	uint32_t spoofDriverID;                                                    /**< MVK_CONFIG_SPOOF_DRIVER_ID */
+	const char* spoofDeviceName;                                               /**< MVK_CONFIG_SPOOF_DEVICE_NAME */
 	VkBool32 disableBinaryArchives;                                            /**< MVK_CONFIG_DISABLE_BINARY_ARCHIVES */
 	VkBool32 forceMaxIndirectDrawCount;                                        /**< MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT */
+	VkBool32 tolerateUnsupportedFeatures;                                      /**< MVK_CONFIG_TOLERATE_UNSUPPORTED_FEATURES */
 	VkBool32 emulateSparseBinding;                                             /**< MVK_CONFIG_EMULATE_SPARSE_BINDING */
 	VkBool32 emulateInt64Atomics;                                              /**< MVK_CONFIG_EMULATE_INT64_ATOMICS */
 	VkBool32 cbErrorAttribution;                                               /**< MVK_CONFIG_CB_ERROR_ATTRIBUTION */
+	VkBool32 retainCbReferences;                                               /**< MVK_CONFIG_RETAIN_CB_REFERENCES */
 	VkBool32 rtDispatchEncoderSplit;                                           /**< MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT */
+	VkBool32 forceEncoderSerialization;                                        /**< MVK_CONFIG_FORCE_ENCODER_SERIALIZATION */
 	VkBool32 presentStrict;                                                    /**< MVK_CONFIG_PRESENT_STRICT */
 	VkBool32 immediateDrawableSlack;                                           /**< MVK_CONFIG_IMMEDIATE_DRAWABLE_SLACK */
 	VkBool32 consolidateComputeBarriers;                                       /**< MVK_CONFIG_CONSOLIDATE_COMPUTE_BARRIERS */

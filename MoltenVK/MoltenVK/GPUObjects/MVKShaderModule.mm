@@ -23,6 +23,7 @@
 #include <MoltenVKShaderConverter/SPIRVReflection.h>
 #include <atomic>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace std;
 using namespace mvk;
@@ -49,6 +50,18 @@ using namespace mvk;
 // reason this comment used to give.
 static const char* mvkShaderSubstDir() {
 	static const std::string* dir = [] { const char* s = getenv("MVK_CONFIG_SHADER_SUBST_DIR"); return (s && *s) ? new std::string(s) : nullptr; }();
+	return dir ? dir->c_str() : nullptr;
+}
+
+// The dump half of the same round trip, and it had the SAME defect the note above describes:
+// it was still reading getMVKConfig().shaderDumpDir, so in external loaders it silently wrote
+// nothing. An earlier fix updated the substitution side and left this one behind.
+// earlier, when a Medium-settings re-dump produced an empty directory while the run
+// demonstrably happened (44 MoltenVK banners and the GPU hang, both in the same stderr log).
+// Non-static because MVKPipeline.mm dumps the pipeline-level file through the same knob;
+// declared in MVKShaderModule.h so the two cannot drift apart on which variable they read.
+const char* mvkShaderDumpDir() {
+	static const std::string* dir = [] { const char* s = getenv("MVK_CONFIG_SHADER_DUMP_DIR"); return (s && *s) ? new std::string(s) : nullptr; }();
 	return dir ? dir->c_str() : nullptr;
 }
 
@@ -122,6 +135,76 @@ static void mvkRecordTwinLibObs(const char* event, bool isHit, bool isOverflow) 
 	snprintf(line, sizeof(line), "TWINLIB event=%s hits=%u misses=%u overflows=%u",
 			 event, hits, misses, overflows);
 	mvkRecordSamplerObsLine(line);
+}
+
+static const char* mvkShaderStageTag(spv::ExecutionModel stage) {
+	switch (stage) {
+		case spv::ExecutionModelVertex:                 return "-vs";
+		case spv::ExecutionModelTessellationControl:    return "-tcs";
+		case spv::ExecutionModelTessellationEvaluation: return "-tes";
+		case spv::ExecutionModelFragment:               return "-fs";
+		case spv::ExecutionModelGeometry:               return "-gs";
+		case spv::ExecutionModelTaskNV:
+		case spv::ExecutionModelTaskEXT:               return "-ts";
+		case spv::ExecutionModelMeshNV:
+		case spv::ExecutionModelMeshEXT:               return "-ms";
+		case spv::ExecutionModelGLCompute:              return "-cs";
+		default:                                        return "";
+	}
+}
+
+// The file stem the dump, the substitution and the substitution's cache-bypass check all use:
+// shader<tag>-<codeHash>, plus -<entry> for a ray-tracing pipeline's PAIR conversion.
+// ⚠ An RT pipeline converts one SPIR-V module more than once: an any-hit also becomes the embedded
+// function a procedural hit group AIR-inlines (spvEmbeddedAH<i>_<a>), and an intersection also gets
+// that pair's flavor (spvRTStage<i>_<a>). Those conversions run CONCURRENTLY (via
+// dispatch_apply). Under one name, the dump kept whichever finished last and the substitution served
+// one text to both conversions, so a substitute written for one conversion broke the other. MEASURED
+// earlier: fault-injection testing observed the canonical text where the embedded
+// one in 1 of 20 runs, and failed pipeline creation (exit 2) instead of their assertion. A pair
+// conversion now has a file of its own. Every canonical name is unchanged.
+static void mvkShaderFileStem(char* out, size_t outSize, const SPIRVToMSLConversionConfiguration* pShaderConfig,
+							  size_t codeHash, bool includeSamplerSuffix = true) {
+	const char* tag = mvkShaderStageTag(pShaderConfig->options.entryPointStage);
+	// The MSL name the pipeline gave this conversion; the SPIR-V entry point (options.entryPointName)
+	// is the same for every conversion of a module, so it cannot tell them apart.
+	const std::string& entry = pShaderConfig->options.mslEntryPointNameOverride;
+	const char* srSuffix = !includeSamplerSuffix ? "" :
+						   (pShaderConfig->options.mslOptions.emulate_sampler_reduction ? "-sr" :
+						   (pShaderConfig->options.mslOptions.emulate_sampler_lod_bias ? "-slb" : ""));
+	bool isPair = entry.rfind("spvEmbeddedAH", 0) == 0 ||
+				  (entry.rfind("spvRTStage", 0) == 0 && entry.find('_') != std::string::npos);
+	if (isPair) {
+		snprintf(out, outSize, "shader%s-%016zx-%s%s", tag, codeHash, entry.c_str(), srSuffix);
+	} else {
+		snprintf(out, outSize, "shader%s-%016zx%s", tag, codeHash, srSuffix);
+	}
+}
+
+static bool mvkResolveShaderSubstitutePath(const SPIRVToMSLConversionConfiguration* pShaderConfig,
+										   size_t codeHash,
+										   char* outSubstPath,
+										   size_t outSubstPathSize) {
+	const char* substDir = mvkShaderSubstDir();
+	if (!substDir || !pShaderConfig || !outSubstPath || outSubstPathSize == 0) { return false; }
+
+	char stem[512];
+	mvkShaderFileStem(stem, sizeof(stem), pShaderConfig, codeHash, /*includeSamplerSuffix=*/true);
+	int n = snprintf(outSubstPath, outSubstPathSize, "%s/%s.metal", substDir, stem);
+	if (n > 0 && static_cast<size_t>(n) < outSubstPathSize && access(outSubstPath, R_OK) == 0) {
+		return true;
+	}
+	if (pShaderConfig->options.mslOptions.emulate_sampler_reduction ||
+		pShaderConfig->options.mslOptions.emulate_sampler_lod_bias) {
+		char baseStem[512];
+		mvkShaderFileStem(baseStem, sizeof(baseStem), pShaderConfig, codeHash, /*includeSamplerSuffix=*/false);
+		n = snprintf(outSubstPath, outSubstPathSize, "%s/%s.metal", substDir, baseStem);
+		if (n > 0 && static_cast<size_t>(n) < outSubstPathSize && access(outSubstPath, R_OK) == 0) {
+			return true;
+		}
+	}
+	outSubstPath[0] = '\0';
+	return false;
 }
 
 MVKMTLFunction::MVKMTLFunction(id<MTLFunction> mtlFunc, const SPIRVToMSLConversionResultInfo scRslts, MTLSize tgSize) {
@@ -288,111 +371,331 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
 
 MVKMTLFunction MVKShaderLibrary::getMTLFunction(const VkSpecializationInfo* pSpecializationInfo,
 												VkPipelineCreationFeedback* pShaderFeedback,
-												MVKShaderModule* shaderModule) {
+												MVKShaderModule* shaderModule,
+												id<MTLLibrary>* pOutMTLLib,
+												MVKVulkanAPIDeviceObject* compileOwner,
+												bool failIfCompileRequired,
+												const char* entryPointNameOverride,
+												MVKDeferredCompileDiagnostics* pOutDeferredDiag,
+												MTLFunctionConstantValues** pOutBaseFCValues) {
+	if (pOutBaseFCValues) { *pOutBaseFCValues = nil; }
 
-	if ( !_mtlLibrary ) { return MVKMTLFunctionNull; }
+	auto clearInvalidStageFeedback = [&]() {
+		if (pShaderFeedback) {
+			pShaderFeedback->flags = 0;
+			pShaderFeedback->duration = 0;
+		}
+	};
 
+	if ( !_mtlLibrary ) {
+		clearInvalidStageFeedback();
+		return MVKMTLFunctionNull;
+	}
+
+	MVKShaderLibrary* targetLib = this;
 	id<MTLLibrary> lib = _mtlLibrary;
+	MVKVulkanAPIDeviceObject* ownerSnap = _owner.load(std::memory_order_acquire);
+	MVKPipelineCacheLoadCompileSink* nullOwnerSink = (!ownerSnap && !compileOwner && _device)
+		? new MVKPipelineCacheLoadCompileSink(_device)
+		: nullptr;
+	struct NullOwnerSinkGuard {
+		MVKPipelineCacheLoadCompileSink* sink;
+		~NullOwnerSinkGuard() { if (sink) { sink->destroy(); } }
+	} nullOwnerGuard{nullOwnerSink};
+	MVKVulkanAPIDeviceObject* fallbackOwner = ownerSnap ? ownerSnap : static_cast<MVKVulkanAPIDeviceObject*>(nullOwnerSink);
+	MVKVulkanAPIDeviceObject* specOwner = compileOwner ? compileOwner : fallbackOwner;
+	bool dirtyOwner = false;
 
 	// If specialization happens on constants mapped to macro, find or compile a library variant
 	// with proper macro definition instead of the "generic" library
-	if (pSpecializationInfo && _maySpecializeWithMacro) {
-		// Create the list of macro-value mapping
+	if (pSpecializationInfo && pSpecializationInfo->pMapEntries && pSpecializationInfo->pData && _maySpecializeWithMacro) {
 		vector<pair<uint32_t, MVKShaderMacroValue>> spec_list;
+		MVKSmallVector<uint32_t, 16> seenMacroIDs;
 		for (uint32_t specIdx = 0; specIdx < pSpecializationInfo->mapEntryCount; specIdx++) {
 			const VkSpecializationMapEntry* pMapEntry = &pSpecializationInfo->pMapEntries[specIdx];
 			uint32_t const_id = pMapEntry->constantID;
+			if (_shaderConversionResultInfo.specializationMacros.find(const_id) == _shaderConversionResultInfo.specializationMacros.end()) {
+				continue;
+			}
+			bool alreadySeen = false;
+			for (uint32_t seenID : seenMacroIDs) {
+				if (seenID == const_id) { alreadySeen = true; break; }
+			}
+			if (alreadySeen) { continue; }
+			seenMacroIDs.push_back(const_id);
+			if (pMapEntry->size == 0 ||
+				pMapEntry->offset > pSpecializationInfo->dataSize ||
+				pMapEntry->size > (pSpecializationInfo->dataSize - pMapEntry->offset)) {
+				continue;
+			}
 			MVKShaderMacroValue macro_value = {};
 			size_t size = min(pMapEntry->size, sizeof(macro_value.value));
-
-			memcpy(&macro_value.value, (char *)pSpecializationInfo->pData + pMapEntry->offset, size);
+			memcpy(&macro_value.value, static_cast<const char*>(pSpecializationInfo->pData) + pMapEntry->offset, size);
 			macro_value.size = size;
-			if (_shaderConversionResultInfo.specializationMacros.find(const_id) != _shaderConversionResultInfo.specializationMacros.end()) {
-				spec_list.push_back(make_pair(const_id, macro_value));
-			}
+			spec_list.push_back(make_pair(const_id, macro_value));
 		}
 
 		if (!spec_list.empty()) {
-			// Sort the specialization list before it is used as a key to index the variants
 			std::sort(spec_list.begin(), spec_list.end());
-			auto entry = _specializationVariants.find(spec_list);
-			if (entry != _specializationVariants.end()) {
-				lib = entry->second->_mtlLibrary;
-			} else {
-				MVKShaderLibrary *new_mvklib = new MVKShaderLibrary(_owner, _shaderConversionResultInfo, _compressedMSL, &spec_list);
-				_specializationVariants[spec_list] = new_mvklib;
-				lib = new_mvklib->_mtlLibrary;
+			bool foundVariant = false;
+			{
+				std::lock_guard<std::mutex> specLock(_specializationLock);
+				auto entry = _specializationVariants.find(spec_list);
+				if (entry != _specializationVariants.end()) {
+					targetLib = entry->second;
+					lib = targetLib->_mtlLibrary;
+					foundVariant = true;
+				}
+			}
+			if (!foundVariant) {
+				if (pShaderFeedback) { mvkDisableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
+				if (failIfCompileRequired) {
+					clearInvalidStageFeedback();
+					return MVKMTLFunctionNull;
+				}
+				MVKShaderLibrary* new_mvklib = new MVKShaderLibrary(ownerSnap ? ownerSnap : specOwner, _shaderConversionResultInfo, _compressedMSL, &spec_list, specOwner, pOutDeferredDiag);
+				if (!ownerSnap) { new_mvklib->setOwner(nullptr); }
+				if (!new_mvklib->hasValidMTLLibrary()) {
+					new_mvklib->destroy();
+					clearInvalidStageFeedback();
+					return MVKMTLFunctionNull;
+				}
+				MVKShaderLibrary* duplicateLib = nullptr;
+				{
+					std::lock_guard<std::mutex> specLock(_specializationLock);
+					auto entry = _specializationVariants.find(spec_list);
+					if (entry != _specializationVariants.end()) {
+						targetLib = entry->second;
+						lib = targetLib->_mtlLibrary;
+						duplicateLib = new_mvklib;
+					} else {
+						_specializationVariants[spec_list] = new_mvklib;
+						targetLib = new_mvklib;
+						lib = targetLib->_mtlLibrary;
+						dirtyOwner = true;
+					}
+				}
+				if (duplicateLib) { duplicateLib->destroy(); }
 			}
 		}
 	}
 
+	if (pOutMTLLib) { *pOutMTLLib = lib; }
 
-	@synchronized (getMTLDevice()) {
-		@autoreleasepool {
-			NSString* mtlFuncName = @(_shaderConversionResultInfo.entryPoint.mtlFunctionName.c_str());
+	const bool holdDevLock = false;
+	const bool noHydrateLock = false;
+	const bool noFCCacheControl = false;
+	const char* epCStr = (entryPointNameOverride && *entryPointNameOverride)
+		? entryPointNameOverride
+		: _shaderConversionResultInfo.entryPoint.mtlFunctionName.c_str();
 
-			uint64_t startTime = pShaderFeedback ? mvkGetTimestamp() : getPerformanceTimestamp();
-			id<MTLFunction> mtlFunc = [[lib newFunctionWithName: mtlFuncName] autorelease];
-			addPerformanceInterval(getPerformanceStats().shaderCompilation.functionRetrieval, startTime);
-			if (pShaderFeedback) {
-				if (mtlFunc) {
-					mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+	MVKMTLFunction outFn = MVKMTLFunctionNull;
+	@autoreleasepool {
+		NSString* mtlFuncName = @(epCStr);
+
+		uint64_t startTime = pShaderFeedback ? mvkGetTimestamp() : getPerformanceTimestamp();
+		id<MTLFunction> mtlFunc = nil;
+		MVKSmallVector<MVKReflectedFunctionConstant, 16> reflectedFCs;
+		@synchronized (getMTLDevice()) {
+			mtlFunc = [[lib newFunctionWithName: mtlFuncName] autorelease];
+			NSArray<MTLFunctionConstant*>* mtlFCs = mtlFunc ? mtlFunc.functionConstantsDictionary.allValues : nil;
+			mvkSnapshotReflectedFunctionConstants(mtlFCs, reflectedFCs);
+		}
+		addPerformanceInterval(getPerformanceStats().shaderCompilation.functionRetrieval, startTime);
+		if (pShaderFeedback) {
+			pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime);
+		}
+
+		bool didSpecializeFunction = false;
+		bool didHitFuncCache = false;
+		bool didPreLabelFunc = false;
+		MTLFunctionConstantValues* baseFCVals = nil;
+		if (mtlFunc && !reflectedFCs.empty()) {
+			MTLFunctionConstantValues* mtlFCVals = [[MTLFunctionConstantValues new] autorelease];
+			std::string canonicalFCKey;
+			mvkPopulateMTLFunctionConstantValues(
+				reflectedFCs,
+				pSpecializationInfo ? pSpecializationInfo->pMapEntries : nullptr,
+				pSpecializationInfo ? pSpecializationInfo->mapEntryCount : 0,
+				pSpecializationInfo ? pSpecializationInfo->pData : nullptr,
+				pSpecializationInfo ? pSpecializationInfo->dataSize : 0,
+				mtlFCVals,
+				&canonicalFCKey,
+				epCStr,
+				UINT32_MAX,
+				nullptr,
+				MVKArrayRef<const mvk::SPIRVToMSLSamplerRecordFC>(
+					targetLib->_shaderConversionResultInfo.samplerRecordFCs.data(),
+					targetLib->_shaderConversionResultInfo.samplerRecordFCs.size()));
+			baseFCVals = mtlFCVals;
+
+			bool wasFCSpecialized = true;
+			id<MTLFunction> cachedFunc = nil;
+			if (!noFCCacheControl) {
+				std::lock_guard<std::mutex> specLock(targetLib->_specializationLock);
+				wasFCSpecialized = (targetLib->_specializedFunctionKeys.find(canonicalFCKey) != targetLib->_specializedFunctionKeys.end());
+				if (wasFCSpecialized && !noHydrateLock) {
+					auto fnIt = targetLib->_cachedSpecializedFunctions.find(canonicalFCKey);
+					if (fnIt != targetLib->_cachedSpecializedFunctions.end()) {
+						cachedFunc = [fnIt->second retain];
+					}
 				}
-				pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime);
+			}
+			if (!wasFCSpecialized) {
+				if (pShaderFeedback) {
+					mvkDisableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+				}
+				if (failIfCompileRequired) {
+					clearInvalidStageFeedback();
+					if (dirtyOwner) { notifyOwnerDirty(); }
+					return MVKMTLFunctionNull;
+				}
 			}
 
-			if (mtlFunc) {
-				// If the Metal function expects to be specialized, populate Metal function constant values from
-				// the Vulkan specialization info, and compile a specialized Metal function, otherwise simply use
-				// the unspecialized Metal function.
-				NSArray<MTLFunctionConstant*>* mtlFCs = mtlFunc.functionConstantsDictionary.allValues;
-				if (mtlFCs.count > 0) {
-					// The Metal shader contains function constants and expects to be specialized.
-					// Populate the Metal function constant values from the Vulkan specialization info.
-					MTLFunctionConstantValues* mtlFCVals = [[MTLFunctionConstantValues new] autorelease];
-					if (pSpecializationInfo) {
-						// Iterate through the provided Vulkan specialization entries, and populate the
-						// Metal function constant value that matches the Vulkan specialization constantID.
-						for (uint32_t specIdx = 0; specIdx < pSpecializationInfo->mapEntryCount; specIdx++) {
-							const VkSpecializationMapEntry* pMapEntry = &pSpecializationInfo->pMapEntries[specIdx];
-							for (MTLFunctionConstant* mfc in mtlFCs) {
-								if (mfc.index == pMapEntry->constantID) {
-									[mtlFCVals setConstantValue: ((char*)pSpecializationInfo->pData + pMapEntry->offset)
-														   type: mfc.type
-														atIndex: mfc.index];
-									break;
-								}
-							}
-						}
-					}
-
-					// Compile the specialized Metal function, and use it instead of the unspecialized Metal function.
-					MVKFunctionSpecializer fs(_owner);
+			if (cachedFunc) {
+				mtlFunc = [cachedFunc autorelease];
+				didHitFuncCache = true;
+			} else {
+				auto runSpecializer = [&](MVKDeferredCompileDiagnostics* diag) {
+					MVKFunctionSpecializer* fs = new MVKFunctionSpecializer(specOwner);
 					if (pShaderFeedback) {
 						startTime = mvkGetTimestamp();
 					}
-					mtlFunc = [fs.newMTLFunction(lib, mtlFuncName, mtlFCVals) autorelease];
+					mtlFunc = [fs->newMTLFunction(lib, mtlFuncName, mtlFCVals, diag) autorelease];
+					fs->destroy();
 					if (pShaderFeedback) {
 						pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime);
 					}
+				};
+				bool didSpecialize = false;
+				std::shared_ptr<MVKShaderLibraryHydrationGate> gate = targetLib->_hydrationGate;
+				if (holdDevLock) {
+					MVKDeferredCompileDiagnostics holdDiag;
+					@synchronized (getMTLDevice()) {
+						runSpecializer(&holdDiag);
+					}
+					didSpecialize = true;
+					didSpecializeFunction = true;
+					if (pOutDeferredDiag) {
+						pOutDeferredDiag->appendFrom(holdDiag);
+					} else {
+						holdDiag.emit();
+					}
+				} else if (gate && !gate->hydrated.load(std::memory_order_acquire)) {
+					if (!noHydrateLock) {
+						MVKDeferredCompileDiagnostics hydrateDiag;
+						{
+							std::lock_guard<std::mutex> hydrateLock(gate->lock);
+							if (!gate->hydrated.load(std::memory_order_relaxed)) {
+								runSpecializer(&hydrateDiag);
+								didSpecialize = true;
+								didSpecializeFunction = true;
+								if (mtlFunc) {
+									gate->hydrated.store(true, std::memory_order_release);
+								}
+							}
+						}
+						if (pOutDeferredDiag) {
+							pOutDeferredDiag->appendFrom(hydrateDiag);
+						} else {
+							hydrateDiag.emit();
+						}
+					} else {
+						uint32_t cur = gate->unhydratedInFlight.fetch_add(1, std::memory_order_acq_rel) + 1;
+						uint32_t prevMax = gate->maxConcurrentUnhydrated.load(std::memory_order_relaxed);
+						while (cur > prevMax &&
+							   !gate->maxConcurrentUnhydrated.compare_exchange_weak(prevMax, cur, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+						runSpecializer(pOutDeferredDiag);
+						didSpecialize = true;
+						didSpecializeFunction = true;
+						uint32_t peak = gate->maxConcurrentUnhydrated.load(std::memory_order_acquire);
+						gate->unhydratedInFlight.fetch_sub(1, std::memory_order_acq_rel);
+						if (mtlFunc) {
+							gate->hydrated.store(true, std::memory_order_release);
+						}
+						if (peak > 1) {
+							char msg[160];
+							snprintf(msg, sizeof(msg),
+									 "SPECCOMP-UNHYDRATED-STAMPEDE: %u threads concurrently specialized unhydrated MTLLibrary.", peak);
+							specOwner->setConfigurationResult(VK_ERROR_INITIALIZATION_FAILED);
+							if (pOutDeferredDiag) {
+								pOutDeferredDiag->recordDiagnostic(specOwner, false, msg);
+							} else {
+								specOwner->reportError(VK_ERROR_INITIALIZATION_FAILED, "%s", msg);
+							}
+							clearInvalidStageFeedback();
+							if (dirtyOwner) { notifyOwnerDirty(); }
+							return MVKMTLFunctionNull;
+						}
+					}
+				}
+				if (!didSpecialize) {
+					runSpecializer(pOutDeferredDiag);
+					didSpecializeFunction = true;
+				}
+				if (mtlFunc && !noFCCacheControl) {
+					// Pre-publish label strictly BEFORE inserting into _cachedSpecializedFunctions
+					// so shared cached MTLFunction.label is immutable after publication.
+					NSString* dbName = shaderModule ? shaderModule->copyDebugName() : nil;
+					if (!dbName && ownerSnap) { dbName = ownerSnap->copyDebugName(); }
+					if (ownerSnap) { ownerSnap->setMetalObjectLabel(mtlFunc, dbName); }
+					else if (_device) { _device->setMetalObjectLabel(mtlFunc, dbName); }
+					[dbName release];
+					didPreLabelFunc = true;
+
+					std::lock_guard<std::mutex> specLock(targetLib->_specializationLock);
+					auto ins = targetLib->_specializedFunctionKeys.insert(canonicalFCKey);
+					if (ins.second) {
+						dirtyOwner = true;
+					}
+					if (!noHydrateLock &&
+						targetLib->_cachedSpecializedFunctions.size() < kMaxCachedSpecializedFunctions &&
+						targetLib->_cachedSpecializedFunctions.find(canonicalFCKey) == targetLib->_cachedSpecializedFunctions.end()) {
+						targetLib->_cachedSpecializedFunctions.emplace(canonicalFCKey, [mtlFunc retain]);
+					}
 				}
 			}
-
-			// Set the debug name. First try name of shader module, otherwise try name of owner.
-			NSString* dbName = shaderModule->getDebugName();
-			if ( !dbName ) { dbName = _owner->getDebugName(); }
-			_owner->setMetalObjectLabel(mtlFunc, dbName);
-
-			auto& wgSize = _shaderConversionResultInfo.entryPoint.workgroupSize;
-			return MVKMTLFunction(mtlFunc, _shaderConversionResultInfo, MTLSizeMake(getWorkgroupDimensionSize(wgSize.width, pSpecializationInfo),
-																					getWorkgroupDimensionSize(wgSize.height, pSpecializationInfo),
-																					getWorkgroupDimensionSize(wgSize.depth, pSpecializationInfo)));
 		}
-	}
-}
 
-void MVKShaderLibrary::setEntryPointName(string& funcName) {
-	_shaderConversionResultInfo.entryPoint.mtlFunctionName = funcName;
+		if (!mtlFunc) {
+			clearInvalidStageFeedback();
+			if (dirtyOwner) { notifyOwnerDirty(); }
+			return MVKMTLFunctionNull;
+		}
+		if (pOutBaseFCValues && baseFCVals) {
+			*pOutBaseFCValues = [baseFCVals copy];
+		}
+		if (pShaderFeedback) {
+			mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+		}
+
+		if (!didHitFuncCache && !didPreLabelFunc && (didSpecializeFunction || mtlFunc.label == nil)) {
+			NSString* dbName = shaderModule ? shaderModule->copyDebugName() : nil;
+			if (!dbName && ownerSnap) { dbName = ownerSnap->copyDebugName(); }
+			if (ownerSnap) { ownerSnap->setMetalObjectLabel(mtlFunc, dbName); }
+			else if (_device) { _device->setMetalObjectLabel(mtlFunc, dbName); }
+			[dbName release];
+		}
+
+		SPIRVToMSLConversionResultInfo resultInfo = _shaderConversionResultInfo;
+		if (entryPointNameOverride && *entryPointNameOverride) {
+			resultInfo.entryPoint.mtlFunctionName = entryPointNameOverride;
+		}
+		if (_hasDirectWorkgroupSize.load(std::memory_order_acquire)) {
+			resultInfo.entryPoint.workgroupSize.width.size = _directWorkgroupSizeX.load(std::memory_order_relaxed);
+			resultInfo.entryPoint.workgroupSize.height.size = _directWorkgroupSizeY.load(std::memory_order_relaxed);
+			resultInfo.entryPoint.workgroupSize.depth.size = _directWorkgroupSizeZ.load(std::memory_order_relaxed);
+		}
+		auto& wgSize = resultInfo.entryPoint.workgroupSize;
+		outFn = MVKMTLFunction(mtlFunc, resultInfo, MTLSizeMake(getWorkgroupDimensionSize(wgSize.width, pSpecializationInfo),
+																getWorkgroupDimensionSize(wgSize.height, pSpecializationInfo),
+																getWorkgroupDimensionSize(wgSize.depth, pSpecializationInfo)));
+	}
+
+	if (dirtyOwner) {
+		notifyOwnerDirty();
+	}
+	return outFn;
 }
 
 void MVKShaderLibrary::setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z) {
@@ -418,34 +721,55 @@ bool MVKShaderLibrary::decompressMSL(string& msl) {
 }
 
 MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
-								   const SPIRVToMSLConversionResult& conversionResult) :
+								   const SPIRVToMSLConversionResult& conversionResult,
+								   bool shouldCompressMSL,
+								   MVKVulkanAPIDeviceObject* compileErrorOwner,
+								   MVKDeferredCompileDiagnostics* pDeferredDiag) :
 	MVKBaseDeviceObject(owner->getDevice()),
 	_owner(owner),
-	_maySpecializeWithMacro(true) {
+	_maySpecializeWithMacro(shouldCompressMSL),
+	_hydrationGate(std::make_shared<MVKShaderLibraryHydrationGate>()) {
 
 	_shaderConversionResultInfo = conversionResult.resultInfo;
-	compressMSL(conversionResult.msl);
-	compileLibrary(conversionResult.msl);
+	if (shouldCompressMSL) { compressMSL(conversionResult.msl); }
+	compileLibrary(conversionResult.msl, nullptr, compileErrorOwner, pDeferredDiag);
 }
 
 MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
 								   const SPIRVToMSLConversionResultInfo& resultInfo,
 								   const MVKCompressor<std::string> compressedMSL,
-								   const vector<pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef) :
+								   const vector<pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef,
+								   MVKVulkanAPIDeviceObject* compileErrorOwner,
+								   MVKDeferredCompileDiagnostics* pDeferredDiag) :
 	MVKBaseDeviceObject(owner->getDevice()),
 	_owner(owner),
-	_maySpecializeWithMacro(specializationMacroDef == nullptr) {
+	_maySpecializeWithMacro(specializationMacroDef == nullptr),
+	_hydrationGate(std::make_shared<MVKShaderLibraryHydrationGate>()) {
 
 	_shaderConversionResultInfo = resultInfo;
 	_compressedMSL = compressedMSL;
 	string msl;
-	decompressMSL(msl);
-	compileLibrary(msl, specializationMacroDef);
+	if (!decompressMSL(msl)) {
+		_mtlLibrary = nil;
+		return;
+	}
+	compileLibrary(msl, specializationMacroDef, compileErrorOwner, pDeferredDiag);
 }
 
 void MVKShaderLibrary::compileLibrary(const string& msl,
-									  const vector<pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef) {
-	MVKShaderLibraryCompiler* slc = new MVKShaderLibraryCompiler(_owner);
+									  const vector<pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef,
+									  MVKVulkanAPIDeviceObject* compileErrorOwner,
+									  MVKDeferredCompileDiagnostics* pDeferredDiag) {
+	MVKVulkanAPIDeviceObject* ownerSnap = _owner.load(std::memory_order_acquire);
+	MVKPipelineCacheLoadCompileSink* nullOwnerSink = (!compileErrorOwner && !ownerSnap && _device)
+		? new MVKPipelineCacheLoadCompileSink(_device)
+		: nullptr;
+	struct NullOwnerSinkGuard {
+		MVKPipelineCacheLoadCompileSink* sink;
+		~NullOwnerSinkGuard() { if (sink) { sink->destroy(); } }
+	} nullOwnerGuard{nullOwnerSink};
+	MVKVulkanAPIDeviceObject* effOwner = compileErrorOwner ? compileErrorOwner : (ownerSnap ? ownerSnap : static_cast<MVKVulkanAPIDeviceObject*>(nullOwnerSink));
+	MVKShaderLibraryCompiler* slc = new MVKShaderLibraryCompiler(effOwner);
 	NSString* nsSrc = [[NSString alloc] initWithUTF8String: msl.c_str()];	// temp retained
 
 	// If specialization macro is used, translate the id to macro information and pass it to compiler
@@ -459,7 +783,8 @@ void MVKShaderLibrary::compileLibrary(const string& msl,
 		}
 	}
 
-	_mtlLibrary = slc->newMTLLibrary(nsSrc, _shaderConversionResultInfo, macro_def);	// retained
+	if (!_hydrationGate) { _hydrationGate = std::make_shared<MVKShaderLibraryHydrationGate>(); }
+	_mtlLibrary = slc->newMTLLibrary(nsSrc, _shaderConversionResultInfo, macro_def, pDeferredDiag);	// retained
 	[nsSrc release];														// release temp string
 	slc->destroy();
 }
@@ -469,7 +794,8 @@ MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
                                    size_t mslCompiledCodeLength) :
 	MVKBaseDeviceObject(owner->getDevice()),
 	_owner(owner),
-	_maySpecializeWithMacro(false) {
+	_maySpecializeWithMacro(false),
+	_hydrationGate(std::make_shared<MVKShaderLibraryHydrationGate>()) {
 
     uint64_t startTime = getPerformanceTimestamp();
     @autoreleasepool {
@@ -478,7 +804,10 @@ MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
                                                         NULL,
                                                         DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         NSError* err = nil;
-        _mtlLibrary = [getMTLDevice() newLibraryWithData: shdrData error: &err];    // retained
+        auto mtlDev = getMTLDevice();
+        @synchronized (mtlDev) {
+            _mtlLibrary = [mtlDev newLibraryWithData: shdrData error: &err];    // retained
+        }
         handleCompilationError(err, "Compiled shader module creation");
         [shdrData release];
     }
@@ -487,24 +816,116 @@ MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
 
 MVKShaderLibrary::MVKShaderLibrary(const MVKShaderLibrary& other) :
 	MVKBaseDeviceObject(other._device),
-	_owner(other._owner),
-	_maySpecializeWithMacro(other._maySpecializeWithMacro),
-	_specializationVariants(other._specializationVariants) {
+	_owner(nullptr),
+	_mtlLibrary(nil),
+	_maySpecializeWithMacro(false) {
 
-	_mtlLibrary = [other._mtlLibrary retain];
+	std::lock_guard<std::mutex> otherLock(other._specializationLock);
+	_owner.store(other._owner.load(std::memory_order_acquire), std::memory_order_release);
+	_maySpecializeWithMacro = other._maySpecializeWithMacro;
+	@synchronized (getMTLDevice()) { _mtlLibrary = [other._mtlLibrary retain]; }
+	_hydrationGate = other._hydrationGate ? other._hydrationGate : std::make_shared<MVKShaderLibraryHydrationGate>();
+	if (other._hasDirectWorkgroupSize.load(std::memory_order_acquire)) {
+		_directWorkgroupSizeX.store(other._directWorkgroupSizeX.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		_directWorkgroupSizeY.store(other._directWorkgroupSizeY.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		_directWorkgroupSizeZ.store(other._directWorkgroupSizeZ.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		_hasDirectWorkgroupSize.store(true, std::memory_order_release);
+	}
 	_shaderConversionResultInfo = other._shaderConversionResultInfo;
 	_compressedMSL = other._compressedMSL;
+	_specializedFunctionKeys = other._specializedFunctionKeys;
+
+	for (const auto& item : other._specializationVariants) {
+		if (item.second && item.second->hasValidMTLLibrary()) {
+			_specializationVariants[item.first] = new MVKShaderLibrary(*item.second);
+		}
+	}
 }
 
-MVKShaderLibrary& MVKShaderLibrary::operator=(const MVKShaderLibrary& other) {
-	if (_mtlLibrary != other._mtlLibrary) {
-		[_mtlLibrary release];
-		_mtlLibrary = [other._mtlLibrary retain];
+void MVKShaderLibrary::setOwner(MVKVulkanAPIDeviceObject* owner) {
+	std::lock_guard<std::mutex> specLock(_specializationLock);
+	_owner.store(owner, std::memory_order_release);
+	for (auto& item : _specializationVariants) {
+		if (item.second) { item.second->setOwner(owner); }
 	}
-	_owner = other._owner;
-	_shaderConversionResultInfo = other._shaderConversionResultInfo;
-	_compressedMSL = other._compressedMSL;
-	return *this;
+}
+
+void MVKShaderLibrary::notifyOwnerDirty() {
+	MVKVulkanAPIDeviceObject* ownerSnap = _owner.load(std::memory_order_acquire);
+	if (ownerSnap && ownerSnap->getVkObjectType() == VK_OBJECT_TYPE_PIPELINE_CACHE) {
+		static_cast<MVKPipelineCache*>(ownerSnap)->markDirtySynchronized();
+	}
+}
+
+std::vector<std::string> MVKShaderLibrary::getSpecializedFunctionKeysSnapshot() const {
+	std::lock_guard<std::mutex> specLock(_specializationLock);
+	return std::vector<std::string>(_specializedFunctionKeys.begin(), _specializedFunctionKeys.end());
+}
+
+void MVKShaderLibrary::restoreSpecializedFunctionKeys(const std::vector<std::string>& keys) {
+	if (keys.empty()) { return; }
+	std::lock_guard<std::mutex> specLock(_specializationLock);
+	_specializedFunctionKeys.insert(keys.begin(), keys.end());
+}
+
+void MVKShaderLibrary::mergeSpecializationsFrom(const MVKShaderLibrary& other) {
+	if (&other == this) { return; }
+	using MacroKey = std::vector<std::pair<uint32_t, MVKShaderMacroValue>>;
+	std::set<MacroKey> existingMacros;
+	{
+		std::lock_guard<std::mutex> selfLock(_specializationLock);
+		for (const auto& kv : _specializationVariants) {
+			existingMacros.insert(kv.first);
+		}
+	}
+	std::vector<std::string> otherFCKeys;
+	std::vector<std::pair<MacroKey, MVKShaderLibrary*>> newClones;
+	std::vector<std::pair<MacroKey, std::vector<std::string>>> overlapMacroFCKeys;
+	{
+		std::lock_guard<std::mutex> otherLock(other._specializationLock);
+		otherFCKeys.assign(other._specializedFunctionKeys.begin(), other._specializedFunctionKeys.end());
+		for (const auto& kv : other._specializationVariants) {
+			if (!kv.second || !kv.second->hasValidMTLLibrary()) { continue; }
+			if (existingMacros.find(kv.first) == existingMacros.end()) {
+				newClones.emplace_back(kv.first, new MVKShaderLibrary(*kv.second));
+			} else {
+				std::vector<std::string> subKeys = kv.second->getSpecializedFunctionKeysSnapshot();
+				if (!subKeys.empty()) {
+					overlapMacroFCKeys.emplace_back(kv.first, std::move(subKeys));
+				}
+			}
+		}
+	}
+	MVKVulkanAPIDeviceObject* selfOwner = _owner.load(std::memory_order_acquire);
+	for (auto& cp : newClones) {
+		cp.second->setOwner(selfOwner);
+	}
+	std::vector<MVKShaderLibrary*> raceLosers;
+	{
+		std::lock_guard<std::mutex> selfLock(_specializationLock);
+		_specializedFunctionKeys.insert(otherFCKeys.begin(), otherFCKeys.end());
+		for (auto& cp : newClones) {
+			auto it = _specializationVariants.find(cp.first);
+			if (it == _specializationVariants.end()) {
+				_specializationVariants.emplace(std::move(cp.first), cp.second);
+			} else {
+				if (it->second) {
+					std::vector<std::string> subKeys = cp.second->getSpecializedFunctionKeysSnapshot();
+					it->second->restoreSpecializedFunctionKeys(subKeys);
+				}
+				raceLosers.push_back(cp.second);
+			}
+		}
+		for (const auto& ov : overlapMacroFCKeys) {
+			auto it = _specializationVariants.find(ov.first);
+			if (it != _specializationVariants.end() && it->second) {
+				it->second->restoreSpecializedFunctionKeys(ov.second);
+			}
+		}
+	}
+	for (MVKShaderLibrary* loser : raceLosers) {
+		loser->destroy();
+	}
 }
 
 // If err object is nil, the compilation succeeded without any warnings.
@@ -516,17 +937,42 @@ void MVKShaderLibrary::handleCompilationError(NSError* err, const char* opDesc) 
     if (_mtlLibrary) {
         MVKLogInfo("%s succeeded with warnings (Error code %li):\n%s", opDesc, (long)err.code, err.localizedDescription.UTF8String);
     } else {
-		_owner->setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
-												   "%s failed (Error code %li):\n%s",
-												   opDesc, (long)err.code,
-												   err.localizedDescription.UTF8String));
+		VkResult errRslt = reportError(VK_ERROR_INITIALIZATION_FAILED,
+									   "%s failed (Error code %li):\n%s",
+									   opDesc, (long)err.code,
+									   err.localizedDescription.UTF8String);
+		if (MVKVulkanAPIDeviceObject* ownerSnap = _owner.load(std::memory_order_acquire)) {
+			ownerSnap->setConfigurationResult(errRslt);
+		}
     }
 }
 
 MVKShaderLibrary::~MVKShaderLibrary() {
-	[_mtlLibrary release];
+	if (_mtlLibrary) {
+		@synchronized (getMTLDevice()) {
+			[_mtlLibrary release];
+		}
+	}
 
-	for (auto& item: _specializationVariants) {
+	MVKSmallVector<id<MTLFunction>, 8> cachedFuncs;
+	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary*> variants;
+	{
+		std::lock_guard<std::mutex> specLock(_specializationLock);
+		variants.swap(_specializationVariants);
+		cachedFuncs.reserve(_cachedSpecializedFunctions.size());
+		for (auto& kv : _cachedSpecializedFunctions) {
+			if (kv.second) { cachedFuncs.push_back(kv.second); }
+		}
+		_cachedSpecializedFunctions.clear();
+	}
+	if (!cachedFuncs.empty()) {
+		@synchronized (getMTLDevice()) {
+			for (id<MTLFunction> fn : cachedFuncs) {
+				[fn release];
+			}
+		}
+	}
+	for (auto& item: variants) {
 		delete item.second;
 	}
 }
@@ -538,17 +984,23 @@ MVKShaderLibrary::~MVKShaderLibrary() {
 MVKShaderLibrary* MVKShaderLibraryCache::getShaderLibrary(SPIRVToMSLConversionConfiguration* pShaderConfig,
 														  MVKShaderModule* shaderModule, MVKPipeline* pipeline,
 														  bool* pWasAdded, VkPipelineCreationFeedback* pShaderFeedback,
-														  uint64_t startTime) {
+														  uint64_t startTime,
+														  MVKVulkanAPIDeviceObject* compileErrorOwner,
+														  MVKDeferredCompileDiagnostics* pDeferredDiag) {
 	bool wasAdded = false;
 	MVKShaderLibrary* shLib = findShaderLibrary(pShaderConfig, pShaderFeedback, startTime);
-	if ( !shLib && !pipeline->shouldFailOnPipelineCompileRequired() ) {
+	if ( !shLib && !(pipeline && pipeline->shouldFailOnPipelineCompileRequired()) ) {
+		MVKAssert(_owner != shaderModule || pipeline != nullptr,
+				  "MVKShaderModule::_shaderLibraryCache requires non-null pipeline to avoid re-entering _accessLock.");
 		SPIRVToMSLConversionResult conversionResult;
-		if (shaderModule->convert(pShaderConfig, conversionResult)) {
-			shLib = addShaderLibrary(pShaderConfig, conversionResult);
+		if (shaderModule->convert(pShaderConfig, conversionResult, pipeline == nullptr)) {
+			shLib = addShaderLibrary(pShaderConfig, conversionResult,
+									 compileErrorOwner ? compileErrorOwner : static_cast<MVKVulkanAPIDeviceObject*>(pipeline),
+									 pDeferredDiag);
 			if (pShaderFeedback) {
 				pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime);
 			}
-			wasAdded = true;
+			wasAdded = (shLib != nullptr);
 		}
 	}
 
@@ -577,8 +1029,14 @@ MVKShaderLibrary* MVKShaderLibraryCache::findShaderLibrary(SPIRVToMSLConversionC
 
 // Adds and returns a new shader library configured from the specified conversion configuration.
 MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConversionConfiguration* pShaderConfig,
-														  const SPIRVToMSLConversionResult& conversionResult) {
-	MVKShaderLibrary* shLib = new MVKShaderLibrary(_owner, conversionResult);
+														  const SPIRVToMSLConversionResult& conversionResult,
+														  MVKVulkanAPIDeviceObject* compileErrorOwner,
+														  MVKDeferredCompileDiagnostics* pDeferredDiag) {
+	MVKShaderLibrary* shLib = new MVKShaderLibrary(_owner, conversionResult, true, compileErrorOwner, pDeferredDiag);
+	if (!shLib->hasValidMTLLibrary()) {
+		shLib->destroy();
+		return nullptr;
+	}
 	_shaderLibraries.emplace_back(*pShaderConfig, shLib);
 	return shLib;
 }
@@ -586,8 +1044,23 @@ MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConver
 // Adds and returns a new shader library configured from contents read from a pipeline cache.
 MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConversionConfiguration* pShaderConfig,
 														  const SPIRVToMSLConversionResultInfo& resultInfo,
-														  const MVKCompressor<std::string> compressedMSL) {
-	MVKShaderLibrary* shLib = new MVKShaderLibrary(_owner, resultInfo, compressedMSL);
+														  const MVKCompressor<std::string> compressedMSL,
+														  MVKVulkanAPIDeviceObject* compileErrorOwner,
+														  MVKDeferredCompileDiagnostics* pDeferredDiag) {
+	MVKShaderLibrary* shLib = new MVKShaderLibrary(_owner, resultInfo, compressedMSL, nullptr, compileErrorOwner, pDeferredDiag);
+	if (!shLib->hasValidMTLLibrary()) {
+		shLib->destroy();
+		return nullptr;
+	}
+	_shaderLibraries.emplace_back(*pShaderConfig, shLib);
+	return shLib;
+}
+
+// Adds and takes ownership of a shader library that was constructed outside this cache,
+// so its Metal compile could run outside the cache lock.
+MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConversionConfiguration* pShaderConfig,
+														  MVKShaderLibrary* shLib) {
+	if (!shLib || !shLib->hasValidMTLLibrary()) { return nullptr; }
 	_shaderLibraries.emplace_back(*pShaderConfig, shLib);
 	return shLib;
 }
@@ -595,10 +1068,15 @@ MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConver
 // Merge another shader library cache with this one. Handle null input.
 void MVKShaderLibraryCache::merge(MVKShaderLibraryCache* other) {
 	if ( !other ) { return; }
-	for (auto& otherPair : other->_shaderLibraries) {
-		if ( !findShaderLibrary(&otherPair.first) ) {
-			_shaderLibraries.emplace_back(otherPair.first, new MVKShaderLibrary(*otherPair.second));
-			_shaderLibraries.back().second->_owner = _owner;
+	for (const auto& otherPair : other->_shaderLibraries) {
+		if (!otherPair.second || !otherPair.second->hasValidMTLLibrary()) { continue; }
+		SPIRVToMSLConversionConfiguration lookupCfg = otherPair.first;
+		if (MVKShaderLibrary* existing = findShaderLibrary(&lookupCfg)) {
+			existing->mergeSpecializationsFrom(*otherPair.second);
+		} else {
+			MVKShaderLibrary* cloned = new MVKShaderLibrary(*otherPair.second);
+			cloned->setOwner(_owner);
+			_shaderLibraries.emplace_back(otherPair.first, cloned);
 		}
 	}
 }
@@ -626,10 +1104,10 @@ std::vector<uint32_t> MVKShaderModule::getIOArraySizeSpecIDs(SPIRVToMSLConversio
 
 	std::vector<uint32_t> specIDs;
 	if (!_directMSLLibrary) {
-		const auto& spvVec = _spvConverter.getSPIRV();
-		if ( !spvVec.empty() ) {
+		auto spvSnap = getSPIRVSnapshotLocked();
+		if ( !spvSnap->empty() ) {
 			std::string errorLog;
-			if ( !mvk::getIOArraySizeSpecConstantIDs(spvVec, execModel, entryName, specIDs, errorLog) ) {
+			if ( !mvk::getIOArraySizeSpecConstantIDs(*spvSnap, execModel, entryName, specIDs, errorLog) ) {
 				specIDs.clear();   // scan failure keeps today's behavior (no bake)
 			}
 		}
@@ -646,7 +1124,8 @@ std::vector<MVKSPIRVSpecConstantDesc> MVKShaderModule::getSPIRVSpecConstantDescs
 
 	std::vector<MVKSPIRVSpecConstantDesc> descs;
 	if (!_directMSLLibrary) {
-		const std::vector<uint32_t>& words = _spvConverter.getSPIRV();
+		auto spvSnap = getSPIRVSnapshotLocked();
+		const std::vector<uint32_t>& words = *spvSnap;
 		if (words.size() >= 5 && words[0] == spv::MagicNumber) {
 			const uint32_t bound = words[3];
 			if (bound > 0 && bound <= (1u << 22)) {
@@ -1429,14 +1908,31 @@ MVKSamplerLoweringUsage MVKShaderModule::getSamplerLoweringUsage(spv::ExecutionM
 
 	MVKSamplerLoweringUsage usage;
 	if (!_directMSLLibrary) {
-		const auto& spvVec = _spvConverter.getSPIRV();
-		if (!spvVec.empty()) {
-			usage = mvkComputeSPIRVSamplerLoweringUsage(spvVec, execModel, entryPointName, texture1DAs2D, emulateCubeArray);
+		auto spvSnap = getSPIRVSnapshotLocked();
+		if (!spvSnap->empty()) {
+			usage = mvkComputeSPIRVSamplerLoweringUsage(*spvSnap, execModel, entryPointName, texture1DAs2D, emulateCubeArray);
 		}
 	}
 
 	_samplerLoweringUsageCache.push_back({ execModel, entryPointName, texture1DAs2D, emulateCubeArray, usage });
 	return usage;
+}
+
+static bool prepareCachedShaderDumpPath(const SPIRVToMSLConversionConfiguration* pShaderConfig,
+										size_t codeHash,
+										const char*& outDumpDir,
+										std::string& outPath) {
+	const char* dumpDir = mvkShaderDumpDir();
+	if (!dumpDir || !*dumpDir) { return false; }
+
+	char stem[512], path[PATH_MAX];
+	mvkShaderFileStem(stem, sizeof(stem), pShaderConfig, codeHash);
+	snprintf(path, sizeof(path), "%s/%s.metal", dumpDir, stem);
+	if (access(path, F_OK) == 0) { return false; }
+
+	outDumpDir = dumpDir;
+	outPath = path;
+	return true;
 }
 
 static bool mvkWriteDumpFileAtomic(const char* finalPath,
@@ -1472,6 +1968,26 @@ static void writeCachedShaderDump(const char* dumpDir,
 	mvkWriteDumpFileAtomic(path, kHeader, sizeof(kHeader) - 1, msl.data(), msl.size());
 }
 
+void MVKShaderModule::dumpCachedShaderLibrary(MVKShaderLibrary* mvkLib,
+											  const SPIRVToMSLConversionConfiguration* pShaderConfig,
+											  size_t codeHash) {
+	// MVK_CONFIG_SHADER_DUMP_DIR writes inside convert(), i.e. on CONVERSION only — so a warm app
+	// pipeline cache, where convert() never runs, produced NO file, and a capture leg could come
+	// back without the one kernel it was flown for (the conf's own note: "a warm pipeline cache
+	// that hits produces no file"). The cached MSL is what actually runs, so on a hit write THAT.
+	// Skipped when the file already exists — convert() wrote it this process, or an earlier hit
+	// did — so it costs one access() per lookup while armed and one cached-pointer test when not.
+	// The header line tells a reader which of the two sources a given file came from.
+	// conversion-only dump, under which a cache hit writes nothing.
+	const char* dumpDir = nullptr;
+	std::string path;
+	if (!mvkLib || !prepareCachedShaderDumpPath(pShaderConfig, codeHash, dumpDir, path)) { return; }
+
+	std::string msl;
+	if (!mvkLib->decompressMSL(msl)) { return; }
+	writeCachedShaderDump(dumpDir, path.c_str(), msl);
+}
+
 void MVKShaderModule::prepareShaderConfig(SPIRVToMSLConversionConfiguration* pShaderConfig,
 										  const VkSpecializationInfo* pSpecializationInfo) {
 	// the memory-model fences are the converter's default and stay on; the one funnel every
@@ -1487,79 +2003,413 @@ void MVKShaderModule::prepareShaderConfig(SPIRVToMSLConversionConfiguration* pSh
 	populateCanonicalFixedSpecConstants(pSpecializationInfo, false, pShaderConfig);
 }
 
-
-#pragma mark -
-#pragma mark MVKShaderModule
+bool MVKShaderModule::checkShaderSubstitute(const SPIRVToMSLConversionConfiguration* pShaderConfig,
+											std::string& outSubstPath) const {
+	char substPath[PATH_MAX];
+	if (mvkResolveShaderSubstitutePath(pShaderConfig, _key.codeHash, substPath, sizeof(substPath))) {
+		outSubstPath = substPath;
+		return true;
+	}
+	return false;
+}
 
 MVKMTLFunction MVKShaderModule::getMTLFunction(SPIRVToMSLConversionConfiguration* pShaderConfig,
 											   const VkSpecializationInfo* pSpecializationInfo,
 											   MVKPipeline* pipeline,
-											   VkPipelineCreationFeedback* pShaderFeedback) {
+											   VkPipelineCreationFeedback* pShaderFeedback,
+											   id<MTLLibrary>* pOutMTLLib,
+											   MVKVulkanAPIDeviceObject* compileErrorOwnerOverride,
+											   MTLFunctionConstantValues** pOutBaseFCValues) {
+	if (pOutBaseFCValues) { *pOutBaseFCValues = nil; }
+	prepareShaderConfig(pShaderConfig, pSpecializationInfo);
+
+	MVKVulkanAPIDeviceObject* errOwner = compileErrorOwnerOverride
+		? compileErrorOwnerOverride
+		: (pipeline ? static_cast<MVKVulkanAPIDeviceObject*>(pipeline)
+					: static_cast<MVKVulkanAPIDeviceObject*>(this));
+
+	const char* directEPName = nullptr;
 	MVKShaderLibrary* mvkLib = _directMSLLibrary;
 	if ( !mvkLib ) {
 		uint64_t startTime = pShaderFeedback ? mvkGetTimestamp() : getPerformanceTimestamp();
-		MVKPipelineCache* pipelineCache = pipeline->getPipelineCache();
+		// ⚠⚠ MVK_CONFIG_SHADER_SUBST_DIR MUST BYPASS THE APP'S PIPELINE CACHE — BUT ONLY
+		// FOR THE SHADERS IT ACTUALLY SUBSTITUTES.
+		// Substitution happens inside convert(), but a warm VkPipelineCache returns a
+		// ready-made library WITHOUT converting, so with a cache present the substitute
+		// silently never runs and the experiment reads as "the patch changed nothing" —
+		// which is exactly how this seam's first in-game trial produced no
+		// effect and no evidence.
+		// ⚠ The first fix bypassed the cache for EVERY shader, which made the whole
+		// menu-load set convert from scratch at once and CRASHED the game before the
+		// patched kernel was ever reached. Scope it: only a module with a substitute file
+		// on disk skips the cache; everything else keeps the app's warm cache and normal
+		// load time. One stat() per shader module, on substitution runs only.
+		// ⚠ previously (by design): this block also appended a `HIT `/`miss` line to
+		// `<substDir>/.considered.log` for EVERY module lookup — an fopen/fprintf/fclose per
+		// lookup, unconditional whenever the seam was armed, which is a real cost on a path
+		// the game walks 1,770 distinct shaders deep (273,862 lines / 8.7 MB accumulated in
+		// a container environment). It answered one narrow question — "is the driver even looking
+		// for this hash?" — which matters only when a warm app pipeline cache means convert()
+		// never runs, so neither the dump nor the `.applied` marker appears and "did not
+		// fire" and "was never considered" look identical. If that question returns, put the
+		// write back behind its OWN env arm (never unconditional), and re-run the
+		// `substitution leaves no unarmed readback` gate, which exists to catch a silent
+		// reintroduction.
+		MVKPipelineCache* pipelineCache = pipeline ? pipeline->getPipelineCache() : nullptr;
+		std::string substPath;
+		if (checkShaderSubstitute(pShaderConfig, substPath)) {
+			if (pipeline && pipeline->getLayout() && pipeline->getLayout()->hasSamplerRecordBindings()) {
+				errOwner->setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
+					"MVK_CONFIG_SHADER_SUBST_DIR: refusing substitute %s because the pipeline layout uses sampler emulation records.",
+					substPath.c_str()));
+				return MVKMTLFunctionNull;
+			}
+			if (pipeline) { pipeline->markShaderSubstituteUsed(); }
+			pipelineCache = nullptr;
+		}
 		if (pipelineCache) {
-			mvkLib = pipelineCache->getShaderLibrary(pShaderConfig, this, pipeline, pShaderFeedback, startTime);
+			mvkLib = pipelineCache->getShaderLibrary(pShaderConfig, this, pipeline, pShaderFeedback, startTime, compileErrorOwnerOverride);
 		} else {
-			lock_guard<mutex> lock(_accessLock);
-			mvkLib = _shaderLibraryCache.getShaderLibrary(pShaderConfig, this, pipeline, nullptr, pShaderFeedback, startTime);
+			{
+				lock_guard<mutex> lock(_accessLock);
+				mvkLib = _shaderLibraryCache.findShaderLibrary(pShaderConfig, pShaderFeedback, startTime);
+			}
+			if (!mvkLib && !(pipeline && pipeline->shouldFailOnPipelineCompileRequired())) {
+				SPIRVToMSLConversionResult conversionResult;
+				if (convert(pShaderConfig, conversionResult, true)) {
+					MVKShaderLibrary* newLib = new MVKShaderLibrary(this, conversionResult, true, errOwner);
+					if (newLib->hasValidMTLLibrary()) {
+						lock_guard<mutex> lock(_accessLock);
+						MVKShaderLibrary* winLib = _shaderLibraryCache.findShaderLibrary(pShaderConfig, nullptr, getPerformanceTimestamp());
+						if (winLib) {
+							newLib->destroy();
+							mvkLib = winLib;
+						} else {
+							_shaderLibraryCache.addShaderLibrary(pShaderConfig, newLib);
+							mvkLib = newLib;
+						}
+					} else {
+						newLib->destroy();
+					}
+					if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime); }
+				}
+			}
 		}
 	} else {
-		mvkLib->setEntryPointName(pShaderConfig->options.entryPointName);
+		directEPName = pShaderConfig->options.entryPointName.c_str();
 		pShaderConfig->markAllInterfaceVarsAndResourcesUsed();
 	}
 
-	return mvkLib ? mvkLib->getMTLFunction(pSpecializationInfo, pShaderFeedback, this) : MVKMTLFunctionNull;
+	dumpCachedShaderLibrary(mvkLib, pShaderConfig, _key.codeHash);
+
+	return mvkLib ? mvkLib->getMTLFunction(pSpecializationInfo, pShaderFeedback, this, pOutMTLLib,
+										   errOwner,
+										   pipeline && pipeline->shouldFailOnPipelineCompileRequired(),
+										   directEPName, nullptr, pOutBaseFCValues)
+				  : MVKMTLFunctionNull;
+}
+
+MVKMTLFunction MVKShaderModule::getUncachedMTLFunction(SPIRVToMSLConversionConfiguration* pShaderConfig,
+													   const VkSpecializationInfo* pSpecializationInfo,
+													   MVKPipeline* pipeline,
+													   id<MTLLibrary>* pOutMTLLib,
+													   MTLFunctionConstantValues** pOutBaseFCValues) {
+	if (pOutBaseFCValues) { *pOutBaseFCValues = nil; }
+	prepareShaderConfig(pShaderConfig, pSpecializationInfo);
+
+	if (_directMSLLibrary) { return MVKMTLFunctionNull; }
+
+	std::string substPath;
+	if (checkShaderSubstitute(pShaderConfig, substPath)) {
+		if (!pipeline || (pipeline->getLayout() && pipeline->getLayout()->hasSamplerRecordBindings())) {
+			reportError(VK_ERROR_INITIALIZATION_FAILED,
+				"MVK_CONFIG_SHADER_SUBST_DIR: refusing substitute %s because the pipeline layout uses sampler emulation records.",
+				substPath.c_str());
+			return MVKMTLFunctionNull;
+		}
+		pipeline->markShaderSubstituteUsed();
+	}
+
+	SPIRVToMSLConversionResult conversionResult;
+	if (!convert(pShaderConfig, conversionResult, true)) {
+		return MVKMTLFunctionNull;
+	}
+
+	bool needMacroMSL = pSpecializationInfo &&
+						pSpecializationInfo->mapEntryCount > 0 &&
+						!conversionResult.resultInfo.specializationMacros.empty();
+	MVKShaderLibrary* localLib = new MVKShaderLibrary(&_twinCompileSink, conversionResult, needMacroMSL);
+	MVKMTLFunction fn = localLib->getMTLFunction(pSpecializationInfo, nullptr, nullptr, pOutMTLLib,
+												 nullptr, false, nullptr, nullptr, pOutBaseFCValues);
+	if (pOutMTLLib && *pOutMTLLib) {
+		*pOutMTLLib = [[*pOutMTLLib retain] autorelease];
+	}
+	localLib->destroy();
+	return fn;
+}
+
+MVKMTLFunction MVKShaderModule::getTwinMTLFunction(SPIRVToMSLConversionConfiguration* pShaderConfig,
+												   const VkSpecializationInfo* pSpecializationInfo,
+												   const std::shared_ptr<MVKLivePipelineCacheHandle>& liveCache,
+												   id<MTLLibrary>* pOutMTLLib,
+												   MTLFunctionConstantValues** pOutBaseFCValues) {
+	if (pOutBaseFCValues) { *pOutBaseFCValues = nil; }
+	if (_directMSLLibrary) { return MVKMTLFunctionNull; }
+
+	prepareShaderConfig(pShaderConfig, pSpecializationInfo);
+
+	std::string substPath;
+	if (checkShaderSubstitute(pShaderConfig, substPath)) {
+		reportError(VK_ERROR_INITIALIZATION_FAILED,
+			"MVK_CONFIG_SHADER_SUBST_DIR: refusing substitute %s because the pipeline layout uses sampler emulation records.",
+			substPath.c_str());
+		return MVKMTLFunctionNull;
+	}
+
+	bool hasLiveCacheHit = false;
+	MVKMTLFunction fn = MVKMTLFunctionNull;
+	if (liveCache) {
+		const char* dumpDir = nullptr;
+		std::string dumpPath;
+		std::string cachedDumpMSL;
+		prepareCachedShaderDumpPath(pShaderConfig, _key.codeHash, dumpDir, dumpPath);
+		MVKDeferredCompileDiagnostics twinDeferredDiag;
+		{
+			std::shared_lock<std::shared_mutex> lk(liveCache->lock);
+			if (MVKPipelineCache* livePC = liveCache->cache) {
+				hasLiveCacheHit = true;
+				uint64_t startTime = getPerformanceTimestamp();
+				MVKShaderLibrary* mvkLib = livePC->getShaderLibrary(pShaderConfig, this, nullptr, nullptr, startTime, &_twinCompileSink, &twinDeferredDiag);
+				if (mvkLib && !dumpPath.empty()) {
+					if (!mvkLib->decompressMSL(cachedDumpMSL)) {
+						cachedDumpMSL.clear();
+					}
+				}
+				fn = mvkLib ? mvkLib->getMTLFunction(pSpecializationInfo, nullptr, nullptr, pOutMTLLib, &_twinCompileSink, false, nullptr, &twinDeferredDiag, pOutBaseFCValues) : MVKMTLFunctionNull;
+				if (pOutMTLLib && *pOutMTLLib) {
+					*pOutMTLLib = [[*pOutMTLLib retain] autorelease];
+				}
+			}
+		}
+		twinDeferredDiag.emit();
+		if (hasLiveCacheHit) {
+			if (!cachedDumpMSL.empty()) {
+				writeCachedShaderDump(dumpDir, dumpPath.c_str(), cachedDumpMSL);
+			}
+			return fn;
+		}
+	}
+
+	if (false) {
+		mvkRecordTwinLibObs("uncached", false, false);
+		return getUncachedMTLFunction(pShaderConfig, pSpecializationInfo, nullptr, pOutMTLLib, pOutBaseFCValues);
+	}
+
+	const uint64_t startTime = getPerformanceTimestamp();
+	MVKShaderLibrary* resolvedLib = nullptr;
+	const char* obsEvent = nullptr;
+	bool obsIsHit = false;
+	bool cacheFull = false;
+	{
+		lock_guard<mutex> lock(_accessLock);
+		if (MVKShaderLibrary* mvkLib = _twinShaderLibraryCache.findShaderLibrary(pShaderConfig, nullptr, startTime)) {
+			resolvedLib = mvkLib;
+			_twinResolvesInFlight++;
+			retain();
+			obsEvent = "hit";
+			obsIsHit = true;
+		} else if (_twinShaderLibraryCache._shaderLibraries.size() >= kMaxTwinCachedShaderLibraries) {
+			cacheFull = true;
+		}
+	}
+
+	if (!resolvedLib) {
+		if (cacheFull) {
+			mvkRecordTwinLibObs("overflow", false, true);
+			return getUncachedMTLFunction(pShaderConfig, pSpecializationInfo, nullptr, pOutMTLLib, pOutBaseFCValues);
+		}
+
+		SPIRVToMSLConversionResult conversionResult;
+		if (!convert(pShaderConfig, conversionResult, true)) {
+			return MVKMTLFunctionNull;
+		}
+
+		MVKShaderLibrary* newLib = new MVKShaderLibrary(&_twinCompileSink, conversionResult, true);
+		if (!newLib->hasValidMTLLibrary()) {
+			newLib->destroy();
+			return MVKMTLFunctionNull;
+		}
+		MVKShaderLibrary* libToDestroy = nullptr;
+		{
+			lock_guard<mutex> lock(_accessLock);
+			if (MVKShaderLibrary* winLib = _twinShaderLibraryCache.findShaderLibrary(pShaderConfig, nullptr, getPerformanceTimestamp())) {
+				resolvedLib = winLib;
+				_twinResolvesInFlight++;
+				retain();
+				libToDestroy = newLib;
+				obsEvent = "racehit";
+				obsIsHit = true;
+			} else if (_twinShaderLibraryCache._shaderLibraries.size() < kMaxTwinCachedShaderLibraries) {
+				_twinShaderLibraryCache.addShaderLibrary(pShaderConfig, newLib);
+				resolvedLib = newLib;
+				_twinResolvesInFlight++;
+				retain();
+				obsEvent = "insert";
+				obsIsHit = false;
+			}
+		}
+		if (libToDestroy) {
+			libToDestroy->destroy();
+		}
+		if (!resolvedLib) {
+			// Concurrent overflow while compiling outside _accessLock: run one-shot and destroy without evicting.
+			mvkRecordTwinLibObs("overflow", false, true);
+			dumpCachedShaderLibrary(newLib, pShaderConfig, _key.codeHash);
+			fn = newLib->getMTLFunction(pSpecializationInfo, nullptr, nullptr, pOutMTLLib, &_twinCompileSink,
+										false, nullptr, nullptr, pOutBaseFCValues);
+			if (pOutMTLLib && *pOutMTLLib) {
+				*pOutMTLLib = [[*pOutMTLLib retain] autorelease];
+			}
+			newLib->destroy();
+			return fn;
+		}
+	}
+
+	mvkRecordTwinLibObs(obsEvent, obsIsHit, false);
+	dumpCachedShaderLibrary(resolvedLib, pShaderConfig, _key.codeHash);
+	fn = resolvedLib->getMTLFunction(pSpecializationInfo, nullptr, nullptr, pOutMTLLib, &_twinCompileSink,
+									 false, nullptr, nullptr, pOutBaseFCValues);
+	if (pOutMTLLib && *pOutMTLLib) {
+		*pOutMTLLib = [[*pOutMTLLib retain] autorelease];
+	}
+
+	MVKSmallVector<MVKShaderLibrary*, 8> deferredDestroyLibs;
+	{
+		lock_guard<mutex> lock(_accessLock);
+		assert(_twinResolvesInFlight > 0);
+		if (--_twinResolvesInFlight == 0 && !_deferredTwinDestroyLibs.empty()) {
+			for (MVKShaderLibrary* dLib : _deferredTwinDestroyLibs) {
+				deferredDestroyLibs.push_back(dLib);
+			}
+			_deferredTwinDestroyLibs.clear();
+		}
+	}
+	for (MVKShaderLibrary* dLib : deferredDestroyLibs) {
+		dLib->destroy();
+	}
+	release();
+	return fn;
 }
 
 bool MVKShaderModule::convert(SPIRVToMSLConversionConfiguration* pShaderConfig,
-							  SPIRVToMSLConversionResult& conversionResult) {
+							  SPIRVToMSLConversionResult& conversionResult,
+							  bool useLocalConverter) {
 	const auto& mvkCfg = getMVKConfig();
 	bool shouldLogCode = mvkCfg.debugMode;
 	bool shouldLogEstimatedGLSL = shouldLogCode && mvkCfg.shaderLogEstimatedGLSL;
 
+	// Share the immutable SPIR-V snapshot into a stack-local SPIRVToMSLConverter in O(1)
+	// under _accessLock -> _compressedSPIRVLock so concurrent convert() / trimUncompressedSPIRV()
+	// never race, and release all locks before converting or touching dump/substitute I/O.
+	SPIRVToMSLConverter localConverter;
+	SPIRVToMSLConverter* activeConverter = &localConverter;
+	localConverter.setSPIRV(getSPIRVSnapshot());
+	(void)useLocalConverter;
+
 	uint64_t startTime = getPerformanceTimestamp();
-	bool wasConverted = _spvConverter.convert(*pShaderConfig, conversionResult, shouldLogCode, shouldLogCode, shouldLogEstimatedGLSL);
+	bool wasConverted = activeConverter->convert(*pShaderConfig, conversionResult, shouldLogCode, shouldLogCode, shouldLogEstimatedGLSL);
 	addPerformanceInterval(getPerformanceStats().shaderCompilation.spirvToMSL, startTime);
 
-	const char* dumpDir = getMVKConfig().shaderDumpDir;
+	char stem[512];
+	mvkShaderFileStem(stem, sizeof(stem), pShaderConfig, _key.codeHash);
+
+	const char* dumpDir = mvkShaderDumpDir();	// getenv, NOT getMVKConfig() — see MVKShaderModule.mm
 	if (dumpDir && *dumpDir) {
 		char path[PATH_MAX];
-		const char* type;
-		switch (pShaderConfig->options.entryPointStage) {
-			case spv::ExecutionModelVertex:                 type = "-vs"; break;
-			case spv::ExecutionModelTessellationControl:    type = "-tcs"; break;
-			case spv::ExecutionModelTessellationEvaluation: type = "-tes"; break;
-			case spv::ExecutionModelFragment:               type = "-fs"; break;
-			case spv::ExecutionModelGeometry:               type = "-gs"; break;
-			case spv::ExecutionModelTaskNV:                 type = "-ts"; break;
-			case spv::ExecutionModelMeshNV:                 type = "-ms"; break;
-			case spv::ExecutionModelGLCompute:              type = "-cs"; break;
-			default:                                        type = "";    break;
-		}
 		mkdir(dumpDir, 0755);
-		snprintf(path, sizeof(path), "%s/shader%s-%016zx.spv", dumpDir, type, _key.codeHash);
-		FILE* file = fopen(path, "wb");
-		if (file) {
-			fwrite(_spvConverter.getSPIRV().data(), sizeof(uint32_t), _spvConverter.getSPIRV().size(), file);
-			fclose(file);
-		}
-		snprintf(path, sizeof(path), "%s/shader%s-%016zx.metal", dumpDir, type, _key.codeHash);
-		file = fopen(path, "wb");
-		if (file) {
-			if (wasConverted) {
-				fwrite(conversionResult.msl.data(), 1, conversionResult.msl.size(), file);
-				fclose(file);
+		snprintf(path, sizeof(path), "%s/%s.spv", dumpDir, stem);
+		const std::vector<uint32_t>& dumpSpv = conversionResult.transformedSPIRV.empty()
+			? activeConverter->getSPIRV() : conversionResult.transformedSPIRV;
+		mvkWriteDumpFileAtomic(path, dumpSpv.data(), dumpSpv.size() * sizeof(uint32_t));
+		snprintf(path, sizeof(path), "%s/%s.metal", dumpDir, stem);
+		if (wasConverted) {
+			if (pShaderConfig->options.mslOptions.rt_monolithic_stage) {
+				SPIRVToMSLConversionConfiguration standaloneCfg = *pShaderConfig;
+				standaloneCfg.options.mslOptions.rt_monolithic_stage = false;
+				SPIRVToMSLConversionResult standaloneRes;
+				if (activeConverter->convert(standaloneCfg, standaloneRes, false, false, false) && !standaloneRes.msl.empty()) {
+					mvkWriteDumpFileAtomic(path, standaloneRes.msl.data(), standaloneRes.msl.size());
+				} else {
+					mvkWriteDumpFileAtomic(path, conversionResult.msl.data(), conversionResult.msl.size());
+				}
 			} else {
-				fputs("Failed to convert:\n", file);
-				fwrite(conversionResult.resultLog.data(), 1, conversionResult.resultLog.size(), file);
-				fclose(file);
+				mvkWriteDumpFileAtomic(path, conversionResult.msl.data(), conversionResult.msl.size());
+			}
+		} else {
+			static const char kFailHdr[] = "Failed to convert:\n";
+			mvkWriteDumpFileAtomic(path, kFailHdr, sizeof(kFailHdr) - 1,
+								   conversionResult.resultLog.data(), conversionResult.resultLog.size());
+		}
+	}
+
+	// MVK_CONFIG_SHADER_SUBST_DIR — replace the converted MSL with a hand-edited file, keyed
+	// by the SAME name the dump writes (mvkShaderFileStem: shader<type>-<codeHash>[-<pair entry>].metal).
+	// Dump, edit, point SUBST_DIR at it; nothing else changes.
+	//
+	// Allows local developer debugging and shader-level workarounds on converted MSL without
+	// rebuilding application shaders.
+	//
+	// ⚠ Substituted stages bypass VkPipelineCache::_shaderCache (getMTLFunction caches only in
+	// this MVKShaderModule's in-process _shaderLibraryCache) and MVKPipeline skips
+	// MVKPipelineCache::applyMTLBinaryArchive[RT] whenever any stage was substituted, so a warm
+	// VkPipelineCache never shadows a substitute and a substituted binary never pollutes or
+	// dirties VkPipelineCache's _shaderCache or MTLBinaryArchive.
+	// ⚠ Deliberately does NOT touch the .spv: the substitute is MSL, and rewriting the
+	// dumped SPIR-V would make the pair inconsistent for anyone diffing them.
+	const char* substDir = mvkShaderSubstDir();
+	char path[PATH_MAX];
+	if (wasConverted && substDir && mvkResolveShaderSubstitutePath(pShaderConfig, _key.codeHash, path, sizeof(path))) {
+		FILE* file = fopen(path, "rb");
+		if (file) {
+			std::string subst;
+			char buf[4096];
+			size_t n;
+			while ((n = fread(buf, 1, sizeof(buf), file)) > 0) { subst.append(buf, n); }
+			fclose(file);
+			// An empty or unreadable file would silently blank the shader; refuse it loudly
+			// rather than hand Metal an empty translation unit.
+			if (subst.empty()) {
+				reportError(VK_ERROR_INITIALIZATION_FAILED,
+							"MVK_CONFIG_SHADER_SUBST_DIR: substitute %s is empty; keeping converted MSL", path);
+			} else {
+				if (pShaderConfig->options.mslOptions.robust_buffer_access &&
+					subst.find("spvBufferSizeConstants") == std::string::npos) {
+					reportWarning(VK_SUCCESS,
+								  "MVK_CONFIG_SHADER_SUBST_DIR: substitute %s for %s lacks spvBufferSizeConstants while robust_buffer_access is enabled; converter robustBufferAccess clamping is overridden.",
+								  path, stem);
+				}
+				conversionResult.msl = std::move(subst);
+				MVKLogInfo("Substituted MSL for %s from %s", stem, path);
+				// ⚠ FILE-BASED READBACK, NOT JUST A LOG LINE. Under external loader, MoltenVK's
+				// stderr goes nowhere readable — the earlier first trial of this seam
+				// produced no evidence either way, so "the guard did not fix it" and "the
+				// substitution never ran" were indistinguishable. A trial with no readback
+				// does not count (five runs died that way on silently-dropped cvars). This
+				// marker survives the process and is greppable afterwards.
+				char mark[PATH_MAX];
+				snprintf(mark, sizeof(mark), "%s/.applied-%s", substDir, stem);
+				FILE* mf = fopen(mark, "w");
+				if (mf) { fprintf(mf, "%zu bytes\n", conversionResult.msl.size()); fclose(mf); }
 			}
 		}
 	}
 
 	if (wasConverted) {
+		if (pShaderConfig->options.mslOptions.emulate_sampler_reduction ||
+		    pShaderConfig->options.mslOptions.emulate_sampler_lod_bias) {
+			MVKLogDebug("Sampler emulation lowered %s (needsSamplerRecordsBuffer=%d).",
+			            stem, conversionResult.resultInfo.needsSamplerRecordsBuffer ? 1 : 0);
+		}
 		if (shouldLogCode) { MVKLogInfo("%s", conversionResult.resultLog.c_str()); }
 	} else {
 		reportError(VK_ERROR_INITIALIZATION_FAILED, "Unable to convert SPIR-V to MSL:\n%s", conversionResult.resultLog.c_str());
@@ -1589,6 +2439,11 @@ std::shared_ptr<const std::vector<uint32_t>> MVKShaderModule::getSPIRVSnapshotLo
 	}
 	static const auto kEmpty = std::make_shared<const std::vector<uint32_t>>();
 	return kEmpty;
+}
+
+std::shared_ptr<const std::vector<uint32_t>> MVKShaderModule::getSPIRVSnapshot() {
+	lock_guard<mutex> accessLock(_accessLock);
+	return getSPIRVSnapshotLocked();
 }
 
 bool MVKShaderModule::retainForLazySamplerLowering() {
@@ -1757,7 +2612,6 @@ MVKShaderModule::MVKShaderModule(MVKDevice* device,
 			codeHash = mvkHashBlob(pCreateInfo->pCode, codeSize);
 			addPerformanceInterval(getPerformanceStats().shaderCompilation.hashShaderCode, startTime);
 
-			_spvConverter.setSPIRV(pCreateInfo->pCode, spvCount);
 			_spirvSnapshot = std::make_shared<const std::vector<uint32_t>>(
 				pCreateInfo->pCode, pCreateInfo->pCode + spvCount);
 			{
@@ -1863,40 +2717,66 @@ MVKShaderModule::~MVKShaderModule() {
 
 id<MTLLibrary> MVKShaderLibraryCompiler::newMTLLibrary(NSString* mslSourceCode,
 													   const SPIRVToMSLConversionResultInfo& shaderConversionResults,
-													   const vector<pair<MSLSpecializationMacroInfo, MVKShaderMacroValue>>& specializationMacroDef) {
+													   const vector<pair<MSLSpecializationMacroInfo, MVKShaderMacroValue>>& specializationMacroDef,
+													   MVKDeferredCompileDiagnostics* pDeferredDiag) {
+	// compile runs entirely under _completionLock (the lock is passed in held and
+	// wait_for() re-acquires it), so its Y observation record is captured here and written
+	// below, after this scope ends.
+	MTLCompileOptions* mtlCompileOptions = nil;
+	std::string compLogMsg;
+	@autoreleasepool {
+		mtlCompileOptions = [getDevice()->getMTLCompileOptions(shaderConversionResults.entryPoint.fpFastMathFlags,
+															   shaderConversionResults.isPositionInvariant) retain];
+		if (!specializationMacroDef.empty()) {
+			size_t macro_count = specializationMacroDef.size();
+			NSString *macro_names[macro_count];
+			NSNumber *macro_values[macro_count];
+			for (uint32_t i = 0; i < specializationMacroDef.size(); i++) {
+				macro_names[i] = @(specializationMacroDef[i].first.name.c_str());
+				macro_values[i] = getMacroValue(specializationMacroDef[i].first, specializationMacroDef[i].second);
+			}
+			mtlCompileOptions.preprocessorMacros = [NSDictionary dictionaryWithObjects: macro_values
+																			   forKeys: macro_names
+																				 count: macro_count];
+		}
+		compLogMsg = formatCompilationLog(mtlCompileOptions);
+	}
+	if (!compLogMsg.empty()) {
+		if (pDeferredDiag) {
+			pDeferredDiag->recordDiagnostic(_owner, true, std::move(compLogMsg));
+		} else {
+			MVKLogInfo("%s", compLogMsg.c_str());
+		}
+	}
+
+	id<MTLDevice> mtlDev = _mtlDevice;
+	std::string compObs;
+	id<MTLLibrary> mtlLibResult = nil;
+	{	// the lock scope; the emit below is deliberately outside it
 	unique_lock<mutex> lock(_completionLock);
 
-	compile(lock, ^{
-		auto mtlDev = getMTLDevice();
-		@synchronized (mtlDev) {
-			@autoreleasepool {
-				auto mtlCompileOptions = getDevice()->getMTLCompileOptions(shaderConversionResults.entryPoint.fpFastMathFlags,
-																		   shaderConversionResults.isPositionInvariant);
-				if (!specializationMacroDef.empty()) {
-					size_t macro_count = specializationMacroDef.size();
-					NSString *macro_names[macro_count];
-					NSNumber *macro_values[macro_count];
-					for (uint32_t i = 0; i < specializationMacroDef.size(); i++) {
-						macro_names[i] = @(specializationMacroDef[i].first.name.c_str());
-						macro_values[i] = getMacroValue(specializationMacroDef[i].first, specializationMacroDef[i].second);
-					}
-					mtlCompileOptions.preprocessorMacros = [NSDictionary dictionaryWithObjects: macro_values
-																					   forKeys: macro_names
-																						 count: macro_count];
-				}
-				logCompilation(mtlCompileOptions);
-
+	compile(lock, compObs, ^{
+		@autoreleasepool {
+			@synchronized (mtlDev) {
 				[mtlDev newLibraryWithSource: mslSourceCode
-									options: mtlCompileOptions
-						completionHandler: ^(id<MTLLibrary> mtlLib, NSError* error) {
-							bool isLate = compileComplete(mtlLib, error);
-							if (isLate) { destroy(); }
-						}];
+									 options: mtlCompileOptions
+						   completionHandler: ^(id<MTLLibrary> mtlLib, NSError* error) {
+							   bool isLate = compileComplete(mtlLib, error);
+							   if (isLate) { destroy(); }
+						   }];
 			}
 		}
-	});
+	}, pDeferredDiag);
 
-	return [_mtlLibrary retain];
+	mtlLibResult = [_mtlLibrary retain];
+	}	// _completionLock released here
+	[mtlCompileOptions release];
+	if (pDeferredDiag) {
+		if (!compObs.empty()) { pDeferredDiag->compileObs.push_back(std::move(compObs)); }
+	} else {
+		mvkEmitMetalCompileObs(compObs);
+	}
+	return mtlLibResult;
 }
 
 NSNumber *MVKShaderLibraryCompiler::getMacroValue(const MSLSpecializationMacroInfo& info,
@@ -1961,51 +2841,25 @@ void MVKShaderLibraryCompiler::handleError() {
 	}
 }
 
+void MVKShaderLibraryCompiler::deferError(MVKDeferredCompileDiagnostics& diag) {
+	if (_mtlLibrary) {
+		@autoreleasepool {
+			NSString* desc = _compileError.localizedDescription;
+			NSString* formatted = [NSString stringWithFormat: @"%s compilation succeeded with warnings (Error code %li):\n%s",
+								   _compilerType.c_str(), (long)_compileError.code,
+								   desc ? desc.UTF8String : "(null)"];
+			diag.recordDiagnostic(_owner, true, formatted ? formatted.UTF8String : "");
+		}
+	} else {
+		MVKMetalCompiler::deferError(diag);
+	}
+}
+
 bool MVKShaderLibraryCompiler::compileComplete(id<MTLLibrary> mtlLibrary, NSError* compileError) {
 	lock_guard<mutex> lock(_completionLock);
 
 	_mtlLibrary = [mtlLibrary retain];		// retained
 	return endCompile(compileError);
-}
-
-void MVKShaderLibraryCompiler::logCompilation(MTLCompileOptions* mtlCompOpt) {
-	if ( !getMVKConfig().debugMode ) { return; }
-
-#if MVK_XCODE_16
-	if ([mtlCompOpt respondsToSelector: @selector(mathMode)]) {
-		const char* mathModeName = "Unknown";
-		switch (mtlCompOpt.mathMode) {
-			case MTLMathModeFast:
-				mathModeName = "Fast";
-				break;
-			case MTLMathModeRelaxed:
-				mathModeName = "Relaxed";
-				break;
-			case MTLMathModeSafe:
-				mathModeName = "Safe";
-				break;
-			default:
-				break;
-		}
-		const char* mathFPFName = "Unknown";
-		switch (mtlCompOpt.mathFloatingPointFunctions) {
-			case MTLMathFloatingPointFunctionsFast:
-				mathFPFName = "Fast";
-				break;
-			case MTLMathFloatingPointFunctionsPrecise:
-				mathFPFName = "Precise";
-				break;
-			default:
-				break;
-		}
-		MVKLogInfo("Compiling Metal shader with MathMode %s, MathFloatingPointFunctions %s, and PreserveInvariance %sabled.",
-				   mathModeName, mathFPFName, mtlCompOpt.preserveInvariance ? "en" : "dis");
-	} else
-#endif
-	{
-		MVKLogInfo("Compiling Metal shader with FastMath %sabled and PreserveInvariance %sabled.",
-				   mtlCompOpt.fastMathEnabled ? "en" : "dis", mtlCompOpt.preserveInvariance ? "en" : "dis");
-	}
 }
 
 std::string MVKShaderLibraryCompiler::formatCompilationLog(MTLCompileOptions* mtlCompOpt) {

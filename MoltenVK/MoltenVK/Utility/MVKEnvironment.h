@@ -73,7 +73,7 @@
 #ifdef __cplusplus
 
 /** The number of members of MVKConfiguration that are strings. */
-static constexpr uint32_t kMVKConfigurationStringCount = 2;
+static constexpr uint32_t kMVKConfigurationStringCount = 4;	// +1 for shaderSubstDir (MVK_CONFIG_SHADER_SUBST_DIR)
 
 extern std::atomic<bool> _mvkGlobalConfigInitialized;
 extern std::atomic<MVKConfigTraceVulkanCalls> _mvkTraceVulkanCalls;
@@ -358,6 +358,17 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * If set, MVK will replace the MSL it generated for a shader with the contents of
+ * <dir>/shader<stage>-<codeHash>.metal when that file exists — the SAME name
+ * MVK_CONFIG_SHADER_DUMP_DIR writes, so dump/edit/substitute is a trivial round trip.
+ * Intended for repairing a defective shader shipped inside an application. See
+ * MVKShaderModule:convert and internal architecture.
+ */
+#ifndef MVK_CONFIG_SHADER_SUBST_DIR
+#   define MVK_CONFIG_SHADER_SUBST_DIR ""
+#endif
+
+/**
  * Enable logging estimated GLSL code during shader conversion.
  * Disabled by default.
  */
@@ -383,6 +394,100 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
  */
 #ifndef MVK_CONFIG_ENABLE_RAY_TRACING_PIPELINE
 #   define MVK_CONFIG_ENABLE_RAY_TRACING_PIPELINE 1
+#endif
+
+/**
+ * Override the vendorID, deviceID and driverVersion reported through
+ * vkGetPhysicalDeviceProperties() and vkGetPhysicalDeviceProperties2().
+ *
+ * These exist for apps that gate startup on a GPU vendor allowlist and reject
+ * Apple's vendorID (0x106b) outright — some Vulkan launchers are
+ * the motivating case; it recognizes only NVIDIA, AMD and Intel, and applies a
+ * per-vendor driverVersion floor on top, so vendor and version must be set
+ * together to clear the check. This is the same escape hatch DXVK exposes as
+ * customVendorId/customDeviceId.
+ *
+ * A value of 0 (the default) means "report the real value". These affect ONLY
+ * what is reported to the application: MoltenVK's own vendor-dependent
+ * behaviour keys off the real IDs in _properties and is deliberately left
+ * untouched, so spoofing cannot change how anything is rendered.
+ *
+ * Note that the pipeline cache UUID is also derived from the real vendorID and
+ * is likewise unaffected, so caches stay valid across a change of these values.
+ */
+#ifndef MVK_CONFIG_SPOOF_VENDOR_ID
+#   define MVK_CONFIG_SPOOF_VENDOR_ID 0
+#endif
+#ifndef MVK_CONFIG_SPOOF_DEVICE_ID
+#   define MVK_CONFIG_SPOOF_DEVICE_ID 0
+#endif
+#ifndef MVK_CONFIG_SPOOF_DRIVER_VERSION
+#   define MVK_CONFIG_SPOOF_DRIVER_VERSION 0
+#endif
+
+/**
+ * Report VkPhysicalDeviceIDProperties::deviceLUIDValid as VK_FALSE.
+ *
+ * MoltenVK derives deviceLUID from the Metal registryID, which is meaningful
+ * only on macOS. Under Wine/external loader an app that maps its Vulkan device onto a
+ * DXGI adapter by comparing LUIDs will never find a match, and may then conclude
+ * the device has no attached display. Headless and virtualized setups are the motivating
+ * case: it creates a Vulkan 1.0 instance with just
+ * VK_KHR_external_memory_capabilities and VK_KHR_get_physical_device_properties2
+ * — a LUID query — and dies with "No valid monitors found".
+ *
+ * Reporting the LUID as invalid is legal (the spec makes deviceLUID meaningful
+ * only when deviceLUIDValid is set) and pushes such apps onto their fallback
+ * path. Disabled by default; enable only for apps that need it.
+ */
+#ifndef MVK_CONFIG_SUPPRESS_DEVICE_LUID
+#   define MVK_CONFIG_SUPPRESS_DEVICE_LUID 0
+#endif
+
+/**
+ * Advertise VkPhysicalDeviceFeatures::depthBounds even where Metal cannot perform
+ * the depth bounds test, in which case the test is silently skipped.
+ *
+ * Metal exposes -[MTLRenderCommandEncoder setDepthTestMinBound:maxBound:] from
+ * macOS 26, but it only FUNCTIONS on Apple10 (M4) and later. On Apple9 GPUs,
+ * -respondsToSelector: returns YES, and calling it then traps with SIGTRAP —
+ * so a respondsToSelector check is not a safe guard, and _metalFeatures.depthBoundsTest
+ * must stay gated on the GPU family.
+ *
+ * Games that require the feature at vkCreateDevice time otherwise fail outright
+ * with VK_ERROR_FEATURE_NOT_PRESENT — older Vulkan renderers are the
+ * motivating case. Depth bounds is normally a culling optimization, so skipping
+ * it lets MORE fragments through than intended: expect correct-but-slower output
+ * in the common case, and possible artifacts where an app relies on it to mask.
+ * Disabled by default; this trades conformance for making such apps launch.
+ */
+#ifndef MVK_CONFIG_FORCE_DEPTH_BOUNDS
+#   define MVK_CONFIG_FORCE_DEPTH_BOUNDS 0
+#endif
+
+/**
+ * Override VkPhysicalDeviceSubgroupProperties::supportedStages with this bitmask.
+ * Metal exposes SIMD-group functions only in fragment and kernel functions, so MoltenVK
+ * reports FRAGMENT|COMPUTE (plus TESSELLATION_CONTROL, which it runs as a kernel), while a
+ * desktop GPU reports every stage. Apps that demand subgroup ops in e.g. the vertex stage
+ * may refuse the device. Set to a VkShaderStageFlags value (0x3f = all six core stages).
+ * WARNING: this claims capability Metal cannot deliver — shaders using subgroup ops in the
+ * extra stages may fail to compile. Diagnostic/compatibility use only. 0 = report the truth.
+ */
+#ifndef MVK_CONFIG_SPOOF_SUBGROUP_STAGES
+#   define MVK_CONFIG_SPOOF_SUBGROUP_STAGES 0
+#endif
+
+/**
+ * Override VkPhysicalDeviceDriverProperties::driverID (and the Vulkan 1.2 properties copy).
+ * MoltenVK reports VK_DRIVER_ID_MOLTENVK (14); apps that switch on a known driverID may not
+ * recognise it. E.g. 1 = VK_DRIVER_ID_AMD_PROPRIETARY. 0 = report the real value.
+ */
+#ifndef MVK_CONFIG_SPOOF_DRIVER_ID
+#   define MVK_CONFIG_SPOOF_DRIVER_ID 0
+#endif
+#ifndef MVK_CONFIG_SPOOF_DEVICE_NAME
+#   define MVK_CONFIG_SPOOF_DEVICE_NAME ""
 #endif
 
 /**
@@ -412,6 +517,20 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
  */
 #ifndef MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT
 #   define MVK_CONFIG_FORCE_MAX_INDIRECT_DRAW_COUNT 0
+#endif
+
+/**
+ * When an app requests a physical-device feature that is not available, vkCreateDevice()
+ * normally fails with VK_ERROR_FEATURE_NOT_PRESENT. The unsupported features are ALREADY
+ * masked off the enabled set either way (enabled = requested && available), so the error
+ * is the ONLY difference — the device an app would get is identical. Setting this knob
+ * downgrades the per-feature error to a logged warning, for apps that request
+ * a fixed feature set without checking availability and would otherwise refuse to start.
+ * The app may then hit the missing features at runtime; this trades strict conformance
+ * for launchability. Disabled by default.
+ */
+#ifndef MVK_CONFIG_TOLERATE_UNSUPPORTED_FEATURES
+#   define MVK_CONFIG_TOLERATE_UNSUPPORTED_FEATURES 0
 #endif
 
 /**
@@ -623,6 +742,20 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #endif
 
 /**
+ * create every queue MTLCommandBuffer with retained references,
+ * not just present CBs (upstream retains those for exactly this ghost —
+ * "objects destroyed too early ... could not determine which objects").
+ * Diagnostic/mitigation for execution-time Invalid Resource faults whose
+ * object dies between commit and GPU execution: Metal then keeps every
+ * referenced object alive for the CB's lifetime, at some CPU retain/release
+ * cost per encoded object.
+ * Disabled by default.
+ */
+#ifndef MVK_CONFIG_RETAIN_CB_REFERENCES
+#   define MVK_CONFIG_RETAIN_CB_REFERENCES 0
+#endif
+
+/**
  * attribution-only measurement mode. Each vkCmdTraceRays
  * takes its OWN compute encoder, labeled "vkCmdTraceRays", so Instruments-level
  * GPU timelines (which bucket by encoder label and do NOT record compute debug
@@ -633,6 +766,20 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
  */
 #ifndef MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT
 #   define MVK_CONFIG_RT_DISPATCH_ENCODER_SPLIT 0
+#endif
+
+/**
+ * diagnostic sync sledgehammer. Every Metal encoder waits on a single
+ * dedicated MTLFence at begin and updates it at end, forcing strict encoder-order
+ * execution within and across command buffers on the queue. In argument-buffer +
+ * residency-set mode, cross-encoder ordering normally rests entirely on the barrier
+ * fence matrix (device-address access is invisible to Metal hazard tracking), so if a
+ * timing-dependent rendering artifact vanishes under this knob, some producer→consumer
+ * edge is missing from that matrix. Costs all encoder overlap; measurement only.
+ * Disabled by default.
+ */
+#ifndef MVK_CONFIG_FORCE_ENCODER_SERIALIZATION
+#   define MVK_CONFIG_FORCE_ENCODER_SERIALIZATION 0
 #endif
 
 /**

@@ -404,6 +404,7 @@ void MVKCmdSetDepthCompareOp::encode(MVKCommandEncoder* cmdEncoder) {
 
 void MVKCmdSetDepthBounds::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::DepthBounds)._renderState.depthBounds = _value;
+	cmdEncoder->noteDepthBoundsSet();		// census; no-op unless MVK_DEPTHBOUNDS_OBS_FILE is set
 }
 
 
@@ -412,6 +413,7 @@ void MVKCmdSetDepthBounds::encode(MVKCommandEncoder* cmdEncoder) {
 
 void MVKCmdSetDepthBoundsTestEnable::encode(MVKCommandEncoder* cmdEncoder) {
 	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::DepthBoundsTestEnable)._renderState.enable.set(MVKRenderStateEnableFlag::DepthBoundsTest, _value);
+	cmdEncoder->noteDepthBoundsTestEnable(_value);	// census; no-op unless the env var is set
 }
 
 

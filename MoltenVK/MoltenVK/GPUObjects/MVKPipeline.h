@@ -1121,10 +1121,18 @@ public:
 	/** Returns whether any bound GS-direct-bind descriptor set is copy-tainted and requires argbuf fallback. */
 	bool shouldUseGSArgBufFallback(MVKDescriptorSet* const* descriptorSets) const;
 
+	/** Ensures the lazy argbuf fallback PSO + paired stage resources are compiled (once, single-flight, unlocked). */
+	bool ensureGSArgBufFallbackCompiled(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary) const;
+
 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
 	id<MTLRenderPipelineState> getMainPipelineState(MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary,
 	                                                bool useGSArgBufFallback = false) const {
-		(void)useGSArgBufFallback;
+		if (useGSArgBufFallback) {
+			if (!ensureGSArgBufFallbackCompiled(slot)) { return nil; }
+			const auto* ts = readyTwinSlot(slot);
+			const auto* fb = ts ? ts->gsArgBufFallback.get() : _gsArgBufFallback.get();
+			return fb ? fb->publishedPSO.load(std::memory_order_acquire) : nil;
+		}
 		if (const auto* ts = readyTwinSlot(slot)) { return ts->mtlPipelineState; }
 		return _mtlPipelineState;
 	}
@@ -1133,7 +1141,12 @@ public:
 	id<MTLRenderPipelineState> getMultiviewPipelineState(uint32_t mv,
 	                                                     MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary,
 	                                                     bool useGSArgBufFallback = false) const {
-		(void)useGSArgBufFallback;
+		if (useGSArgBufFallback) {
+			if (!ensureGSArgBufFallbackCompiled(slot)) { return nil; }
+			const auto* ts = readyTwinSlot(slot);
+			const auto* fb = ts ? ts->gsArgBufFallback.get() : _gsArgBufFallback.get();
+			return fb ? fb->publishedPSO.load(std::memory_order_acquire) : nil;
+		}
 		if (const auto* ts = readyTwinSlot(slot)) {
 			return ts->multiviewMTLPipelineStates.empty()
 			       ? ts->mtlPipelineState
@@ -1214,7 +1227,11 @@ public:
 	const MVKPipelineStageResourceInfo& getStageResources(MVKShaderStage stage,
 	                                                      MVKSamplerLoweringSlot slot = MVKSamplerLoweringSlot::Primary,
 	                                                      bool useGSArgBufFallback = false) const {
-		(void)useGSArgBufFallback;
+		if (useGSArgBufFallback && stage == kMVKShaderStageGeometry && ensureGSArgBufFallbackCompiled(slot)) {
+			const auto* ts = readyTwinSlot(slot);
+			const auto* fb = ts ? ts->gsArgBufFallback.get() : _gsArgBufFallback.get();
+			if (fb) { return fb->stageResources; }
+		}
 		if (const auto* ts = readyTwinSlot(slot)) { return ts->stageResources[stage]; }
 		return _stageResources[stage];
 	}
@@ -2010,7 +2027,21 @@ public:
 									   MVKShaderModule* shaderModule,
 									   MVKPipeline* pipeline,
 									   VkPipelineCreationFeedback* pShaderFeedback = nullptr,
-									   uint64_t startTime = 0);
+									   uint64_t startTime = 0,
+									   MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+									   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+
+	/**
+	 * Return a monolithic ray-tracing scheduler function compiled from the merged
+	 * stage conversion configuration, looked up and cached under `monolithicKey`.
+	 */
+	MVKMTLFunction getMonolithicRTFunction(MVKShaderModuleKey monolithicKey,
+										   mvk::SPIRVToMSLConversionConfiguration* pContext,
+										   const std::function<bool(mvk::SPIRVToMSLConversionResult&)>& buildMSL,
+										   MVKPipeline* pipeline,
+										   VkPipelineCreationFeedback* pShaderFeedback = nullptr,
+										   uint64_t startTime = 0,
+										   std::string* pOutCachedMSL = nullptr);
 
 	/** Merges the contents of the specified number of pipeline caches into this cache. */
 	VkResult mergePipelineCaches(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
@@ -2131,7 +2162,9 @@ protected:
 										   MVKShaderModule* shaderModule,
 										   MVKPipeline* pipeline,
 										   VkPipelineCreationFeedback* pShaderFeedback,
-										   uint64_t startTime);
+										   uint64_t startTime,
+										   MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+										   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 	void ensureDataSizeImpl();		// the ONE place a counting pass happens; see writeDataImpl()
 	VkResult writeDataImpl(size_t* pDataSize, void* pData,
 	                       MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4>& retiredSlots);

@@ -910,6 +910,13 @@ protected:
 typedef MVKSmallVector<MVKActivatedQuery, kMVKDefaultQueryCount> MVKActivatedQueryList;
 typedef std::unordered_map<MVKQueryPool*, MVKActivatedQueryList> MVKActivatedQueries;
 
+/**
+ * Depth-bounds usage tracking (MVK_DEPTHBOUNDS_OBS_FILE) — see
+ * MVKCommandEncoder::observeDepthBounds. Whole instrument is default-off; when the env var
+ * is unset every hook costs one predictable branch on a cached pointer.
+ */
+bool mvkDepthBoundsObsPathIsSet();
+
 /** Census hook for pipeline creation. Called from MVKGraphicsPipeline. */
 void mvkDepthBoundsObsNotePipeline(bool staticEnable, bool dynEnable, bool dynRange);
 
@@ -1387,6 +1394,42 @@ public:
 	void flushLateArgObservations(bool atSessionEnd);
 
 	/**
+	 * Depth-bounds usage tracking (MVK_DEPTHBOUNDS_OBS_FILE).
+	 *
+	 * We ADVERTISE `VkPhysicalDeviceFeatures::depthBounds` whenever
+	 * `MVK_CONFIG_FORCE_DEPTH_BOUNDS` is set, but the Metal call is gated on
+	 * `_metalFeatures.depthBoundsTest`, which is false below Apple10 — so on this hardware
+	 * the test is advertised and then silently never performed. Skipping it lets MORE
+	 * fragments through than the app asked for. If an application enables it on a pass that WRITES
+	 * DEPTH, those extra fragments enter the depth buffer that builds next frame's HiZ
+	 * pyramid, i.e. we would be feeding the engine's temporal occlusion loop ourselves.
+	 * This census decides that, and is built to make a ZERO reading trustworthy.
+	 *
+	 * Called once per rasterization draw from `finalizeDrawState`, which every rasterizing
+	 * path funnels through (direct/indexed/indirect/indirect-count/ICB/tessellation/
+	 * emulated-GS/mesh/secondary replay). Deliberately NOT hooked in the encoder-state
+	 * depth-bounds block: that block is itself gated on `_metalFeatures.depthBoundsTest`
+	 * and would read zero here by construction.
+	 *
+	 * ⚠ Honest limits, because a zero is meant to KILL a hypothesis:
+	 *  - Counts draw COMMANDS, not GPU draws: one `vkCmdDraw*Indirect` counts 1 even though
+	 *    the ICB path may issue up to `maxDrawCount`.
+	 *  - Multiview re-encodes per view, multiplying counts.
+	 *  - Fires even when the pipeline failed to compile (over-counts, safe direction).
+	 *  - A pipeline with neither depth nor stencil attachment format never records a static
+	 *    enable (MVKPipeline.mm skips the whole depth-stencil copy), so the API-level count
+	 *    is a lower bound. Correct per Vulkan — the test is skipped without an attachment.
+	 *  - A zero proves no rasterizing draw in THIS capture had the test effectively enabled.
+	 *  It does not prove an application never requests the feature, nor anything about other scenes.
+	 *
+	 * No-op unless the env var names a log file.
+	 */
+	void observeDepthBounds();
+
+	/** Writes this command buffer's depth-bounds census line and resets the counters. */
+	void flushDepthBoundsObservations();
+
+	/**
 	 * writes the temp-allocation size census block (MVK_TEMPALLOC_OBS_FILE) and does NOT
 	 * reset the counters — they are process-global and CUMULATIVE, so the LAST block written by
 	 * a pid is that pid's whole-run answer and every earlier block is a prefix of it.
@@ -1396,6 +1439,19 @@ public:
 	 * bare constant. No-op unless the env var names a log file.
 	 */
 	void flushTempAllocObservations();
+
+	/**
+	 * Depth-bounds census: record that the app SET a range / toggled the test.
+	 *
+	 * Hooked at ENCODE time, not at vkCmd record time: a command buffer that is recorded
+	 * and never submitted is not usage, and a reusable one submitted twice is usage twice.
+	 */
+	void noteDepthBoundsSet() {
+		if (mvkDepthBoundsObsPathIsSet()) { _dbObs.cmdBounds++; _dbObs.boundsSet = true; }
+	}
+	void noteDepthBoundsTestEnable(bool enable) {
+		if (mvkDepthBoundsObsPathIsSet()) { (enable ? _dbObs.cmdEnT : _dbObs.cmdEnF)++; }
+	}
 
 	/**
 	 * Producer attribution (MVK_PRODUCER_OBS_FILE, disappearing-objects triage).
@@ -2068,6 +2124,27 @@ protected:
 	// Full-state-reissue chaos knob (MVK_FORCE_FULL_STATE_REISSUE): finalize calls since
 	// the last forced reissue. See the knob comment above finalizeDrawState in the .mm.
 	uint32_t _forceReissueTick = 0;
+	bool shouldForceFullStateReissue();
+
+	// Depth-bounds census (MVK_DEPTHBOUNDS_OBS_FILE). Per-encoder and single-threaded by
+	// construction, so plain members — no atomics on the per-draw path, which matters
+	// because the phenomenon under study is a temporal loop that a timing perturbation
+	// would itself disturb.
+	struct MVKDepthBoundsObs {
+		uint64_t draws = 0;			// rasterization draws seen
+		uint64_t dbOn = 0;			// ... with the bounds test effectively enabled
+		uint64_t dbNT = 0;			// ... and a NON-TRIVIAL range (can actually reject)
+		uint64_t dbNTdw = 0;		// ... and depth writes enabled   <- THE VERDICT
+		uint64_t dbNTsw = 0;		// ... and stencil writes enabled (one hop from HiZ)
+		uint64_t boundsUnset = 0;	// enabled while no range was ever set (see below)
+		uint64_t cmdBounds = 0;		// vkCmdSetDepthBounds calls encoded
+		uint64_t cmdEnT = 0, cmdEnF = 0;	// vkCmdSetDepthBoundsTestEnable true/false
+		bool boundsSet = false;		// ⚠ MVKDepthBounds defaults to (0,0), NOT (0,1), so an
+									// unset dynamic range looks "non-trivial" and would
+									// manufacture a false ALIVE. This bit separates them.
+		bool any() const { return draws || cmdBounds || cmdEnT || cmdEnF; }
+	};
+	MVKDepthBoundsObs _dbObs;
 
 	// Argument-observation instrument state: one shared snapshot buffer per observed draw
 	// (word 0 = count, then the argument-buffer prefix). Same ownership pattern.

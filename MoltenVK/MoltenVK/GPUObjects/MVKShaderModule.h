@@ -180,16 +180,13 @@ class MVKShaderLibrary : public MVKBaseDeviceObject {
 public:
 
 	/** Returns the Vulkan API opaque object controlling this object. */
-	MVKVulkanAPIObject* getVulkanAPIObject() override { return _owner->getVulkanAPIObject(); };
+	MVKVulkanAPIObject* getVulkanAPIObject() override {
+		MVKVulkanAPIDeviceObject* owner = _owner.load(std::memory_order_acquire);
+		return owner ? owner->getVulkanAPIObject() : (_device ? _device->getVulkanAPIObject() : nullptr);
+	};
 
-	/**
-	 * Sets the entry point function name.
-	 *
-	 * This is usually set automatically during shader conversion from SPIR-V to MSL.
-	 * For a library that was created directly from MSL, this function can be used to
-	 * set the name of the function if it has a different name than the default main0().
-	 */
-	void setEntryPointName(std::string& funcName);
+	/** Returns whether a valid MTLLibrary was created. */
+	bool hasValidMTLLibrary() const { return _mtlLibrary != nil; }
 
     /**
 	 * Sets the number of threads in a single compute kernel workgroup, per dimension.
@@ -201,7 +198,10 @@ public:
     void setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z);
     
 	MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
-					 const mvk::SPIRVToMSLConversionResult& conversionResult);
+					 const mvk::SPIRVToMSLConversionResult& conversionResult,
+					 bool shouldCompressMSL = true,
+					 MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+					 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 
 	/**
 	 * When specializationMacroDef is not null, creates a macro-specialized library
@@ -210,7 +210,9 @@ public:
 	MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
 					 const mvk::SPIRVToMSLConversionResultInfo& resultInfo,
 					 const MVKCompressor<std::string> compressedMSL,
-					 const std::vector<std::pair<uint32_t, MVKShaderMacroValue>>* specializationMacroDef = nullptr);
+					 const std::vector<std::pair<uint32_t, MVKShaderMacroValue>>* specializationMacroDef = nullptr,
+					 MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+					 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 
 	MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
 					 const void* mslCompiledCodeData,
@@ -218,7 +220,7 @@ public:
 
 	MVKShaderLibrary(const MVKShaderLibrary& other);
 
-	MVKShaderLibrary& operator=(const MVKShaderLibrary& other);
+	MVKShaderLibrary& operator=(const MVKShaderLibrary& other) = delete;
 
 	~MVKShaderLibrary() override;
 
@@ -232,25 +234,42 @@ protected:
 
 	MVKMTLFunction getMTLFunction(const VkSpecializationInfo* pSpecializationInfo,
 								  VkPipelineCreationFeedback* pShaderFeedback,
-								  MVKShaderModule* shaderModule);
+								  MVKShaderModule* shaderModule,
+								  id<MTLLibrary>* pOutMTLLib = nullptr,
+								  MVKVulkanAPIDeviceObject* compileOwner = nullptr,
+								  bool failIfCompileRequired = false,
+								  const char* entryPointNameOverride = nullptr,
+								  MVKDeferredCompileDiagnostics* pOutDeferredDiag = nullptr,
+								  MTLFunctionConstantValues** pOutBaseFCValues = nullptr) MVK_EXCLUDES(_specializationLock);
 	void handleCompilationError(NSError* err, const char* opDesc);
     MTLFunctionConstant* getFunctionConstant(NSArray<MTLFunctionConstant*>* mtlFCs, NSUInteger mtlFCID);
 	void compileLibrary(const std::string& msl,
-						const std::vector<std::pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef = nullptr);
+						const std::vector<std::pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef = nullptr,
+						MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+						MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 	void compressMSL(const std::string& msl);
 	bool decompressMSL(std::string& msl);
 	MVKCompressor<std::string>& getCompressedMSL() { return _compressedMSL; }
+	void setOwner(MVKVulkanAPIDeviceObject* owner) MVK_EXCLUDES(_specializationLock);
+	void notifyOwnerDirty() MVK_EXCLUDES(_specializationLock);
+	void mergeSpecializationsFrom(const MVKShaderLibrary& other) MVK_EXCLUDES(_specializationLock);
+	std::vector<std::string> getSpecializedFunctionKeysSnapshot() const MVK_EXCLUDES(_specializationLock);
+	void restoreSpecializedFunctionKeys(const std::vector<std::string>& keys) MVK_EXCLUDES(_specializationLock);
 
-	MVKVulkanAPIDeviceObject* _owner;
+	std::atomic<MVKVulkanAPIDeviceObject*> _owner{nullptr};
 	id<MTLLibrary> _mtlLibrary;
 	MVKCompressor<std::string> _compressedMSL;
 	mvk::SPIRVToMSLConversionResultInfo _shaderConversionResultInfo;
 
 	/** When true, representing a library created with source, but never specialized */
 	bool _maySpecializeWithMacro;
+	/** Guards _specializationVariants across concurrent pipeline creation and lazy twin compilation. */
+	mutable std::mutex _specializationLock;
 	/** Can only be populated when _maySpecializeWithMacro is true */
-	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary *> _specializationVariants;
+	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary *> _specializationVariants MVK_GUARDED_BY(_specializationLock);
+	std::set<std::string> _specializedFunctionKeys MVK_GUARDED_BY(_specializationLock);
 	static constexpr size_t kMaxCachedSpecializedFunctions = 64;
+	std::unordered_map<std::string, id<MTLFunction>> _cachedSpecializedFunctions MVK_GUARDED_BY(_specializationLock);
 	/**
 	 * Shared across MVKShaderLibrary clones of the same retained id<MTLLibrary> so only the
 	 * first specialization hydrates Metal's per-library specialization/FSCache state while
@@ -273,7 +292,7 @@ class MVKShaderLibraryCache : public MVKBaseDeviceObject {
 public:
 
 	/** Returns the Vulkan API opaque object controlling this object. */
-	MVKVulkanAPIObject* getVulkanAPIObject() override { return _owner->getVulkanAPIObject(); };
+	MVKVulkanAPIObject* getVulkanAPIObject() override { return _owner ? _owner->getVulkanAPIObject() : (_device ? _device->getVulkanAPIObject() : nullptr); };
 
 	/**
 	 * Returns a shader library from the shader conversion configuration sourced from the
@@ -287,7 +306,9 @@ public:
 	MVKShaderLibrary* getShaderLibrary(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
 									   MVKShaderModule* shaderModule, MVKPipeline* pipeline,
 									   bool* pWasAdded, VkPipelineCreationFeedback* pShaderFeedback,
-									   uint64_t startTime = 0);
+									   uint64_t startTime = 0,
+									   MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+									   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 
 	MVKShaderLibraryCache(MVKVulkanAPIDeviceObject* owner) : MVKBaseDeviceObject(owner->getDevice()), _owner(owner) {};
 
@@ -302,10 +323,16 @@ protected:
 										VkPipelineCreationFeedback* pShaderFeedback = nullptr,
 										uint64_t startTime = 0);
 	MVKShaderLibrary* addShaderLibrary(const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
-									   const mvk::SPIRVToMSLConversionResult& conversionResult);
+									   const mvk::SPIRVToMSLConversionResult& conversionResult,
+									   MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+									   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 	MVKShaderLibrary* addShaderLibrary(const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
 									   const mvk::SPIRVToMSLConversionResultInfo& resultInfo,
-									   const MVKCompressor<std::string> compressedMSL);
+									   const MVKCompressor<std::string> compressedMSL,
+									   MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
+									   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
+	MVKShaderLibrary* addShaderLibrary(const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+									   MVKShaderLibrary* shLib);
 	void merge(MVKShaderLibraryCache* other);
 
 	MVKVulkanAPIDeviceObject* _owner;
@@ -396,18 +423,55 @@ public:
 	/** Returns the debug report object type of this object. */
 	VkDebugReportObjectTypeEXT getVkDebugReportObjectType() override { return VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT; }
 
-	/** Returns the Metal shader function, possibly specialized. */
+	/**
+	 * Returns the Metal shader function, possibly specialized.
+	 * If pOutMTLLib is not null, it receives the (unretained) MTLLibrary the function came
+	 * from — mesh shader slab dispatch uses it to lazily specialize the mesh slab-companion variant.
+	 */
 	MVKMTLFunction getMTLFunction(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
 								  const VkSpecializationInfo* pSpecializationInfo,
 								  MVKPipeline* pipeline,
-								  VkPipelineCreationFeedback* pShaderFeedback);
+								  VkPipelineCreationFeedback* pShaderFeedback,
+								  id<MTLLibrary>* pOutMTLLib = nullptr,
+								  MVKVulkanAPIDeviceObject* compileErrorOwnerOverride = nullptr,
+								  MTLFunctionConstantValues** pOutBaseFCValues = nullptr) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
+	/**
+	 * Compiles and returns a Metal shader function directly from this module's retained
+	 * SPIR-V without consulting or populating _shaderLibraryCache or any VkPipelineCache.
+	 * Safe to call concurrently at dispatch/draw time, including concurrently with or after
+	 * vkDestroyShaderModule(). If pOutMTLLib is non-null, *pOutMTLLib receives an autoreleased
+	 * MTLLibrary reference.
+	 */
+	MVKMTLFunction getUncachedMTLFunction(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+										  const VkSpecializationInfo* pSpecializationInfo,
+										  MVKPipeline* pipeline,
+										  id<MTLLibrary>* pOutMTLLib = nullptr,
+										  MTLFunctionConstantValues** pOutBaseFCValues = nullptr) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
+	/**
+	 * Compiles or fetches a lazy sampler-lowering twin shader function. When `liveCache` is
+	 * non-null and still attached to a live VkPipelineCache, populates that cache so subsequent
+	 * warm runs hit without reconversion or recompilation; otherwise falls back to uncached
+	 * compilation from retained LZFSE-compressed SPIR-V.
+	 */
+	MVKMTLFunction getTwinMTLFunction(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+									  const VkSpecializationInfo* pSpecializationInfo,
+									  const std::shared_ptr<MVKLivePipelineCacheHandle>& liveCache,
+									  id<MTLLibrary>* pOutMTLLib = nullptr,
+									  MTLFunctionConstantValues** pOutBaseFCValues = nullptr) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 
 	/** Convert the SPIR-V to MSL, using the specified shader conversion configuration. */
 	bool convert(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
-               mvk::SPIRVToMSLConversionResult& conversionResult);
+               mvk::SPIRVToMSLConversionResult& conversionResult,
+               bool useLocalConverter = false) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 
-	/** Returns the original SPIR-V code that was specified when this object was created. */
-	const std::vector<uint32_t>& getSPIRV() { return _spvConverter.getSPIRV(); }
+	/**
+	 * Returns an immutable shared snapshot of this module's SPIR-V words in O(1),
+	 * decompressing transiently from LZFSE-retained storage when uncompressed SPIR-V
+	 * has been trimmed by vkDestroyShaderModule().
+	 */
+	std::shared_ptr<const std::vector<uint32_t>> getSPIRVSnapshot() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 
 	/**
 	 * Returns true if this module's SPIR-V declares CapabilityRayQueryKHR (or if static
@@ -437,6 +501,9 @@ public:
 	void populateCanonicalFixedSpecConstants(const VkSpecializationInfo* pSpecializationInfo,
 											 bool allDeclaredSpecConstants,
 											 mvk::SPIRVToMSLConversionConfiguration* pShaderConfig) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+
+	bool checkShaderSubstitute(const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+							   std::string& outSubstPath) const;
 
     /** Sets the number of threads in a single compute kernel workgroup, per dimension. */
     void setWorkgroupSize(uint32_t x, uint32_t y, uint32_t z);
@@ -490,10 +557,12 @@ protected:
 	void trimUncompressedSPIRV() MVK_EXCLUDES(_accessLock);
 	std::vector<uint32_t> getIOArraySizeSpecIDs(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig) MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
 	std::vector<MVKSPIRVSpecConstantDesc> getSPIRVSpecConstantDescs() MVK_EXCLUDES(_accessLock, _compressedSPIRVLock);
+	static void dumpCachedShaderLibrary(MVKShaderLibrary* mvkLib,
+										const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+										size_t codeHash);
 
 	MVKSamplerReductionCompileSink _twinCompileSink;
 	MVKShaderLibraryCache _shaderLibraryCache;
-	mvk::SPIRVToMSLConverter _spvConverter;
 	MVKShaderLibrary* _directMSLLibrary;
 	MVKShaderModuleKey _key;
     std::mutex _accessLock;
@@ -551,7 +620,8 @@ public:
 	 */
 	id<MTLLibrary> newMTLLibrary(NSString* mslSourceCode,
 								 const mvk::SPIRVToMSLConversionResultInfo& shaderConversionResults,
-								 const std::vector<std::pair<mvk::MSLSpecializationMacroInfo, MVKShaderMacroValue>>& macroDef);
+								 const std::vector<std::pair<mvk::MSLSpecializationMacroInfo, MVKShaderMacroValue>>& macroDef,
+								 MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
 
 
 #pragma mark Construction
@@ -567,7 +637,7 @@ protected:
 	NSNumber *getMacroValue(const mvk::MSLSpecializationMacroInfo& info, const MVKShaderMacroValue& value);
 	bool compileComplete(id<MTLLibrary> mtlLibrary, NSError *error);
 	void handleError() override;
-	void logCompilation(MTLCompileOptions*);
+	void deferError(MVKDeferredCompileDiagnostics& diag) override;
 	std::string formatCompilationLog(MTLCompileOptions*);
 
 	id<MTLLibrary> _mtlLibrary = nil;

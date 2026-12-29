@@ -1059,6 +1059,51 @@ MVKEventNative::~MVKEventNative() {
 #pragma mark -
 #pragma mark Support functions
 
+// Disappearing-objects triage causal lever (MVK_DELAY_SIGNAL_MS=<n>): delay the
+// HOST-visible side of completion by n ms on the SUCCESS path of blocking waits.
+// GPU-side ordering and the underlying signal state are untouched — only the moment
+// the APP learns of completion moves. If an artifact family is a recycle race (the
+// app overwrites memory the GPU still reads, licensed by a completion it saw "too
+// early" relative to the real hazard window), delaying visibility shrinks the race
+// window from the app side and the artifact rate must drop with n (dose-response).
+// If the rate is UNCHANGED even at large n, CPU-visibility timing is exonerated.
+// MVK_DELAY_SIGNAL_SCOPE bitmask picks the channels (default 7 = all):
+//   1 = vkWaitForFences   2 = vkWaitSemaphores (timeline)   4 = vkWaitForPresentKHR
+// MVK_DELAY_SIGNAL_AFTER_PRESENTS=<n> (default 0) arms the lever only after n frames
+// have been PRESENTED: a game boot performs thousands of load-time fence waits, and
+// delaying those starves the load far before the steady-state regime under test is
+// ever reached — the lever targets steady state, so let boot run at full speed.
+// Poll paths (vkGetFenceStatus / vkGetSemaphoreCounterValue) are deliberately NOT
+// delayed: vkd3d-proton's fence worker consumes completion through blocking
+// vkWaitSemaphores, and sleeping inside hot poll loops would multiply the delay.
+static std::atomic<uint64_t> _mvkDelayLeverPresentCount{0};
+
+void mvkNoteDelayLeverPresent() {
+	_mvkDelayLeverPresentCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t mvkDelayLeverPresentCount() {
+	return _mvkDelayLeverPresentCount.load(std::memory_order_relaxed);
+}
+
+void mvkDelaySignalVisibility(uint32_t scopeBit) {
+	static const uint32_t delayMs = [] {
+		const char* s = getenv("MVK_DELAY_SIGNAL_MS");
+		return s ? (uint32_t)strtoul(s, nullptr, 0) : 0u;
+	}();
+	if ( !delayMs ) { return; }
+	static const uint32_t scope = [] {
+		const char* s = getenv("MVK_DELAY_SIGNAL_SCOPE");
+		return s ? (uint32_t)strtoul(s, nullptr, 0) : 7u;
+	}();
+	static const uint64_t afterPresents = [] {
+		const char* s = getenv("MVK_DELAY_SIGNAL_AFTER_PRESENTS");
+		return s ? (uint64_t)strtoull(s, nullptr, 0) : 0ull;
+	}();
+	if (_mvkDelayLeverPresentCount.load(std::memory_order_relaxed) < afterPresents) { return; }
+	if (scope & scopeBit) { usleep(delayMs * 1000u); }
+}
+
 VkResult mvkResetFences(uint32_t fenceCount, const VkFence* pFences) {
 	for (uint32_t i = 0; i < fenceCount; i++) {
 		((MVKFence*)pFences[i])->reset();
@@ -1066,7 +1111,8 @@ VkResult mvkResetFences(uint32_t fenceCount, const VkFence* pFences) {
 	return VK_SUCCESS;
 }
 
-// Create a blocking fence sitter, add it to each fence, wait, then remove it.
+// Resolve from current fence state alone where possible; otherwise create a blocking
+// fence sitter, add it to each fence, wait, then remove it from the fences it registered on.
 VkResult mvkWaitForFences(MVKDevice* device,
 						  uint32_t fenceCount,
 						  const VkFence* pFences,
@@ -1077,24 +1123,73 @@ VkResult mvkWaitForFences(MVKDevice* device,
 		return device->getConfigurationResult();
 	}
 
-	VkResult rslt = VK_SUCCESS;
-	MVKFenceSitter fenceSitter(waitAll);
-
+	// Fast path: answer from the fences themselves, creating nothing and touching only the
+	// per-fence locks. This is the polling pattern job systems use (timeout-zero
+	// and already-signaled polls), where the sitter's mutex+condvar and the device-global
+	// semaphore registry lock dominate the call.
+	uint32_t signaledCount = 0;
 	for (uint32_t i = 0; i < fenceCount; i++) {
-		((MVKFence*)pFences[i])->addSitter(&fenceSitter);
+		if (((MVKFence*)pFences[i])->getIsSignaled()) {
+			signaledCount++;
+			if ( !waitAll ) { break; }		// Waiting on any one fence, and we have one
+		}
+	}
+	bool satisfied = waitAll ? (signaledCount == fenceCount) : (signaledCount > 0);
+	if (satisfied || timeout == 0) {
+		// Mirror the ordering of the legacy post-wait configuration check
+		if (device->getConfigurationResult() != VK_SUCCESS) {
+			return device->getConfigurationResult();
+		}
+		if (satisfied) {
+			mvkDelaySignalVisibility(1);
+			return VK_SUCCESS;
+		}
+		return VK_TIMEOUT;
 	}
 
-	bool finished = fenceSitter.wait(timeout);
+	// Slow path. Track which fences actually registered the sitter, and unhook only those.
+	// Doing this caller-side is what lets removeSitter() keep its unconditional device
+	// unhook, which is the invariant that makes signal()/reset() teardown safe.
+	const bool obsSitters = mvkSyncObsSitters();
+	const size_t preSem4s = obsSitters ? device->getAwaitingSemaphoreCount() : 0;
+	VkResult rslt = VK_SUCCESS;
+	const bool legacyWaitAnySitter = false;
+	bool alreadySignaled = false;
+	MVKFenceSitter fenceSitter(waitAll, legacyWaitAnySitter);
+	MVKSmallVector<MVKFence*, 8> addedFences;
+
+	for (uint32_t i = 0; i < fenceCount; i++) {
+		MVKFence* mvkFence = (MVKFence*)pFences[i];
+		bool fenceSignaled = false;
+		if (mvkFence->addSitter(&fenceSitter, &fenceSignaled)) { addedFences.push_back(mvkFence); }
+		if (!waitAll && !legacyWaitAnySitter && (fenceSignaled || fenceSitter.hasSignaled())) {
+			alreadySignaled = true;
+			break;
+		}
+		if (device->getConfigurationResult() != VK_SUCCESS) {
+			break;
+		}
+	}
+
+	bool finished = alreadySignaled || (device->getConfigurationResult() != VK_SUCCESS) || fenceSitter.wait(timeout);
 	if (device->getConfigurationResult() != VK_SUCCESS) {
 		rslt = device->getConfigurationResult();
 	} else if ( !finished ) {
 		rslt = VK_TIMEOUT;
 	}
 
-	for (uint32_t i = 0; i < fenceCount; i++) {
-		((MVKFence*)pFences[i])->removeSitter(&fenceSitter);
+	for (auto* mvkFence : addedFences) { mvkFence->removeSitter(&fenceSitter); }
+
+	// Emitted AFTER teardown and from HERE, not from addSitter(): `added` and the registry
+	// balance have to be in one record, or the "how many pended" denominator is missing.
+	if (obsSitters) {
+		fprintf(stderr, "SITTERS pid=%d fences=%u pre=%zu post=%zu added=%zu\n",
+				(int)getpid(), fenceCount, preSem4s,
+				device->getAwaitingSemaphoreCount(), (size_t)addedFences.size());
+		fflush(stderr);
 	}
 
+	if (rslt == VK_SUCCESS) { mvkDelaySignalVisibility(1); }
 	return rslt;
 }
 
@@ -1109,28 +1204,55 @@ VkResult mvkWaitSemaphores(MVKDevice* device,
 
 	VkResult rslt = VK_SUCCESS;
 	bool waitAny = mvkIsAnyFlagEnabled(pWaitInfo->flags, VK_SEMAPHORE_WAIT_ANY_BIT);
+	bool allSatisfied = true;
+	for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++) {
+		bool satisfied = (((MVKTimelineSemaphore*)pWaitInfo->pSemaphores[i])->getCounterValue() >= pWaitInfo->pValues[i]);
+		if (waitAny && satisfied) {
+			mvkDelaySignalVisibility(2);
+			return VK_SUCCESS;
+		}
+		if (!waitAny && !satisfied) {
+			allSatisfied = false;
+			if (timeout == 0) { break; }
+		}
+	}
+	if (!waitAny && allSatisfied) {
+		mvkDelaySignalVisibility(2);
+		return VK_SUCCESS;
+	}
+	if (timeout == 0) {
+		return VK_TIMEOUT;
+	}
+
 	bool alreadySignaled = false;
 	MVKFenceSitter fenceSitter(!waitAny);
+	uint32_t registeredCount = 0;
 
 	for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++) {
-		if (((MVKTimelineSemaphore*)pWaitInfo->pSemaphores[i])->registerWait(&fenceSitter, pWaitInfo, i) && waitAny) {
+		registeredCount = i + 1;
+		bool semSatisfied = ((MVKTimelineSemaphore*)pWaitInfo->pSemaphores[i])->registerWait(&fenceSitter, pWaitInfo, i);
+		if (waitAny && (semSatisfied || fenceSitter.hasSignaled())) {
 			// In this case, we don't need to wait.
 			alreadySignaled = true;
 			break;
 		}
+		if (device->getConfigurationResult() != VK_SUCCESS) {
+			break;
+		}
 	}
 
-	bool finished = alreadySignaled || fenceSitter.wait(timeout);
+	bool finished = alreadySignaled || (device->getConfigurationResult() != VK_SUCCESS) || fenceSitter.wait(timeout);
 	if (device->getConfigurationResult() != VK_SUCCESS) {
 		rslt = device->getConfigurationResult();
 	} else if ( !finished ) {
 		rslt = VK_TIMEOUT;
 	}
 
-	for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++) {
+	for (uint32_t i = 0; i < registeredCount; i++) {
 		((MVKTimelineSemaphore*)pWaitInfo->pSemaphores[i])->unregisterWait(&fenceSitter);
 	}
 
+	if (rslt == VK_SUCCESS) { mvkDelaySignalVisibility(2); }
 	return rslt;
 }
 

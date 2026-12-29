@@ -3467,6 +3467,13 @@ static uint32_t mvkForceFullStateReissueEvery() {
 	return every;
 }
 
+bool MVKCommandEncoder::shouldForceFullStateReissue() {
+	uint32_t every = mvkForceFullStateReissueEvery();
+	if ( !every || ++_forceReissueTick < every ) { return false; }
+	_forceReissueTick = 0;
+	return true;
+}
+
 bool MVKCommandEncoder::isForceFullStateReissueArmed() const {
 	return mvkForceFullStateReissueEvery() != 0;
 }
@@ -3477,10 +3484,25 @@ void MVKCommandEncoder::finalizeDrawState(MVKGraphicsStage stage) {
         encodeStoreActions(true);
     }
 	if (stage == kMVKGraphicsStageRasterization) {
+		observeDepthBounds();	// no-op unless MVK_DEPTHBOUNDS_OBS_FILE is set. Must run
+								// HERE, not in the encoder-state depth-bounds block: that
+								// block is gated on _metalFeatures.depthBoundsTest, which
+								// is false below Apple10, so a counter there reads zero by
+								// construction and would fake a kill.
+		syncSubpassEncoderModeFast();
+		if (shouldForceFullStateReissue() && _mtlRenderEncoder) {
+			encodeStoreActions(true);
+			restartInternalMetalRenderPass();
+		}
+		if (!_mtlRenderEncoder) { return; }
 		prepareDraw();
 		_occlusionQueryState.encode(_mtlRenderEncoder, this);
 	} else {
 		getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+		if (shouldForceFullStateReissue()) {
+			_state.mtlCompute().reset();
+			_state.mtlShared().reset();
+		}
 		prepareRenderDispatch(stage);
 	}
 }
@@ -3534,6 +3556,10 @@ void MVKCommandEncoder::beginMetalComputeEncoding(MVKCommandUse cmdUse) {
 
 void MVKCommandEncoder::finalizeDispatchState() {
 	getMTLComputeEncoder(kMVKCommandUseDispatch);
+	if (shouldForceFullStateReissue()) {
+		_state.mtlCompute().reset();
+		_state.mtlShared().reset();
+	}
 	prepareComputeDispatch();
 }
 
@@ -4486,6 +4512,112 @@ void MVKCommandEncoder::observeZeroMaxIndirectCount(id<MTLBuffer> countBuf, VkDe
 	uint32_t slot = (uint32_t)_countObsMax->size();
 	((uint32_t*)_countObsBuf.contents)[slot] = rawVal;
 	_countObsMax->push_back(0u);
+}
+
+#pragma mark -
+#pragma mark Depth-bounds usage tracking (MVK_DEPTHBOUNDS_OBS_FILE)
+
+// See the header comment on MVKCommandEncoder::observeDepthBounds for what this decides.
+// Pipeline-side counters are process-global and touched from pipeline worker threads, so
+// they are atomics; the per-draw counters live on the encoder and are plain.
+static std::atomic<uint64_t> _mvkDBPipeTotal{0};	// graphics pipelines created
+static std::atomic<uint64_t> _mvkDBPipeStatic{0};	// ... with depthBoundsTestEnable set
+static std::atomic<uint64_t> _mvkDBPipeDyn{0};		// ... declaring DEPTH_BOUNDS_TEST_ENABLE dynamic
+static std::atomic<uint64_t> _mvkDBPipeDynRange{0};	// ... declaring DEPTH_BOUNDS dynamic
+
+static const char* mvkDepthBoundsObsPath() {
+	static const char* path = [] {
+		const char* s = getenv("MVK_DEPTHBOUNDS_OBS_FILE");
+		return (s && *s) ? s : nullptr;
+	}();
+	return path;
+}
+
+bool mvkDepthBoundsObsPathIsSet() { return mvkDepthBoundsObsPath() != nullptr; }
+
+void mvkDepthBoundsObsNotePipeline(bool staticEnable, bool dynEnable, bool dynRange) {
+	if ( !mvkDepthBoundsObsPath() ) { return; }
+	_mvkDBPipeTotal.fetch_add(1, std::memory_order_relaxed);
+	if (staticEnable) { _mvkDBPipeStatic.fetch_add(1, std::memory_order_relaxed); }
+	if (dynEnable)    { _mvkDBPipeDyn.fetch_add(1, std::memory_order_relaxed); }
+	if (dynRange)     { _mvkDBPipeDynRange.fetch_add(1, std::memory_order_relaxed); }
+}
+
+void MVKCommandEncoder::observeDepthBounds() {
+	if ( !mvkDepthBoundsObsPath() ) { return; }
+
+	const auto& vk = getVkGraphics();
+	if ( !vk._pipeline ) { return; }			// no pipeline bound: nothing to classify
+	_dbObs.draws++;
+
+	// The Vulkan depth bounds test is INDEPENDENT of the depth test, so `on` must not be
+	// gated on depthTestEnable. Depth WRITES, however, are disabled when the depth test is
+	// off — mirroring the depth-stencil descriptor build in MVKCommandEncoderState.mm.
+	bool on = vk.pickRenderState(MVKRenderStateFlag::DepthBoundsTestEnable)
+	            .enable.has(MVKRenderStateEnableFlag::DepthBoundsTest);
+	if ( !on ) { return; }
+	_dbObs.dbOn++;
+
+	MVKRenderSubpass* subpass = getSubpass();
+	bool da = subpass && subpass->isDepthAttachmentUsed();
+	if ( !da ) { return; }					// no depth attachment => hardware skips the test too
+
+	const MVKDepthBounds& b = vk.pickRenderState(MVKRenderStateFlag::DepthBounds).depthBounds;
+	// VK_EXT_depth_range_unrestricted is not exposed, so both operands are confined to
+	// [0,1]; a full [0,1] range can therefore never reject, and reversed-Z only relocates
+	// values WITHIN that interval. Anything narrower than the full range can reject.
+	bool nt = (b.minDepthBound > 0.0f) || (b.maxDepthBound < 1.0f);
+	if ( !nt ) { return; }
+	if ( !_dbObs.boundsSet && b.minDepthBound == 0.0f && b.maxDepthBound == 0.0f ) {
+		_dbObs.boundsUnset++;				// MVK's (0,0) default masquerading as non-trivial
+		return;
+	}
+	_dbObs.dbNT++;
+
+	bool dt = vk.pickRenderState(MVKRenderStateFlag::DepthTestEnable)
+	            .enable.has(MVKRenderStateEnableFlag::DepthTest);
+	if (dt && vk.pickRenderState(MVKRenderStateFlag::DepthWriteEnable).depthStencil.depthWriteEnabled) {
+		_dbObs.dbNTdw++;					// THE VERDICT: extra fragments reach HiZ's input
+	}
+	if (subpass->isStencilAttachmentUsed() &&
+	    vk.pickRenderState(MVKRenderStateFlag::StencilTestEnable).depthStencil.stencilTestEnabled) {
+		const MVKMTLDepthStencilDescriptorData& wm =
+			vk.pickRenderState(MVKRenderStateFlag::StencilWriteMask).depthStencil;
+		if (wm.frontFaceStencilData.writeMask || wm.backFaceStencilData.writeMask) {
+			// Not a kill: the bounds test runs BEFORE the stencil test, so a skipped test
+			// corrupts the stencil mask, and a later depth-writing pass keyed on that
+			// stencil reaches HiZ one hop away.
+			_dbObs.dbNTsw++;
+		}
+	}
+}
+
+// One self-contained line per command buffer, written at end-of-encode. Nothing is held
+// for a completion handler: every line is already on disk, so a hard kill (which this
+// investigation has had) loses at most the final command buffer rather than the run.
+void MVKCommandEncoder::flushDepthBoundsObservations() {
+	const char* path = mvkDepthBoundsObsPath();
+	if ( !path || !_dbObs.any() ) { return; }
+	if (FILE* f = fopen(path, "a")) {
+		fprintf(f, "db t=%llu pres=%llu dev=%p draws=%llu dbOn=%llu dbNT=%llu dbNTdw=%llu "
+				   "dbNTsw=%llu boundsUnset=%llu cmdBounds=%llu cmdEnT=%llu cmdEnF=%llu "
+				   "pipeTotal=%llu pipeStatic=%llu pipeDyn=%llu pipeDynRange=%llu\n",
+				(unsigned long long)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull),
+				(unsigned long long)mvkDelayLeverPresentCount(),
+				(void*)getDevice(),			// DXVK/vkd3d ride in application process via NRI.dll and
+											// can hold their own VkDevice — attribute per device
+				(unsigned long long)_dbObs.draws, (unsigned long long)_dbObs.dbOn,
+				(unsigned long long)_dbObs.dbNT, (unsigned long long)_dbObs.dbNTdw,
+				(unsigned long long)_dbObs.dbNTsw, (unsigned long long)_dbObs.boundsUnset,
+				(unsigned long long)_dbObs.cmdBounds, (unsigned long long)_dbObs.cmdEnT,
+				(unsigned long long)_dbObs.cmdEnF,
+				(unsigned long long)_mvkDBPipeTotal.load(std::memory_order_relaxed),
+				(unsigned long long)_mvkDBPipeStatic.load(std::memory_order_relaxed),
+				(unsigned long long)_mvkDBPipeDyn.load(std::memory_order_relaxed),
+				(unsigned long long)_mvkDBPipeDynRange.load(std::memory_order_relaxed));
+		fclose(f);
+	}
+	_dbObs = MVKDepthBoundsObs();
 }
 
 // Argument-content observation instrument (disappearing-objects triage): snapshots the

@@ -45,6 +45,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <unistd.h>		// getpid/unlink for the deterministic GPU-capture pipe
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -227,7 +228,57 @@ VkResult MVKPhysicalDevice::getExtensionProperties(const char* pLayerName, uint3
 
 void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures* features) {
     *features = _features;
+
+	// Diagnostic: list the core features we report as UNSUPPORTED. An app that silently
+	// refuses the device before vkCreateDevice is almost always reacting to one of these.
+	if (getMVKConfig().debugMode) {
+		static const char* featNames[] = {
+			"robustBufferAccess", "fullDrawIndexUint32", "imageCubeArray", "independentBlend",
+			"geometryShader", "tessellationShader", "sampleRateShading", "dualSrcBlend",
+			"logicOp", "multiDrawIndirect", "drawIndirectFirstInstance", "depthClamp",
+			"depthBiasClamp", "fillModeNonSolid", "depthBounds", "wideLines", "largePoints",
+			"alphaToOne", "multiViewport", "samplerAnisotropy", "textureCompressionETC2",
+			"textureCompressionASTC_LDR", "textureCompressionBC", "occlusionQueryPrecise",
+			"pipelineStatisticsQuery", "vertexPipelineStoresAndAtomics", "fragmentStoresAndAtomics",
+			"shaderTessellationAndGeometryPointSize", "shaderImageGatherExtended",
+			"shaderStorageImageExtendedFormats", "shaderStorageImageMultisample",
+			"shaderStorageImageReadWithoutFormat", "shaderStorageImageWriteWithoutFormat",
+			"shaderUniformBufferArrayDynamicIndexing", "shaderSampledImageArrayDynamicIndexing",
+			"shaderStorageBufferArrayDynamicIndexing", "shaderStorageImageArrayDynamicIndexing",
+			"shaderClipDistance", "shaderCullDistance", "shaderFloat64", "shaderInt64",
+			"shaderInt16", "shaderResourceResidency", "shaderResourceMinLod", "sparseBinding",
+			"sparseResidencyBuffer", "sparseResidencyImage2D", "sparseResidencyImage3D",
+			"sparseResidency2Samples", "sparseResidency4Samples", "sparseResidency8Samples",
+			"sparseResidency16Samples", "sparseResidencyAliased", "variableMultisampleRate",
+			"inheritedQueries",
+		};
+		static_assert(sizeof(featNames) / sizeof(featNames[0]) ==
+					  sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32),
+					  "featNames must name every VkPhysicalDeviceFeatures member, in order");
+		const VkBool32* bools = (const VkBool32*)features;
+		const uint32_t cnt = sizeof(featNames) / sizeof(featNames[0]);
+		MVKLogInfo("[diag] vkGetPhysicalDeviceFeatures — UNSUPPORTED core features:");
+		for (uint32_t i = 0; i < cnt; i++) {
+			if ( !bools[i] ) { MVKLogInfo("[diag]   [%u] %s = FALSE", i + 1, featNames[i]); }
+		}
+	}
 }
+
+// Diagnostic: log every sType an app chains onto a query, so we can see exactly which
+// capabilities it is interrogating. Gated on MVK_CONFIG_DEBUG=1 so it costs nothing normally.
+// Used to root-cause apps that silently reject the device before calling vkCreateDevice.
+// A macro rather than a function because MVKLogInfo() and getMVKConfig() are member-context.
+#define MVKDiagLogPNextChain(funcName, pNextChain)                                            \
+	do {                                                                                      \
+		if (getMVKConfig().debugMode) {                                                       \
+			MVKLogInfo("[diag] %s pNext chain:", funcName);                                   \
+			uint32_t _diagIdx = 0;                                                            \
+			for (auto* _n = (const VkBaseInStructure*)(pNextChain); _n; _n = _n->pNext) {      \
+				MVKLogInfo("[diag]   [%u] sType = %u (0x%x)", _diagIdx++, _n->sType, _n->sType); \
+			}                                                                                 \
+			if ( !_diagIdx ) { MVKLogInfo("[diag]   (empty)"); }                              \
+		}                                                                                     \
+	} while (0)
 
 void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 
@@ -880,6 +931,17 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties* properties) {
 	updateTimestampPeriod();
 	*properties = _properties;
+
+	// Apply the reported-identity overrides last, and only to the copy handed to the app.
+	// _properties keeps the real IDs, which is what MoltenVK's own vendor-dependent
+	// behaviour and the pipeline cache UUID key off. See MVK_CONFIG_SPOOF_VENDOR_ID.
+	auto& cfg = getMVKConfig();
+	if (cfg.spoofVendorID)      { properties->vendorID = cfg.spoofVendorID; }
+	if (cfg.spoofDeviceID)      { properties->deviceID = cfg.spoofDeviceID; }
+	if (cfg.spoofDriverVersion) { properties->driverVersion = cfg.spoofDriverVersion; }
+	if (cfg.spoofDeviceName && *cfg.spoofDeviceName) {
+		strlcpy(properties->deviceName, cfg.spoofDeviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
+	}
 }
 
 void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
@@ -1556,9 +1618,16 @@ void MVKPhysicalDevice::populateSubgroupProperties(VkPhysicalDeviceVulkan11Prope
 
 void MVKPhysicalDevice::getFormatProperties(VkFormat format, VkFormatProperties* pFormatProperties) {
 	*pFormatProperties = _pixelFormats.getVkFormatProperties(format);
+	// Diagnostic: which format was probed, and what we told the app about it.
+	if (getMVKConfig().debugMode) {
+		MVKLogInfo("[diag] vkGetPhysicalDeviceFormatProperties format=%u linear=0x%x optimal=0x%x buffer=0x%x",
+				   format, pFormatProperties->linearTilingFeatures,
+				   pFormatProperties->optimalTilingFeatures, pFormatProperties->bufferFeatures);
+	}
 }
 
 void MVKPhysicalDevice::getFormatProperties(VkFormat format, VkFormatProperties2KHR* pFormatProperties) {
+	MVKDiagLogPNextChain("vkGetPhysicalDeviceFormatProperties2", pFormatProperties->pNext);
 	pFormatProperties->sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2_KHR;
 
     for (auto* next = (VkBaseOutStructure*)pFormatProperties->pNext; next; next = next->pNext) {
@@ -3284,7 +3353,11 @@ void MVKPhysicalDevice::initFeatures() {
     _features.depthClamp = true;
 
     _features.shaderStorageImageArrayDynamicIndexing = _metalFeatures.arrayOfTextures;
-    _features.depthBounds = _metalFeatures.depthBoundsTest;
+    // Note the deliberate asymmetry with _metalFeatures.depthBoundsTest, which stays false
+    // on pre-Apple10 GPUs. The encoder only issues -setDepthTestMinBound:maxBound: when that
+    // Metal flag is set, so advertising the Vulkan feature here makes the test a silent no-op
+    // rather than a trap. See MVK_CONFIG_FORCE_DEPTH_BOUNDS.
+    _features.depthBounds = _metalFeatures.depthBoundsTest || getMVKConfig().forceDepthBounds;
 
     if ( supportsMTLGPUFamily(Apple1) ) {
         _features.textureCompressionETC2 = true;
@@ -3320,12 +3393,40 @@ void MVKPhysicalDevice::initFeatures() {
 		_features.shaderInt64 = true;
     }
 
+	// Emulated geometry shader Increment 4: emulated geometry shaders (the GS is lowered to a Metal mesh
+	// stage, fed by the vertex shader running as a compute kernel). Gated on this driver's
+	// MSL 4.0 / mesh-shader baseline. The corresponding maxGeometry* limits (32 invocations,
+	// >=64 input/output components, 256 vertices, 1024 total components) are populated in
+	// initPhysicalDeviceProperties() below.
+	_features.geometryShader = supportsMeshShaders();
+
+	// Cull-to-clip lowering (Increment 5): cull distance, via two lowerings that never touch Metal's
+	// nonexistent [[cull_distance]] (MSL ignores the attribute, then rejects the struct):
+	// plain pipelines rewrite BuiltIn CullDistance onto the hardware clip path at the SPIR-V
+	// level (fully-outside primitives disappear exactly as with true
+	// culling; straddling primitives are clipped at the plane instead of kept whole), and
+	// geometry shaders cull correctly per-primitive via CullPrimitiveEXT on the Metal mesh
+	// substrate. Gated with geometryShader: DXVK hard-requires BOTH bits at device creation,
+	// and this driver's verified envelope is the same MSL 4.0 baseline.
+	_features.shaderCullDistance = _features.geometryShader;
+
+	if (_metalFeatures.placementSparse) {
+		_features.sparseBinding = true;
+		_features.sparseResidencyBuffer = true;
+		_features.sparseResidencyImage2D = true;
+		// Metal 4 MTLTextureType3D mip-tails ignore separate 1-tile MTLHeap mappings beyond tile 0 and
+		// under-report tailSizeInBytes relative to physical heap consumption.
+		// Keep sparseResidencyImage3D off while supporting 3D opaque VK_IMAGE_CREATE_SPARSE_BINDING_BIT cleanly.
+		_features.sparseResidencyImage3D = false;
+		_features.sparseResidencyAliased = true;
+	}
+
 	// Additional non-extension Vulkan 1.2 features.
 	mvkClear(&_vulkan12NoExtFeatures);		// Start with everything cleared
 	_vulkan12NoExtFeatures.samplerMirrorClampToEdge = _metalFeatures.samplerMirrorClampToEdge;
-	_vulkan12NoExtFeatures.drawIndirectCount = false;
+	_vulkan12NoExtFeatures.drawIndirectCount = true;		// Real vkCmdDraw{,Indexed}IndirectCount + mesh count via the shared clamp kernel
 	_vulkan12NoExtFeatures.descriptorIndexing = _metalFeatures.arrayOfTextures && _metalFeatures.arrayOfSamplers;
-	_vulkan12NoExtFeatures.samplerFilterMinmax = _gpuCapabilities.supportsSamplerReduction;
+	_vulkan12NoExtFeatures.samplerFilterMinmax = advertisesSamplerReduction();
 	_vulkan12NoExtFeatures.shaderOutputViewportIndex = _features.multiViewport;
 	_vulkan12NoExtFeatures.shaderOutputLayer = _metalFeatures.layeredRendering;
 	_vulkan12NoExtFeatures.subgroupBroadcastDynamicId = _metalFeatures.simdPermute || _metalFeatures.quadPermute;
@@ -3334,6 +3435,11 @@ void MVKPhysicalDevice::initFeatures() {
 	mvkClear(&_vulkan14NoExtFeatures);		// Start with everything cleared
 	_vulkan14NoExtFeatures.pushDescriptor = true;
 
+#if MVK_XCODE_16
+	_emulatesInt64Atomics = (bool)getMVKConfig().emulateInt64Atomics && _gpuCapabilities.supportsApple7;
+#else
+	_emulatesInt64Atomics = false;
+#endif
 }
 
 // Initializes the physical device property limits.
@@ -6372,7 +6478,7 @@ static const MVKAutoGPUCaptureEnvOverride& mvkAutoGPUCaptureEnvOverride() {
 
 void MVKDevice::startAutoGPUCapture(MVKConfigAutoGPUCaptureScope autoGPUCaptureScope, id mtlCaptureObject) {
 
-	if (_isCurrentlyAutoGPUCapturing || (getMVKConfig().autoGPUCaptureScope != autoGPUCaptureScope)) { return; }
+	if (_isCurrentlyAutoGPUCapturing || (_effectiveAutoGPUCaptureScope != autoGPUCaptureScope)) { return; }
 
 	if (autoGPUCaptureScope == MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_ON_DEMAND && !readGPUCapturePipe()) return;
 
@@ -6385,7 +6491,7 @@ void MVKDevice::startAutoGPUCapture(MVKConfigAutoGPUCaptureScope autoGPUCaptureS
 		captureDesc.captureObject = mtlCaptureObject;
 		captureDesc.destination = MTLCaptureDestinationDeveloperTools;
 
-		const char* filePath = getMVKConfig().autoGPUCaptureOutputFilepath;
+		const char* filePath = _effectiveCaptureOutputPath.c_str();
 		if (strlen(filePath)) {
 			if ([captureMgr respondsToSelector: @selector(supportsDestination:)] &&
 				[captureMgr supportsDestination: MTLCaptureDestinationGPUTraceDocument] ) {
@@ -6410,6 +6516,15 @@ void MVKDevice::startAutoGPUCapture(MVKConfigAutoGPUCaptureScope autoGPUCaptureS
 			NSError *err = nil;
 			if ( ![captureMgr startCaptureWithDescriptor: captureDesc error: &err] ) {
 				reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to automatically start GPU capture session (Error code %li): %s", (long)err.code, err.localizedDescription.UTF8String);
+				// a start that FAILED is not a capture in progress. Left set, the flag
+				// sends the next present into stopAutoGPUCapture -> [MTLCaptureManager stopCapture]
+				// with nothing captured. macOS 26.6 tolerates that (verified
+				// it: no crash, and a later byte is still consumed), so this is hardening, not a
+				// fix for an observed defect — but the state was simply a lie, and a stricter
+				// stopCapture on some other OS would turn it into a process death inside a
+				// diagnostic path. The realistic way in is a leg that arms the capture scope and
+				// omits MTL_CAPTURE_ENABLED.
+				_isCurrentlyAutoGPUCapturing = false;
 			}
 		} else if ([mtlCaptureObject conformsToProtocol:@protocol(MTLCommandQueue)]) {
 			[captureMgr startCaptureWithCommandQueue: mtlCaptureObject];
@@ -6421,7 +6536,7 @@ void MVKDevice::startAutoGPUCapture(MVKConfigAutoGPUCaptureScope autoGPUCaptureS
 }
 
 void MVKDevice::stopAutoGPUCapture(MVKConfigAutoGPUCaptureScope autoGPUCaptureScope) {
-	if (_isCurrentlyAutoGPUCapturing && getMVKConfig().autoGPUCaptureScope == autoGPUCaptureScope) {
+	if (_isCurrentlyAutoGPUCapturing && _effectiveAutoGPUCaptureScope == autoGPUCaptureScope) {
 		if (autoGPUCaptureScope == MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_ON_DEMAND && readGPUCapturePipe()) return;
 		[[MTLCaptureManager sharedCaptureManager] stopCapture];
 		_isCurrentlyAutoGPUCapturing = false;
@@ -6719,6 +6834,9 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	}
 	initRobustnessMachinery();
 	initQueues(pCreateInfo);
+	if (usesDescriptorSetColdRecords()) {
+		_descriptorPoolDirectory = std::make_unique<MVKDescriptorPoolDirectory>();
+	}
 	reservePrivateData(pCreateInfo);
 	initConfiguration();
 
@@ -6729,6 +6847,12 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 
 	// Fences for execution barriers are now owned and lazily created per (MVKQueue, MVKBarrierStage).
 	// Retain only the diagnostic encoder-serialization fence device-wide when armed.
+	if (getMVKConfig().forceEncoderSerialization) {
+		@autoreleasepool {
+			_encoderSerialFence = [_physicalDevice->getMTLDevice() newFence];
+			[_encoderSerialFence setLabel:@"Encoder Serialization Fence"];
+		}
+	}
 
 	// Resolve MTLHazardTrackingModeUntracked before creating _commandResourceFactory so
 	// internal scratch/transfer pools and subsequent user DEVICE_LOCAL allocations agree.
@@ -7233,7 +7357,15 @@ void MVKDevice::enableFeatures(S* pRequested, VkBool32* pEnabledBools, const VkB
 		if (pRequestedBools[i] && !pAvailableBools[i]) {
 			uintptr_t mbrOffset = (uintptr_t)&pRequestedBools[i] - (uintptr_t)mvkGetAddressOfFirstMember(pRequested);
 			size_t mbrIdxOrd = (mbrOffset / sizeof(VkBool32)) + 1;
-			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateDevice(): Requested physical device feature specified by the %zu%s flag in %s is not available on this device.", mbrIdxOrd, mvk::getOrdinalSuffix(mbrIdxOrd), mvk::getTypeName(pRequested).c_str()));
+			// The unsupported feature is masked off _enabled* above either way; the only
+			// effect of the error is the vkCreateDevice() result. The tolerate knob lets
+			// apps that request a fixed feature set without checking availability proceed
+			// with the (identical) masked device. See MVK_CONFIG_TOLERATE_UNSUPPORTED_FEATURES.
+			if (getMVKConfig().tolerateUnsupportedFeatures) {
+				reportMessage(MVK_CONFIG_LOG_LEVEL_WARNING, "vkCreateDevice(): Requested physical device feature specified by the %zu%s flag in %s is not available on this device, and has been disabled (MVK_CONFIG_TOLERATE_UNSUPPORTED_FEATURES).", mbrIdxOrd, mvk::getOrdinalSuffix(mbrIdxOrd), mvk::getTypeName(pRequested).c_str());
+			} else {
+				setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateDevice(): Requested physical device feature specified by the %zu%s flag in %s is not available on this device.", mbrIdxOrd, mvk::getOrdinalSuffix(mbrIdxOrd), mvk::getTypeName(pRequested).c_str()));
+			}
 		}
 	}
 }
@@ -7381,6 +7513,7 @@ MVKDevice::~MVKDevice() {
 	for (auto& queues : _queuesByQueueFamilyIndex) {
 		mvkDestroyContainerContents(queues);
 	}
+	drainAllDeferredResidencyAllocations();
 	drainPersistentRaygenTelemetryQueue();
 
 	flushGPUQueueIntervals(true);
@@ -8185,8 +8318,79 @@ void MVKDevice::noteASCopyVerticesMode(uint32_t mode) {
 #if MVK_XCODE_16
 void MVKDevice::releaseResidencyAllocation(id<MTLAllocation> allocation) {
 	if (!allocation) { return; }
-	removeResidency(allocation);
-	[allocation release];
+	if (!hasResidencySet() || !getMVKConfig().retainCbReferences || false) {
+		removeResidency(allocation);
+		[allocation release];
+		return;
+	}
+	if (_pendingRetainedResidencyCount.load(std::memory_order_relaxed) >= 256) {
+		reapDeferredResidencyAllocations();
+	}
+
+	MVKSmallVector<MVKDeferredResidencyBatch::QueueWait, 4> pendingWaits;
+	for (auto& qVec : _queuesByQueueFamilyIndex) {
+		for (MVKQueue* q : qVec) {
+			uint64_t head = q->getHeadRetainTicket();
+			uint64_t completed = q->getCompletedRetainTicket();
+			if (completed < head) {
+				pendingWaits.push_back({ q, head });
+			}
+		}
+	}
+	if (pendingWaits.empty()) {
+		removeResidency(allocation);
+		[allocation release];
+		return;
+	}
+
+	bool deferred = false;
+	{
+		MVKUniqueLock lock(_retainedResidencyLock);
+		_pendingRetainedResidencyCount.fetch_add(1, std::memory_order_seq_cst);
+		pendingWaits.clear();
+		for (auto& qVec : _queuesByQueueFamilyIndex) {
+			for (MVKQueue* q : qVec) {
+				uint64_t head = q->getHeadRetainTicket();
+				uint64_t completed = q->getCompletedRetainTicket();
+				if (completed < head) {
+					pendingWaits.push_back({ q, head });
+				}
+			}
+		}
+		if (pendingWaits.empty()) {
+			_pendingRetainedResidencyCount.fetch_sub(1, std::memory_order_seq_cst);
+		} else {
+			deferred = true;
+			bool coalesced = false;
+			if (!_deferredResidencyBatches.empty()) {
+				auto& last = _deferredResidencyBatches.back();
+				if (last.waits.size() == pendingWaits.size()) {
+					bool same = true;
+					for (size_t i = 0; i < pendingWaits.size(); i++) {
+						if (last.waits[i].queue != pendingWaits[i].queue ||
+							last.waits[i].targetTicket != pendingWaits[i].targetTicket) {
+							same = false;
+							break;
+						}
+					}
+					if (same) {
+						last.allocations.push_back(allocation);
+						coalesced = true;
+					}
+				}
+			}
+			if (!coalesced) {
+				MVKDeferredResidencyBatch batch;
+				batch.waits = std::move(pendingWaits);
+				batch.allocations.push_back(allocation);
+				_deferredResidencyBatches.push_back(std::move(batch));
+			}
+		}
+	}
+	if (!deferred) {
+		removeResidency(allocation);
+		[allocation release];
+	}
 }
 #endif
 

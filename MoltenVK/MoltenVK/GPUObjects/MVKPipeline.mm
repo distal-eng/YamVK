@@ -1384,14 +1384,14 @@ struct MVKGraphicsCompileContext {
 
 namespace {
 struct MVKScopedModuleSPIRV {
-	const std::vector<uint32_t>* ptr;
+	std::shared_ptr<const std::vector<uint32_t>> snap;
 
 	explicit MVKScopedModuleSPIRV(MVKShaderModule* mod)
-		: ptr(mod ? &mod->getSPIRV() : nullptr) {}
+		: snap(mod ? mod->getSPIRVSnapshot() : nullptr) {}
 
 	const std::vector<uint32_t>& get() const {
 		static const std::vector<uint32_t> kEmpty;
-		return ptr ? *ptr : kEmpty;
+		return snap ? *snap : kEmpty;
 	}
 };
 
@@ -1897,7 +1897,7 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
 {
 	struct ConstructorExitGuard {
 		MVKGraphicsPipeline* self;
-		~ConstructorExitGuard() { (void)self; }
+		~ConstructorExitGuard() { self->finalizeConstructorModuleAndCacheState(); }
 	} exitGuard{this};
 
 	// Extract dynamic state first, as it can affect many configurations.
@@ -3508,9 +3508,128 @@ void MVKLazyFeederSlotBank::armLazyIndex16(MTLComputePipelineDescriptor* desc16C
 }
 
 id<MTLComputePipelineState> MVKLazyFeederSlotBank::getOrCompile(uint32_t mode, MVKDevice* device) {
-	(void)device;
 	if (mode >= 3u) { return nil; }
-	return _publishedPSOs[mode].load(std::memory_order_acquire);
+	uint8_t cur = _state[mode].load(std::memory_order_acquire);
+	if (cur == kReady) {
+		return _publishedPSOs[mode].load(std::memory_order_relaxed);
+	}
+	if (cur == kFailed || mode != 1u || !device) {
+		return nil;
+	}
+
+	uint8_t expected = kUncompiled;
+	if (_state[1].compare_exchange_strong(expected, kCompiling, std::memory_order_acq_rel)) {
+		id<MTLComputePipelineState> compiledPSO = nil;
+		@autoreleasepool {
+			MTLComputePipelineDescriptor* descCopy = nil;
+			std::shared_ptr<MVKLivePipelineCacheHandle> liveCache;
+			bool hasSub = false;
+			{
+				std::lock_guard<std::mutex> lk(_waitLock);
+				if (_lazyDesc16) {
+					descCopy = [_lazyDesc16 copy];
+					liveCache = _livePipelineCache;
+					hasSub = _hasShaderSubstitute;
+				}
+			}
+
+			MVKDeferredCompileDiagnostics deferredDiag;
+			id<MTLDevice> mtlDev = device ? device->getPhysicalDevice()->getMTLDevice() : nil;
+			MVKSamplerReductionCompileSink* sink = (descCopy && mtlDev) ? new MVKSamplerReductionCompileSink(device) : nullptr;
+			if (descCopy && sink) {
+				MVKBinaryArchiveSnapshot binArchSnap;
+				if (!hasSub && liveCache) {
+					std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
+					if (MVKPipelineCache* livePC = liveCache->cache) {
+						binArchSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, sink);
+					}
+				}
+
+				MVKDeferredCompileDiagnostics plcDiag;
+				bool archiveHit = false;
+				MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(sink, "Vertex stage pipeline for tessellation");
+				plc->beginAsyncMTLComputePipelineState(descCopy, binArchSnap ? &binArchSnap : nullptr);
+				compiledPSO = plc->awaitMTLComputePipelineState(plcDiag, &archiveHit);	// retained
+				plc->destroy();
+				deferredDiag.appendFrom(plcDiag);
+
+				if (compiledPSO && binArchSnap && !archiveHit) {
+					bool needInline = true;
+					if (liveCache) {
+						std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
+						if (MVKPipelineCache* livePC = liveCache->cache) {
+							if (livePC->tryEnqueueArchiveAddAsync(mtlDev, descCopy, binArchSnap)) {
+								needInline = false;
+							}
+						} else {
+							needInline = false;	// cache destroyed mid-compile
+						}
+					}
+					if (needInline) {
+						std::string archWarn;
+						mvkArchiveCompiledComputeDescriptor(mtlDev, descCopy, binArchSnap, archWarn);
+						if (liveCache) {
+							std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
+							if (MVKPipelineCache* livePC = liveCache->cache) {
+								livePC->commitMTLBinaryArchiveAdd();
+							}
+						}
+						if (!archWarn.empty()) {
+							deferredDiag.recordWarning(sink, std::move(archWarn));
+						}
+					}
+				}
+				if (binArchSnap) {
+					binArchSnap.release();
+				}
+				@synchronized (mtlDev) {
+					[descCopy release];
+				}
+			} else if (descCopy) {
+				if (mtlDev) {
+					@synchronized (mtlDev) {
+						[descCopy release];
+					}
+				} else {
+					[descCopy release];
+				}
+			}
+
+			MTLComputePipelineDescriptor* oldDesc = nil;
+			{
+				std::lock_guard<std::mutex> lk(_waitLock);
+				_psos[1] = compiledPSO;
+				_publishedPSOs[1].store(compiledPSO, std::memory_order_relaxed);
+				_state[1].store(compiledPSO ? kReady : kFailed, std::memory_order_release);
+				oldDesc = _lazyDesc16;
+				_lazyDesc16 = nil;
+				_livePipelineCache.reset();
+			}
+			_waitCV.notify_all();
+
+			if (oldDesc) {
+				if (mtlDev) {
+					@synchronized (mtlDev) {
+						[oldDesc release];
+					}
+				} else {
+					[oldDesc release];
+				}
+			}
+			deferredDiag.emit();
+			if (sink) { sink->destroy(); }
+		}
+		return compiledPSO;
+	}
+
+	std::unique_lock<std::mutex> waitLk(_waitLock);
+	_waitCV.wait(waitLk, [&] {
+		uint8_t s = _state[1].load(std::memory_order_acquire);
+		return s == kReady || s == kFailed;
+	});
+	return (_state[1].load(std::memory_order_acquire) == kReady)
+		? _publishedPSOs[1].load(std::memory_order_relaxed)
+		: nil;
 }
 
 void MVKLazyFeederSlotBank::detachMetalObjects(MVKSmallVector<id, 32>& outMetalObjs) {
@@ -5553,6 +5672,7 @@ MTLRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLRenderPipelineDescriptor
 	SPIRVToMSLConversionConfiguration vtxReflectCfg;
 	vtxReflectCfg.options.entryPointStage = spv::ExecutionModelVertex;
 	vtxReflectCfg.options.entryPointName = pVertexSS->pName;
+	ctx.vertexModule->populateCanonicalFixedSpecConstants(pVertexSS->pSpecializationInfo, false, &vtxReflectCfg);
 	if (!getShaderOutputs(vtxSPV.get(), spv::ExecutionModelVertex, pVertexSS->pName, vtxOutputs, errorLog,
 						  vtxReflectCfg.fixedSpecConstants, /*split64BitIntStageIO=*/true) ) {
 		if (!ctx.isTwinCompile) {
@@ -5814,6 +5934,7 @@ MTLRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLTessRasterStageDescripto
 	SPIRVToMSLConversionConfiguration teReflectCfg;
 	teReflectCfg.options.entryPointStage = spv::ExecutionModelTessellationEvaluation;
 	teReflectCfg.options.entryPointName = pTessEvalSS->pName;
+	ctx.tessEvalModule->populateCanonicalFixedSpecConstants(pTessEvalSS->pSpecializationInfo, false, &teReflectCfg);
 	if (!getShaderOutputs(teSPV.get(), spv::ExecutionModelTessellationEvaluation, pTessEvalSS->pName, teOutputs, errorLog,
 						  teReflectCfg.fixedSpecConstants, /*split64BitIntStageIO=*/true) ) {
 		if (!ctx.isTwinCompile) {
@@ -5869,6 +5990,7 @@ MTLComputePipelineDescriptor* MVKGraphicsPipeline::newMTLGSFeederStageDescriptor
 	SPIRVToMSLConversionConfiguration vtxReflectCfg;
 	vtxReflectCfg.options.entryPointStage = spv::ExecutionModelVertex;
 	vtxReflectCfg.options.entryPointName = pVertexSS->pName;
+	ctx.vertexModule->populateCanonicalFixedSpecConstants(pVertexSS->pSpecializationInfo, false, &vtxReflectCfg);
 	if (!getShaderOutputs(vtxSPV.get(), spv::ExecutionModelVertex, pVertexSS->pName, vtxOutputs, errorLog,
 						  vtxReflectCfg.fixedSpecConstants, /*split64BitIntStageIO=*/false) ) {
 		if (!ctx.isTwinCompile) {
@@ -6389,6 +6511,7 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLGSMeshRasterStageDes
 	SPIRVToMSLConversionConfiguration gsReflectCfg;
 	gsReflectCfg.options.entryPointStage = spv::ExecutionModelGeometry;
 	gsReflectCfg.options.entryPointName = pGeometrySS->pName;
+	ctx.geometryModule->populateCanonicalFixedSpecConstants(pGeometrySS->pSpecializationInfo, false, &gsReflectCfg);
 	if (!getShaderOutputs(gsSPV.get(), spv::ExecutionModelGeometry, pGeometrySS->pName, gsOutputs, errorLog,
 						  gsReflectCfg.fixedSpecConstants, /*split64BitIntStageIO=*/true) ) {
 		if (!ctx.isTwinCompile) {
@@ -6866,7 +6989,7 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
 	                       true &&
 	                       ctx.geometryModule && !ctx.geometryModule->hasDirectMSLLibrary();
 	std::shared_ptr<const std::vector<uint32_t>> gsSPVSnap =
-		useGSDirectBind ? std::make_shared<const std::vector<uint32_t>>(ctx.geometryModule->getSPIRV()) : nullptr;
+		useGSDirectBind ? ctx.geometryModule->getSPIRVSnapshot() : nullptr;
 	if (!gsSPVSnap || gsSPVSnap->empty()) {
 		useGSDirectBind = false;
 	}
@@ -7497,6 +7620,7 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLMeshRasterStageDescr
 	SPIRVToMSLConversionConfiguration meshReflectCfg;
 	meshReflectCfg.options.entryPointStage = spv::ExecutionModelMeshEXT;
 	meshReflectCfg.options.entryPointName = pMeshSS->pName;
+	ctx.meshModule->populateCanonicalFixedSpecConstants(pMeshSS->pSpecializationInfo, false, &meshReflectCfg);
 	if (!getShaderOutputs(meshSPV.get(), spv::ExecutionModelMeshEXT, pMeshSS->pName, meshOutputs, errorLog,
 						  meshReflectCfg.fixedSpecConstants, /*split64BitIntStageIO=*/true) ) {
 		if (!ctx.isTwinCompile) {
@@ -9015,8 +9139,9 @@ MVKMTLFunction MVKGraphicsPipeline::getMTLFunction(SPIRVToMSLConversionConfigura
 		!shaderConfig.options.mslOptions.disable_rasterization &&
 		isRasterPositionStage(shaderConfig.options.entryPointStage);
 	ScopedForcePositionInvariant posInvGuard(shaderConfig.options.mslOptions.force_position_invariant, forcePosInv);
-	(void)pOutMTLLib; (void)compileErrorOwnerOverride; (void)pOutBaseFCValues;
-	MVKMTLFunction func = pShaderModule->getMTLFunction(&shaderConfig, pShaderStage->pSpecializationInfo, this, pStageFB);
+	MVKMTLFunction func = ctx.isTwinCompile
+		? pShaderModule->getTwinMTLFunction(&shaderConfig, pShaderStage->pSpecializationInfo, ctx.livePipelineCache, pOutMTLLib, pOutBaseFCValues)
+		: pShaderModule->getMTLFunction(&shaderConfig, pShaderStage->pSpecializationInfo, this, pStageFB, pOutMTLLib, compileErrorOwnerOverride, pOutBaseFCValues);
 	if ( !func.getMTLFunction() ) {
 		if (!ctx.isTwinCompile) {
 			if (shouldFailOnPipelineCompileRequired()) {
@@ -9052,6 +9177,186 @@ bool MVKGraphicsPipeline::shouldUseGSArgBufFallback(MVKDescriptorSet* const* des
 		}
 	}
 	return false;
+}
+
+bool MVKGraphicsPipeline::ensureGSArgBufFallbackCompiled(MVKSamplerLoweringSlot slot) const {
+	const auto* ts = readyTwinSlot(slot);
+	MVKGSArgBufFallbackSlot* fb = ts ? ts->gsArgBufFallback.get() : _gsArgBufFallback.get();
+	if (!fb) { return false; }
+
+	uint8_t state = fb->compileState.load(std::memory_order_acquire);
+	if (state == 2u) { return true; }
+	if (state == 3u) { return false; }
+
+	uint8_t expected = 0u;
+	if (fb->compileState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+		@autoreleasepool {
+			MTLMeshRenderPipelineDescriptor* localDesc = nil;
+			std::shared_ptr<const std::vector<uint32_t>> spvSnap;
+			SPIRVToMSLConversionConfiguration cfg;
+			MVKSmallVector<VkSpecializationMapEntry> specEntries;
+			MVKSmallVector<char> specData;
+			std::shared_ptr<MVKLivePipelineCacheHandle> liveCache;
+			MVKOnePerEnumEntry<uint8_t, MVKImplicitBuffer> baseImplicitIds = {};
+			{
+				std::lock_guard<std::mutex> lk(fb->lock);
+				localDesc = fb->templateDesc ? [fb->templateDesc copy] : nil;
+				spvSnap = fb->spvSnapshot;
+				cfg = fb->fallbackConfig;
+				specEntries.assign(fb->specEntries.begin(), fb->specEntries.end());
+				specData.assign(fb->specData.begin(), fb->specData.end());
+				liveCache = fb->livePipelineCache;
+				baseImplicitIds = fb->baseImplicitIds;
+			}
+
+			MVKSamplerReductionCompileSink* sink = new MVKSamplerReductionCompileSink(_device);
+			MVKDeferredCompileDiagnostics deferredDiag;
+			id<MTLRenderPipelineState> compiledPSO = nil;
+			MVKPipelineStageResourceInfo fallbackStageRes = {};
+
+			if (localDesc && spvSnap && !spvSnap->empty()) {
+				VkSpecializationInfo specInfo = {};
+				const VkSpecializationInfo* pSpecInfo = nullptr;
+				if (!specEntries.empty()) {
+					specInfo.mapEntryCount = static_cast<uint32_t>(specEntries.size());
+					specInfo.pMapEntries = specEntries.data();
+					specInfo.dataSize = specData.size();
+					specInfo.pData = specData.empty() ? nullptr : specData.data();
+					pSpecInfo = &specInfo;
+				}
+
+				SPIRVToMSLConverter localConv;
+				localConv.setSPIRV(spvSnap);
+				SPIRVToMSLConversionResult convRes;
+				if (localConv.convert(cfg, convRes, false, false, false)) {
+					const bool needMacroMSL = pSpecInfo &&
+											  pSpecInfo->mapEntryCount > 0 &&
+											  !convRes.resultInfo.specializationMacros.empty();
+					MVKShaderLibrary* localLib = new MVKShaderLibrary(sink, convRes, needMacroMSL, sink, &deferredDiag);
+					if (localLib->hasValidMTLLibrary()) {
+						MVKMTLFunction fn = localLib->getMTLFunction(pSpecInfo, nullptr, nullptr, nullptr, sink, false, nullptr, &deferredDiag);
+						id<MTLFunction> mtlFunc = fn.getMTLFunction();
+						if (mtlFunc) {
+							localDesc.meshFunction = mtlFunc;
+							fallbackStageRes.implicitBuffers.ids = baseImplicitIds;
+							fallbackStageRes.implicitBuffers.ids[MVKImplicitBuffer::PushConstant] =
+								_layout->getPushConstantResourceIndex(kMVKShaderStageGeometry);
+							fallbackStageRes.usesStageDirectBind = false;
+							fallbackStageRes.directBindBufferSizeCount = 0;
+							fallbackStageRes.directBufferSizeOps.clear();
+							populateResourceUsage(fallbackStageRes, cfg, fn.shaderConversionResults, spv::ExecutionModelGeometry, this);
+							_layout->populateBindOperations(fallbackStageRes.bindScript, cfg, spv::ExecutionModelGeometry, /*forceDirectBind=*/false);
+
+							bool fallbackImplicitValid = true;
+							const uint32_t fallbackDescBufCount = _descriptorBufferCounts.stages[kMVKShaderStageGeometry];
+							for (MVKImplicitBuffer impBuf : fallbackStageRes.implicitBuffers.needed) {
+								if (impBuf == MVKImplicitBuffer::PushConstant) { continue; }
+								const uint8_t impIdx = fallbackStageRes.implicitBuffers.ids[impBuf];
+								if (impIdx == kMVKImplicitBufferIndexInvalid || impIdx < fallbackDescBufCount) {
+									deferredDiag.recordDiagnostic(
+										sink, false,
+										"Geometry shader lazy argument-buffer fallback collided with reserved implicit buffer slot.");
+									fallbackImplicitValid = false;
+									break;
+								}
+							}
+
+							if (fallbackImplicitValid) {
+								MVKBinaryArchiveSnapshot binArchSnap;
+								if (liveCache && !hasShaderSubstitute()) {
+									std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
+									if (MVKPipelineCache* livePC = liveCache->cache) {
+										binArchSnap = livePC->snapshotMTLBinaryArchive(deferredDiag, sink);
+									}
+								}
+
+								MVKDeferredCompileDiagnostics plcDiag;
+								bool archiveHit = false;
+								MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(sink);
+								plc->beginAsyncMTLRenderPipelineState(localDesc, binArchSnap ? &binArchSnap : nullptr, /*suppressOccupancyObs=*/true);
+								compiledPSO = plc->awaitMTLRenderPipelineState(plcDiag, &archiveHit);	// retained
+								plc->destroy();
+								deferredDiag.appendFrom(plcDiag);
+
+								if (binArchSnap && compiledPSO && !archiveHit) {
+									bool needInline = true;
+									if (liveCache) {
+										std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
+										if (MVKPipelineCache* livePC = liveCache->cache) {
+											if (livePC->tryEnqueueArchiveAddAsync(getMTLDevice(), localDesc, binArchSnap)) {
+												needInline = false;
+											}
+										} else {
+											needInline = false;
+										}
+									}
+									if (needInline) {
+										std::string archWarn;
+										mvkArchiveCompiledMeshDescriptor(getMTLDevice(), localDesc, binArchSnap, archWarn);
+										if (liveCache) {
+											std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
+											if (MVKPipelineCache* livePC = liveCache->cache) {
+												livePC->commitMTLBinaryArchiveAdd();
+											}
+										}
+										if (!archWarn.empty()) {
+											deferredDiag.recordWarning(sink, std::move(archWarn));
+										}
+									}
+								}
+								if (binArchSnap) {
+									binArchSnap.release();
+								}
+							}
+						}
+					}
+					localLib->destroy();
+				}
+			}
+
+			if (localDesc) {
+				@synchronized (getMTLDevice()) {
+					[localDesc release];
+				}
+			}
+
+			MTLMeshRenderPipelineDescriptor* oldTmpl = nil;
+			{
+				std::lock_guard<std::mutex> lk(fb->lock);
+				oldTmpl = fb->templateDesc;
+				fb->templateDesc = nil;
+				fb->spvSnapshot.reset();
+				fb->specEntries.clear();
+				fb->specData.clear();
+				fb->livePipelineCache.reset();
+				if (compiledPSO) {
+					fb->pso = compiledPSO;
+					fb->stageResources = std::move(fallbackStageRes);
+					fb->publishedPSO.store(compiledPSO, std::memory_order_release);
+					fb->compileState.store(2u, std::memory_order_release);
+				} else {
+					fb->compileState.store(3u, std::memory_order_release);
+				}
+			}
+			fb->waitCV.notify_all();
+
+			if (oldTmpl) {
+				@synchronized (getMTLDevice()) {
+					[oldTmpl release];
+				}
+			}
+			deferredDiag.emit();
+			sink->destroy();
+		}
+	} else {
+		std::unique_lock<std::mutex> waitLk(fb->lock);
+		fb->waitCV.wait(waitLk, [&] {
+			uint8_t s = fb->compileState.load(std::memory_order_acquire);
+			return s == 2u || s == 3u;
+		});
+	}
+
+	return fb->compileState.load(std::memory_order_acquire) == 2u;
 }
 
 MVKGraphicsPipeline::~MVKGraphicsPipeline() {
@@ -9381,8 +9686,14 @@ MVKMTLFunction MVKComputePipeline::compileComputeStageFunction(MVKShaderModule* 
 	}
 
 	id<MTLLibrary> rawMTLLib = nil;
-	(void)isLazyTwin; (void)liveCache; (void)allowSRFC; (void)pOutMTLLib; (void)pOutBaseFCValues;
-	MVKMTLFunction func = module->getMTLFunction(&shaderConfig, pSpecInfo, this, pStageFB);
+	MVKMTLFunction func = isLazyTwin
+		? module->getTwinMTLFunction(&shaderConfig, pSpecInfo, liveCache,
+									 (allowSRFC && pOutMTLLib) ? &rawMTLLib : nullptr,
+									 allowSRFC ? pOutBaseFCValues : nullptr)
+		: module->getMTLFunction(&shaderConfig, pSpecInfo, this, pStageFB,
+								 (allowSRFC && pOutMTLLib) ? &rawMTLLib : nullptr,
+								 nullptr,
+								 allowSRFC ? pOutBaseFCValues : nullptr);
 	if (func.getMTLFunction()) {
 		if (allowSRFC && pOutMTLLib && rawMTLLib) {
 			*pOutMTLLib = [rawMTLLib retain];
@@ -11371,7 +11682,10 @@ struct MVKMonolithicRTJobDesc {
 static void mvkApplyMonolithicSpecConstants(MVKShaderModule* module,
 											SPIRVToMSLConversionConfiguration& cfg,
 											const VkSpecializationInfo* pSpecInfo) {
-	(void)module; (void)pSpecInfo; (void)cfg;
+	if (module) {
+		module->populateCanonicalFixedSpecConstants(pSpecInfo, true, &cfg);
+		return;
+	}
 	if (!pSpecInfo || pSpecInfo->mapEntryCount == 0 || !pSpecInfo->pMapEntries || !pSpecInfo->pData) { return; }
 	std::map<uint32_t, uint32_t> mergedSpec;
 	for (const auto& kv : cfg.fixedSpecConstants) {
@@ -11645,13 +11959,13 @@ static bool mvkBuildMonolithicRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc,
 		dispatch_apply(jobCnt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
 			@autoreleasepool {
 				SPIRVToMSLConversionConfiguration cfgCopy = pJobs[j].config;
-				pOk[j] = pJobs[j].module->convert(&cfgCopy, pRes[j]) ? 1 : 0;
+				pOk[j] = pJobs[j].module->convert(&cfgCopy, pRes[j], true) ? 1 : 0;
 			}
 		});
 	} else {
 		for (size_t j = 0; j < jobCnt; j++) {
 			SPIRVToMSLConversionConfiguration cfgCopy = monoJobs[j].config;
-			stageOk[j] = monoJobs[j].module->convert(&cfgCopy, stageResults[j]) ? 1 : 0;
+			stageOk[j] = monoJobs[j].module->convert(&cfgCopy, stageResults[j], true) ? 1 : 0;
 		}
 	}
 
@@ -11963,13 +12277,13 @@ static bool mvkBuildHybridRTMsl(const MVKSmallVector<MVKMonolithicRTJobDesc, 8>&
 		dispatch_apply(jobCnt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
 			@autoreleasepool {
 				SPIRVToMSLConversionConfiguration cfgCopy = pJobs[j].config;
-				pOk[j] = pJobs[j].module->convert(&cfgCopy, pRes[j]) ? 1 : 0;
+				pOk[j] = pJobs[j].module->convert(&cfgCopy, pRes[j], true) ? 1 : 0;
 			}
 		});
 	} else {
 		for (size_t j = 0; j < jobCnt; j++) {
 			SPIRVToMSLConversionConfiguration cfgCopy = hybridJobs[j].config;
-			stageOk[j] = hybridJobs[j].module->convert(&cfgCopy, stageResults[j]) ? 1 : 0;
+			stageOk[j] = hybridJobs[j].module->convert(&cfgCopy, stageResults[j], true) ? 1 : 0;
 		}
 	}
 
@@ -12749,7 +13063,31 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 					callableCanonicalSPIRVWords += spvWords;
 				}
 			}
-			(void)checkSubst;
+			if (checkSubst) {
+				uint8_t jobMask = (jobs[j].immutableMask | jobs[j].mutableMask) & plan.primaryMask;
+				uint8_t effMask = mvkComputeEffectiveRTJobMask(
+					jobs[j].immutableMask, jobMask,
+					jobs[j].mutableLodBiasMask, pPrimaryBiasMask,
+					jobs[j].mutableReductionMask, pPrimaryRedMask);
+				SPIRVToMSLConversionConfiguration probeCfg;
+				initRTStageConversionConfig(probeCfg,
+											pSS->pName ? pSS->pName : "main",
+											jobs[j].execModel, jobs[j].mslName, jobs[j].embeddedAHName,
+											robustBufferAccess, hasIntersectionFnStage, hasIsectStage,
+											maxRayPayloadSize, maxRayHitAttrSize, plainTraceFlagsMask,
+											effMask, pPrimaryBiasMask, pPrimaryRedMask);
+				mod->prepareShaderConfig(&probeCfg, pSS->pSpecializationInfo);
+				std::string substPath;
+				if (mod->checkShaderSubstitute(&probeCfg, substPath)) {
+					monoBlocked = true;
+					break;
+				}
+				probeCfg.options.mslOptions.rt_monolithic_stage = true;
+				if (mod->checkShaderSubstitute(&probeCfg, substPath)) {
+					monoBlocked = true;
+					break;
+				}
+			}
 		}
 		canInlineVisible = !monoBlocked;
 	}
@@ -13018,12 +13356,17 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		VkPipelineCreationFeedback monoFB = {};
 		uint64_t monoStart = pFeedbackInfo ? mvkGetTimestamp() : 0;
 		MVKMTLFunction monoFunc = MVKMTLFunctionNull;
-		if (!failOnCompile) {
+		if (_pipelineCache) {
+			monoFunc = _pipelineCache->getMonolithicRTFunction(
+				monolithicKey, &monoConfig, buildMonoMSL, this,
+				pFeedbackInfo ? &monoFB : nullptr, monoStart,
+				(dumpDir && *dumpDir) ? &dumpedMonoMSL : nullptr);
+		} else if (!failOnCompile) {
 			SPIRVToMSLConversionResult monoResult;
 			if (buildMonoMSL(monoResult)) {
 				if (dumpDir && *dumpDir) { dumpedMonoMSL = monoResult.msl; }
 				MVKShaderLibrary* localLib = new MVKShaderLibrary(this, monoResult);
-				monoFunc = localLib->getMTLFunction(nullptr, pFeedbackInfo ? &monoFB : nullptr, nullptr);
+				monoFunc = localLib->getMTLFunction(nullptr, pFeedbackInfo ? &monoFB : nullptr, nullptr, nullptr);
 				localLib->destroy();
 			}
 		}
@@ -13751,12 +14094,17 @@ bool MVKRayTracingPipeline::compileStages(const VkRayTracingPipelineCreateInfoKH
 		};
 		VkPipelineCreationFeedback hybFB = {};
 		uint64_t hybStart = pFeedbackInfo ? mvkGetTimestamp() : 0;
-		if (!shouldFailOnPipelineCompileRequired()) {
+		if (_pipelineCache) {
+			hybridFunc = _pipelineCache->getMonolithicRTFunction(
+				hybridKey, &hybridConfig, buildHybridMSL, this,
+				pFeedbackInfo ? &hybFB : nullptr, hybStart,
+				(dumpDir && *dumpDir) ? &dumpedHybridMSL : nullptr);
+		} else if (!shouldFailOnPipelineCompileRequired()) {
 			SPIRVToMSLConversionResult hybResult;
 			if (buildHybridMSL(hybResult)) {
 				if (dumpDir && *dumpDir) { dumpedHybridMSL = hybResult.msl; }
 				MVKShaderLibrary* localLib = new MVKShaderLibrary(this, hybResult);
-				hybridFunc = localLib->getMTLFunction(nullptr, pFeedbackInfo ? &hybFB : nullptr, nullptr);
+				hybridFunc = localLib->getMTLFunction(nullptr, pFeedbackInfo ? &hybFB : nullptr, nullptr, nullptr);
 				localLib->destroy();
 			}
 		}
@@ -14241,7 +14589,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							specInfo.pData = rj.specData.data();
 							pSpec = &specInfo;
 						}
-						compiledTravFuncs[j] = rj.retainedModule->getMTLFunction(&shaderConfig, pSpec, this, nullptr);
+						compiledTravFuncs[j] = rj.retainedModule->getTwinMTLFunction(&shaderConfig, pSpec, state->livePipelineCache);
 						jobMTLFns[j] = compiledTravFuncs[j].getMTLFunction();
 						if (!jobMTLFns[j]) {
 							atomicCompileOk.store(false, std::memory_order_relaxed);
@@ -14284,8 +14632,8 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 					if (compileOk) {
 						newNeedsSR = newNeedsSR || monoResult.resultInfo.needsSamplerRecordsBuffer;
 						MVKSamplerReductionCompileSink* sink = new MVKSamplerReductionCompileSink(_device);
-						MVKShaderLibrary* twinLib = new MVKShaderLibrary(sink, monoResult);
-						MVKMTLFunction twinFunc = twinLib->getMTLFunction(nullptr, nullptr, nullptr);
+						MVKShaderLibrary* twinLib = new MVKShaderLibrary(sink, monoResult, false);
+						MVKMTLFunction twinFunc = twinLib->getMTLFunction(nullptr, nullptr, nullptr, nullptr);
 						id<MTLFunction> twinSchedFn = twinFunc.getMTLFunction();
 						if (!twinSchedFn) {
 							compileOk = false;
@@ -14460,7 +14808,7 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 						pSpec = &specInfo;
 					}
 
-					compiledFuncs[j] = rj.retainedModule->getMTLFunction(&shaderConfig, pSpec, this, nullptr);
+					compiledFuncs[j] = rj.retainedModule->getTwinMTLFunction(&shaderConfig, pSpec, state->livePipelineCache);
 					jobMTLFns[j] = compiledFuncs[j].getMTLFunction();
 					if (!jobMTLFns[j]) {
 						atomicCompileOk.store(false, std::memory_order_relaxed);
@@ -14543,8 +14891,8 @@ MVKSamplerLoweringSlot MVKRayTracingPipeline::resolveSamplerLoweringSlot(
 							if (compileOk) {
 								newNeedsSR = newNeedsSR || hybResult.resultInfo.needsSamplerRecordsBuffer;
 								hybridTwinSink = new MVKSamplerReductionCompileSink(_device);
-								hybridTwinLib = new MVKShaderLibrary(hybridTwinSink, hybResult);
-								hybridTwinFunc = hybridTwinLib->getMTLFunction(nullptr, nullptr, nullptr);
+								hybridTwinLib = new MVKShaderLibrary(hybridTwinSink, hybResult, false);
+								hybridTwinFunc = hybridTwinLib->getMTLFunction(nullptr, nullptr, nullptr, nullptr);
 								schedFunc = hybridTwinFunc.getMTLFunction();
 							}
 						} else {
@@ -14915,30 +15263,174 @@ VkDeviceSize MVKRayTracingPipeline::getShaderGroupStackSize(uint32_t group, VkSh
 #pragma mark -
 #pragma mark MVKPipelineCache
 
-// Return a shader library from the specified shader conversion configuration sourced from the specified shader module.
+// Diagnostics for the unlocked cache-miss compile below. Both are read once
+// (getenv, not MVKConfig — MVKConfig is not populated on all paths in external loaders) and are off
+// in every unarmed process.
+//
+// DELETED. It was to widen this unlocked window so the adopt branch would be reachable at all,
+// on the premise that a warm Metal compile is ~3 ms and the window closes before a second
+// thread arrives. Measured on this dylib with regression's `race` mode (6 threads released off
+// one spin flag), 10 runs at each of unarmed / 0 / 1 / 2 / 5 / 10 / 25 ms — 70 runs, 140 rounds,
+// 700 concurrent creations — EVERY round resolved as 1 insert + 5 adopt, with zero fast-path
+// hits at any delay including none. The premise is wrong for a structural reason: the losers do
+// not need to be slow, they need to have already MISSED, and a simultaneous release puts all six
+// initial lookups microseconds apart while the shortest convert+compile is milliseconds. The
+// knob changed nothing measurable, so it is not registered.
+
+
+
+
+// Return a shader library from the specified shader conversion configuration sourced from the
+// specified shader module. On the internally synchronized path, the cache lock covers only
+// lookup and insertion: the SPIR-V conversion and the Metal compile of a cache miss run
+// unlocked, so concurrent pipeline creations (including the parallel RT stage compiles)
+// convert and compile simultaneously instead of serializing on the cache. Two threads
+// missing on the same configuration may both compile it; the loser's library is discarded
+// at insertion (correctness-safe, and rare enough that it is only debug-logged).
 MVKShaderLibrary* MVKPipelineCache::getShaderLibrary(SPIRVToMSLConversionConfiguration* pContext,
 													 MVKShaderModule* shaderModule,
 													 MVKPipeline* pipeline,
 													 VkPipelineCreationFeedback* pShaderFeedback,
-													 uint64_t startTime) {
+													 uint64_t startTime,
+													 MVKVulkanAPIDeviceObject* compileErrorOwner,
+													 MVKDeferredCompileDiagnostics* pDeferredDiag) {
 	if (_isExternallySynchronized) {
-		return getShaderLibraryImpl(pContext, shaderModule, pipeline, pShaderFeedback, startTime);
-	} else {
-		lock_guard<mutex> lock(_shaderCacheLock);
-		return getShaderLibraryImpl(pContext, shaderModule, pipeline, pShaderFeedback, startTime);
+		return getShaderLibraryImpl(pContext, shaderModule, pipeline, pShaderFeedback, startTime, compileErrorOwner, pDeferredDiag);
 	}
+
+	{
+		lock_guard<mutex> lock(_shaderCacheLock);
+		MVKShaderLibrary* shLib = getShaderLibraryCache(shaderModule->getKey())->findShaderLibrary(pContext, pShaderFeedback, startTime);
+		if (shLib) {
+			if (pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
+			return shLib;
+		}
+	}
+
+	if (pipeline && pipeline->shouldFailOnPipelineCompileRequired()) { return nullptr; }
+
+	SPIRVToMSLConversionResult conversionResult;
+	if ( !shaderModule->convert(pContext, conversionResult, pipeline == nullptr) ) { return nullptr; }
+	MVKVulkanAPIDeviceObject* errOwner = compileErrorOwner ? compileErrorOwner : static_cast<MVKVulkanAPIDeviceObject*>(pipeline);
+	MVKShaderLibrary* newLib = new MVKShaderLibrary(this, conversionResult, true, errOwner, pDeferredDiag);	// Metal compile, unlocked
+	if (!newLib->hasValidMTLLibrary()) {
+		newLib->destroy();
+		if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime); }
+		return nullptr;
+	}
+
+	lock_guard<mutex> lock(_shaderCacheLock);
+	MVKShaderLibraryCache* slCache = getShaderLibraryCache(shaderModule->getKey());
+	MVKShaderLibrary* winLib = slCache->findShaderLibrary(pContext, nullptr, getPerformanceTimestamp());
+	if (false) {
+		fprintf(stderr, "PCSTAT pid=%d path=%s\n", (int)getpid(), winLib ? "adopt" : "insert");
+		fflush(stderr);
+	}
+	if (winLib) {
+		// Another thread inserted the same configuration while we compiled; adopt the winner.
+		MVKLogDebug("Discarding shader library compiled concurrently with an identical one.");
+		if (false) { winLib->destroy(); }		// gate-only: free the LIVE entry
+		else                                 { newLib->destroy(); }
+		if (pShaderFeedback) {
+			mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+			pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime);
+		}
+		return winLib;
+	}
+	slCache->addShaderLibrary(pContext, newLib);
+	markDirty();
+	if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime); }
+	return newLib;
+}
+
+MVKMTLFunction MVKPipelineCache::getMonolithicRTFunction(MVKShaderModuleKey monolithicKey,
+														 SPIRVToMSLConversionConfiguration* pContext,
+														 const std::function<bool(SPIRVToMSLConversionResult&)>& buildMSL,
+														 MVKPipeline* pipeline,
+														 VkPipelineCreationFeedback* pShaderFeedback,
+														 uint64_t startTime,
+														 std::string* pOutCachedMSL) {
+	auto finishLib = [&](MVKShaderLibrary* shLib, bool setHitBit) -> MVKMTLFunction {
+		if ( !shLib ) { return MVKMTLFunctionNull; }
+		if (pOutCachedMSL) { shLib->decompressMSL(*pOutCachedMSL); }
+		if (setHitBit && pShaderFeedback) {
+			mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+		}
+		MVKMTLFunction fn = shLib->getMTLFunction(nullptr, pShaderFeedback, nullptr, nullptr,
+												  pipeline ? static_cast<MVKVulkanAPIDeviceObject*>(pipeline)
+														   : static_cast<MVKVulkanAPIDeviceObject*>(this),
+												  pipeline && pipeline->shouldFailOnPipelineCompileRequired());
+		if (!fn.getMTLFunction() && pShaderFeedback) {
+			pShaderFeedback->flags = 0;
+			pShaderFeedback->duration = 0;
+		}
+		return fn;
+	};
+
+	if (_isExternallySynchronized) {
+		MVKShaderLibraryCache* slCache = getShaderLibraryCache(monolithicKey);
+		MVKShaderLibrary* shLib = slCache->findShaderLibrary(pContext, pShaderFeedback, startTime);
+		if (shLib) { return finishLib(shLib, true); }
+		if (pipeline && pipeline->shouldFailOnPipelineCompileRequired()) { return MVKMTLFunctionNull; }
+		SPIRVToMSLConversionResult conversionResult;
+		if (!buildMSL(conversionResult)) { return MVKMTLFunctionNull; }
+		if (pOutCachedMSL) { *pOutCachedMSL = conversionResult.msl; }
+		MVKShaderLibrary* newLib = slCache->addShaderLibrary(pContext, conversionResult, pipeline);
+		if (newLib) { markDirty(); }
+		if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime); }
+		return finishLib(newLib, false);
+	}
+
+	MVKShaderLibrary* shLib = nullptr;
+	{
+		lock_guard<mutex> lock(_shaderCacheLock);
+		shLib = getShaderLibraryCache(monolithicKey)->findShaderLibrary(pContext, pShaderFeedback, startTime);
+	}
+	if (shLib) { return finishLib(shLib, true); }
+
+	if (pipeline && pipeline->shouldFailOnPipelineCompileRequired()) { return MVKMTLFunctionNull; }
+
+	SPIRVToMSLConversionResult conversionResult;
+	if (!buildMSL(conversionResult)) { return MVKMTLFunctionNull; }
+	if (pOutCachedMSL) { *pOutCachedMSL = conversionResult.msl; }
+	MVKShaderLibrary* newLib = new MVKShaderLibrary(this, conversionResult, true, pipeline);	// Metal compile, unlocked
+	if (!newLib->hasValidMTLLibrary()) {
+		newLib->destroy();
+		if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime); }
+		return MVKMTLFunctionNull;
+	}
+
+	MVKShaderLibrary* winLib = nullptr;
+	{
+		lock_guard<mutex> lock(_shaderCacheLock);
+		MVKShaderLibraryCache* slCache = getShaderLibraryCache(monolithicKey);
+		winLib = slCache->findShaderLibrary(pContext, nullptr, getPerformanceTimestamp());
+		if (!winLib) {
+			slCache->addShaderLibrary(pContext, newLib);
+			markDirty();
+		}
+	}
+	if (winLib) {
+		MVKLogDebug("Discarding monolithic RT shader library compiled concurrently with an identical one.");
+		newLib->destroy();
+		return finishLib(winLib, true);
+	}
+	if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime); }
+	return finishLib(newLib, false);
 }
 
 MVKShaderLibrary* MVKPipelineCache::getShaderLibraryImpl(SPIRVToMSLConversionConfiguration* pContext,
 														 MVKShaderModule* shaderModule,
 														 MVKPipeline* pipeline,
 														 VkPipelineCreationFeedback* pShaderFeedback,
-														 uint64_t startTime) {
+														 uint64_t startTime,
+														 MVKVulkanAPIDeviceObject* compileErrorOwner,
+														 MVKDeferredCompileDiagnostics* pDeferredDiag) {
 	bool wasAdded = false;
 	MVKShaderLibraryCache* slCache = getShaderLibraryCache(shaderModule->getKey());
-	MVKShaderLibrary* shLib = slCache->getShaderLibrary(pContext, shaderModule, pipeline, &wasAdded, pShaderFeedback, startTime);
+	MVKShaderLibrary* shLib = slCache->getShaderLibrary(pContext, shaderModule, pipeline, &wasAdded, pShaderFeedback, startTime, compileErrorOwner, pDeferredDiag);
 	if (wasAdded) { markDirty(); }
-	else if (pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
+	else if (shLib && pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
 	return shLib;
 }
 
@@ -15136,18 +15628,166 @@ void MVKPipelineCache::writeData(ostream& outstream, bool isCounting) {
 
 	// Shader libraries
 	// Output a cache entry for each shader library, including the shader module key in each entry.
+	if (isCounting) { _specializedFunctionKeysSnapshot.clear(); }
+	uint32_t streamLibOrdinal = 0;
 	cacheEntryType = MVKPipelineCacheEntryTypeShaderLibrary;
 	for (auto& scPair : _shaderCache) {
 		MVKShaderModuleKey smKey = scPair.first;
 		MVKShaderCacheIterator cacheIter(scPair.second);
 		while (cacheIter.next()) {
+			MVKShaderLibrary* shLib = cacheIter.getShaderLibrary();
+			if (!shLib || !shLib->hasValidMTLLibrary()) { continue; }
 			uint64_t startTime = getPerformanceTimestamp();
 			writer(cacheEntryType);
 			writer(smKey);
 			writer(cacheIter.getShaderConversionConfig());
 			writer(cacheIter.getShaderConversionResultInfo());
 			writer(cacheIter.getCompressedMSL());
+			if (isCounting) {
+				std::vector<std::string> fcKeys = shLib->getSpecializedFunctionKeysSnapshot();
+				if (!fcKeys.empty()) {
+					_specializedFunctionKeysSnapshot.push_back({ streamLibOrdinal, std::move(fcKeys) });
+				}
+			}
+			streamLibOrdinal++;
 			addPerformanceInterval(perfTracker, startTime);
+		}
+	}
+
+	// GPU binaries. Each archive is snapshotted once per counting pass, so the sizing and
+	// writing passes agree even though serializing a Metal archive is not idempotent at the
+	// byte level. What GUARANTEES that — by construction, not by inspection — is that
+	// writeDataImpl() calls ensureDataSizeImpl() before it branches, and ensureDataSizeImpl()
+	// runs a counting pass whenever _dataSize is 0, which is exactly the state markDirty()
+	// leaves behind. previously this comment claimed "writeDataImpl always counts
+	// before writing" and it was FALSE precisely when it mattered: only the sizing call
+	// counted, so a markDirty() between the app's two calls left these snapshots cleared and
+	// the byte count zero (writeData counting). The RT scheduler
+	// binaries ride in their own archive/entry so a general-archive member Metal's
+	// archiver cannot pack (its serialize is all-or-nothing) can never drop them too.
+	//
+	// ⚠ A COUNTING PASS RE-SERIALIZES ONLY WHEN THE ARCHIVE ITSELF CHANGED, AND THAT IS A
+	// CORRECTNESS REQUIREMENT, NOT AN OPTIMIZATION. Metal will serialize an
+	// MTLBinaryArchive exactly ONCE per successful add*PipelineFunctions: the second
+	// serializeToURL: relocates the file produced by the prior call, so subsequent calls fail
+	// once serializeMTLBinaryArchive() removes its temporary file. Because markDirty() fires
+	// on every shader library addition and cache merge, re-serializing without a new archive
+	// addition returns empty data and drops the serialized GPU binary archive.
+	// The snapshots are therefore memoized: markDirty() no longer clears them, a failed
+	// serialization never replaces a good snapshot with an empty one, and _mtlBinaryArchive*
+	// Changed (set by every successful add and by rehydration) is what makes the counting pass
+	// refresh them. Counting and writing still agree, because only a counting pass may write
+	// these members and it now writes them strictly less often.
+	if (_mtlBinaryArchive) {
+		const uint64_t curGen = _binaryArchiveGate ? _binaryArchiveGate->addGeneration.load(std::memory_order_acquire) : 0;
+		const bool hasContent = _mtlBinaryArchiveHasContent || (curGen > 0);
+		if (hasContent && !_mtlBinaryArchiveHasContent) {
+			_mtlBinaryArchiveHasContent = true;
+		}
+		const bool hasUnserializedAdd = (curGen > 0 && curGen != _mtlBinaryArchiveSerializedGen);
+		if (isCounting && (_mtlBinaryArchiveChanged || hasUnserializedAdd || _mtlBinaryArchiveData.empty())) {
+			uint64_t serializedGen = _mtlBinaryArchiveSerializedGen;
+			std::string snapshot = serializeMTLBinaryArchive(_mtlBinaryArchive, hasContent, &serializedGen);
+			if ( !snapshot.empty() || false ) {
+				const bool gotSnapshot = !snapshot.empty();
+				_mtlBinaryArchiveData = std::move(snapshot);
+				_mtlBinaryArchiveChanged = false;
+				if ( gotSnapshot ) {
+					_mtlBinaryArchiveSerializedGen = serializedGen;
+				}
+			}
+		}
+		if ( !_mtlBinaryArchiveData.empty() ) {
+			cacheEntryType = MVKPipelineCacheEntryTypeMTLBinaryArchive;
+			writer(cacheEntryType);
+			writer(_mtlBinaryArchiveData);
+		}
+	}
+	if (_mtlBinaryArchiveRT) {
+		if (isCounting && (_mtlBinaryArchiveRTChanged || _mtlBinaryArchiveRTData.empty())) {
+			std::string snapshot = serializeMTLBinaryArchive(_mtlBinaryArchiveRT, _mtlBinaryArchiveRTHasContent);
+			if ( !snapshot.empty() || false ) {
+				_mtlBinaryArchiveRTData = std::move(snapshot);
+				_mtlBinaryArchiveRTChanged = false;
+			}
+		}
+		if ( !_mtlBinaryArchiveRTData.empty() ) {
+			cacheEntryType = MVKPipelineCacheEntryTypeMTLBinaryArchiveRT;
+			writer(cacheEntryType);
+			writer(_mtlBinaryArchiveRTData);
+		}
+	}
+
+	auto writeMaskMap = [&](MVKPipelineCacheEntryType entryType,
+	                        const std::unordered_map<uint64_t, std::array<uint64_t, kMVKMaxDescriptorSetCount>>& map) {
+		if (map.empty()) { return; }
+		static_assert(kMVKMaxDescriptorSetCount <= 8, "Widen setBitMask if kMVKMaxDescriptorSetCount exceeds 8.");
+		MVKSmallVector<uint64_t, 16> maskKeys;
+		maskKeys.reserve(map.size());
+		for (const auto& kv : map) {
+			if (kv.first != 0 && mvkAnySamplerBit(kv.second)) {
+				maskKeys.push_back(kv.first);
+			}
+		}
+		if (maskKeys.empty()) { return; }
+		std::sort(maskKeys.begin(), maskKeys.end());
+		cacheEntryType = entryType;
+		writer(cacheEntryType);
+		uint32_t maskCount = static_cast<uint32_t>(maskKeys.size());
+		writer(maskCount);
+		for (uint64_t key : maskKeys) {
+			const auto& masks = map.at(key);
+			uint8_t setBitMask = 0;
+			for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+				if (masks[s] != 0) { setBitMask |= static_cast<uint8_t>(1u << s); }
+			}
+			writer(key);
+			writer(setBitMask);
+			for (uint32_t s = 0; s < kMVKMaxDescriptorSetCount; s++) {
+				if ((setBitMask & static_cast<uint8_t>(1u << s)) != 0) {
+					writer(masks[s]);
+				}
+			}
+		}
+	};
+	writeMaskMap(MVKPipelineCacheEntryTypeSamplerLoweringMasks, _pipelineSamplerLodBiasMasks);
+	writeMaskMap(MVKPipelineCacheEntryTypeSamplerReductionMasks, _pipelineSamplerReductionMasks);
+	if (!_pipelineActive2DRaygenMasks.empty()) {
+		MVKSmallVector<uint64_t, 8> rgKeys;
+		rgKeys.reserve(_pipelineActive2DRaygenMasks.size());
+		for (const auto& kv : _pipelineActive2DRaygenMasks) {
+			if (kv.first != 0 && kv.second != 0) { rgKeys.push_back(kv.first); }
+		}
+		if (!rgKeys.empty()) {
+			std::sort(rgKeys.begin(), rgKeys.end());
+			cacheEntryType = MVKPipelineCacheEntryTypeRTActive2DRaygenMasks;
+			writer(cacheEntryType);
+			uint32_t rgCount = static_cast<uint32_t>(rgKeys.size());
+			writer(rgCount);
+			for (uint64_t key : rgKeys) {
+				uint64_t mask = _pipelineActive2DRaygenMasks.at(key);
+				writer(key);
+				writer(mask);
+			}
+		}
+	}
+
+	if (!_specializedFunctionKeysSnapshot.empty()) {
+		cacheEntryType = MVKPipelineCacheEntryTypeSpecializedFunctionKeys;
+		writer(cacheEntryType);
+		uint32_t groupCount = static_cast<uint32_t>(_specializedFunctionKeysSnapshot.size());
+		writer(groupCount);
+		for (const auto& grp : _specializedFunctionKeysSnapshot) {
+			writer(grp.libraryOrdinal);
+			uint32_t keyCount = static_cast<uint32_t>(grp.keys.size());
+			writer(keyCount);
+			for (const auto& k : grp.keys) {
+				uint32_t kLen = static_cast<uint32_t>(k.size());
+				writer(kLen);
+				if (kLen > 0) {
+					writer(cereal::binary_data(k.data(), kLen));
+				}
+			}
 		}
 	}
 
