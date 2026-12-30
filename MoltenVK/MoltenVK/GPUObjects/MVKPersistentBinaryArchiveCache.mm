@@ -67,7 +67,7 @@ static constexpr uint64_t kMVKPersistGlobalCacheBytes       = 1024ull * 1024ull 
 static constexpr uint32_t kMVKPersistMaxAppDirs             = 32u;
 static constexpr uint32_t kMVKPersistSealThresholdGeneral   = 1024u;
 static constexpr uint32_t kMVKPersistSealThresholdRT        = 64u;
-static constexpr uint32_t kMVKPersistMaxPendingRecordJobs   = 256u;
+static constexpr uint32_t kMVKPersistMaxPendingRecordJobs   = 1024u;
 #else
 static constexpr uint32_t kMVKPersistEffectiveMaxShards     = 4u;
 #if MVK_VISIONOS
@@ -3049,25 +3049,29 @@ void MVKPersistentBinaryArchiveCache::shutdownAndDestroy() {
 			dispatch_queue_t q = mvkPersistEnsureIOQueue(st);
 			dispatch_async(q, ^{
 				@autoreleasepool {
-					bool sealedAny = false;
-					{
-						bool hasGen = false, hasRT = false;
+					// A flush that only reaches the queue after the bounded wait below gave up can no
+					// longer be awaited, so it skips its seal / warm-LRU I/O; the waiter is still signaled.
+					if ( !st->abortLateWork.load(std::memory_order_acquire) ) {
+						bool sealedAny = false;
 						{
-							std::lock_guard<std::mutex> lk(st->lock);
-							hasGen = (st->domains[0].deltaArchive != nil && st->domains[0].pendingAdds > 0);
-							hasRT  = (st->domains[1].deltaArchive != nil && st->domains[1].pendingAdds > 0);
+							bool hasGen = false, hasRT = false;
+							{
+								std::lock_guard<std::mutex> lk(st->lock);
+								hasGen = (st->domains[0].deltaArchive != nil && st->domains[0].pendingAdds > 0);
+								hasRT  = (st->domains[1].deltaArchive != nil && st->domains[1].pendingAdds > 0);
+							}
+							if (hasGen) {
+								mvkPersistSealAndPublishDomainOnIOQueue(st, MVKPersistDomain::General, /*isShutdown=*/true);
+								sealedAny = true;
+							}
+							if (hasRT) {
+								mvkPersistSealAndPublishDomainOnIOQueue(st, MVKPersistDomain::RT, /*isShutdown=*/true);
+								sealedAny = true;
+							}
 						}
-						if (hasGen) {
-							mvkPersistSealAndPublishDomainOnIOQueue(st, MVKPersistDomain::General, /*isShutdown=*/true);
-							sealedAny = true;
+						if (!sealedAny) {
+							mvkPersistRefreshWarmLRUOnIOQueue(st);
 						}
-						if (hasRT) {
-							mvkPersistSealAndPublishDomainOnIOQueue(st, MVKPersistDomain::RT, /*isShutdown=*/true);
-							sealedAny = true;
-						}
-					}
-					if (!sealedAny) {
-						mvkPersistRefreshWarmLRUOnIOQueue(st);
 					}
 				}
 				{

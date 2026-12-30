@@ -784,6 +784,17 @@ VkResult mvkWaitSemaphores(MVKDevice* device,
  */
 void mvkEmitMetalCompileObs(const std::string& record);
 
+#if MVK_ENABLE_TEST_KNOBS
+/**
+ * Writes one PCSER record (cumulative pipeline-cache archive serializations, asynchronous
+ * post-compile archive adds, and synchronous pre-compile archive applies) to stderr. Test
+ * observability only; defined only when MVK_ENABLE_TEST_KNOBS is set.
+ *
+ * ⚠ CALL THIS ONLY AFTER EVERY PIPELINE-CACHE LOCK SCOPE HAS ENDED. It does stdio I/O.
+ */
+void mvkEmitPipeCacheSerializeObs(uint64_t serializeCount, uint64_t asyncEnqueues, uint64_t syncApplies);
+#endif
+
 /**
  * Returns a standalone serial overcommit dispatch queue from a fixed 2-slot immortal pool
  * for asynchronous scalar sampler-record function-constant PSO specialization.

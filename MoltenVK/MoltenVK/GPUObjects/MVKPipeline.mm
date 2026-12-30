@@ -3003,6 +3003,26 @@ static MVKBinaryArchiveSnapshot mvkSnapshotLiveBinaryArchive(
 	return snap;
 }
 
+// Records, on the REQUESTING thread, that a post-compile archive add was queued, applied or run
+// inline. A vkGetPipelineCacheData size poll compares enqueueGeneration against the value it saw
+// last time to tell a burst still adding GPU binaries from a save that follows the burst.
+static void mvkNoteArchiveAddRequested(MVKBinaryArchiveGate* gate) {
+	if ( !gate ) { return; }
+	gate->enqueueGeneration.fetch_add(1, std::memory_order_release);
+	gate->lastActivityTimestamp.store(mvkGetTimestamp(), std::memory_order_release);
+}
+
+#if MVK_ENABLE_TEST_KNOBS
+// MVK_PIPECACHE_TEST_OBS_SERIALIZE counters, process-wide and cumulative; each PCSER record carries
+// all three so a probe reads deltas between records. Bumped with no I/O, emitted strictly unlocked.
+static std::atomic<uint64_t> gMVKPipeCacheObsSerializeCount{0};
+static std::atomic<uint64_t> gMVKPipeCacheObsAsyncEnqueues{0};
+static std::atomic<uint64_t> gMVKPipeCacheObsSyncApplies{0};
+#define MVK_PIPECACHE_OBS_BUMP(ctr) do { if (mvkPipeCacheTestObsSerialize()) { (ctr).fetch_add(1, std::memory_order_relaxed); } } while (0)
+#else
+#define MVK_PIPECACHE_OBS_BUMP(ctr) do {} while (0)
+#endif
+
 template<typename MTLDescPtr>
 static void mvkCommitLiveBinaryArchiveAdd(
 	id<MTLDevice> mtlDev,
@@ -3030,6 +3050,7 @@ static void mvkCommitLiveBinaryArchiveAdd(
 	}
 	if (needInline) {
 		std::string archWarn;
+		mvkNoteArchiveAddRequested(binArchSnap.gate.get());
 		mvkArchiveCompiledDescriptor(mtlDev, desc, binArchSnap, archWarn);
 		if (liveCache) {
 			std::shared_lock<std::shared_mutex> cacheLock(liveCache->lock);
@@ -3088,12 +3109,13 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 				lookup.directMSLLibraryWithoutAppCache = (_pipelineCache == nullptr) && mvkGraphicsCtxHasDirectMSLLibrary(ctx);
 			}
 			const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
-			MVKPipelineCache* coldMissCache = !hasSubst ? _pipelineCache : nullptr;
 			uint32_t hitMask = kMVKArchiveHitNone;
 			uint64_t devSnapEpoch = 0;
 
+			// No cold-miss app-archive apply: a miss compiles the PSO without the archive, and the GPU
+			// binary is archived after the compile, off this thread (mvkCommitLiveBinaryArchiveAdd below).
 			MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(owner);
-			plState = plc->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache);	// retained
+			plState = plc->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, /*pColdMissAppCache=*/nullptr);	// retained
 			plc->destroy();
 #if MVK_ENABLE_TEST_KNOBS
 			if (plState && plDesc.supportIndirectCommandBuffers && mvkICBTestForcePSOFail()) {	// ICB retry arm-enabling knob
@@ -3110,12 +3132,12 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 				hitMask = kMVKArchiveHitNone;
 				devSnapEpoch = 0;
 				MVKRenderPipelineCompiler* plcRetry = new MVKRenderPipelineCompiler(owner);
-				plState = plcRetry->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache);	// retained
+				plState = plcRetry->newMTLRenderPipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, /*pColdMissAppCache=*/nullptr);	// retained
 				plcRetry->destroy();
 				if (plState && preCompileResult == VK_SUCCESS && !mvkICBTestNoClearCfgResult()) { clearConfigurationResult(); }
 			}
 			if (plState && !hasSubst && !failOnCompile) {
-				if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
+				if ((hitMask & kMVKArchiveHitApp) == 0 && lookup.appSnap && _pipelineCache) {
 					mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
 				}
 				if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
@@ -4084,9 +4106,9 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLMeshRend
 					needMainArch = needSlabArch = needICBArch = false;	// cache destroyed mid-compile
 				}
 			}
-			if (needMainArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), plDesc, lookup.appSnap, mainArchWarn); ranInlineArch = true; }
-			if (needSlabArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), slabDesc, lookup.appSnap, slabArchWarn); ranInlineArch = true; }
-			if (needICBArch)  { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), icbDesc, lookup.appSnap, icbArchWarn); ranInlineArch = true; }
+			if (needMainArch) { mvkNoteArchiveAddRequested(lookup.appSnap.gate.get()); mvkArchiveCompiledMeshDescriptor(getMTLDevice(), plDesc, lookup.appSnap, mainArchWarn); ranInlineArch = true; }
+			if (needSlabArch) { mvkNoteArchiveAddRequested(lookup.appSnap.gate.get()); mvkArchiveCompiledMeshDescriptor(getMTLDevice(), slabDesc, lookup.appSnap, slabArchWarn); ranInlineArch = true; }
+			if (needICBArch)  { mvkNoteArchiveAddRequested(lookup.appSnap.gate.get()); mvkArchiveCompiledMeshDescriptor(getMTLDevice(), icbDesc, lookup.appSnap, icbArchWarn); ranInlineArch = true; }
 		}
 
 		if (lookup.devCache && !hasSubst && !failOnCompile && !mvkPipeCacheTestFailGeneralAdd()) {
@@ -4285,9 +4307,9 @@ void MVKGraphicsPipeline::compileGSOverlappedFeederAndMesh(MTLComputePipelineDes
 				needMainArch = needF0Arch = needF32Arch = false;
 			}
 		}
-		if (needMainArch) { mvkArchiveCompiledMeshDescriptor(getMTLDevice(), meshPLDesc, lookup.appSnap, mainArchWarn); ranInlineArch = true; }
-		if (needF0Arch)   { mvkArchiveCompiledComputeDescriptor(getMTLDevice(), feederPLDesc, lookup.appSnap, f0ArchWarn); ranInlineArch = true; }
-		if (needF32Arch)  { mvkArchiveCompiledComputeDescriptor(getMTLDevice(), vtxPLDesc32, lookup.appSnap, f32ArchWarn); ranInlineArch = true; }
+		if (needMainArch) { mvkNoteArchiveAddRequested(lookup.appSnap.gate.get()); mvkArchiveCompiledMeshDescriptor(getMTLDevice(), meshPLDesc, lookup.appSnap, mainArchWarn); ranInlineArch = true; }
+		if (needF0Arch)   { mvkNoteArchiveAddRequested(lookup.appSnap.gate.get()); mvkArchiveCompiledComputeDescriptor(getMTLDevice(), feederPLDesc, lookup.appSnap, f0ArchWarn); ranInlineArch = true; }
+		if (needF32Arch)  { mvkNoteArchiveAddRequested(lookup.appSnap.gate.get()); mvkArchiveCompiledComputeDescriptor(getMTLDevice(), vtxPLDesc32, lookup.appSnap, f32ArchWarn); ranInlineArch = true; }
 	}
 
 	if (lookup.devCache && !hasSubst && !failOnCompile && !mvkPipeCacheTestFailGeneralAdd()) {
@@ -4834,14 +4856,14 @@ id<MTLComputePipelineState> MVKGraphicsPipeline::compileComputePipeline(MTLCompu
 			lookup.directMSLLibraryWithoutAppCache = (_pipelineCache == nullptr) && mvkGraphicsCtxHasDirectMSLLibrary(ctx);
 		}
 		const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
-		MVKPipelineCache* coldMissCache = !hasSubst ? _pipelineCache : nullptr;
 		uint32_t hitMask = kMVKArchiveHitNone;
 		uint64_t devSnapEpoch = 0;
+		// No cold-miss app-archive apply; the GPU binary is archived after the compile, off this thread.
 		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(owner, compilerType);
-		plState = plc->newMTLComputePipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache, false);	// retained
+		plState = plc->newMTLComputePipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, /*pColdMissAppCache=*/nullptr, false);	// retained
 		plc->destroy();
 		if (plState && !hasSubst && !failOnCompile) {
-			if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
+			if ((hitMask & kMVKArchiveHitApp) == 0 && lookup.appSnap && _pipelineCache) {
 				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
 			}
 			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
@@ -9936,14 +9958,14 @@ MVKComputePipeline::MVKComputePipeline(MVKDevice* device,
 			lookup.directMSLLibraryWithoutAppCache = (_pipelineCache == nullptr) && _module && _module->hasDirectMSLLibrary();
 		}
 		const MVKBinaryArchiveLookupSet* pLookup = (!hasSubst && (lookup.appSnap || lookup.devCache)) ? &lookup : nullptr;
-		MVKPipelineCache* coldMissCache = !hasSubst ? _pipelineCache : nullptr;
 		uint32_t hitMask = kMVKArchiveHitNone;
 		uint64_t devSnapEpoch = 0;
+		// No cold-miss app-archive apply; the GPU binary is archived after the compile, off this thread.
 		MVKComputePipelineCompiler* plc = new MVKComputePipelineCompiler(this);
-		_mtlPipelineState = plc->newMTLComputePipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, coldMissCache, false);	// retained
+		_mtlPipelineState = plc->newMTLComputePipelineState(plDesc, nullptr, pLookup, &hitMask, &devSnapEpoch, /*pColdMissAppCache=*/nullptr, false);	// retained
 		plc->destroy();
 		if (_mtlPipelineState && !hasSubst && !failOnCompile) {
-			if (hitMask == kMVKArchiveHitDevice && lookup.appSnap && _pipelineCache) {
+			if ((hitMask & kMVKArchiveHitApp) == 0 && lookup.appSnap && _pipelineCache) {
 				mvkCommitLiveBinaryArchiveAdd(getMTLDevice(), plDesc, lookup.appSnap, nullptr, _pipelineCache, deferredDiag, _pipelineCache);
 			}
 			if (hitMask == kMVKArchiveHitNone && lookup.devCache && !mvkPipeCacheTestFailGeneralAdd()) {
@@ -16597,25 +16619,81 @@ protected:
 	int32_t _index = -1;
 };
 
+// ⚠ SIZE POLLS ARE COALESCED, AND THE SAVE THAT FOLLOWS THEM STILL CARRIES EVERY GPU BINARY.
+// Some titles call vkGetPipelineCacheData(cache, &n, NULL) after EVERY pipeline creation. Each
+// such poll used to drain the archive-add queue and, because the archive had grown, re-serialize
+// the whole MTLBinaryArchive under _shaderCacheLock — O(N) serializations of an archive of size
+// O(N), all on the creating thread. While a burst is still adding (the archive-add request count
+// moved since the previous poll, and the last add/dirty is under 250 ms old) a size poll now
+// counts against the memoized archive snapshots instead (_dataSizeDeferredArchiveRefresh). The
+// archive is refreshed — queue drained, archive re-serialized — on the first poll after a write,
+// on a poll with no new add request since the previous one (the size query of a save), and once
+// the cache has been quiet for 250 ms — uniformly whether or not a device persistent binary archive
+// cache is active (avoiding repeated serializeToURL: + removeItemAtURL: relocation loss across
+// mixed creates). A write that follows a deferred size poll reuses that size, so the app's
+// two-call contract never sees a spurious VK_INCOMPLETE. writeData(ostream&, bool) itself is
+// untouched; the deferral lives entirely in ensureDataSizeImpl().
+static constexpr double kMVKPipeCachePollQuietWindowMs = 250.0;
+
+bool MVKPipelineCache::allowArchiveRefreshLocked(const void* pData) {
+	if (mvkPipeCacheTestForcePollSerialize()) { return true; }
+	if (pData) { return !(_dataSize != 0 && _dataSizeDeferredArchiveRefresh); }
+	if ( !_hasUnconsumedSizePoll ) { return true; }
+	if ( !_binaryArchiveGate ) { return _dataSize != 0 && _dataSizeDeferredArchiveRefresh; }
+	const uint64_t curEnqGen = _binaryArchiveGate->enqueueGeneration.load(std::memory_order_acquire);
+	const bool backToBackPollSave = (_dataSize != 0 && _dataSizeDeferredArchiveRefresh &&
+									 curEnqGen == _binaryArchiveGate->lastPollEnqueueGen);
+	if (backToBackPollSave) { return true; }
+	const uint64_t lastActTs = _binaryArchiveGate->lastActivityTimestamp.load(std::memory_order_acquire);
+	return lastActTs > 0 && mvkGetElapsedMilliseconds(lastActTs) >= kMVKPipeCachePollQuietWindowMs;
+}
+
 VkResult MVKPipelineCache::writeData(size_t* pDataSize, void* pData) {
-	VkResult rslt;
+	VkResult rslt = VK_SUCCESS;
 	std::string warning;			// captured under the lock, reported after it
 	MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4> retiredSlots;
-	// Drain any async post-compile MTLBinaryArchive insertions strictly BEFORE acquiring
-	// _shaderCacheLock so ensureDataSizeImpl()/writeData() observe the complete addGeneration
-	// with zero lock-order inversions.
-	drainArchiveAddQueue();
+	// Async post-compile MTLBinaryArchive insertions are drained strictly OUTSIDE _shaderCacheLock
+	// (zero lock-order inversions), and only when this call will refresh the archive. Whether it
+	// will is decided under the lock, so the decision is re-taken after a drain: at most two passes.
 	// Acquire _shaderCacheLock unconditionally: under Vulkan, neither vkGetPipelineCacheData
 	// nor vkMergePipelineCaches::pSrcCaches requires external synchronization even when the
 	// cache carries VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT.
-	{
-		lock_guard<mutex> lock(_shaderCacheLock);
-		rslt = writeDataImpl(pDataSize, pData, retiredSlots);
-		warning.swap(_deferredArchiveWarning);
-		std::string asyncWarn = takeAsyncArchiveWarning();
-		if (warning.empty() && !asyncWarn.empty()) { warning = std::move(asyncWarn); }
+	bool didDrain = (_archiveAddQueue == nil);
+	for (uint32_t pass = 0; pass < 2; pass++) {
+		bool needDrain = false;
+		{
+			lock_guard<mutex> lock(_shaderCacheLock);
+			const bool allowArchiveRefresh = allowArchiveRefreshLocked(pData);
+			if (allowArchiveRefresh && !didDrain) {
+				needDrain = true;
+			} else {
+				const uint64_t curEnqGen = _binaryArchiveGate ? _binaryArchiveGate->enqueueGeneration.load(std::memory_order_acquire) : 0;
+				rslt = writeDataImpl(pDataSize, pData, retiredSlots, allowArchiveRefresh);
+				if (pDataSize && !pData && rslt == VK_SUCCESS) {
+					if ( !_mtlBinaryArchiveData.empty() || !_mtlBinaryArchiveRTData.empty() ) { _hasUnconsumedSizePoll = true; }
+					_dataSizeDeferredArchiveRefresh = !allowArchiveRefresh;
+					if (_binaryArchiveGate) { _binaryArchiveGate->lastPollEnqueueGen = curEnqGen; }
+				} else if (pDataSize && pData) {
+					_hasUnconsumedSizePoll = false;
+					_dataSizeDeferredArchiveRefresh = false;
+				}
+				warning.swap(_deferredArchiveWarning);
+				std::string asyncWarn = takeAsyncArchiveWarning();
+				if (warning.empty() && !asyncWarn.empty()) { warning = std::move(asyncWarn); }
+			}
+		}
+		if ( !needDrain ) { break; }
+		drainArchiveAddQueue();
+		didDrain = true;
 	}
 	retiredSlots.clear();			// release retired 16B MTLBuffers strictly outside _shaderCacheLock
+#if MVK_ENABLE_TEST_KNOBS
+	if (mvkPipeCacheTestObsSerialize()) {
+		mvkEmitPipeCacheSerializeObs(gMVKPipeCacheObsSerializeCount.load(std::memory_order_relaxed),
+									 gMVKPipeCacheObsAsyncEnqueues.load(std::memory_order_relaxed),
+									 gMVKPipeCacheObsSyncApplies.load(std::memory_order_relaxed));
+	}
+#endif
 	// OUTSIDE the lock scope. reportWarning() ends in fprintf(stderr) AND broadcasts to
 	// app-supplied debug callbacks, which are arbitrary app code and may re-enter this cache;
 	// _shaderCacheLock is a plain std::mutex and is not reentrant.
@@ -16663,18 +16741,62 @@ static bool mvkPipeCacheTestNoArchiveMemo() {
 // counted cache — even a completely empty one — has _dataSize > 0. `_dataSize == 0` therefore
 // means exactly "not counted since the last markDirty()", which is why no separate validity flag
 // is needed. Caller must hold _shaderCacheLock (or the cache is externally synchronized).
-void MVKPipelineCache::ensureDataSizeImpl() {
+//
+// With allowArchiveRefresh false (a coalesced size poll, or the write paired with one) the cache
+// is counted against the memoized archive snapshots: archive adds that landed since the last
+// serialization are hidden from the counting pass for its duration, and nothing is re-serialized,
+// so Metal's one-serialize-per-add budget is spent only when the archive is refreshed.
+void MVKPipelineCache::ensureDataSizeImpl(bool allowArchiveRefresh) {
 #if MVK_USE_CEREAL
-	if (_dataSize != 0 && _mtlBinaryArchive && _binaryArchiveGate) {
-		uint64_t curGen = _binaryArchiveGate->addGeneration.load(std::memory_order_acquire);
-		if (curGen > 0 && curGen != _mtlBinaryArchiveSerializedGen) {
+	const uint64_t curGen = (_mtlBinaryArchive && _binaryArchiveGate)
+		? _binaryArchiveGate->addGeneration.load(std::memory_order_acquire) : 0;
+	if (allowArchiveRefresh && _dataSize != 0) {
+		const bool hasUnserializedAdd = (curGen > 0 && curGen != _mtlBinaryArchiveSerializedGen);
+		if (_dataSizeDeferredArchiveRefresh || _mtlBinaryArchiveChanged || _mtlBinaryArchiveRTChanged || hasUnserializedAdd) {
 			markDirty();
 		}
 	}
 	if (_dataSize == 0) {
 		mvk::countbuf cb;
 		ostream outStream(&cb);
-		writeData(outStream, true);
+		if (allowArchiveRefresh) {
+			writeData(outStream, true);
+		} else {
+			// Restores the archive-change state (and stashed gate pointer on non-externally-
+			// synchronized caches) on scope exit, including when cereal throws. Stashing
+			// _binaryArchiveGate hides concurrent background addGeneration increments from
+			// writeData(outStream, true) deterministically (every reader of this->
+			// _binaryArchiveGate holds _shaderCacheLock; async workers hold their own
+			// snap.gate copy). Only an archive that already has a memoized snapshot is hidden;
+			// one with none is counted (and serialized) exactly as before, because there is
+			// nothing to preserve.
+			struct DeferredArchiveScope {
+				std::shared_ptr<MVKBinaryArchiveGate>& gateSlot;
+				std::shared_ptr<MVKBinaryArchiveGate> savedGate;
+				uint64_t& serializedGen; bool& changed; bool& rtChanged;
+				const uint64_t savedGen; const bool savedChanged; const bool savedRTChanged;
+				const bool hideGen; const bool hideRT; const bool stashGate;
+				~DeferredArchiveScope() {
+					if (stashGate) { gateSlot = std::move(savedGate); }
+					if (hideGen) { serializedGen = savedGen; changed = savedChanged; }
+					if (hideRT) { rtChanged = savedRTChanged; }
+				}
+			} scope{ _binaryArchiveGate, nullptr,
+					 _mtlBinaryArchiveSerializedGen, _mtlBinaryArchiveChanged, _mtlBinaryArchiveRTChanged,
+					 _mtlBinaryArchiveSerializedGen, _mtlBinaryArchiveChanged, _mtlBinaryArchiveRTChanged,
+					 !_mtlBinaryArchiveData.empty(), !_mtlBinaryArchiveRTData.empty(),
+					 !_mtlBinaryArchiveData.empty() && !_isExternallySynchronized };
+			if (scope.hideGen) {
+				if (scope.stashGate) {
+					scope.savedGate = std::move(_binaryArchiveGate);
+				} else if (curGen > 0) {
+					_mtlBinaryArchiveSerializedGen = curGen;
+				}
+				_mtlBinaryArchiveChanged = false;
+			}
+			if (scope.hideRT) { _mtlBinaryArchiveRTChanged = false; }
+			writeData(outStream, true);
+		}
 		_dataSize = cb.buffSize;
 	}
 #endif
@@ -16704,7 +16826,8 @@ void MVKPipelineCache::ensureDataSizeImpl() {
 // cannot race a concurrent markDirty(). Nothing can span the app's TWO API calls, which is
 // precisely why the second one has to be self-sufficient.
 VkResult MVKPipelineCache::writeDataImpl(size_t* pDataSize, void* pData,
-										 MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4>& retiredSlots) {
+										 MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4>& retiredSlots,
+										 bool allowArchiveRefresh) {
 #if MVK_USE_CEREAL
 	try {
 
@@ -16712,7 +16835,7 @@ VkResult MVKPipelineCache::writeDataImpl(size_t* pDataSize, void* pData,
 
 		harvestRTRaygenTelemetryImpl(retiredSlots);
 
-		if ( !(pData && mvkPipeCacheTestNoWriteRecount()) ) { ensureDataSizeImpl(); }
+		if ( !(pData && mvkPipeCacheTestNoWriteRecount()) ) { ensureDataSizeImpl(allowArchiveRefresh); }
 
 		if (pData) {
 			if (*pDataSize >= _dataSize) {
@@ -17372,7 +17495,9 @@ void MVKPipelineCache::readData(const VkPipelineCacheCreateInfo* pCreateInfo) {
 // libraries) is re-walked by that pass regardless.
 void MVKPipelineCache::markDirty() {
 	_dataSize = 0;
+	_dataSizeDeferredArchiveRefresh = false;
 	_specializedFunctionKeysSnapshot.clear();
+	if (_binaryArchiveGate) { _binaryArchiveGate->lastActivityTimestamp.store(mvkGetTimestamp(), std::memory_order_release); }
 #if MVK_USE_CEREAL
 	if (mvkPipeCacheTestNoArchiveMemo()) {		// diagnostic: restore the legacy drop
 		_mtlBinaryArchiveData.clear();
@@ -17462,10 +17587,14 @@ bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 	blockSnap->archive = [snap.archive retain];
 	blockSnap->gate = snap.gate;
 	blockSnap->hasContent = snap.hasContent;
+	mvkNoteArchiveAddRequested(snap.gate.get());
+	MVK_PIPECACHE_OBS_BUMP(gMVKPipeCacheObsAsyncEnqueues);
 	dispatch_async(_archiveAddQueue, ^{
 		@autoreleasepool {
 			std::string archWarn;
-			mvkArchiveCompiledMeshDescriptor(blockDev, blockDesc, *blockSnap, archWarn);
+			if ( !blockSnap->gate->shuttingDown.load(std::memory_order_acquire) ) {
+				mvkArchiveCompiledMeshDescriptor(blockDev, blockDesc, *blockSnap, archWarn);
+			}
 			if (!archWarn.empty()) {
 				recordAsyncArchiveWarning(std::move(archWarn));
 			}
@@ -17495,10 +17624,14 @@ bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 	blockSnap->archive = [snap.archive retain];
 	blockSnap->gate = snap.gate;
 	blockSnap->hasContent = snap.hasContent;
+	mvkNoteArchiveAddRequested(snap.gate.get());
+	MVK_PIPECACHE_OBS_BUMP(gMVKPipeCacheObsAsyncEnqueues);
 	dispatch_async(_archiveAddQueue, ^{
 		@autoreleasepool {
 			std::string archWarn;
-			mvkArchiveCompiledComputeDescriptor(blockDev, blockDesc, *blockSnap, archWarn);
+			if ( !blockSnap->gate->shuttingDown.load(std::memory_order_acquire) ) {
+				mvkArchiveCompiledComputeDescriptor(blockDev, blockDesc, *blockSnap, archWarn);
+			}
 			if (!archWarn.empty()) {
 				recordAsyncArchiveWarning(std::move(archWarn));
 			}
@@ -17528,10 +17661,14 @@ bool MVKPipelineCache::tryEnqueueArchiveAddAsync(id<MTLDevice> mtlDev,
 	blockSnap->archive = [snap.archive retain];
 	blockSnap->gate = snap.gate;
 	blockSnap->hasContent = snap.hasContent;
+	mvkNoteArchiveAddRequested(snap.gate.get());
+	MVK_PIPECACHE_OBS_BUMP(gMVKPipeCacheObsAsyncEnqueues);
 	dispatch_async(_archiveAddQueue, ^{
 		@autoreleasepool {
 			std::string archWarn;
-			mvkArchiveCompiledRenderDescriptor(blockDev, blockDesc, *blockSnap, archWarn);
+			if ( !blockSnap->gate->shuttingDown.load(std::memory_order_acquire) ) {
+				mvkArchiveCompiledRenderDescriptor(blockDev, blockDesc, *blockSnap, archWarn);
+			}
 			if (!archWarn.empty()) {
 				recordAsyncArchiveWarning(std::move(archWarn));
 			}
@@ -17822,8 +17959,10 @@ id<MTLBinaryArchive> MVKPipelineCache::getMTLBinaryArchiveRT(std::string& outWar
 }
 
 void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning) {
+	MVK_PIPECACHE_OBS_BUMP(gMVKPipeCacheObsSyncApplies);
 	@autoreleasepool {
 		if ( !getMTLBinaryArchive(outWarning) ) { return; }
+		mvkNoteArchiveAddRequested(_binaryArchiveGate.get());
 		// Compiles the pipeline into the archive when absent (the archive-attached
 		// PSO creation that follows then reuses it, so the cold cost stays a single
 		// compile), or returns quickly when already archived.
@@ -17850,8 +17989,10 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLComputePipelineDescriptor* p
 }
 
 void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLRenderPipelineDescriptor* plDesc, std::string& outWarning) {
+	MVK_PIPECACHE_OBS_BUMP(gMVKPipeCacheObsSyncApplies);
 	@autoreleasepool {
 		if ( !getMTLBinaryArchive(outWarning) ) { return; }
+		mvkNoteArchiveAddRequested(_binaryArchiveGate.get());
 		NSError* err = nil;
 		bool added = false;
 		{
@@ -17875,8 +18016,10 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLRenderPipelineDescriptor* pl
 }
 
 void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor* plDesc, std::string& outWarning) {
+	MVK_PIPECACHE_OBS_BUMP(gMVKPipeCacheObsSyncApplies);
 	@autoreleasepool {
 		if ( !getMTLBinaryArchive(outWarning) ) { return; }
+		mvkNoteArchiveAddRequested(_binaryArchiveGate.get());
 		NSError* err = nil;
 		bool added = false;
 		{
@@ -17902,6 +18045,7 @@ void MVKPipelineCache::applyMTLBinaryArchiveImpl(MTLMeshRenderPipelineDescriptor
 void MVKPipelineCache::applyMTLBinaryArchiveRTImpl(MTLComputePipelineDescriptor* plDesc, std::string& outWarning) {
 	@autoreleasepool {
 		if ( !getMTLBinaryArchiveRT(outWarning) ) { return; }
+		mvkNoteArchiveAddRequested(_binaryArchiveGate.get());
 		NSError* err = nil;
 		if ([_mtlBinaryArchiveRT addComputePipelineFunctionsWithDescriptor: plDesc error: &err]) {
 			plDesc.binaryArchives = @[ _mtlBinaryArchiveRT ];
@@ -17940,6 +18084,7 @@ std::string MVKPipelineCache::serializeMTLBinaryArchive(id<MTLBinaryArchive> mtl
 		if (mtlBinArch == _mtlBinaryArchive && _binaryArchiveGate) {
 			std::lock_guard<MVKSharedMutex> ioLk(_binaryArchiveGate->ioLock);
 			serializedGen = _binaryArchiveGate->addGeneration.load(std::memory_order_acquire);
+			MVK_PIPECACHE_OBS_BUMP(gMVKPipeCacheObsSerializeCount);
 			ok = [mtlBinArch serializeToURL: url error: &err];
 			if (ok) {
 				_binaryArchiveGate->serializedGeneration.store(serializedGen, std::memory_order_release);
@@ -18078,6 +18223,7 @@ VkResult MVKPipelineCache::mergePipelineCachesImpl(uint32_t srcCacheCount, const
 		// the RT archive) are dropped; their merged MSL still avoids reconversion,
 		// and this cache's archives repopulate on the next creation of each pipeline.
 	}
+	_hasUnconsumedSizePoll = false;		// a merge is a fresh baseline for size-poll coalescing
 	markDirty();
 
 	return VK_SUCCESS;
@@ -18664,7 +18810,11 @@ MVKPipelineCache::MVKPipelineCache(MVKDevice* device, const VkPipelineCacheCreat
 
 	readData(pCreateInfo);
 	if (!_isExternallySynchronized) {
-		_archiveAddQueue = dispatch_queue_create("com.moltenvk.pipecache.archiveAdd", DISPATCH_QUEUE_SERIAL);
+		// Standalone serial queue at an explicit QoS: workers holding the archive gate's ioLock must
+		// not be demoted below the creating threads that later wait on that lock or on this queue.
+		dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+			DISPATCH_QUEUE_SERIAL, MVK_APPLE_SILICON_ONLY ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT, 0);
+		_archiveAddQueue = dispatch_queue_create("com.moltenvk.pipecache.archiveAdd", attr);
 		_liveHandle = std::make_shared<MVKLivePipelineCacheHandle>();
 		_liveHandle->cache = this;
 	}
@@ -18672,6 +18822,8 @@ MVKPipelineCache::MVKPipelineCache(MVKDevice* device, const VkPipelineCacheCreat
 
 MVKPipelineCache::~MVKPipelineCache() {
 	detachLiveHandle();
+	// Adds still queued for this cache can no longer reach a serialized blob; skip their Metal work.
+	if (_binaryArchiveGate) { _binaryArchiveGate->shuttingDown.store(true, std::memory_order_release); }
 	drainArchiveAddQueue();
 	if (_archiveAddQueue) {
 		dispatch_release(_archiveAddQueue);

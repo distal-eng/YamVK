@@ -1602,6 +1602,16 @@ void mvkEmitMetalCompileObs(const std::string& record) {
 	mvkAppendPresentObsBytes(obsPath, record.data(), record.size());
 }
 
+#if MVK_ENABLE_TEST_KNOBS
+// MVK_PIPECACHE_TEST_OBS_SERIALIZE record writer, kept out of MVKPipeline.mm so the stdio call sits
+// in no translation unit that holds a pipeline-cache lock. The caller emits strictly after unlocking.
+void mvkEmitPipeCacheSerializeObs(uint64_t serializeCount, uint64_t asyncEnqueues, uint64_t syncApplies) {
+	fprintf(stderr, "PCSER pid=%d serialize_count=%llu async_enq=%llu sync_apply=%llu\n",
+			(int)getpid(), (unsigned long long)serializeCount,
+			(unsigned long long)asyncEnqueues, (unsigned long long)syncApplies);
+}
+#endif
+
 void MVKMetalCompiler::handleError() {
 	_owner->setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
 											   "%s compile failed (Error code %li):\n%s.",

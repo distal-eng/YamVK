@@ -2000,6 +2000,18 @@ struct MVKBinaryArchiveGate {
 	std::atomic<bool> wasRehydrated{false};
 	// Last addGeneration successfully written by serializeToURL: (updated under exclusive ioLock).
 	std::atomic<uint64_t> serializedGeneration{0};
+	// Set by ~MVKPipelineCache() before it drains its archive-add queue, so post-compile adds still
+	// queued for a condemned cache skip their Metal archive work (their retains are still released).
+	std::atomic<bool> shuttingDown{false};
+	// Incremented on the REQUESTING thread whenever a post-compile archive add is queued, applied or
+	// run inline, so a size poll can tell whether new GPU binaries were requested since the previous
+	// poll without waiting for asynchronous adds to land (addGeneration moves at completion time).
+	std::atomic<uint64_t> enqueueGeneration{0};
+	// mvkGetTimestamp() of the most recent archive add request or cache dirtying.
+	std::atomic<uint64_t> lastActivityTimestamp{0};
+	// enqueueGeneration observed by the previous vkGetPipelineCacheData size poll
+	// (read and written only under MVKPipelineCache::_shaderCacheLock).
+	uint64_t lastPollEnqueueGen = 0;
 
 	~MVKBinaryArchiveGate();
 };
@@ -2246,9 +2258,11 @@ protected:
 										   uint64_t startTime,
 										   MVKVulkanAPIDeviceObject* compileErrorOwner = nullptr,
 										   MVKDeferredCompileDiagnostics* pDeferredDiag = nullptr);
-	void ensureDataSizeImpl();		// the ONE place a counting pass happens; see writeDataImpl()
+	void ensureDataSizeImpl(bool allowArchiveRefresh = true);	// the ONE place a counting pass happens; see writeDataImpl()
 	VkResult writeDataImpl(size_t* pDataSize, void* pData,
-	                       MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4>& retiredSlots);
+	                       MVKSmallVector<std::shared_ptr<MVKRTRaygenTelemetrySlot>, 4>& retiredSlots,
+	                       bool allowArchiveRefresh = true);
+	bool allowArchiveRefreshLocked(const void* pData);
 	VkResult mergePipelineCachesImpl(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
 	id<MTLBinaryArchive> getMTLBinaryArchive(std::string& outWarning);
 	id<MTLBinaryArchive> getMTLBinaryArchiveRT(std::string& outWarning);
@@ -2302,6 +2316,9 @@ protected:
 	std::vector<MVKSpecializedFunctionKeySnapshot> _specializedFunctionKeysSnapshot;
 	bool _isExternallySynchronized = false;
 	bool _isMergeInternallySynchronized = false;
+	// Size-poll coalescing state (guarded by _shaderCacheLock); see writeData(size_t*, void*).
+	bool _hasUnconsumedSizePoll = false;			// a size poll answered since the last write
+	bool _dataSizeDeferredArchiveRefresh = false;	// _dataSize was counted against the memoized archive snapshots
 };
 
 

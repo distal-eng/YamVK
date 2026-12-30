@@ -621,6 +621,28 @@ inline bool mvkPipeCacheTestFailGeneralAdd() {
 	return on;
 }
 
+// Pipeline cache size-poll coalescing diagnostic toggle: every vkGetPipelineCacheData size poll
+// drains queued archive adds and re-serializes the Metal binary archive, as before coalescing.
+// (Keep >= 5 non-matching lines between consecutive getenv() sites.)
+inline bool mvkPipeCacheTestForcePollSerialize() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_PIPECACHE_TEST_FORCE_POLL_SERIALIZE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
+// Pipeline cache serialization observability: one PCSER record per vkGetPipelineCacheData call
+// carrying cumulative archive serialize / async-add / synchronous-apply counts (stderr, unlocked).
+// (Keep >= 5 non-matching lines between consecutive getenv() sites.)
+inline bool mvkPipeCacheTestObsSerialize() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_PIPECACHE_TEST_OBS_SERIALIZE");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
 // Persistent binary archive integrity toggle (non-static for per-device snapshot):
 // skips pre-Metal CC_SHA256 verification of cloned shard files for corruption testing.
 // (Keep >= 5 non-matching lines between consecutive getenv() sites.)
@@ -747,6 +769,8 @@ inline constexpr bool mvkHDRTestP3WantsEDR()               { return false; }
 inline constexpr bool mvkHDRTestOpticalScale1()            { return false; }
 inline constexpr bool mvkHDRTestForceSDRDisplay()          { return false; }
 inline constexpr bool mvkPipeCacheTestFailGeneralAdd()     { return false; }
+inline constexpr bool mvkPipeCacheTestForcePollSerialize() { return false; }
+inline constexpr bool mvkPipeCacheTestObsSerialize()       { return false; }
 inline constexpr bool mvkBinArchTestSkipSha256()           { return false; }
 inline constexpr bool mvkBinArchTestNoShardIsolation()         { return false; }
 inline constexpr const char* mvkPersistentCacheObsFile()       { return nullptr; }
