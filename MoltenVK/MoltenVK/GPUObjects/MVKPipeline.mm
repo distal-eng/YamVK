@@ -3396,7 +3396,7 @@ bool MVKSamplerRecordSpecCache::extractKey(const State& st,
 			return false;
 		}
 		cachedVarCounts[s] = ds->layout->dynamicSamplerRecordCount(ds->variableDescriptorCount);
-		const MVKDescriptorSetSamplerRecords* sr = ds->samplerRecords.load(std::memory_order_acquire);
+		const MVKDescriptorSetSamplerRecords* sr = ds->getColdRecords();
 		outSrPtrs[s] = sr;
 		outRevisions[s] = sr ? sr->recordRevision.load(std::memory_order_acquire) : 0u;
 	}
@@ -3671,7 +3671,7 @@ id MVKSamplerRecordSpecCache::resolveMemoized(MVKSamplerRecordSpecMemo& memo,
 			uint64_t rev = 0u;
 			const MVKDescriptorSetSamplerRecords* sr = nullptr;
 			if (ds) {
-				sr = ds->samplerRecords.load(std::memory_order_acquire);
+				sr = ds->getColdRecords();
 				if (sr) {
 					rev = sr->recordRevision.load(std::memory_order_acquire);
 				}
@@ -9618,7 +9618,7 @@ bool MVKGraphicsPipeline::shouldUseGSArgBufFallback(MVKDescriptorSet* const* des
 		if (!dsl || !dsl->hasGeometryDirectBindBindings()) { continue; }
 		const MVKDescriptorSet* set = descriptorSets[s];
 		if (!set) { continue; }
-		if (const MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+		if (const MVKDescriptorSetSamplerRecords* sr = set->getColdRecords()) {
 			if (sr->gsCopyTainted.load(std::memory_order_acquire) != 0) {
 				return true;
 			}

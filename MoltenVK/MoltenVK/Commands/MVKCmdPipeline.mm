@@ -18,6 +18,7 @@
 
 // Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKCmdPipeline.h"
+#include "MVKTestKnobs.h"
 #include "MVKCmdRendering.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCommandPool.h"
@@ -178,6 +179,7 @@ void MVKCmdExecuteCommands<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	MVKCommand* outerCmd = prevOuter ? prevOuter : static_cast<MVKCommand*>(this);
 	for (size_t i = 0; i < n; i++) {
 		if (cmdEncoder->shouldSkipOOMPass()) { break; }
+		if (__builtin_expect(cmdEncoder->getCommandBuffer() && cmdEncoder->getCommandBuffer()->hasPendingImmediatePrefillDemotion(), 0)) { break; }
 		cmdEncoder->setSecondaryExecutionContext(outerCmd, suffixOM[i] != 0u);
 		cmdEncoder->encodeSecondary(_secondaryCommandBuffers[i]);
 	}
@@ -1316,8 +1318,43 @@ VkResult MVKCmdBindDescriptorSetsStatic<N>::setContent(MVKCommandBuffer* cmdBuff
 	for (uint32_t dsIdx = 0; dsIdx < setCount; dsIdx++) {
 		_descriptorSets.push_back((MVKDescriptorSet*)pDescriptorSets[dsIdx]);
 	}
+	if (__builtin_expect(cmdBuff && cmdBuff->needsSwapchainPrefillTracking(), 0)) {
+		for (uint32_t dsIdx = 0; dsIdx < setCount; dsIdx++) {
+			MVKDescriptorSet* ds = _descriptorSets[dsIdx];
+			if (!ds) { continue; }
+			if (const auto* sr = ds->getColdRecords()) {
+				if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+					cmdBuff->recordSwapchainDescriptorBind();
+					if (cmdBuff->canDemoteImmediatePrefillBeforeFirstEncoder()) {
+						cmdBuff->requestImmediatePrefillDemotion();
+					}
+					break;
+				}
+			}
+		}
+	}
 
 	return VK_SUCCESS;
+}
+
+__attribute__((noinline))
+static bool mvkTryDemotePrefillForSwapchainDescSets(MVKCommandEncoder* cmdEncoder,
+													const MVKDescriptorSet* const* sets,
+													size_t setCount) {
+	MVKCommandBuffer* cb = cmdEncoder->getCommandBuffer();
+	if (!cb || !cb->canDemoteImmediatePrefillBeforeFirstEncoder()) { return false; }
+	for (size_t i = 0; i < setCount; ++i) {
+		const MVKDescriptorSet* ds = sets[i];
+		if (!ds) { continue; }
+		if (const auto* sr = ds->getColdRecords()) {
+			if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+				cb->recordSwapchainDescriptorBind();
+				cb->requestImmediatePrefillDemotion();
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 template <size_t N>
@@ -1327,6 +1364,9 @@ void MVKCmdBindDescriptorSetsStatic<N>::encode(MVKCommandEncoder* cmdEncoder) {
 
 template <size_t N>
 void MVKCmdBindDescriptorSetsStatic<N>::encode(MVKCommandEncoder* cmdEncoder, MVKArrayRef<uint32_t> dynamicOffsets) {
+	if (__builtin_expect(cmdEncoder->isEncodingSecondary() && cmdEncoder->isPrefillingCommandBuffer() && cmdEncoder->getDevice()->hasAnySwapchainImage(), 0)) {
+		if (mvkTryDemotePrefillForSwapchainDescSets(cmdEncoder, _descriptorSets.data(), _descriptorSets.size())) { return; }
+	}
 	if (cmdEncoder->hasAnyDescriptorBufferSet()) [[unlikely]] {
 		cmdEncoder->clearDescriptorBufferSets(_pipelineBindPoint, _firstSet, static_cast<uint32_t>(_descriptorSets.size()));
 	}
@@ -1474,6 +1514,9 @@ VkResult MVKCmdPushDescriptorSet::setContent(MVKCommandBuffer* cmdBuff,
 	// Add the descriptor writes
 	clearDescriptorWrites();	// Clear for reuse
 	_descriptorWrites.reserve(descriptorWriteCount);
+	const bool trackSwapchainPrefill =
+		cmdBuff && cmdBuff->needsSwapchainPrefillTracking() && !mvkDescTestEagerSwapchainView();
+	bool latchedSwapchainPrefill = false;
 	for (uint32_t dwIdx = 0; dwIdx < descriptorWriteCount; dwIdx++) {
 		_descriptorWrites.push_back(pDescriptorWrites[dwIdx]);
 		VkWriteDescriptorSet& descWrite = _descriptorWrites.back();
@@ -1482,6 +1525,28 @@ VkResult MVKCmdPushDescriptorSet::setContent(MVKCommandBuffer* cmdBuff,
 			auto* pNewImageInfo = new VkDescriptorImageInfo[descWrite.descriptorCount];
 			std::copy_n(descWrite.pImageInfo, descWrite.descriptorCount, pNewImageInfo);
 			descWrite.pImageInfo = pNewImageInfo;
+			if (__builtin_expect(trackSwapchainPrefill && !latchedSwapchainPrefill, 0)) {
+				switch (descWrite.descriptorType) {
+					case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+					case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+					case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+					case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+						for (uint32_t imgIdx = 0; imgIdx < descWrite.descriptorCount; ++imgIdx) {
+							auto* iv = reinterpret_cast<MVKImageView*>(pNewImageInfo[imgIdx].imageView);
+							if (iv && iv->isSwapchainImageView()) {
+								cmdBuff->recordSwapchainDescriptorBind();
+								if (cmdBuff->canDemoteImmediatePrefillBeforeFirstEncoder()) {
+									cmdBuff->requestImmediatePrefillDemotion();
+								}
+								latchedSwapchainPrefill = true;
+								break;
+							}
+						}
+						break;
+					default:
+						break;
+				}
+			}
 		}
 		if (descWrite.pBufferInfo) {
 			auto* pNewBufferInfo = new VkDescriptorBufferInfo[descWrite.descriptorCount];
@@ -1637,7 +1702,22 @@ void MVKCmdPushDescriptorSet::encode(MVKCommandEncoder* cmdEncoder) {
 	if (cmdEncoder->hasAnyDescriptorBufferSet()) [[unlikely]] {
 		cmdEncoder->clearDescriptorBufferSets(_pipelineBindPoint, _set, 1u);
 	}
+	cmdEncoder->clearPushSwapchainTexEntries(MVKCommandEncoder::descriptorBufferBindPointIndex(_pipelineBindPoint));
 	cmdEncoder->getState().pushDescriptorSet(_pipelineBindPoint, _pipelineLayout, _set, static_cast<uint32_t>(_descriptorWrites.size()), _descriptorWrites.data());
+	if (__builtin_expect(cmdEncoder->isEncodingSecondary() && cmdEncoder->isPrefillingCommandBuffer() && cmdEncoder->getDevice()->hasAnySwapchainImage(), 0)) {
+		if (MVKCommandBuffer* cb = cmdEncoder->getCommandBuffer()) {
+			if (cb->canDemoteImmediatePrefillBeforeFirstEncoder()) {
+				if (const MVKDescriptorSet* pushDS = cmdEncoder->getState().getPushDescriptorSet(_pipelineBindPoint)) {
+					if (const auto* sr = pushDS->getColdRecords()) {
+						if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+							cb->recordSwapchainDescriptorBind();
+							cb->requestImmediatePrefillDemotion();
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 uint8_t MVKCmdPushDescriptorSet::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,
@@ -1730,6 +1810,35 @@ VkResult MVKCmdPushDescriptorSetWithTemplate::setContent(MVKCommandBuffer* cmdBu
 	if (_pData && pData) {
 		mvkCopy(_pData, pData, _dataSize);
 	}
+	if (__builtin_expect(cmdBuff && cmdBuff->needsSwapchainPrefillTracking() && !mvkDescTestEagerSwapchainView() && _descUpdateTemplate && _pData, 0)) {
+		bool latched = false;
+		for (uint32_t i = 0; i < _descUpdateTemplate->getNumberOfEntries() && !latched; ++i) {
+			const VkDescriptorUpdateTemplateEntry* e = _descUpdateTemplate->getEntry(i);
+			switch (e->descriptorType) {
+				case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+				case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+				case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+				case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+					const char* base = static_cast<const char*>(_pData) + e->offset;
+					for (uint32_t j = 0; j < e->descriptorCount; ++j) {
+						const auto* info = reinterpret_cast<const VkDescriptorImageInfo*>(base + j * e->stride);
+						auto* iv = reinterpret_cast<MVKImageView*>(info->imageView);
+						if (iv && iv->isSwapchainImageView()) {
+							cmdBuff->recordSwapchainDescriptorBind();
+							if (cmdBuff->canDemoteImmediatePrefillBeforeFirstEncoder()) {
+								cmdBuff->requestImmediatePrefillDemotion();
+							}
+							latched = true;
+							break;
+						}
+					}
+					break;
+				}
+				default:
+					break;
+			}
+		}
+	}
 
 	return VK_SUCCESS;
 }
@@ -1785,7 +1894,25 @@ void MVKCmdPushDescriptorSetWithTemplate::encode(MVKCommandEncoder* cmdEncoder) 
 	if (cmdEncoder->hasAnyDescriptorBufferSet() && _descUpdateTemplate) [[unlikely]] {
 		cmdEncoder->clearDescriptorBufferSets(_descUpdateTemplate->getBindPoint(), _set, 1u);
 	}
+	if (_descUpdateTemplate) {
+		cmdEncoder->clearPushSwapchainTexEntries(MVKCommandEncoder::descriptorBufferBindPointIndex(_descUpdateTemplate->getBindPoint()));
+	}
 	cmdEncoder->getState().pushDescriptorSet(_descUpdateTemplate, _pipelineLayout, _set, _pData);
+	if (__builtin_expect(cmdEncoder->isEncodingSecondary() && cmdEncoder->isPrefillingCommandBuffer() && _descUpdateTemplate && cmdEncoder->getDevice()->hasAnySwapchainImage(), 0)) {
+		if (MVKCommandBuffer* cb = cmdEncoder->getCommandBuffer()) {
+			if (cb->canDemoteImmediatePrefillBeforeFirstEncoder()) {
+				const VkPipelineBindPoint bp = _descUpdateTemplate->getBindPoint();
+				if (const MVKDescriptorSet* pushDS = cmdEncoder->getState().getPushDescriptorSet(bp)) {
+					if (const auto* sr = pushDS->getColdRecords()) {
+						if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+							cb->recordSwapchainDescriptorBind();
+							cb->requestImmediatePrefillDemotion();
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 uint8_t MVKCmdPushDescriptorSetWithTemplate::applyToGSHoistShadow(MVKVulkanGraphicsCommandEncoderState& vk,

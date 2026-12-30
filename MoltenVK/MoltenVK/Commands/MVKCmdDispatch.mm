@@ -459,6 +459,7 @@ static void bindRTDescriptorSetIOSurfaceResources(MVKCommandEncoder* cmdEncoder,
 		mvkRecordIOSurfReaderLockAcquired();
 		for (uint32_t eIdx = 0, eCnt = sr->ioSurfaceCount; eIdx < eCnt; eIdx++) {
 			const auto& e = sr->ioSurfaceEntries[eIdx];
+			if (e.isSwapchainView) { continue; }
 			if (e.stageFlags & kMVKAllRTShaderStages) {
 				localSnap.push_back({ [e.mtlTexture retain], e.isWritable != 0 });
 			}
@@ -481,7 +482,7 @@ static inline void checkRTDescriptorSetIOSurfaceResources(MVKCommandEncoder* cmd
                                                          id<MTLComputeCommandEncoder> mtlEncoder,
                                                          MVKDescriptorSet* mvkDS) {
 	if (!mvkDS) { return; }
-	if (const auto* sr = mvkDS->samplerRecords.load(std::memory_order_acquire)) {
+	if (const auto* sr = mvkDS->getColdRecords()) {
 		const VkShaderStageFlags srMask = sr->ioSurfaceStageMask.load(std::memory_order_acquire);
 		if (__builtin_expect((srMask & (kMVKAllRTShaderStages | kMVKIOSurfForceReaderLockBit)) != 0, 0)) {
 			bindRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, sr);
@@ -843,6 +844,35 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 				mvkDS ? vkRT._pushDescArgBufData.data() : nullptr,
 				mvkDS ? vkRT._pushDescArgBufData.size() : 0);
 			if ( !pdBuf ) { continue; }
+			if (mvkDS) {
+				if (const auto* sr = mvkDS->getColdRecords()) {
+					const VkShaderStageFlags swapMask = sr->swapchainStageMask.load(std::memory_order_acquire);
+					if (__builtin_expect(swapMask != 0u, 0)) {
+						MVKSmallVector<MVKResolvedSwapchainTex, 2> resolved;
+						mvkPatchPushArgBufSwapchainEntries(twin, static_cast<char*>(pdBuf->getContents()), pdBuf->_length, sr, resolved);
+						if (!resolved.empty()) {
+							const bool emitUseRes = !mvkDescTestNoIOSurfaceUseResource() && ((swapMask & kMVKAllRTShaderStages) != 0u);
+							MVKMetalSharedCommandEncoderState& shared = state.mtlShared();
+							bool anyAdded = false;
+							for (const auto& item : resolved) {
+								if (emitUseRes && item.tex && (item.stageFlags & kMVKAllRTShaderStages)) {
+									shared._useResource.add(item.tex, MVKResourceUsageStages::Compute, item.isWritable != 0);
+									anyAdded = true;
+								}
+							}
+							if (anyAdded) { shared._useResource.bindAndResetCompute(mtlEncoder); }
+							for (const auto& item : resolved) {
+								if (!item.tex) { continue; }
+								if (emitUseRes && (item.stageFlags & kMVKAllRTShaderStages)) {
+									cmdEncoder->transferRetainedIOSurfaceTexture(item.tex);
+								} else {
+									[item.tex release];
+								}
+							}
+						}
+					}
+				}
+			}
 			params.descriptorSets[dsIdx] = pdBuf->_mtlBuffer.gpuAddress + pdBuf->_offset;
 			[mtlEncoder useResource: pdBuf->_mtlBuffer usage: MTLResourceUsageRead];
 			checkRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, mvkDS);
@@ -862,6 +892,33 @@ void MVKCmdTraceRays::encodeLaunch(MVKCommandEncoder* cmdEncoder, uint64_t launc
 			continue;
 		}
 		if ( !mvkDS->gpuBufferObject ) { continue; }
+		if (const auto* sr = mvkDS->getColdRecords()) {
+			const VkShaderStageFlags swapMask = sr->swapchainStageMask.load(std::memory_order_acquire);
+			if (__builtin_expect(swapMask != 0u, 0)) {
+				const MVKStagedSwapchainDescriptorSet* staged = cmdEncoder->getOrStageSwapchainMetal3Set(mvkDS, sr);
+				if (!staged || !staged->stagedAlloc || !staged->stagedAlloc->_mtlBuffer) { continue; }
+				params.descriptorSets[dsIdx] = staged->stagedAlloc->_mtlBuffer.gpuAddress + staged->stagedAlloc->_offset;
+				[mtlEncoder useResource: staged->stagedAlloc->_mtlBuffer usage: MTLResourceUsageRead];
+				if (!mvkDescTestNoIOSurfaceUseResource() && ((swapMask & kMVKAllRTShaderStages) != 0u)) {
+					MVKMetalSharedCommandEncoderState& shared = state.mtlShared();
+					bool anyAdded = false;
+					for (const auto& item : staged->resolvedTextures) {
+						if (item.tex && (item.stageFlags & kMVKAllRTShaderStages)) {
+							shared._useResource.add(item.tex, MVKResourceUsageStages::Compute, item.isWritable != 0);
+							anyAdded = true;
+						}
+					}
+					if (anyAdded) { shared._useResource.bindAndResetCompute(mtlEncoder); }
+					for (const auto& item : staged->resolvedTextures) {
+						if (item.tex && (item.stageFlags & kMVKAllRTShaderStages)) {
+							cmdEncoder->transferRetainedIOSurfaceTexture([item.tex retain]);
+						}
+					}
+				}
+				checkRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, mvkDS);
+				continue;
+			}
+		}
 		params.descriptorSets[dsIdx] = mvkDS->gpuBufferObject.gpuAddress + mvkDS->gpuBufferOffset;
 		[mtlEncoder useResource: mvkDS->gpuBufferObject usage: MTLResourceUsageRead];
 		checkRTDescriptorSetIOSurfaceResources(cmdEncoder, state, mtlEncoder, mvkDS);

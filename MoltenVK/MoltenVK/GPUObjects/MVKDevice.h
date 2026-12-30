@@ -2617,10 +2617,17 @@ public:
 	/** Returns the bitmask of mutable dynamic sampler ordinals on DSL `dslSamplerHash` observed with MIN/MAX reduction on this device. */
 	uint64_t getObservedReductionMask(uint64_t dslSamplerHash) const;
 
-	/** Returns whether descriptor pools and sets may allocate cold side records (sampler emulation, Metal 3 residency-set IOSurface tracking, or GS copy-taint fallback). */
-	bool usesDescriptorSetColdRecords() const {
-		return _usesSamplerRecords ||
-		       (_physicalDevice->isUsingMetalArgumentBuffers() && (hasResidencySet() || _enabledFeatures.geometryShader));
+	/** Returns whether descriptor pools and sets may allocate cold side records (sampler emulation, Metal 3 residency-set IOSurface tracking, deferred swapchain views, or GS copy-taint fallback). */
+	constexpr bool usesDescriptorSetColdRecords() const { return true; }
+
+	/** Returns whether any swapchain image has ever been created on this device. */
+	bool hasAnySwapchainImage() const { return _hasAnySwapchainImage.load(std::memory_order_acquire); }
+
+	/** Marks that at least one swapchain image has been created on this device. */
+	void markHasAnySwapchainImage() {
+		if (!_hasAnySwapchainImage.load(std::memory_order_relaxed)) {
+			_hasAnySwapchainImage.store(true, std::memory_order_release);
+		}
 	}
 
 	/** Returns whether any GS-direct-bind descriptor set on this device has been tainted by a cross-stage copy from a !GS set. */
@@ -3224,6 +3231,7 @@ protected:
 	bool _usesSamplerReduction = false;
 	bool _usesSamplerLodBias = false;
 	std::atomic<uint8_t> _createdSamplerLoweringMask{0};
+	std::atomic<bool> _hasAnySwapchainImage{false};
 	std::atomic<uint64_t> _nextSamplerRecordRevision{1};
 	std::atomic<uint64_t> _nextPipelineLayoutSamplerID{1};
 	mutable std::mutex _observedSamplerMasksLock;

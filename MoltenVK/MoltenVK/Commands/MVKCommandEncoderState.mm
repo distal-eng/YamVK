@@ -839,6 +839,80 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
 	}
 }
 
+static inline bool mvkIsImageBindingDescriptorType(VkDescriptorType t) {
+	return t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+	       t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+	       t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+	       t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+template <MVKDescriptorBindOperationCode Op>
+static __attribute__((noinline)) void executeSwapchainTextureBindOp(
+	id<MTLCommandEncoder> encoder,
+	MVKCommandEncoder& mvkEncoder,
+	const MVKResolvedOffSwapchainSet* swapSet,
+	uint32_t bindingNum,
+	uint8_t planeIdx,
+	const char* src,
+	uint32_t count,
+	size_t stride,
+	uint32_t target,
+	MVKResourceUsageStages useResourceStage,
+	MVKStageResourceBits& exists,
+	MVKStageResourceBindings& bindings,
+	const MVKResourceBinder& RESTRICT binder) {
+	MVKDevice* dev = mvkEncoder.getDevice();
+	const bool supportsMeshStages = (Op == MVKDescriptorBindOperationCode::UseResource ||
+	                                 Op == MVKDescriptorBindOperationCode::UseTextureWithLiveCheck)
+		? mvkEncoder.getPhysicalDevice()->supportsMeshShaders() : false;
+	for (uint32_t i = 0; i < count; i++, src += stride) {
+		if (const MVKResolvedSwapchainTex* swapEntry = swapSet->find(bindingNum, i, planeIdx)) {
+			id<MTLTexture> tex = swapEntry->tex;
+			if constexpr (Op == MVKDescriptorBindOperationCode::BindTexture ||
+			              Op == MVKDescriptorBindOperationCode::BindTextureWithLiveCheck) {
+				// Bypass MVKLiveResources::isLive() for swapchain/headless textures (not in live set).
+				bindTexture(encoder, tex, target + i, exists, bindings, binder);
+				if (tex) { mvkEncoder.transferRetainedIOSurfaceTexture([tex retain]); }
+			} else if constexpr (Op == MVKDescriptorBindOperationCode::UseResource ||
+			                     Op == MVKDescriptorBindOperationCode::UseTextureWithLiveCheck) {
+				if (tex) {
+					mvkEncoder.getState().mtlShared()._useResource.addImmediate(
+						tex, encoder, binder.useResource, useResourceStage, target, supportsMeshStages);
+					mvkEncoder.transferRetainedIOSurfaceTexture([tex retain]);
+				}
+			}
+			continue;
+		}
+		id resource = *reinterpret_cast<const id*>(src);
+		if constexpr (Op == MVKDescriptorBindOperationCode::BindTexture) {
+			bindTexture(encoder, static_cast<id<MTLTexture>>(resource), target + i, exists, bindings, binder);
+		} else if constexpr (Op == MVKDescriptorBindOperationCode::BindTextureWithLiveCheck) {
+			if (id<MTLTexture> tex = resource) {
+				if (exists.textures.get(target + i) && bindings.textures[target + i] == resource) {
+					// Already bound
+				} else if (auto live = dev->getLiveResources().isLive(tex)) {
+					exists.textures.set(target + i);
+					bindings.textures[target + i] = tex;
+					binder.setTexture(encoder, tex, target + i);
+				}
+			} else {
+				bindTexture(encoder, nullptr, target + i, exists, bindings, binder);
+			}
+		} else if constexpr (Op == MVKDescriptorBindOperationCode::UseResource) {
+			if (resource) {
+				mvkEncoder.getState().mtlShared()._useResource.add(resource, useResourceStage, target);
+			}
+		} else if constexpr (Op == MVKDescriptorBindOperationCode::UseTextureWithLiveCheck) {
+			if (resource) {
+				if (auto live = dev->getLiveResources().textures.isLive(resource)) {
+					mvkEncoder.getState().mtlShared()._useResource.addImmediate(
+						resource, encoder, binder.useResource, useResourceStage, target, supportsMeshStages);
+				}
+			}
+		}
+	}
+}
+
 static void executeBindOps(id<MTLCommandEncoder> encoder,
                            MVKCommandEncoder& mvkEncoder,
                            const MVKVulkanCommonEncoderState& common,
@@ -849,6 +923,23 @@ static void executeBindOps(id<MTLCommandEncoder> encoder,
                            MVKStageResourceBindings& bindings,
                            const MVKResourceBinder& RESTRICT binder) {
 	bool didUseResource = false;
+	uint8_t swapCheckedMask = 0u;
+	int32_t swapIdxBySlot[kMVKMaxDescriptorSetCount];
+	auto resolveSwapSetForTexOp = [&](MVKDescriptorSet* set, uint32_t setSlot, const MVKDescriptorBinding& binding, uint32_t byteOff) -> const MVKResolvedOffSwapchainSet* {
+		if (!mvkIsImageBindingDescriptorType(binding.descriptorType) ||
+		    (byteOff % sizeof(id)) != 0u ||
+		    (byteOff / sizeof(id)) >= binding.perDescriptorResourceCount.texture) {
+			return nullptr;
+		}
+		if (!(swapCheckedMask & (1u << setSlot))) {
+			swapCheckedMask |= static_cast<uint8_t>(1u << setSlot);
+			const auto* sr = set->getColdRecords();
+			swapIdxBySlot[setSlot] = (sr && sr->swapchainStageMask.load(std::memory_order_acquire) != 0u)
+				? mvkEncoder.getOrResolveSwapchainOffSet(set, sr)
+				: -1;
+		}
+		return (swapIdxBySlot[setSlot] >= 0) ? mvkEncoder.getResolvedOffSwapchainSetAt(swapIdxBySlot[setSlot]) : nullptr;
+	};
 	for (const MVKDescriptorBindOperation& op : ops) {
 		MVKDescriptorSet* set = common._descriptorSets[op.set];
 		// Same contract as the argument-buffer path in bindMetalResources: a bind script can name
@@ -881,16 +972,56 @@ static void executeBindOps(id<MTLCommandEncoder> encoder,
 			CASE(BindBytes)
 			CASE(BindBuffer)
 			CASE(BindBufferDynamic)
-			CASE(BindTexture)
+			case MVKDescriptorBindOperationCode::BindTexture:
+				if (const auto* swapSet = resolveSwapSetForTexOp(set, op.set, binding, op.offset())) {
+					executeSwapchainTextureBindOp<MVKDescriptorBindOperationCode::BindTexture>(
+						encoder, mvkEncoder, swapSet, binding.binding, static_cast<uint8_t>(op.offset() / sizeof(id)),
+						src, count, stride, target, useResourceStage, exists, bindings, binder);
+				} else {
+					executeBindOp<MVKDescriptorBindOperationCode::BindTexture>(
+						encoder, mvkEncoder, src, count, stride, target, dynOffs, useResourceStage, exists, bindings, binder);
+				}
+				break;
 			CASE(BindSampler)
 			CASE(BindAccelerationStructure)
 			CASE(BindBufferWithLiveCheck)
 			CASE(BindBufferDynamicWithLiveCheck)
-			CASE(BindTextureWithLiveCheck)
+			case MVKDescriptorBindOperationCode::BindTextureWithLiveCheck:
+				if (const auto* swapSet = resolveSwapSetForTexOp(set, op.set, binding, op.offset())) {
+					executeSwapchainTextureBindOp<MVKDescriptorBindOperationCode::BindTextureWithLiveCheck>(
+						encoder, mvkEncoder, swapSet, binding.binding, static_cast<uint8_t>(op.offset() / sizeof(id)),
+						src, count, stride, target, useResourceStage, exists, bindings, binder);
+				} else {
+					executeBindOp<MVKDescriptorBindOperationCode::BindTextureWithLiveCheck>(
+						encoder, mvkEncoder, src, count, stride, target, dynOffs, useResourceStage, exists, bindings, binder);
+				}
+				break;
 			CASE(BindSamplerWithLiveCheck)
-			CASE(UseResource)
+			case MVKDescriptorBindOperationCode::UseResource:
+				if (setLayout->argBufMode() != MVKArgumentBufferMode::Metal3) {
+					if (const auto* swapSet = resolveSwapSetForTexOp(set, op.set, binding, op.offset())) {
+						executeSwapchainTextureBindOp<MVKDescriptorBindOperationCode::UseResource>(
+							encoder, mvkEncoder, swapSet, binding.binding, static_cast<uint8_t>(op.offset() / sizeof(id)),
+							src, count, stride, target, useResourceStage, exists, bindings, binder);
+						break;
+					}
+				}
+				executeBindOp<MVKDescriptorBindOperationCode::UseResource>(
+					encoder, mvkEncoder, src, count, stride, target, dynOffs, useResourceStage, exists, bindings, binder);
+				break;
 			CASE(UseBufferWithLiveCheck)
-			CASE(UseTextureWithLiveCheck)
+			case MVKDescriptorBindOperationCode::UseTextureWithLiveCheck:
+				if (setLayout->argBufMode() != MVKArgumentBufferMode::Metal3) {
+					if (const auto* swapSet = resolveSwapSetForTexOp(set, op.set, binding, op.offset())) {
+						executeSwapchainTextureBindOp<MVKDescriptorBindOperationCode::UseTextureWithLiveCheck>(
+							encoder, mvkEncoder, swapSet, binding.binding, static_cast<uint8_t>(op.offset() / sizeof(id)),
+							src, count, stride, target, useResourceStage, exists, bindings, binder);
+						break;
+					}
+				}
+				executeBindOp<MVKDescriptorBindOperationCode::UseTextureWithLiveCheck>(
+					encoder, mvkEncoder, src, count, stride, target, dynOffs, useResourceStage, exists, bindings, binder);
+				break;
 #undef CASE
 			case MVKDescriptorBindOperationCode::BindImmutableSampler: {
 				MVKSampler*const* samplers = &setLayout->immutableSamplers()[binding.immSamplerIndex];
@@ -982,6 +1113,7 @@ static void bindDescriptorSetIOSurfaceResources(id<MTLCommandEncoder> encoder,
 		mvkRecordIOSurfReaderLockAcquired();
 		for (uint32_t eIdx = 0, eCnt = sr->ioSurfaceCount; eIdx < eCnt; eIdx++) {
 			const auto& e = sr->ioSurfaceEntries[eIdx];
+			if (e.isSwapchainView) { continue; }
 			if (e.stageFlags & ioSurfStageMask) {
 				snapshot.push_back({ [e.mtlTexture retain], e.isWritable != 0 });
 			}
@@ -1000,6 +1132,53 @@ static void bindDescriptorSetIOSurfaceResources(id<MTLCommandEncoder> encoder,
 static inline void mvkInvalidateOverwrittenDescSetSlot(MVKStageResourceBits& exists, NSUInteger index) {
 	if (__builtin_expect(index < kMVKMaxDescriptorSetCount, 0)) {
 		exists.descriptorSetData.clear(index);
+	}
+}
+
+static __attribute__((noinline)) void bindDescriptorSetSwapchainMetal3(id<MTLCommandEncoder> encoder,
+                                                                       MVKCommandEncoder& mvkEncoder,
+                                                                       MVKDescriptorSet* set,
+                                                                       const MVKDescriptorSetSamplerRecords* sr,
+                                                                       VkShaderStageFlags swapMask,
+                                                                       uint32_t bp,
+                                                                       size_t idx,
+                                                                       MVKShaderStage vkStage,
+                                                                       MVKResourceUsageStages useResourceStage,
+                                                                       MVKStageResourceBits& exists,
+                                                                       MVKStageResourceBindings& bindings,
+                                                                       const MVKResourceBinder& RESTRICT binder) {
+	const VkShaderStageFlags activeStageMask = mvkVkStageMaskForUseResourceStage(useResourceStage, vkStage, binder);
+	const bool supportsMeshStages = mvkEncoder.getPhysicalDevice()->supportsMeshShaders();
+	const bool emitUseRes = !mvkDescTestNoIOSurfaceUseResource();
+	if (set->layout && set->layout->isPushDescriptorSetLayout()) {
+		bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+		if (emitUseRes && (swapMask & activeStageMask) != 0u) {
+			if (const auto* entries = mvkEncoder.getPushSwapchainTexEntries(bp)) {
+				MVKMetalSharedCommandEncoderState& shared = mvkEncoder.getState().mtlShared();
+				for (const auto& item : *entries) {
+					if (item.tex && (item.stageFlags & activeStageMask)) {
+						shared._useResource.addImmediate(item.tex, encoder, binder.useResource, useResourceStage, item.isWritable != 0, supportsMeshStages);
+						mvkEncoder.transferRetainedIOSurfaceTexture([item.tex retain]);
+					}
+				}
+			}
+		}
+	} else {
+		const MVKStagedSwapchainDescriptorSet* staged = mvkEncoder.getOrStageSwapchainMetal3Set(set, sr);
+		if (staged && staged->stagedAlloc && staged->stagedAlloc->_mtlBuffer) {
+			bindBuffer(encoder, staged->stagedAlloc->_mtlBuffer, staged->stagedAlloc->_offset, idx, exists, bindings, binder);
+			if (emitUseRes && (swapMask & activeStageMask) != 0u) {
+				MVKMetalSharedCommandEncoderState& shared = mvkEncoder.getState().mtlShared();
+				for (const auto& item : staged->resolvedTextures) {
+					if (item.tex && (item.stageFlags & activeStageMask)) {
+						shared._useResource.addImmediate(item.tex, encoder, binder.useResource, useResourceStage, item.isWritable != 0, supportsMeshStages);
+						mvkEncoder.transferRetainedIOSurfaceTexture([item.tex retain]);
+					}
+				}
+			}
+		} else {
+			bindBuffer(encoder, nil, 0, idx, exists, bindings, binder);
+		}
 	}
 }
 
@@ -1050,8 +1229,14 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 				bindBuffer(encoder, nil, 0, idx, exists, bindings, binder);
 				continue;
 			}
-			bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
-			if (const auto* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+			const MVKDescriptorSetSamplerRecords* sr = set->getColdRecords();
+			const VkShaderStageFlags swapMask = sr ? sr->swapchainStageMask.load(std::memory_order_acquire) : 0u;
+			if (__builtin_expect(swapMask != 0u, 0)) {
+				bindDescriptorSetSwapchainMetal3(encoder, mvkEncoder, set, sr, swapMask, bp, idx, vkStage, useResourceStage, exists, bindings, binder);
+			} else {
+				bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+			}
+			if (sr) {
 				const VkShaderStageFlags srMask = sr->ioSurfaceStageMask.load(std::memory_order_acquire);
 				if (__builtin_expect(srMask != 0, 0)) {
 					bindDescriptorSetIOSurfaceResources(encoder, mvkEncoder, sr, srMask, vkStage, useResourceStage, binder);
@@ -1288,7 +1473,7 @@ static bool gatherSamplerRecordsWords(MVKSamplerRecordGatherState& state,
 			uint32_t copyRecs = 0u;
 			const std::atomic<uint64_t>* src = nullptr;
 			if (set) {
-				if (const auto* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+				if (const auto* sr = set->getColdRecords()) {
 					if (sr->nonZeroBindingMask() != 0 && sr->records) {
 						uint32_t nzEndRecs = sr->maxNonZeroRecordEnd.load(std::memory_order_acquire);
 						copyRecs = std::min<uint32_t>({ sr->recordCount, nzEndRecs, varBoundRecs });
@@ -1407,7 +1592,7 @@ static bool gatherSamplerRecords(std::unique_ptr<MVKSamplerRecordGatherState>& g
 		const MVKDescriptorSet* set = descriptorSets[s];
 		uint64_t rev = 0u;
 		if (set) {
-			if (const auto* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+			if (const auto* sr = set->getColdRecords()) {
 				rev = sr->recordRevision.load(std::memory_order_acquire);
 			}
 		}
@@ -1994,13 +2179,14 @@ void MVKVulkanCommonEncoderState::preparePushDescriptorLayout(MVKDescriptorSetLa
 	ensurePushDescriptorSize(size);
 }
 
-void MVKVulkanCommonEncoderState::uploadPushDescriptorArgBufSlow(MVKCommandEncoder& mvkEncoder) {
+void MVKVulkanCommonEncoderState::uploadPushDescriptorArgBufSlow(MVKCommandEncoder& mvkEncoder, uint32_t bindPointIdx) {
 	if (_pushDescriptor.gpuBufferObject) {
 		if (_pushDescriptor.gpuBufferSize == kMVKPushArgBufPendingUpload) {
 			_pushDescriptor.gpuBufferSize = 0;
 		}
 		return;
 	}
+	mvkEncoder.clearPushSwapchainTexEntries(bindPointIdx);
 	if (!_layout || !_layout->pushUsesArgumentBuffer()) {
 		_pushDescriptor.gpuBufferSize = 0;
 		return;
@@ -2022,6 +2208,15 @@ void MVKVulkanCommonEncoderState::uploadPushDescriptorArgBufSlow(MVKCommandEncod
 	if (!pdBuf) {
 		_pushDescriptor.gpuBufferSize = 0;
 		return;
+	}
+	if (const auto* sr = _pushDescriptor.getColdRecords()) {
+		if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+			MVKSmallVector<MVKResolvedSwapchainTex, 2> resolved;
+			mvkPatchPushArgBufSwapchainEntries(twin, static_cast<char*>(pdBuf->getContents()), pdBuf->_length, sr, resolved);
+			if (!resolved.empty()) {
+				mvkEncoder.setPushSwapchainTexEntries(bindPointIdx, std::move(resolved));
+			}
+		}
 	}
 	_pushDescriptor.gpuBufferObject = pdBuf->_mtlBuffer;
 	_pushDescriptor.gpuBufferOffset = static_cast<uint32_t>(pdBuf->_offset);
@@ -2142,6 +2337,7 @@ void MVKVulkanCommonEncoderState::copyFrom(const MVKVulkanCommonEncoderState& ot
 		newSR->maxNonZeroRecordEnd.store(oldSR->maxNonZeroRecordEnd.load(std::memory_order_relaxed), std::memory_order_relaxed);
 		const VkShaderStageFlags forceBit = mvkDescTestForceIOSurfReaderLock() ? kMVKIOSurfForceReaderLockBit : 0u;
 		newSR->ioSurfaceStageMask.store(forceBit, std::memory_order_relaxed);
+		newSR->swapchainStageMask.store(0, std::memory_order_relaxed);
 		newSR->ioSurfaceCountHint.store(0, std::memory_order_relaxed);
 		newSR->nonZeroElementCounts = oldSR->nonZeroElementCounts
 			? reinterpret_cast<uint32_t*>(newBase + (reinterpret_cast<const uint8_t*>(oldSR->nonZeroElementCounts) - oldBase))
@@ -2157,14 +2353,16 @@ void MVKVulkanCommonEncoderState::copyFrom(const MVKVulkanCommonEncoderState& ot
 		if (oldSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0) {
 			MVKSmallVector<MVKDescriptorSetIOSurfaceEntry, 8> snapshot;
 			VkShaderStageFlags clonedStageMask = 0;
+			VkShaderStageFlags clonedSwapMask = 0;
 			{
 				MVKUnfairLockGuard srcLock(oldSR->ioSurfaceLock);
 				if (oldSR->ioSurfaceCount > 0 && oldSR->ioSurfaceEntries) {
 					snapshot.assign(oldSR->ioSurfaceEntries, oldSR->ioSurfaceEntries + oldSR->ioSurfaceCount);
 					for (auto& e : snapshot) {
-						[e.mtlTexture retain];
+						e.retainPayload();
 					}
 					clonedStageMask = oldSR->ioSurfaceStageMask.load(std::memory_order_relaxed);
+					clonedSwapMask = oldSR->swapchainStageMask.load(std::memory_order_relaxed);
 				}
 			}
 			if (!snapshot.empty()) {
@@ -2178,9 +2376,10 @@ void MVKVulkanCommonEncoderState::copyFrom(const MVKVulkanCommonEncoderState& ot
 					newSR->ioSurfaceCapacity = static_cast<uint32_t>(snapshot.size());
 					newSR->ioSurfaceCountHint.store(static_cast<uint32_t>(snapshot.size()), std::memory_order_release);
 					newSR->ioSurfaceStageMask.store(clonedStageMask | forceBit, std::memory_order_release);
+					newSR->swapchainStageMask.store(clonedSwapMask, std::memory_order_release);
 				} else {
 					for (auto& e : snapshot) {
-						[e.mtlTexture release];
+						e.releasePayload();
 					}
 				}
 			}
@@ -2813,7 +3012,7 @@ static inline id mvkTryFastHitSamplerRecordSpecMemo(
 			return nil;
 		}
 		if (ds) {
-			const MVKDescriptorSetSamplerRecords* curSr = ds->samplerRecords.load(std::memory_order_relaxed);
+			const MVKDescriptorSetSamplerRecords* curSr = ds->getColdRecords(std::memory_order_relaxed);
 			if (__builtin_expect(curSr != memo.srPtrs[s], 0)) {
 				return nil;
 			}
@@ -2842,7 +3041,7 @@ void MVKMetalGraphicsCommandEncoderState::prepareDraw(
 		return;
 	}
 
-	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder);
+	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder, 0u);
 
 	if (__builtin_expect(useGSArgBufFallback || _lastGSArgBufFallback, 0)) {
 		if (useGSArgBufFallback != _lastGSArgBufFallback) {
@@ -3079,7 +3278,7 @@ void MVKMetalComputeCommandEncoderState::prepareComputeDispatch(
 	if (!mtlPipeline) // Abort if pipeline could not be created.
 		return;
 
-	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder);
+	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder, 1u);
 
 	MVKDynamicSamplerLoweringReq dynReq = mvkComputeDynamicSamplerLoweringMask(pipeline, vk._descriptorSets);
 	const MVKPipelineStageResourceInfo* stageResources = nullptr;
@@ -3175,7 +3374,7 @@ void MVKMetalComputeCommandEncoderState::prepareRenderDispatch(
 	if (!mtlPipeline)
 		return;
 
-	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder);
+	vk.uploadPushDescriptorArgBufIfNeeded(mvkEncoder, 0u);
 
 	if (_vkPipeline != pipeline) {
 		_vkPipeline = pipeline;
@@ -3564,16 +3763,24 @@ void MVKCommandEncoderState::pushDescriptorSet(VkPipelineBindPoint bindPoint, MV
 	if (MVKVulkanCommonEncoderState* state = getVkEncoderState(bindPoint)) [[likely]] {
 		MVKDescriptorSetLayout* dsl = layout->getDescriptorSetLayout(set);
 		state->preparePushDescriptorLayout(dsl);
-		mvkPushDescriptorSet(state->_pushDescriptor.cpuBuffer, dsl, writeCount, writes);
+		const bool sawSwapchainView = mvkPushDescriptorSet(state->_pushDescriptor.cpuBuffer, dsl, writeCount, writes);
 		if (dsl->hasSamplerRecordBindings()) {
 			mvkPushDescriptorSetSamplerRecords(&state->_pushDescriptor, dsl, writeCount, writes,
 			                                   &MVKVulkanCommonEncoderState::allocatePushSamplerRecords, state);
 		}
-		if (MVKDescriptorSetLayout* twin = pushArgBufLayout(bindPoint, dsl, state)) {
+		MVKDescriptorSetLayout* twin = pushArgBufLayout(bindPoint, dsl, state);
+		if (twin) {
 			mvkPushDescriptorSetArgBuf(state->_pushDescArgBufData.data(), twin, writeCount, writes);
-			if (dsl->hasIOSurfaceCandidateBindings() && dsl->getDevice()->hasResidencySet()) {
+		}
+		const bool trackIOSurf = (twin != nullptr) && dsl->getDevice()->hasResidencySet();
+		if (dsl->hasIOSurfaceCandidateBindings()) {
+			const auto* curSR = state->_pushDescriptor.getColdRecords();
+			if (trackIOSurf ||
+			    __builtin_expect(sawSwapchainView, 0) ||
+			    (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_relaxed) != 0)) {
 				mvkPushDescriptorSetIOSurfaceEntries(&state->_pushDescriptor, dsl, writeCount, writes,
-				                                     &MVKVulkanCommonEncoderState::allocatePushSamplerRecords, state);
+				                                     &MVKVulkanCommonEncoderState::allocatePushSamplerRecords, state,
+				                                     trackIOSurf);
 			}
 		}
 		if (dsl->pushUsesArgumentBuffer()) {
@@ -3592,6 +3799,11 @@ void MVKCommandEncoderState::pushDescriptorSet(VkPipelineBindPoint bindPoint, MV
 			}
 		} else {
 			refreshPushDescriptorImplicitData(bindPoint, layout, set);
+		}
+		if (MVKDescriptorSetSamplerRecords* sr = state->_pushDescriptor.getColdRecords()) {
+			if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+				sr->recordRevision.store(dsl->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+			}
 		}
 	}
 }
@@ -3602,16 +3814,24 @@ void MVKCommandEncoderState::pushDescriptorSet(MVKDescriptorUpdateTemplate* upda
 	if (MVKVulkanCommonEncoderState* state = getVkEncoderState(bindPoint)) [[likely]] {
 		MVKDescriptorSetLayout* dsl = layout->getDescriptorSetLayout(set);
 		state->preparePushDescriptorLayout(dsl);
-		mvkPushDescriptorSetTemplate(state->_pushDescriptor.cpuBuffer, dsl, updateTemplate, data);
+		const bool sawSwapchainView = mvkPushDescriptorSetTemplate(state->_pushDescriptor.cpuBuffer, dsl, updateTemplate, data);
 		if (dsl->hasSamplerRecordBindings()) {
 			mvkPushDescriptorSetTemplateSamplerRecords(&state->_pushDescriptor, dsl, updateTemplate, data,
 			                                           &MVKVulkanCommonEncoderState::allocatePushSamplerRecords, state);
 		}
-		if (MVKDescriptorSetLayout* twin = pushArgBufLayout(bindPoint, dsl, state)) {
+		MVKDescriptorSetLayout* twin = pushArgBufLayout(bindPoint, dsl, state);
+		if (twin) {
 			mvkPushDescriptorSetArgBufTemplate(state->_pushDescArgBufData.data(), twin, updateTemplate, data);
-			if (dsl->hasIOSurfaceCandidateBindings() && dsl->getDevice()->hasResidencySet()) {
+		}
+		const bool trackIOSurf = (twin != nullptr) && dsl->getDevice()->hasResidencySet();
+		if (dsl->hasIOSurfaceCandidateBindings()) {
+			const auto* curSR = state->_pushDescriptor.getColdRecords();
+			if (trackIOSurf ||
+			    __builtin_expect(sawSwapchainView, 0) ||
+			    (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_relaxed) != 0)) {
 				mvkPushDescriptorSetTemplateIOSurfaceEntries(&state->_pushDescriptor, dsl, updateTemplate, data,
-				                                             &MVKVulkanCommonEncoderState::allocatePushSamplerRecords, state);
+				                                             &MVKVulkanCommonEncoderState::allocatePushSamplerRecords, state,
+				                                             trackIOSurf);
 			}
 		}
 		if (dsl->pushUsesArgumentBuffer()) {
@@ -3630,6 +3850,11 @@ void MVKCommandEncoderState::pushDescriptorSet(MVKDescriptorUpdateTemplate* upda
 			}
 		} else {
 			refreshPushDescriptorImplicitData(bindPoint, layout, set);
+		}
+		if (MVKDescriptorSetSamplerRecords* sr = state->_pushDescriptor.getColdRecords()) {
+			if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+				sr->recordRevision.store(dsl->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+			}
 		}
 	}
 }
@@ -3752,6 +3977,17 @@ void MVKCommandEncoderState::beginComputeEncoding() {
 	}
 	_mtlShared.reset();
 	_mtlActiveEncoder = CommandEncoderClass::Compute;
+}
+
+void MVKCommandEncoderState::invalidatePushArgBufUploadsAfterSplit() {
+	auto resetOne = [](MVKVulkanCommonEncoderState& st) {
+		st._pushDescriptor.gpuBufferObject = nil;
+		st._pushDescriptor.gpuBufferOffset = 0;
+		st._pushDescriptor.gpuBufferSize = (st._layout && st._layout->pushUsesArgumentBuffer())
+			? MVKVulkanCommonEncoderState::kMVKPushArgBufPendingUpload : 0u;
+	};
+	resetOne(_vkGraphics);
+	resetOne(_vkCompute);
 }
 
 void MVKCommandEncoderState::clearSamplerRecordAllocCaches(bool resetRevisionKeys) {

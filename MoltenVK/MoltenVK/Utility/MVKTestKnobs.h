@@ -663,6 +663,18 @@ inline bool mvkBarrierTestUnsignaledCanonicalSlot0() {
 	return on;
 }
 
+// Deferred swapchain descriptor diagnostic toggle: restores eager imgView->getMTLTexture()
+// at vkUpdateDescriptorSets / vkCmdPushDescriptorSet time and disables bind-time swapchain
+// resolution/staging.
+// (Keep >= 5 non-matching lines between consecutive getenv() sites.)
+inline __attribute__((noinline)) bool mvkDescTestEagerSwapchainView() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_DESC_TEST_EAGER_SWAPCHAIN_VIEW");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
 #else
 
 inline constexpr bool mvkMeshTestNilNoOpFrag()             { return false; }
@@ -740,5 +752,6 @@ inline constexpr bool mvkBinArchTestNoShardIsolation()         { return false; }
 inline constexpr const char* mvkPersistentCacheObsFile()       { return nullptr; }
 inline constexpr bool mvkResidencyTestSkipPreCommitFlush()     { return false; }
 inline constexpr bool mvkBarrierTestUnsignaledCanonicalSlot0() { return false; }
+inline constexpr bool mvkDescTestEagerSwapchainView()          { return false; }
 
 #endif

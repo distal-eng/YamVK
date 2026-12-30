@@ -318,6 +318,10 @@ void MVKCommandBuffer::flushImmediateCmdEncoder() {
         
         delete _immediateCmdEncodingContext;
         _immediateCmdEncodingContext = nullptr;
+
+        // Free any leading 1..K commands retained before the first Metal encoder opened (strictly
+        // on the externally-synchronized VkCommandPool thread, never in submit() or mid-addCommand()).
+        if ( !_isReusable ) { releaseRecordedCommands(); }
     }
 }
 
@@ -370,6 +374,8 @@ VkResult MVKCommandBuffer::reset(VkCommandBufferResetFlags flags) {
 	_hasHoistStopper = false;
 	_hasGSPipelineBind = false;
 	_hasMetalFXUpscaleCommand = false;
+	_hasSwapchainDescriptorBind = false;
+	_demoteImmediatePrefill = false;
 	_lastTessellationPipeline = nullptr;
 	setConfigurationResult(VK_NOT_READY);
 
@@ -395,9 +401,9 @@ VkResult MVKCommandBuffer::end() {
 
 void MVKCommandBuffer::checkDeferredEncoding() {
 	if (_prefilledMTLCmdBuffer && getMVKConfig().prefillMetalCommandBuffers == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_DEFERRED_ENCODING) {
-		if (_hasMetalFXUpscaleCommand) {
-			// Stateful MetalFX temporal history must encode in submission order; release the empty
-			// prefilled CB through clearPrefilledMTLCommandBuffer() so its Metal pool slot returns cleanly.
+		if (_hasMetalFXUpscaleCommand || _hasSwapchainDescriptorBind) {
+			// Stateful MetalFX temporal history and deferred swapchain descriptors must encode live
+			// at submission time (post-vkAcquireNextImageKHR); release the empty prefilled CB cleanly.
 			clearPrefilledMTLCommandBuffer();
 			return;
 		}
@@ -443,10 +449,43 @@ void MVKCommandBuffer::addCommand(MVKCommand* command) {
     }
 
     if(_immediateCmdEncoder) {
-        _immediateCmdEncoder->encodeCommands(command);
-        if( !_isReusable ) {
-            releaseCommands(command);
-            return;
+        const bool hadEncodersBefore =
+            (_immediateCmdEncodingContext && _immediateCmdEncodingContext->faultSummary.totalEncoders > 0) ||
+            (_immediateCmdEncoder->getMTLEncoder() != nil);
+        if (_demoteImmediatePrefill && !hadEncodersBefore) {
+            // Primary setContent() / recordExecuteCommands() latched demotion before encoder 0:
+            // tear down immediate prefill cleanly under @autoreleasepool without encoding `command`
+            // on the discarded prefill encoder, then link `command` into `_head.._tail` for live submit.
+            _demoteImmediatePrefill = false;
+            @autoreleasepool {
+                delete _immediateCmdEncoder;
+                _immediateCmdEncoder = nullptr;
+                delete _immediateCmdEncodingContext;
+                _immediateCmdEncodingContext = nullptr;
+                clearPrefilledMTLCommandBuffer();
+            }
+        } else {
+            _immediateCmdEncoder->encodeCommands(command);
+            const bool canDemoteAfter =
+                _demoteImmediatePrefill &&
+                _immediateCmdEncodingContext && _immediateCmdEncodingContext->faultSummary.totalEncoders == 0 &&
+                _immediateCmdEncoder->getMTLEncoder() == nil;
+            _demoteImmediatePrefill = false;
+            if (canDemoteAfter) {
+                // Secondary CB inside vkCmdExecuteCommands latched demotion with 0 Metal encoders opened:
+                // tear down immediate prefill under @autoreleasepool (safe for PREFILL=3 NO_AUTORELEASE)
+                // and link `command` into `_head.._tail` for full live submit-time encoding.
+                @autoreleasepool {
+                    delete _immediateCmdEncoder;
+                    _immediateCmdEncoder = nullptr;
+                    delete _immediateCmdEncodingContext;
+                    _immediateCmdEncodingContext = nullptr;
+                    clearPrefilledMTLCommandBuffer();
+                }
+            } else if (!_isReusable && hadEncodersBefore) {
+                releaseCommands(command);
+                return;
+            }
         }
     }
 
@@ -802,6 +841,12 @@ void MVKCommandBuffer::recordExecuteCommands(MVKArrayRef<MVKCommandBuffer*const>
 		}
 		if (cmdBuff->_hasObjectMeshPipelineBind) { _hasObjectMeshPipelineBind = true; }
 		if (cmdBuff->_hasMetalFXUpscaleCommand) { _hasMetalFXUpscaleCommand = true; }
+		if (cmdBuff->_hasSwapchainDescriptorBind) {
+			_hasSwapchainDescriptorBind = true;
+			if (canDemoteImmediatePrefillBeforeFirstEncoder()) {
+				requestImmediatePrefillDemotion();
+			}
+		}
 	}
 }
 
@@ -1124,6 +1169,9 @@ void MVKCommandEncoder::encodeCommandsImpl(MVKCommand* command) {
         // zero times, so the registry says the code is PERMITTED (vk.xml errorcodes) and says
         // nothing about what work an implementation may decline after an internal failure.
         // Skipping is a judgement.
+        if (__builtin_expect(_cmdBuffer && _cmdBuffer->hasPendingImmediatePrefillDemotion(), 0)) {
+            break;
+        }
         if (shouldSkipOOMPass() && !mvkIsSubpassStructuralKind(command->getKind())) {
             command = command->_next;
             continue;
@@ -1183,6 +1231,7 @@ void MVKCommandEncoder::endEncoding() {
 	finishQueries();
 	flushPendingQueryHostCopies();		// MUST follow finishQueries() -- see below
 	flushRetainedIOSurfaceTextures();
+	clearStagedSwapchainSets();
 	flushRetainedMetalFXState();
 	flushRetainedEmbeddedSlices();
 	if (_pDeferredEncodeState && _pDeferredEncodeState->dbState) {
@@ -1307,9 +1356,11 @@ void MVKCommandEncoder::splitMTLCommandBufferForSparseAlias() {
 		flushPendingQueryHostCopies();
 	}
 	flushRetainedIOSurfaceTextures();
+	clearStagedSwapchainSets();
 	flushRetainedMetalFXState();
 	flushRetainedEmbeddedSlices();
 	_state.clearSamplerRecordAllocCaches(false);
+	_state.invalidatePushArgBufUploadsAfterSplit();
 	resetHoistedCountDraws();
 	resetHoistedGSDraws();
 	clearDeferredInPassBarrierPairs();
@@ -1379,6 +1430,7 @@ void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
 	MVKCommand* cmd = secondaryCmdBuffer->_head;
 	while (cmd) {
 		if (shouldSkipOOMPass()) { break; }
+		if (__builtin_expect(_cmdBuffer && _cmdBuffer->hasPendingImmediatePrefillDemotion(), 0)) { break; }
 		_currentEncodeCmd = cmd;
 		cmd->encode(this);
 		cmd = cmd->_next;
@@ -8068,6 +8120,267 @@ void MVKCommandEncoder::flushRetainedIOSurfaceTexturesSlow() {
 	[retained release];
 }
 
+const MVKStagedSwapchainDescriptorSet* MVKCommandEncoder::getOrStageSwapchainMetal3Set(
+	const MVKDescriptorSet* set,
+	const MVKDescriptorSetSamplerRecords* sr) {
+	if (!set || !sr || !set->layout || !set->gpuBuffer) { return nullptr; }
+	const MVKDescriptorSetLayout* dsl = set->layout;
+	// Variable-count layouts store only the pre-variable prefix in _gpuSize; when aux offsets
+	// (spvDescMeta / OutlinedData IUBs) are present, MVKDescriptorPool::initDescriptorSet() records
+	// the full aligned per-set byte length (including trailing aux/IUB payload) in set->gpuBufferSize.
+	const uint32_t exactGpuSize = (dsl->isMainGPUBufferVariable() && dsl->numAuxOffsets() > 0u)
+		? set->gpuBufferSize
+		: std::min<uint32_t>(set->gpuBufferSize, dsl->gpuSize(set->variableDescriptorCount));
+	if (exactGpuSize == 0u) { return nullptr; }
+
+	const bool cacheable = !dsl->isPushDescriptorSetLayout();
+	const uint64_t rev = sr->recordRevision.load(std::memory_order_acquire);
+	MVKStagedSwapchainDescriptorSet* existingSlot = nullptr;
+	if (cacheable && _pDeferredEncodeState && _pDeferredEncodeState->stagedSwapchainSets) {
+		for (auto& entry : *_pDeferredEncodeState->stagedSwapchainSets) {
+			if (entry.set == set) {
+				if (entry.recordRevision == rev && entry.stagedAlloc && entry.stagedAlloc->_mtlBuffer) {
+					return &entry;
+				}
+				// Mid-CB revision miss: park old +1 retained textures until endEncoding()/split/dtor
+				// so RETAIN_CB_REFERENCES=1 / ABA never see a premature mid-CB release.
+				if (!entry.resolvedTextures.empty()) {
+					if (!_pDeferredEncodeState->evictedSwapchainTextures) {
+						_pDeferredEncodeState->evictedSwapchainTextures = new MVKSmallVector<id<MTLTexture>, 4>();
+					}
+					for (auto& rt : entry.resolvedTextures) {
+						if (rt.tex) {
+							_pDeferredEncodeState->evictedSwapchainTextures->push_back(rt.tex);
+						}
+					}
+					entry.resolvedTextures.clear();
+				}
+				entry.stagedAlloc = nullptr;
+				entry.recordRevision = 0u;
+				existingSlot = &entry;
+				break;
+			}
+		}
+	}
+
+	struct SwapSnap {
+		MVKRetainedImageView view;
+		uint32_t binding;
+		uint32_t elementIndex;
+		VkShaderStageFlags stageFlags;
+		uint8_t planeIndex;
+		uint8_t isWritable;
+	};
+	MVKSmallVector<SwapSnap, 4> snap;
+	{
+		MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+		for (uint32_t i = 0, n = sr->ioSurfaceCount; i < n; i++) {
+			const auto& e = sr->ioSurfaceEntries[i];
+			if (e.isSwapchainView && e.swapchainImageView) {
+				snap.push_back({ MVKRetainedImageView(e.swapchainImageView),
+				                 e.binding, e.elementIndex, e.stageFlags, e.planeIndex, e.isWritable });
+			}
+		}
+	}
+
+	const MVKMTLBufferAllocation* staged = tryGetTempMTLBuffer(exactGpuSize);
+	if (!staged || staged->isEmergency() || !staged->_mtlBuffer || staged->_length < exactGpuSize || !staged->getContents()) {
+		noteEncodingOutOfMemory();
+		return nullptr;
+	}
+
+	char* stagedBase = static_cast<char*>(staged->getContents());
+	memcpy(stagedBase, set->gpuBuffer, exactGpuSize);
+	const uint64_t stagedGPUAddr = staged->_mtlBuffer.gpuAddress + staged->_offset;
+	mvkRebaseMetal3StagedArgBufPointers(dsl, set->variableDescriptorCount, set->auxIndices, stagedBase, stagedGPUAddr);
+
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->stagedSwapchainSets) {
+		_pDeferredEncodeState->stagedSwapchainSets = new MVKSmallVector<MVKStagedSwapchainDescriptorSet, 4>();
+	}
+	if (!existingSlot) {
+		_pDeferredEncodeState->stagedSwapchainSets->emplace_back();
+		existingSlot = &_pDeferredEncodeState->stagedSwapchainSets->back();
+	}
+	existingSlot->set = cacheable ? set : nullptr;
+	existingSlot->recordRevision = rev;
+	existingSlot->stagedAlloc = staged;
+	existingSlot->resolvedTextures.clear();
+
+	for (const auto& s : snap) {
+		id<MTLTexture> tex = nil;
+		MTLResourceID resID = {0};
+		uint64_t bufAddr = 0;
+		if (s.view.get()->tryResolveCurrentSwapchainTexture(s.planeIndex, &tex, &resID, &bufAddr, nullptr) && tex != nil) {
+			mvkPatchMetal3SwapchainEntry(dsl, set->variableDescriptorCount, stagedBase, exactGpuSize,
+			                             s.binding, s.elementIndex, s.planeIndex, resID, bufAddr);
+			existingSlot->resolvedTextures.push_back({ tex, s.binding, s.elementIndex, s.stageFlags, s.planeIndex, s.isWritable });
+		} else {
+			if (tex) { [tex release]; }
+			mvkPatchMetal3SwapchainEntry(dsl, set->variableDescriptorCount, stagedBase, exactGpuSize,
+			                             s.binding, s.elementIndex, s.planeIndex, MTLResourceID{0}, 0);
+		}
+	}
+	return existingSlot;
+}
+
+int32_t MVKCommandEncoder::getOrResolveSwapchainOffSet(
+	const MVKDescriptorSet* set,
+	const MVKDescriptorSetSamplerRecords* sr) {
+	if (!set || !sr) { return -1; }
+	const uint64_t rev = sr->recordRevision.load(std::memory_order_acquire);
+	int32_t existingIdx = -1;
+	if (_pDeferredEncodeState && _pDeferredEncodeState->resolvedOffSwapchainSets) {
+		auto& vec = *_pDeferredEncodeState->resolvedOffSwapchainSets;
+		for (size_t i = 0, n = vec.size(); i < n; i++) {
+			auto& entry = vec[i];
+			if (entry.set == set) {
+				if (entry.recordRevision == rev) {
+					return static_cast<int32_t>(i);
+				}
+				if (!entry.resolvedTextures.empty()) {
+					if (!_pDeferredEncodeState->evictedSwapchainTextures) {
+						_pDeferredEncodeState->evictedSwapchainTextures = new MVKSmallVector<id<MTLTexture>, 4>();
+					}
+					for (auto& rt : entry.resolvedTextures) {
+						if (rt.tex) {
+							_pDeferredEncodeState->evictedSwapchainTextures->push_back(rt.tex);
+						}
+					}
+					entry.resolvedTextures.clear();
+				}
+				existingIdx = static_cast<int32_t>(i);
+				break;
+			}
+		}
+	}
+
+	struct SwapSnap {
+		MVKRetainedImageView view;
+		uint32_t binding;
+		uint32_t elementIndex;
+		VkShaderStageFlags stageFlags;
+		uint8_t planeIndex;
+		uint8_t isWritable;
+	};
+	MVKSmallVector<SwapSnap, 4> snap;
+	{
+		MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+		for (uint32_t i = 0, n = sr->ioSurfaceCount; i < n; i++) {
+			const auto& e = sr->ioSurfaceEntries[i];
+			if (e.isSwapchainView && e.swapchainImageView) {
+				snap.push_back({ MVKRetainedImageView(e.swapchainImageView),
+				                 e.binding, e.elementIndex, e.stageFlags, e.planeIndex, e.isWritable });
+			}
+		}
+	}
+	if (snap.empty()) { return -1; }
+
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->resolvedOffSwapchainSets) {
+		_pDeferredEncodeState->resolvedOffSwapchainSets = new MVKSmallVector<MVKResolvedOffSwapchainSet, 4>();
+	}
+	auto& vec = *_pDeferredEncodeState->resolvedOffSwapchainSets;
+	if (existingIdx < 0) {
+		existingIdx = static_cast<int32_t>(vec.size());
+		vec.emplace_back();
+	}
+	auto& slot = vec[static_cast<size_t>(existingIdx)];
+	slot.set = set;
+	slot.recordRevision = rev;
+	slot.resolvedTextures.clear();
+
+	for (const auto& s : snap) {
+		id<MTLTexture> tex = nil;
+		if (!s.view.get()->tryResolveCurrentSwapchainTexture(s.planeIndex, &tex, nullptr, nullptr, nullptr)) {
+			if (tex) { [tex release]; tex = nil; }
+		}
+		// Keep even nil entries in resolvedTextures so executeBindOps binds nil rather than stale cpuBuffer.
+		slot.resolvedTextures.push_back({ tex, s.binding, s.elementIndex, s.stageFlags, s.planeIndex, s.isWritable });
+	}
+	return existingIdx;
+}
+
+void MVKCommandEncoder::setPushSwapchainTexEntries(uint32_t bindPointIdx, MVKSmallVector<MVKResolvedSwapchainTex, 2>&& entries) {
+	if (bindPointIdx >= 3u) {
+		for (auto& e : entries) {
+			if (e.tex) { [e.tex release]; }
+		}
+		entries.clear();
+		return;
+	}
+	if (!_pDeferredEncodeState) { _pDeferredEncodeState = new DeferredEncodeState(); }
+	if (!_pDeferredEncodeState->pushSwapchainTexEntries) {
+		_pDeferredEncodeState->pushSwapchainTexEntries = new std::array<MVKSmallVector<MVKResolvedSwapchainTex, 2>, 3>();
+	}
+	auto& dst = (*_pDeferredEncodeState->pushSwapchainTexEntries)[bindPointIdx];
+	if (!dst.empty()) {
+		if (!_pDeferredEncodeState->evictedSwapchainTextures) {
+			_pDeferredEncodeState->evictedSwapchainTextures = new MVKSmallVector<id<MTLTexture>, 4>();
+		}
+		for (auto& old : dst) {
+			if (old.tex) { _pDeferredEncodeState->evictedSwapchainTextures->push_back(old.tex); }
+		}
+		dst.clear();
+	}
+	for (auto& e : entries) {
+		dst.push_back(e);
+	}
+	entries.clear();
+}
+
+void MVKCommandEncoder::clearPushSwapchainTexEntriesSlow(uint32_t bindPointIdx) {
+	if (bindPointIdx >= 3u || !_pDeferredEncodeState || !_pDeferredEncodeState->pushSwapchainTexEntries) { return; }
+	auto& dst = (*_pDeferredEncodeState->pushSwapchainTexEntries)[bindPointIdx];
+	if (dst.empty()) { return; }
+	if (!_pDeferredEncodeState->evictedSwapchainTextures) {
+		_pDeferredEncodeState->evictedSwapchainTextures = new MVKSmallVector<id<MTLTexture>, 4>();
+	}
+	for (auto& old : dst) {
+		if (old.tex) { _pDeferredEncodeState->evictedSwapchainTextures->push_back(old.tex); }
+	}
+	dst.clear();
+}
+
+void MVKCommandEncoder::clearStagedSwapchainSetsSlow() {
+	if (!_pDeferredEncodeState) { return; }
+	if (_pDeferredEncodeState->stagedSwapchainSets) {
+		for (auto& entry : *_pDeferredEncodeState->stagedSwapchainSets) {
+			for (auto& rt : entry.resolvedTextures) {
+				if (rt.tex) { [rt.tex release]; }
+			}
+		}
+		delete _pDeferredEncodeState->stagedSwapchainSets;
+		_pDeferredEncodeState->stagedSwapchainSets = nullptr;
+	}
+	if (_pDeferredEncodeState->resolvedOffSwapchainSets) {
+		for (auto& entry : *_pDeferredEncodeState->resolvedOffSwapchainSets) {
+			for (auto& rt : entry.resolvedTextures) {
+				if (rt.tex) { [rt.tex release]; }
+			}
+		}
+		delete _pDeferredEncodeState->resolvedOffSwapchainSets;
+		_pDeferredEncodeState->resolvedOffSwapchainSets = nullptr;
+	}
+	if (_pDeferredEncodeState->pushSwapchainTexEntries) {
+		for (auto& vec : *_pDeferredEncodeState->pushSwapchainTexEntries) {
+			for (auto& rt : vec) {
+				if (rt.tex) { [rt.tex release]; }
+			}
+		}
+		delete _pDeferredEncodeState->pushSwapchainTexEntries;
+		_pDeferredEncodeState->pushSwapchainTexEntries = nullptr;
+	}
+	if (_pDeferredEncodeState->evictedSwapchainTextures) {
+		for (id<MTLTexture> tex : *_pDeferredEncodeState->evictedSwapchainTextures) {
+			if (tex) { [tex release]; }
+		}
+		delete _pDeferredEncodeState->evictedSwapchainTextures;
+		_pDeferredEncodeState->evictedSwapchainTextures = nullptr;
+	}
+	maybeDeleteDeferredEncodeState();
+}
+
 id<MTLComputeCommandEncoder> MVKCommandEncoder::beginMetalFXInternalComputeEncoding() {
 	// Close any active encoder first so MetalFX Step 2b helper kernels open a fresh compute
 	// encoder. All helper dispatches (prepareMV, reactiveR8, exposure1x1) read disjoint inputs
@@ -8547,6 +8860,7 @@ MVKCommandEncoder::~MVKCommandEncoder() {
 	// Normally handed to a completion handler by flushPendingQueryHostCopies(); this catches
 	// the encoder that is destroyed without ever reaching endEncoding() (the immediate
 	// prefill encoder that never calls encode()), which would otherwise leak the retains.
+	clearStagedSwapchainSets();
 	if (_pDeferredEncodeState) {
 		if (_pDeferredEncodeState->queryHostCopies) {
 			const bool skipRetain = MVKDevice::mvkSyncTestSkipDeviceAsyncDrain();
@@ -8609,7 +8923,8 @@ void MVKCommandEncoder::maybeDeleteDeferredEncodeState() {
 		!_pDeferredEncodeState->deferredInPassBarrierPairs &&
 		!_pDeferredEncodeState->hoistedGSDraws &&
 		!_pDeferredEncodeState->outerPrimaryEncodeCmd &&
-		!_pDeferredEncodeState->hasGSIndirectScratch) {
+		!_pDeferredEncodeState->hasGSIndirectScratch &&
+		!_pDeferredEncodeState->hasSwapchainEncodeCaches()) {
 		delete _pDeferredEncodeState;
 		_pDeferredEncodeState = nullptr;
 	}

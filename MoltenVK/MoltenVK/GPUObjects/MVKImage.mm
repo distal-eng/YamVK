@@ -3840,7 +3840,13 @@ MVKSwapchainImage::MVKSwapchainImage(MVKDevice* device,
 	_swapchainIndex = swapchainIndex;
 	_hasDescriptorBufferDevice = (device && device->isDescriptorBufferEnabled());
 	_isSwapchainImage = true;
+	if (device) { device->markHasAnySwapchainImage(); }
 	if (!swapchain || !swapchain->isHeadless()) { markMayHaveIOSurface(); }
+}
+
+bool MVKSwapchainImage::isSwapchainDetached() const {
+	lock_guard<mutex> lock(_detachmentLock);
+	return _swapchain == nullptr;
 }
 
 void MVKSwapchainImage::detachSwapchain() {
@@ -4394,70 +4400,88 @@ id<MTLTexture> MVKPresentableSwapchainImage::getMTLTexture(uint8_t planeIndex) {
 	return _mtlTextureHeadless ? _mtlTextureHeadless : getCAMetalDrawable().texture;
 }
 
-id<MTLTexture> MVKPresentableSwapchainImage::tryRetainCurrentMTLTexture(VkResult* outErr) {
+id<MTLTexture> MVKPresentableSwapchainImage::tryRetainCurrentMTLTexture(VkResult* outErr, bool onlyIfAcquired, bool* outUnacquired) {
 	if (outErr) { *outErr = VK_SUCCESS; }
+	if (outUnacquired) { *outUnacquired = false; }
 	MVKSwapchain* sc = nullptr;
 	{
 		std::lock_guard<std::mutex> detLock(_detachmentLock);
-		if (!_swapchain || !_device) { return nil; }
+		if (!_swapchain || !_device) {
+			if (onlyIfAcquired && outErr) { *outErr = VK_ERROR_OUT_OF_DATE_KHR; }
+			return nil;
+		}
 		sc = _swapchain;
 		sc->retain();
 	}
 
-	bool detaching = false;
+	bool aborted = false;
+	VkResult localErr = VK_SUCCESS;
 	id<MTLTexture> tex = nil;
 	{
+		std::lock_guard<std::mutex> availLock(_availabilityLock);
 		std::lock_guard<std::mutex> drwLock(_drawableLock);
 		if (_isDetaching) {
-			detaching = true;
+			aborted = true;
+			if (onlyIfAcquired) { localErr = VK_ERROR_OUT_OF_DATE_KHR; }
 		} else if (_mtlTextureHeadless) {
 			tex = [_mtlTextureHeadless retain];
+		} else if (onlyIfAcquired && _outstandingAcquires == 0) {
+			if (outUnacquired) { *outUnacquired = true; }
+			aborted = true;
 		} else if (_mtlDrawable) {
 			tex = [_mtlDrawable.texture retain];
 		}
 	}
-	if (detaching || tex != nil) {
+	if (aborted || tex != nil) {
 		sc->release();
+		if (outErr) { *outErr = localErr; }
 		return tex;
 	}
 
-	// Cold-vend via retained local swapchain + retained CAMetalLayer outside _drawableLock,
-	// re-checking _isDetaching before publish. Uses vendCAMetalDrawableUnlocked so this->_device /
-	// this->_swapchain are never touched if detachSwapchain() races concurrently.
+	// Cold-vend via retained local swapchain + retained CAMetalLayer outside MVK locks,
+	// re-checking _isDetaching and onlyIfAcquired before publish. Uses vendCAMetalDrawableUnlocked
+	// so this->_device / this->_swapchain are never touched if detachSwapchain() races concurrently.
 	id<CAMetalDrawable> vendedDrawable = nil;
 	uint32_t attemptCnt = 0u;
 	CAMetalLayer* mtlLayer = sc->tryRetainCAMetalLayerForColdVend(attemptCnt);
 	if (mtlLayer) {
-		MVKVendDrawableResult res = vendCAMetalDrawableUnlocked(sc, mtlLayer, attemptCnt);
+		MVKVendDrawableResult res = this->vendCAMetalDrawableUnlocked(sc, mtlLayer, attemptCnt);
 		[mtlLayer release];
 		vendedDrawable = res.drawable;
-		if (outErr) {
-			if (res.invalidFormat) {
-				*outErr = VK_ERROR_OUT_OF_DATE_KHR;
-			} else if (res.poolExhausted) {
-				*outErr = VK_ERROR_OUT_OF_POOL_MEMORY;
-			}
+		if (res.invalidFormat) {
+			localErr = VK_ERROR_OUT_OF_DATE_KHR;
+		} else if (res.poolExhausted) {
+			localErr = VK_ERROR_OUT_OF_POOL_MEMORY;
 		}
 	}
 
 	if (vendedDrawable) {
-		bool published = false;
+		id<CAMetalDrawable> staleDrawable = nil;
 		{
+			std::lock_guard<std::mutex> availLock(_availabilityLock);
 			std::lock_guard<std::mutex> drwLock(_drawableLock);
-			if (!_isDetaching && !_mtlDrawable) {
-				_mtlDrawable = vendedDrawable;
-				published = true;
-				tex = [_mtlDrawable.texture retain];
-			} else if (!_isDetaching && _mtlDrawable) {
+			if (_isDetaching) {
+				if (onlyIfAcquired) { localErr = VK_ERROR_OUT_OF_DATE_KHR; }
+				staleDrawable = vendedDrawable;
+			} else if (onlyIfAcquired && _outstandingAcquires == 0) {
+				if (outUnacquired) { *outUnacquired = true; }
+				staleDrawable = vendedDrawable;
+			} else {
+				if (!_mtlDrawable) {
+					_mtlDrawable = vendedDrawable;
+				} else {
+					staleDrawable = vendedDrawable;
+				}
 				tex = [_mtlDrawable.texture retain];
 			}
 		}
-		if (!published) {
-			[vendedDrawable release];
+		if (staleDrawable) {
+			[staleDrawable release];
 		}
 	}
 
 	sc->release();
+	if (outErr) { *outErr = localErr; }
 	return tex;
 }
 
@@ -5056,7 +5080,7 @@ MVKPresentableSwapchainImage::MVKPresentableSwapchainImage(MVKDevice* device,
 																								  width: pCreateInfo->extent.width
 																								 height: pCreateInfo->extent.height
 																							  mipmapped: NO];
-			mtlTexDesc.usage = MTLTextureUsageRenderTarget;
+			mtlTexDesc.usage = getMTLTextureUsage(getMTLPixelFormat(), 0) | MTLTextureUsageRenderTarget;
 			mtlTexDesc.storageMode = MTLStorageModePrivate;
 			mtlTexDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
 
@@ -5130,13 +5154,17 @@ id<MTLTexture> MVKPeerSwapchainImage::getMTLTexture(uint8_t planeIndex) {
 	return ((MVKSwapchainImage*)_swapchain->getPresentableImage(_swapchainIndex))->getMTLTexture(planeIndex);
 }
 
-id<MTLTexture> MVKPeerSwapchainImage::tryRetainCurrentMTLTexture(VkResult* outErr) {
+id<MTLTexture> MVKPeerSwapchainImage::tryRetainCurrentMTLTexture(VkResult* outErr, bool onlyIfAcquired, bool* outUnacquired) {
 	if (outErr) { *outErr = VK_SUCCESS; }
+	if (outUnacquired) { *outUnacquired = false; }
 	MVKSwapchain* sc = nullptr;
 	uint32_t idx = 0u;
 	{
 		std::lock_guard<std::mutex> detLock(_detachmentLock);
-		if (!_swapchain || !_device) { return nil; }
+		if (!_swapchain || !_device) {
+			if (onlyIfAcquired && outErr) { *outErr = VK_ERROR_OUT_OF_DATE_KHR; }
+			return nil;
+		}
 		sc = _swapchain;
 		idx = _swapchainIndex;
 		sc->retain();
@@ -5144,7 +5172,7 @@ id<MTLTexture> MVKPeerSwapchainImage::tryRetainCurrentMTLTexture(VkResult* outEr
 	MVKPresentableSwapchainImage* peer = sc->tryRetainPresentableImage(idx);
 	sc->release();
 	if (!peer) { return nil; }
-	id<MTLTexture> tex = peer->tryRetainCurrentMTLTexture(outErr);
+	id<MTLTexture> tex = peer->tryRetainCurrentMTLTexture(outErr, onlyIfAcquired, outUnacquired);
 	peer->release();
 	return tex;
 }
@@ -5199,76 +5227,14 @@ static inline void mvkExtractMTLTextureGPUHandles(id<MTLTexture> tex, MTLResourc
     }
 }
 
-void MVKImageViewPlane::resolveMTLTexture(id<MTLTexture>* outTex, MTLResourceID* outResID, uint64_t* outBufAddr) {
-    // If we can use a Metal texture view, lazily create it, otherwise use the image texture directly.
-    if ( !_useMTLTextureView ) {
-        MVKImage* image = _imageView->_image;
-        if (image->getIsSwapchainImage() || (outTex && !outResID && !outBufAddr)) {
-            id<MTLTexture> tex = image->getMTLTexture(_planeIndex);
-            if (outTex) { *outTex = tex; }
-            if (outResID || outBufAddr) { mvkExtractMTLTextureGPUHandles(tex, outResID, outBufAddr); }
-            return;
-        }
-        MVKImagePlane* imgPlane = image->_planes[_planeIndex];
-        if (outTex) { *outTex = image->getMTLTexture(_planeIndex); }
-        if (outResID) { *outResID = imgPlane->getMTLResourceID(); }
-        if (outBufAddr) { *outBufAddr = imgPlane->getMTLTexelBufferGPUAddress(); }
-        return;
-    }
+void MVKImageViewPlane::resolveMTLTextureForBaseLocked(id<MTLTexture> base, id<MTLTexture>* outTex, MTLResourceID* outResID, uint64_t* outBufAddr, MVKDeferredPlaneWarning& aliasWarn, MVKDeferredPresentObsRecord& obsRec) {
     if ( !_mtlPixFmt ) {
-        id<MTLTexture> tex = _mtlTexture.load(std::memory_order_acquire);
-        if (outTex) { *outTex = tex; }
+        if (outTex) { *outTex = _mtlTexture.load(std::memory_order_acquire); }
         if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
         if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
         return;
     }
 
-    id<MTLTexture> base = _imageView->_image->getMTLTexture(_planeIndex);
-
-    // MVK_IMGVIEW_TEST_NIL_BASE=<N>: reproduce drawable-pool starvation on demand.
-    if (int everyN = mvkImageViewNilBaseEveryN()) {
-        static std::atomic<uint64_t> sNilBaseCalls{0};
-        uint64_t nth = sNilBaseCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (nth % (uint64_t)everyN == 0) {
-            base = nil;
-            mvkImageViewObsLogRN(this, _planeIndex, nth);
-        }
-    }
-
-    if ( !base && !mvkImageViewNilBaseDiscards() ) {
-        id<MTLTexture> tex = _mtlTexture.load(std::memory_order_acquire);
-        if (outTex) { *outTex = tex; }
-        if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
-        if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
-        return;
-    }
-
-    if ( !mvkImageViewInferBase() && !mvkImageViewNoBaseMatch() ) {
-        uint64_t seq0 = _cacheSeq.load(std::memory_order_acquire);
-        if ((seq0 & 1u) == 0u) {
-            id<MTLTexture> cachedBase = _mtlTextureBase.load(std::memory_order_acquire);
-            if (cachedBase && cachedBase == base) {
-                id<MTLTexture> cached = _mtlTexture.load(std::memory_order_acquire);
-                uint64_t cachedResID = _mtlTextureResourceID.load(std::memory_order_acquire);
-                uint64_t cachedBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire);
-                std::atomic_thread_fence(std::memory_order_acquire);
-                uint64_t seq1 = _cacheSeq.load(std::memory_order_relaxed);
-                if (seq0 == seq1 && cached && cachedResID) {
-                    if (outTex) { *outTex = cached; }
-                    if (outResID) { *outResID = MTLResourceID{ cachedResID }; }
-                    if (outBufAddr) { *outBufAddr = cachedBufAddr; }
-                    return;
-                }
-            }
-        }
-    }
-
-    // ⚠ DECLARED BEFORE THE LOCK, AND THE ORDER IS THE MECHANISM (see MVKDeferredPlaneWarning):
-    // reverse-order destruction means these emit AFTER `lock` is released, on every return below.
-    MVKDeferredPlaneWarning aliasWarn;
-    MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
-
-    lock_guard<mutex> lock(_imageView->_lock);
     {
         MVKScopedPendingViewObs bindObs(obsRec.obsPath ? &obsRec : nullptr);
         if (matchesMTLTextureViewBase(base)) {
@@ -5350,6 +5316,79 @@ void MVKImageViewPlane::resolveMTLTexture(id<MTLTexture>* outTex, MTLResourceID*
     if (outTex) { *outTex = _mtlTexture.load(std::memory_order_acquire); }
     if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
     if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
+}
+
+void MVKImageViewPlane::resolveMTLTexture(id<MTLTexture>* outTex, MTLResourceID* outResID, uint64_t* outBufAddr) {
+    // If we can use a Metal texture view, lazily create it, otherwise use the image texture directly.
+    if ( !_useMTLTextureView ) {
+        MVKImage* image = _imageView->_image;
+        if (image->getIsSwapchainImage() || (outTex && !outResID && !outBufAddr)) {
+            id<MTLTexture> tex = image->getMTLTexture(_planeIndex);
+            if (outTex) { *outTex = tex; }
+            if (outResID || outBufAddr) { mvkExtractMTLTextureGPUHandles(tex, outResID, outBufAddr); }
+            return;
+        }
+        MVKImagePlane* imgPlane = image->_planes[_planeIndex];
+        if (outTex) { *outTex = image->getMTLTexture(_planeIndex); }
+        if (outResID) { *outResID = imgPlane->getMTLResourceID(); }
+        if (outBufAddr) { *outBufAddr = imgPlane->getMTLTexelBufferGPUAddress(); }
+        return;
+    }
+    if ( !_mtlPixFmt ) {
+        id<MTLTexture> tex = _mtlTexture.load(std::memory_order_acquire);
+        if (outTex) { *outTex = tex; }
+        if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
+        if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
+        return;
+    }
+
+    id<MTLTexture> base = _imageView->_image->getMTLTexture(_planeIndex);
+
+    // MVK_IMGVIEW_TEST_NIL_BASE=<N>: reproduce drawable-pool starvation on demand.
+    if (int everyN = mvkImageViewNilBaseEveryN()) {
+        static std::atomic<uint64_t> sNilBaseCalls{0};
+        uint64_t nth = sNilBaseCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (nth % (uint64_t)everyN == 0) {
+            base = nil;
+            mvkImageViewObsLogRN(this, _planeIndex, nth);
+        }
+    }
+
+    if ( !base && !mvkImageViewNilBaseDiscards() ) {
+        id<MTLTexture> tex = _mtlTexture.load(std::memory_order_acquire);
+        if (outTex) { *outTex = tex; }
+        if (outResID) { *outResID = MTLResourceID{ _mtlTextureResourceID.load(std::memory_order_acquire) }; }
+        if (outBufAddr) { *outBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire); }
+        return;
+    }
+
+    if ( !mvkImageViewInferBase() && !mvkImageViewNoBaseMatch() ) {
+        uint64_t seq0 = _cacheSeq.load(std::memory_order_acquire);
+        if ((seq0 & 1u) == 0u) {
+            id<MTLTexture> cachedBase = _mtlTextureBase.load(std::memory_order_acquire);
+            if (cachedBase && cachedBase == base) {
+                id<MTLTexture> cached = _mtlTexture.load(std::memory_order_acquire);
+                uint64_t cachedResID = _mtlTextureResourceID.load(std::memory_order_acquire);
+                uint64_t cachedBufAddr = _mtlTexelBufferGPUAddress.load(std::memory_order_acquire);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                uint64_t seq1 = _cacheSeq.load(std::memory_order_relaxed);
+                if (seq0 == seq1 && cached && cachedResID) {
+                    if (outTex) { *outTex = cached; }
+                    if (outResID) { *outResID = MTLResourceID{ cachedResID }; }
+                    if (outBufAddr) { *outBufAddr = cachedBufAddr; }
+                    return;
+                }
+            }
+        }
+    }
+
+    // ⚠ DECLARED BEFORE THE LOCK, AND THE ORDER IS THE MECHANISM (see MVKDeferredPlaneWarning):
+    // reverse-order destruction means these emit AFTER `lock` is released, on every return below.
+    MVKDeferredPlaneWarning aliasWarn;
+    MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
+
+    lock_guard<mutex> lock(_imageView->_lock);
+    resolveMTLTextureForBaseLocked(base, outTex, outResID, outBufAddr, aliasWarn, obsRec);
 }
 
 id<MTLTexture> MVKImageViewPlane::getMTLTexture() {
@@ -5540,8 +5579,13 @@ void MVKImageViewPlane::initializeMTLTexture(id<MTLTexture> mtlTexture) {
 // at construction (the view's type and format, the image's type and compression).
 bool MVKImageViewPlane::usesHeapAliasView(bool* pIs2dViewOf3d, bool* pIsBlockTexelView) {
     auto* image = _imageView->_image;
+    if (image->getIsSwapchainImage()) {
+        if (pIs2dViewOf3d)     { *pIs2dViewOf3d = false; }
+        if (pIsBlockTexelView) { *pIsBlockTexelView = false; }
+        return false;
+    }
     const bool is2dViewOf3d = _imageView->getIs2dViewOf3d();
-    const bool imageCompressed = image->getIsCompressed();
+    const bool imageCompressed = getPixelFormats()->getFormatType(image->getVkFormat()) == kMVKFormatCompressed;
     const bool viewCompressed = getPixelFormats()->getFormatType(_mtlPixFmt) == kMVKFormatCompressed;
     const bool isBlockTexelView = image->_isBlockTexelViewCompatible && imageCompressed && !viewCompressed;
     if (pIs2dViewOf3d)     { *pIs2dViewOf3d = is2dViewOf3d; }
@@ -6030,6 +6074,84 @@ id<MTLTexture> MVKImageView::tryRetainMetalFXMTLTexture(uint8_t planeIndex, uint
 	return nil;
 }
 
+void MVKImageView::prewarmAcquiredSwapchainDrawable() {
+	if (_image && _image->getIsSwapchainImage()) {
+		id<MTLTexture> tex = static_cast<MVKSwapchainImage*>(_image)->tryRetainCurrentMTLTexture(nullptr, /*onlyIfAcquired=*/true, nullptr);
+		[tex release];
+	}
+}
+
+bool MVKImageView::tryResolveCurrentSwapchainTexture(uint8_t planeIndex, id<MTLTexture>* outRetainedTex, MTLResourceID* outResID, uint64_t* outBufAddr, bool* outUnacquired) {
+	if (outRetainedTex) { *outRetainedTex = nil; }
+	if (outResID) { *outResID = MTLResourceID{0}; }
+	if (outBufAddr) { *outBufAddr = 0; }
+	if (outUnacquired) { *outUnacquired = false; }
+
+	bool useView = false;
+	MVKSwapchainImage* swapImg = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(_lock);
+		if (planeIndex >= _planes.size() || !_planes[planeIndex] || !_image || !_image->getIsSwapchainImage()) {
+			return false;
+		}
+		useView = _planes[planeIndex]->_useMTLTextureView;
+		swapImg = static_cast<MVKSwapchainImage*>(_image);
+	}
+
+	// Phase 2: resolve acquired drawable or headless texture with zero MVK locks held.
+	id<MTLTexture> baseTex = swapImg->tryRetainCurrentMTLTexture(nullptr, /*onlyIfAcquired=*/true, outUnacquired);
+	if (!baseTex) {
+		return false;
+	}
+
+	// Phase 3: identity fast path or derived view, re-checking detachment under _lock.
+	if (!useView) {
+		bool alive = false;
+		{
+			std::lock_guard<std::mutex> lock(_lock);
+			alive = (planeIndex < _planes.size() && _planes[planeIndex] != nullptr) &&
+			        !swapImg->isSwapchainDetached();
+		}
+		if (!alive) {
+			[baseTex release];
+			return false;
+		}
+		if (outResID || outBufAddr) {
+			mvkExtractMTLTextureGPUHandles(baseTex, outResID, outBufAddr);
+		}
+		if (outRetainedTex) {
+			*outRetainedTex = baseTex;
+		} else {
+			[baseTex release];
+		}
+		return true;
+	}
+
+	id<MTLTexture> viewTex = nil;
+	{
+		MVKDeferredPlaneWarning aliasWarn;
+		MVKDeferredPresentObsRecord obsRec{ mvkPresentObsPath(), nullptr };
+		std::lock_guard<std::mutex> lock(_lock);
+		if (planeIndex < _planes.size() && _planes[planeIndex] != nullptr &&
+		    !swapImg->isSwapchainDetached()) {
+			_planes[planeIndex]->resolveMTLTextureForBaseLocked(baseTex, &viewTex, outResID, outBufAddr, aliasWarn, obsRec);
+			if (viewTex) { [viewTex retain]; }
+		}
+	}
+	[baseTex release];
+	if (!viewTex) {
+		if (outResID) { *outResID = MTLResourceID{0}; }
+		if (outBufAddr) { *outBufAddr = 0; }
+		return false;
+	}
+	if (outRetainedTex) {
+		*outRetainedTex = viewTex;
+	} else {
+		[viewTex release];
+	}
+	return true;
+}
+
 void MVKImageView::propagateDebugName() {
     for (uint8_t planeIndex = 0; planeIndex < _planes.size(); planeIndex++) {
         _planes[planeIndex]->propagateDebugName();
@@ -6214,7 +6336,12 @@ void MVKImageView::detachMemory() {
 			_metalFXRegistrySlot.store(~0u, std::memory_order_release);
 		}
 	}
-	mvkDestroyContainerContents(_planes);
+	MVKSmallVector<MVKImageViewPlane*, 3> planesToDestroy;
+	{
+		lock_guard<mutex> lock(_lock);
+		planesToDestroy.swap(_planes);
+	}
+	mvkDestroyContainerContents(planesToDestroy);
 }
 
 

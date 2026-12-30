@@ -20,6 +20,7 @@
 #pragma once
 
 #include "MVKDevice.h"
+#include "MVKImage.h"
 #include "MVKSmallVector.h"
 #include "MVKBitArray.h"
 #include "MVKInlineArray.h"
@@ -396,21 +397,86 @@ struct MVKDescriptorSetLayoutSamplerInfo {
 };
 
 /**
- * Cold sparse entry for an IOSurface-backed MTLTexture written into a Metal 3 argument-buffer
- * descriptor set on a residency-set device . Retained (+1) while stored so partially-bound
- * sets whose unused imageView/image was destroyed never dereference a dangling id<MTLTexture>.
+ * Cold sparse entry for an IOSurface-backed MTLTexture or deferred swapchain MVKImageView written
+ * into a descriptor set. Retained (+1) while stored so partially-bound sets whose unused
+ * imageView/image was destroyed never dereference a dangling payload.
  */
 struct MVKDescriptorSetIOSurfaceEntry {
-	id<MTLTexture> mtlTexture;          /**< Non-nil, +1 ObjC retained while in [0..ioSurfaceCount). */
-	uint32_t binding;                   /**< Vulkan binding number. */
-	uint32_t elementIndex;              /**< Vulkan array element index (0 .. descriptorCount-1). */
-	VkShaderStageFlags stageFlags;      /**< MVKDescriptorBinding::stageFlags. */
-	uint8_t planeIndex;                 /**< 0..2 for multi-planar YCbCr IOSurfaces, 0 otherwise. */
-	uint8_t isWritable;                 /**< 1 = MTLResourceUsageRead|Write (STORAGE_IMAGE), 0 = Read. */
-	uint16_t _pad;
+	union {
+		id<MTLTexture> mtlTexture;          /**< isSwapchainView == 0: +1 ObjC retained while in [0..ioSurfaceCount). */
+		MVKImageView* swapchainImageView;   /**< isSwapchainView != 0: +1 MVKBaseObject retained while in [0..ioSurfaceCount). */
+	};
+	uint32_t binding;                       /**< Vulkan binding number. */
+	uint32_t elementIndex;                  /**< Vulkan array element index (0 .. descriptorCount-1). */
+	VkShaderStageFlags stageFlags;          /**< MVKDescriptorBinding::stageFlags (clean of bit 31). */
+	uint8_t planeIndex;                     /**< 0..2 for multi-planar views, 0 otherwise. */
+	uint8_t isWritable;                     /**< 1 = MTLResourceUsageRead|Write (STORAGE_IMAGE), 0 = Read. */
+	uint8_t isSwapchainView;                /**< 1 = deferred swapchain MVKImageView*, 0 = id<MTLTexture>. */
+	uint8_t _pad;
+
+	static inline MVKDescriptorSetIOSurfaceEntry Empty() {
+		MVKDescriptorSetIOSurfaceEntry e;
+		e.mtlTexture = nil;
+		e.binding = 0; e.elementIndex = 0; e.stageFlags = 0;
+		e.planeIndex = 0; e.isWritable = 0; e.isSwapchainView = 0; e._pad = 0;
+		return e;
+	}
+	/** Constructs an UNRETAINED (+0 borrow) IOSurface texture candidate for upsertOrEraseIOSurfaceEntry. */
+	static inline MVKDescriptorSetIOSurfaceEntry ForIOSurface(id<MTLTexture> unretainedTex, uint32_t b, uint32_t elem,
+	                                                          VkShaderStageFlags stages, uint8_t plane, uint8_t writable) {
+		MVKDescriptorSetIOSurfaceEntry e;
+		e.mtlTexture = unretainedTex;
+		e.binding = b; e.elementIndex = elem; e.stageFlags = stages;
+		e.planeIndex = plane; e.isWritable = writable; e.isSwapchainView = 0; e._pad = 0;
+		return e;
+	}
+	/** Constructs an UNRETAINED (+0 borrow) swapchain MVKImageView* candidate for upsertOrEraseIOSurfaceEntry. */
+	static inline MVKDescriptorSetIOSurfaceEntry ForSwapchainView(MVKImageView* unretainedView, uint32_t b, uint32_t elem,
+	                                                              VkShaderStageFlags stages, uint8_t plane, uint8_t writable) {
+		MVKDescriptorSetIOSurfaceEntry e;
+		e.swapchainImageView = unretainedView;
+		e.binding = b; e.elementIndex = elem; e.stageFlags = stages;
+		e.planeIndex = plane; e.isWritable = writable; e.isSwapchainView = 1; e._pad = 0;
+		return e;
+	}
+	inline bool hasPayload() const {
+		return isSwapchainView ? (swapchainImageView != nullptr) : (mtlTexture != nil);
+	}
+	inline void retainPayload() const {
+		if (isSwapchainView) {
+			if (swapchainImageView) { swapchainImageView->retain(); }
+		} else {
+			[mtlTexture retain];
+		}
+	}
+	inline void releasePayload() const {
+		if (isSwapchainView) {
+			if (swapchainImageView) { swapchainImageView->release(); }
+		} else {
+			[mtlTexture release];
+		}
+	}
 };
 static_assert(sizeof(MVKDescriptorSetIOSurfaceEntry) == 24, "MVKDescriptorSetIOSurfaceEntry is 24 bytes.");
 static_assert(alignof(MVKDescriptorSetIOSurfaceEntry) == 8, "MVKDescriptorSetIOSurfaceEntry is 8-byte aligned.");
+static_assert(std::is_trivially_copyable_v<MVKDescriptorSetIOSurfaceEntry>, "MVKDescriptorSetIOSurfaceEntry must remain trivially copyable for realloc/memmove.");
+static_assert(std::is_trivially_destructible_v<MVKDescriptorSetIOSurfaceEntry>, "MVKDescriptorSetIOSurfaceEntry must remain trivially destructible.");
+
+/** Move-only RAII +1 owner for an MVKImageView* snapshotted across unlocked resolution work. */
+struct MVKRetainedImageView {
+	MVKImageView* view = nullptr;
+	MVKRetainedImageView() = default;
+	explicit MVKRetainedImageView(MVKImageView* v) noexcept : view(v) { if (view) { view->retain(); } }
+	MVKRetainedImageView(const MVKRetainedImageView&) = delete;
+	MVKRetainedImageView& operator=(const MVKRetainedImageView&) = delete;
+	MVKRetainedImageView(MVKRetainedImageView&& o) noexcept : view(o.view) { o.view = nullptr; }
+	MVKRetainedImageView& operator=(MVKRetainedImageView&& o) noexcept {
+		if (this != &o) { if (view) { view->release(); } view = o.view; o.view = nullptr; }
+		return *this;
+	}
+	~MVKRetainedImageView() { if (view) { view->release(); } }
+	MVKImageView* get() const noexcept { return view; }
+};
 
 /** ISO C++17 [class.protected] accessor for MVKDevice::_atomic64LockTableBuffer without modifying MVKDevice.h. */
 struct MVKDeviceAtomic64BufferAccess : public MVKDevice {
@@ -459,7 +525,8 @@ struct MVKDescriptorSetSamplerRecords {
 	mutable MVKUnfairLock ioSurfaceLock;
 	std::atomic<uint32_t> ioSurfaceCountHint{0};
 	std::atomic<uint8_t> gsCopyTainted{0};         /**< : set when cross-stage copy (!GS -> GS) left cpuBuffer stale; cleared only in reset. */
-	uint8_t _gsPad[7] = {};
+	uint8_t _gsPad[3] = {};
+	std::atomic<VkShaderStageFlags> swapchainStageMask{0}; /**< Union of stageFlags for deferred swapchain view entries. */
 
 	static inline uint64_t packSamplerRecord(MVKSamplerRecord rec) {
 		return static_cast<uint64_t>(rec.x) | (static_cast<uint64_t>(rec.y) << 32);
@@ -493,10 +560,11 @@ struct MVKDescriptorSetSamplerRecords {
 			ioSurfaceCapacity = 0;
 			ioSurfaceCountHint.store(0, std::memory_order_release);
 			ioSurfaceStageMask.store(clearedMask, std::memory_order_release);
+			swapchainStageMask.store(0, std::memory_order_release);
 		}
 		if (entries) {
 			for (uint32_t i = 0; i < count; i++) {
-				[entries[i].mtlTexture release];
+				entries[i].releasePayload();
 			}
 			std::free(entries);
 		}
@@ -531,6 +599,7 @@ static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceCapacity) == 76,
 static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceLock) == 80, "MVKDescriptorSetSamplerRecords::ioSurfaceLock offset pinned.");
 static_assert(offsetof(MVKDescriptorSetSamplerRecords, ioSurfaceCountHint) == 84, "MVKDescriptorSetSamplerRecords::ioSurfaceCountHint offset pinned.");
 static_assert(offsetof(MVKDescriptorSetSamplerRecords, gsCopyTainted) == 88, "MVKDescriptorSetSamplerRecords::gsCopyTainted offset pinned.");
+static_assert(offsetof(MVKDescriptorSetSamplerRecords, swapchainStageMask) == 92, "MVKDescriptorSetSamplerRecords::swapchainStageMask offset pinned.");
 
 class MVKDescriptorPoolSamplerArena;
 class MVKDescriptorPoolGSCPUArena;
@@ -899,6 +968,16 @@ struct MVKDescriptorSet {
 
 	MVKDescriptorSet() noexcept = default;
 
+	inline MVKDescriptorSetSamplerRecords* getColdRecords(std::memory_order order = std::memory_order_acquire) const {
+		auto* sr = samplerRecords.load(order);
+#if !MVK_APPLE_SILICON_ONLY
+		if (__builtin_expect(sr != nullptr, 0) && (!layout || layout->argBufMode() == MVKArgumentBufferMode::ArgEncoder)) {
+			return nullptr;
+		}
+#endif
+		return sr;
+	}
+
 	void setGPUBuffer(id<MTLBuffer> buffer, void* contents, size_t offset, size_t size) {
 		gpuBufferObject = buffer;
 		gpuBufferOffset = static_cast<uint32_t>(offset);
@@ -1101,12 +1180,12 @@ void mvkUpdateDescriptorSetWithTemplate(VkDescriptorSet descriptorSet,
 										VkDescriptorUpdateTemplate updateTemplate,
 										const void* pData);
 
-/** Updates the resource bindings in the given descriptor set with the given writes, ignoring their dstSet parameter and using the given dst cpu buffer instead. */
-void mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout,
+/** Updates the resource bindings in the given descriptor set with the given writes, ignoring their dstSet parameter and using the given dst cpu buffer instead. Returns true if any deferred swapchain image view was encountered. */
+bool mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout,
                           uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites);
 
-/** Updates the resource bindings in the given descriptor set with the given template. */
-void mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout,
+/** Updates the resource bindings in the given descriptor set with the given template. Returns true if any deferred swapchain image view was encountered. */
+bool mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout,
                                   MVKDescriptorUpdateTemplate* updateTemplate, const void* pData);
 
 /** Callback invoked on the first non-zero push-descriptor sampler record to lazily allocate `set->samplerRecords`. */
@@ -1124,15 +1203,62 @@ void mvkPushDescriptorSetTemplateSamplerRecords(MVKDescriptorSet* set, const MVK
                                                 MVKDescriptorUpdateTemplate* updateTemplate, const void* pData,
                                                 MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx);
 
-/** Updates RT push-descriptor cold IOSurface-backed texture entries from `set->cpuBuffer` for the given writes. */
+/** Updates push-descriptor cold IOSurface and deferred swapchain-view entries for the given writes. */
 void mvkPushDescriptorSetIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
                                           uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites,
-                                          MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx);
+                                          MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx,
+                                          bool allowIOSurfTrack = true);
 
 /** Template form of `mvkPushDescriptorSetIOSurfaceEntries`. */
 void mvkPushDescriptorSetTemplateIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
                                                   MVKDescriptorUpdateTemplate* updateTemplate, const void* pData,
-                                                  MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx);
+                                                  MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx,
+                                                  bool allowIOSurfTrack = true);
+
+/** Single resolved swapchain descriptor entry for bind/encode-time staging or direct bind. */
+struct MVKResolvedSwapchainTex {
+	id<MTLTexture> tex;             /**< +1 ObjC retained while cached (may be nil for unacquired/detached slot in Off cache). */
+	uint32_t binding;
+	uint32_t elementIndex;
+	VkShaderStageFlags stageFlags;
+	uint8_t planeIndex;
+	uint8_t isWritable;
+};
+
+/**
+ * Patches one resolved swapchain texture handle (or null handle if resID._impl == 0) into a
+ * Metal 3 argument buffer `base` (of `baseByteSize` bytes) laid out by `layout` across all 7
+ * image MVKDescriptorGPULayouts.
+ */
+void mvkPatchMetal3SwapchainEntry(const MVKDescriptorSetLayout* layout,
+                                  uint32_t variableDescriptorCount,
+                                  char* base,
+                                  size_t baseByteSize,
+                                  uint32_t bindingNum,
+                                  uint32_t elemIdx,
+                                  uint8_t planeIdx,
+                                  MTLResourceID resID,
+                                  uint64_t bufAddr);
+
+/**
+ * Re-bases internal Metal 3 argument-buffer self-pointers (`needsSizeBuf` aux pointer and
+ * `OutlinedData` inline-uniform-block pointers) inside a staged copy at `stagedBase` / `stagedGPUAddr`.
+ */
+void mvkRebaseMetal3StagedArgBufPointers(const MVKDescriptorSetLayout* layout,
+                                         uint32_t variableDescriptorCount,
+                                         const uint32_t* auxIndices,
+                                         char* stagedBase,
+                                         uint64_t stagedGPUAddr);
+
+/**
+ * Snapshots deferred swapchain views from `sr`, resolves their live acquired/headless textures
+ * unlocked, patches `argBufBase` against `twin`, and appends non-nil +1 retained textures to `outResolved`.
+ */
+void mvkPatchPushArgBufSwapchainEntries(const MVKDescriptorSetLayout* twin,
+                                        char* argBufBase,
+                                        size_t argBufByteSize,
+                                        const MVKDescriptorSetSamplerRecords* sr,
+                                        MVKSmallVector<MVKResolvedSwapchainTex, 2>& outResolved);
 
 /**
  * Encodes the given push descriptor writes into `dst` as a Metal 3 argument buffer laid out by

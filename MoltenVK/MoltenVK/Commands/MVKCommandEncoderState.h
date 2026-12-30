@@ -185,7 +185,7 @@ inline MVKDynamicSamplerLoweringReq mvkComputeDynamicSamplerLoweringMask(const P
 	for (uint32_t s = 0; s < setCnt; s++) {
 		const MVKDescriptorSet* set = descriptorSets[s];
 		if (!set) { continue; }
-		const auto* sr = set->samplerRecords.load(std::memory_order_acquire);
+		const auto* sr = set->getColdRecords();
 		if (!sr) { continue; }
 		if ((devMask & kMVKSamplerLowerLodBias) != 0) {
 			uint64_t pipeBias = pipeline->getUsedMutableLodBiasMask(s);
@@ -280,10 +280,10 @@ struct MVKVulkanCommonEncoderState {
 	void ensurePushDescriptorSize(uint32_t size);
 	void ensurePushDescriptorArgBufSize(uint32_t size);
 	void preparePushDescriptorLayout(MVKDescriptorSetLayout* dsl);
-	__attribute__((noinline)) void uploadPushDescriptorArgBufSlow(MVKCommandEncoder& mvkEncoder);
-	void uploadPushDescriptorArgBufIfNeeded(MVKCommandEncoder& mvkEncoder) {
+	__attribute__((noinline)) void uploadPushDescriptorArgBufSlow(MVKCommandEncoder& mvkEncoder, uint32_t bindPointIdx);
+	void uploadPushDescriptorArgBufIfNeeded(MVKCommandEncoder& mvkEncoder, uint32_t bindPointIdx) {
 		if (_pushDescriptor.gpuBufferSize == kMVKPushArgBufPendingUpload) [[unlikely]] {
-			uploadPushDescriptorArgBufSlow(mvkEncoder);
+			uploadPushDescriptorArgBufSlow(mvkEncoder, bindPointIdx);
 		}
 	}
 	static MVKDescriptorSetSamplerRecords* allocatePushSamplerRecords(void* ctx, const MVKDescriptorSetLayout* dsl, MVKDescriptorSet* set);
@@ -800,6 +800,17 @@ public:
 	void beginComputeEncoding();
 	/** Clears per-MTLCommandBuffer temporary sampler-record buffer allocations across all bind points. */
 	void clearSamplerRecordAllocCaches(bool resetRevisionKeys = false);
+	/** Invalidates uploaded push-descriptor argbuf pointers after a sparse-alias MTLCommandBuffer split. */
+	void invalidatePushArgBufUploadsAfterSplit();
+	/** Returns the push descriptor set for `bindPoint`, or nullptr. */
+	const MVKDescriptorSet* getPushDescriptorSet(VkPipelineBindPoint bindPoint) const {
+		switch (bindPoint) {
+			case VK_PIPELINE_BIND_POINT_GRAPHICS:        return &_vkGraphics._pushDescriptor;
+			case VK_PIPELINE_BIND_POINT_COMPUTE:         return &_vkCompute._pushDescriptor;
+			case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: return &_vkRayTracing._pushDescriptor;
+			default:                                     return nullptr;
+		}
+	}
 
 	/** Gathers and returns a temporary MTLBuffer allocation holding RT dynamic sampler records (or nullptr on OOM). */
 	const MVKMTLBufferAllocation* gatherRTSamplerRecords(MVKCommandEncoder& mvkEncoder, MVKRayTracingPipeline* pipeline, uint32_t wordCount);

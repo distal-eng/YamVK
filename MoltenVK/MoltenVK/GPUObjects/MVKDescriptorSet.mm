@@ -18,6 +18,7 @@
 
 // Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 #include "MVKDescriptorSet.h"
+#include "MVKTestKnobs.h"
 #include "MVKAccelerationStructure.h"
 #include "MVKBuffer.h"
 #include "MVKCommandBuffer.h"
@@ -1885,12 +1886,21 @@ static inline MVKDescriptorGPUMeta mvkBufferDescriptorMeta(uint32_t byteSize) {
 static void writeArgBufMetal3Fixups(const MVKDescriptorSetLayout* layout, char* base, uint64_t gpuAddress,
                                     const uint32_t* auxIndices, uint32_t gpuAuxBase);
 
+static inline bool mvkShouldDeferSwapchainImageView(const MVKDescriptorSetLayout* layout, const MVKImageView* imgView) {
+	return imgView != nullptr &&
+	       imgView->isSwapchainImageView() &&
+	       layout != nullptr &&
+	       layout->argBufMode() != MVKArgumentBufferMode::ArgEncoder &&
+	       !mvkDescTestEagerSwapchainView();
+}
+
 /** Argument buffer encoder for Metal 3 encoding */
 template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> {
 	MVKGPUResource* dst;
 	MVKResolvedIOSurfTexList* ioSurfCache;
-	MVKArgBufEncoder(id<MTLArgumentEncoder> enc, char* base, MVKResolvedIOSurfTexList* ioSurfCache_ = nullptr)
-		: dst(reinterpret_cast<MVKGPUResource*>(base)), ioSurfCache(ioSurfCache_) {}
+	bool* sawSwapchainView;
+	MVKArgBufEncoder(id<MTLArgumentEncoder> enc, char* base, MVKResolvedIOSurfTexList* ioSurfCache_ = nullptr, bool* sawSwapchainView_ = nullptr)
+		: dst(reinterpret_cast<MVKGPUResource*>(base)), ioSurfCache(ioSurfCache_), sawSwapchainView(sawSwapchainView_) {}
 	void advance(size_t stride) { dst = reinterpret_cast<MVKGPUResource*>(reinterpret_cast<char*>(dst) + stride); }
 	void* constantData(size_t index) { return reinterpret_cast<char*>(dst) + index; }
 	void setTexture(id<MTLTexture> tex,       size_t index = 0) { dst[index].resource = tex.gpuResourceID; }
@@ -1903,6 +1913,11 @@ template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::Metal3> {
 	void setNullBuffer (size_t index = 0) { dst[index].gpuAddress = 0; }
 	id<MTLTexture> setTexture(MVKImageView* img, uint8_t planeIndex = 0, size_t index = 0) {
 		if (!img) {
+			dst[index].resource = MTLResourceID{0};
+			return nil;
+		}
+		if (__builtin_expect(img->isSwapchainImageView() && !mvkDescTestEagerSwapchainView(), 0)) {
+			if (sawSwapchainView) { *sawSwapchainView = true; }
 			dst[index].resource = MTLResourceID{0};
 			return nil;
 		}
@@ -1949,7 +1964,7 @@ private:
 template <> struct MVKArgBufEncoder<MVKArgumentBufferMode::ArgEncoder> {
 	id<MTLArgumentEncoder> enc;
 	size_t base;
-	MVKArgBufEncoder(id<MTLArgumentEncoder> enc_, char* base, MVKResolvedIOSurfTexList* = nullptr): enc(enc_), base(0) {}
+	MVKArgBufEncoder(id<MTLArgumentEncoder> enc_, char* base, MVKResolvedIOSurfTexList* = nullptr, bool* = nullptr): enc(enc_), base(0) {}
 	void advance(size_t stride) { base += stride; }
 	void* constantData(uint32_t index) { return [enc constantDataAtIndex:base + index]; }
 	void setTexture(id<MTLTexture> tex,       size_t index = 0) { [enc setTexture:tex atIndex:base + index]; }
@@ -2007,11 +2022,12 @@ static void writeDescriptorSetGPUBuffer(
 	id<MTLArgumentEncoder> enc_, char* base, const uint32_t* auxOffsets,
 	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
 	uint32_t start, uint32_t count,
-	MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
+	MVKResolvedIOSurfTexList* ioSurfCache = nullptr,
+	bool* sawSwapchainView = nullptr)
 {
 	constexpr size_t dstStride = descriptorGPUStride(ArgBufMode, Layout);
 	size_t startOffset = start * dstStride;
-	MVKArgBufEncoder<ArgBufMode> enc(enc_, base, ioSurfCache);
+	MVKArgBufEncoder<ArgBufMode> enc(enc_, base, ioSurfCache, sawSwapchainView);
 	uint32_t baseOffset = ArgBufMode == MVKArgumentBufferMode::ArgEncoder ? binding.argBufID : binding.gpuOffset;
 
 	if (Layout == MVKDescriptorGPULayout::OutlinedData || Layout == MVKDescriptorGPULayout::InlineData) {
@@ -2086,12 +2102,18 @@ static void writeDescriptorSetGPUBuffer(
 					} else {
 						auto* imgView = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
 						if (imgView) {
-							id<MTLTexture> resolvedTex = enc.setTexture(imgView, 0);
-							uint64_t bufAddr = resolvedTex
-								? ([resolvedTex buffer] ? ([[resolvedTex buffer] gpuAddress] + [resolvedTex bufferOffset]) : 0)
-								: imgView->getMTLTexelBufferGPUAddress(0);
-							if (bufAddr) { enc.setRawGPUAddress(bufAddr, binding.descriptorCount); }
-							else { enc.setNullBuffer(binding.descriptorCount); }
+							if (__builtin_expect(imgView->isSwapchainImageView() && !mvkDescTestEagerSwapchainView(), 0)) {
+								if (sawSwapchainView) { *sawSwapchainView = true; }
+								enc.setNullTexture();
+								enc.setNullBuffer(binding.descriptorCount);
+							} else {
+								id<MTLTexture> resolvedTex = enc.setTexture(imgView, 0);
+								uint64_t bufAddr = resolvedTex
+									? ([resolvedTex buffer] ? ([[resolvedTex buffer] gpuAddress] + [resolvedTex bufferOffset]) : 0)
+									: imgView->getMTLTexelBufferGPUAddress(0);
+								if (bufAddr) { enc.setRawGPUAddress(bufAddr, binding.descriptorCount); }
+								else { enc.setNullBuffer(binding.descriptorCount); }
+							}
 						} else {
 							enc.setNullTexture();
 							enc.setNullBuffer(binding.descriptorCount);
@@ -2262,11 +2284,12 @@ static void writeDescriptorSetGPUBuffer(
 	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
 	id<MTLArgumentEncoder> enc,
 	uint32_t start, uint32_t count,
-	MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
+	MVKResolvedIOSurfTexList* ioSurfCache = nullptr,
+	bool* sawSwapchainView = nullptr)
 {
 	if (canUseFastPathUpdate(binding->gpuLayout, ArgBufMode)) {
 		switch (binding->gpuLayout) {
-#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(dsLayout, *binding, enc, base, auxOffsets, src, srcStride, srcType, start, count, ioSurfCache)
+#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(dsLayout, *binding, enc, base, auxOffsets, src, srcStride, srcType, start, count, ioSurfCache, sawSwapchainView)
 			case MVKDescriptorGPULayout::None:          break;
 			case MVKDescriptorGPULayout::Texture:       DISPATCH(Texture);       break;
 			case MVKDescriptorGPULayout::Sampler:       DISPATCH(Sampler);       break;
@@ -2300,7 +2323,7 @@ static void writeDescriptorSetGPUBuffer(
 		while (true) {
 			uint32_t numWrite = std::min(count, binding->descriptorCount - start);
 			switch (binding->gpuLayout) {
-#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(dsLayout, *binding, enc, base, auxOffsets, src, srcStride, srcType, start, numWrite, ioSurfCache)
+#define DISPATCH(x) writeDescriptorSetGPUBuffer<ArgBufMode, MVKDescriptorGPULayout::x>(dsLayout, *binding, enc, base, auxOffsets, src, srcStride, srcType, start, numWrite, ioSurfCache, sawSwapchainView)
 				case MVKDescriptorGPULayout::TexBufSoA:     DISPATCH(TexBufSoA);    break;
 				case MVKDescriptorGPULayout::TexSampSoA:    DISPATCH(TexSampSoA);   break;
 				case MVKDescriptorGPULayout::Tex2SampSoA:       DISPATCH(Tex2SampSoA);       break;
@@ -2344,17 +2367,24 @@ static void writeDescriptorSetGPUBuffer(
 	const void* src, size_t srcStride, MVKDescriptorUpdateSourceType srcType,
 	id<MTLArgumentEncoder> enc,
 	uint32_t start, uint32_t count,
-	MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
+	MVKResolvedIOSurfTexList* ioSurfCache = nullptr,
+	bool* sawSwapchainView = nullptr)
 {
 	writeDescriptorSetGPUBuffer<ArgBufMode>(dsLayout, binding, set->gpuBuffer, set->auxIndices,
-	                                        src, srcStride, srcType, enc, start, count, ioSurfCache);
+	                                        src, srcStride, srcType, enc, start, count, ioSurfCache, sawSwapchainView);
 }
 
-static inline id<MTLTexture> resolveImageViewTexWithCache(MVKImageView* img,
+static inline id<MTLTexture> resolveImageViewTexWithCache(const MVKDescriptorSetLayout* layout,
+                                                          MVKImageView* img,
                                                           uint8_t planeIndex,
                                                           const MVKResolvedIOSurfTexList* ioSurfCache,
-                                                          size_t& cacheIdx) {
+                                                          size_t& cacheIdx,
+                                                          bool& sawSwapchainView) {
 	if (!img) { return nil; }
+	if (__builtin_expect(mvkShouldDeferSwapchainImageView(layout, img), 0)) {
+		sawSwapchainView = true;
+		return nil;
+	}
 	if (__builtin_expect(ioSurfCache != nullptr && img->mayHaveIOSurface(), 0)) {
 		for (size_t k = cacheIdx, n = ioSurfCache->size(); k < n; k++) {
 			const auto& e = (*ioSurfCache)[k];
@@ -2368,7 +2398,7 @@ static inline id<MTLTexture> resolveImageViewTexWithCache(MVKImageView* img,
 }
 
 template <MVKDescriptorCPULayout Layout>
-static void writeDescriptorSetCPUBuffer(
+static bool writeDescriptorSetCPUBuffer(
 	const MVKDescriptorSetLayout* layout,
 	const MVKDescriptorBinding& binding,
 	char* dst,
@@ -2382,11 +2412,12 @@ static void writeDescriptorSetCPUBuffer(
 	if (Layout == MVKDescriptorCPULayout::InlineData) {
 		assert(srcType == MVKDescriptorUpdateSourceType::InlineUniform);
 		memcpy(dst, src, count);
-		return;
+		return false;
 	} else if (Layout == MVKDescriptorCPULayout::None) {
-		return;
+		return false;
 	}
 	size_t ioSurfCacheIdx = 0;
+	bool sawSwapchainView = false;
 	for (uint32_t i = 0; i < count; i++) {
 		switch (Layout) {
 			case MVKDescriptorCPULayout::OneID: {
@@ -2396,7 +2427,7 @@ static void writeDescriptorSetCPUBuffer(
 					case MVKDescriptorUpdateSourceType::ImageSampler: {
 						// OneID ImageSampler is image + constexpr sampler
 						auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
-						*desc = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
+						*desc = resolveImageViewTexWithCache(layout, img, 0, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 						break;
 					}
 					case MVKDescriptorUpdateSourceType::Sampler: {
@@ -2436,10 +2467,10 @@ static void writeDescriptorSetCPUBuffer(
 						if (immutableSamplers) {
 							// Two planes
 							if (img) {
-								id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
+								id<MTLTexture> tex = resolveImageViewTexWithCache(layout, img, 0, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 								desc->a = tex;
 								if (immutableSamplers[i]->isYCBCR())
-									desc->b = resolveImageViewTexWithCache(img, 1, ioSurfCache, ioSurfCacheIdx);
+									desc->b = resolveImageViewTexWithCache(layout, img, 1, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 								else
 									desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
 							} else {
@@ -2448,14 +2479,14 @@ static void writeDescriptorSetCPUBuffer(
 						} else {
 							// Texture, sampler
 							auto* samp = reinterpret_cast<MVKSampler*>(info->sampler);
-							desc->a = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
+							desc->a = resolveImageViewTexWithCache(layout, img, 0, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 							desc->b = samp ? samp->getMTLSamplerState() : nil;
 						}
 						break;
 					}
 					case MVKDescriptorUpdateSourceType::Image:
 						if (auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView)) {
-							id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
+							id<MTLTexture> tex = resolveImageViewTexWithCache(layout, img, 0, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 							desc->a = tex;
 							desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
 						} else {
@@ -2487,11 +2518,11 @@ static void writeDescriptorSetCPUBuffer(
 				if (immutableSamplers) {
 					// Three planes
 					if (img) {
-						id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
+						id<MTLTexture> tex = resolveImageViewTexWithCache(layout, img, 0, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 						desc->a = tex;
 						if (immutableSamplers[i]->isYCBCR()) {
-							desc->b = resolveImageViewTexWithCache(img, 1, ioSurfCache, ioSurfCacheIdx);
-							desc->c = resolveImageViewTexWithCache(img, 2, ioSurfCache, ioSurfCacheIdx);
+							desc->b = resolveImageViewTexWithCache(layout, img, 1, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
+							desc->c = resolveImageViewTexWithCache(layout, img, 2, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 						} else {
 							desc->b = nullptr;
 							desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
@@ -2503,7 +2534,7 @@ static void writeDescriptorSetCPUBuffer(
 					// Texture, sampler
 					auto* samp = reinterpret_cast<MVKSampler*>(info->sampler);
 					if (img) {
-						id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
+						id<MTLTexture> tex = resolveImageViewTexWithCache(layout, img, 0, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 						desc->a = tex;
 						desc->meta.img = { mvkClampByteSizeToUInt32(static_cast<uint64_t>([tex height]) * static_cast<uint64_t>([tex bufferBytesPerRow])), img->getPackedSwizzle() };
 					} else {
@@ -2535,7 +2566,7 @@ static void writeDescriptorSetCPUBuffer(
 					case MVKDescriptorUpdateSourceType::Image: {
 						auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView);
 						if (img) {
-							id<MTLTexture> tex = resolveImageViewTexWithCache(img, 0, ioSurfCache, ioSurfCacheIdx);
+							id<MTLTexture> tex = resolveImageViewTexWithCache(layout, img, 0, ioSurfCache, ioSurfCacheIdx, sawSwapchainView);
 							desc->a = tex;
 							desc->b = [tex buffer];
 							desc->offset = [tex bufferOffset];
@@ -2572,9 +2603,10 @@ static void writeDescriptorSetCPUBuffer(
 		src = static_cast<const char*>(src) + srcStride;
 		dst += dstStride;
 	}
+	return sawSwapchainView;
 }
 
-static void writeDescriptorSetCPUBufferDispatch(
+static bool writeDescriptorSetCPUBufferDispatch(
 	const MVKDescriptorSetLayout* layout,
 	const MVKDescriptorBinding& binding,
 	char* dst,
@@ -2584,10 +2616,9 @@ static void writeDescriptorSetCPUBufferDispatch(
 {
 	switch (binding.cpuLayout) {
 #define CASE(x) case MVKDescriptorCPULayout::x: \
-			writeDescriptorSetCPUBuffer<MVKDescriptorCPULayout::x>( \
-				layout, binding, dst, src, srcStride, srcType, start, count, ioSurfCache); \
-			break;
-		case MVKDescriptorCPULayout::None: break;
+			return writeDescriptorSetCPUBuffer<MVKDescriptorCPULayout::x>( \
+				layout, binding, dst, src, srcStride, srcType, start, count, ioSurfCache);
+		case MVKDescriptorCPULayout::None: return false;
 		CASE(OneID)
 		CASE(OneIDMeta)
 		CASE(TwoIDMeta)
@@ -2596,6 +2627,7 @@ static void writeDescriptorSetCPUBufferDispatch(
 		CASE(InlineData)
 #undef CASE
 	}
+	return false;
 }
 
 static inline void mvkUpdateSamplerLoweringBit(
@@ -2779,6 +2811,7 @@ private:
 				_freeBlocks[i] = _freeBlocks.back();
 				_freeBlocks.pop_back();
 				blk->ioSurfaceStageMask.store(mvkDescTestForceIOSurfReaderLock() ? kMVKIOSurfForceReaderLockBit : 0u, std::memory_order_release);
+				blk->swapchainStageMask.store(0, std::memory_order_release);
 				blk->gsCopyTainted.store(0, std::memory_order_release);
 				blk->recordRevision.store(initialRevision, std::memory_order_release);
 				return blk;
@@ -2919,7 +2952,7 @@ static void setDynamicSamplerRecordElement(
 	if (elemIdx >= maxElem) {
 		return;
 	}
-	MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire);
+	MVKDescriptorSetSamplerRecords* sr = set->getColdRecords();
 	if (!sr) {
 		if (!newRec.isNonZero()) {
 			return;
@@ -3073,20 +3106,20 @@ static inline int mvkCompareIOSurfaceEntryKey(
 	return 0;
 }
 
-static inline id<MTLTexture> copyIOSurfaceEntryTextureRetained(
+static inline MVKDescriptorSetIOSurfaceEntry copyIOSurfaceEntryRetained(
 	const MVKDescriptorSet* ds,
 	uint32_t binding,
 	uint32_t elemIdx,
 	uint32_t planeIdx)
 {
-	const MVKDescriptorSetSamplerRecords* sr = ds ? ds->samplerRecords.load(std::memory_order_acquire) : nullptr;
+	const MVKDescriptorSetSamplerRecords* sr = ds ? ds->getColdRecords() : nullptr;
 	if (!sr || sr->ioSurfaceCountHint.load(std::memory_order_acquire) == 0) {
-		return nil;
+		return MVKDescriptorSetIOSurfaceEntry::Empty();
 	}
 	MVKUnfairLockGuard lock(sr->ioSurfaceLock);
 	mvkRecordIOSurfWriterLockAcquired();
 	if (sr->ioSurfaceCount == 0 || !sr->ioSurfaceEntries) {
-		return nil;
+		return MVKDescriptorSetIOSurfaceEntry::Empty();
 	}
 	uint32_t lo = 0, hi = sr->ioSurfaceCount;
 	while (lo < hi) {
@@ -3102,10 +3135,12 @@ static inline id<MTLTexture> copyIOSurfaceEntryTextureRetained(
 	if (lo < sr->ioSurfaceCount) {
 		const auto& e = sr->ioSurfaceEntries[lo];
 		if (e.binding == binding && e.elementIndex == elemIdx && e.planeIndex == static_cast<uint8_t>(planeIdx)) {
-			return [e.mtlTexture retain];
+			MVKDescriptorSetIOSurfaceEntry hit = e;
+			hit.retainPayload();
+			return hit;
 		}
 	}
-	return nil;
+	return MVKDescriptorSetIOSurfaceEntry::Empty();
 }
 
 static void upsertOrEraseIOSurfaceEntry(
@@ -3114,19 +3149,18 @@ static void upsertOrEraseIOSurfaceEntry(
 	uint32_t binding,
 	uint32_t elemIdx,
 	uint8_t planeIdx,
-	VkShaderStageFlags stageFlags,
-	uint8_t isWritable,
-	id<MTLTexture> newTex,
+	const MVKDescriptorSetIOSurfaceEntry& candidate,
 	MVKPushSamplerRecordsAllocFn pushAllocFn,
 	void* pushAllocCtx)
 {
-	MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire);
+	MVKDescriptorSetSamplerRecords* sr = set->getColdRecords();
 	const VkShaderStageFlags forceBit = mvkDescTestForceIOSurfReaderLock() ? kMVKIOSurfForceReaderLockBit : 0u;
-	if (!newTex) {
+	if (!candidate.hasPayload()) {
 		if (!sr || sr->ioSurfaceCountHint.load(std::memory_order_acquire) == 0) {
 			return;
 		}
-		id<MTLTexture> oldTex = nil;
+		MVKDescriptorSetIOSurfaceEntry oldEntry = MVKDescriptorSetIOSurfaceEntry::Empty();
+		bool erased = false;
 		{
 			MVKUnfairLockGuard lock(sr->ioSurfaceLock);
 			mvkRecordIOSurfWriterLockAcquired();
@@ -3147,24 +3181,32 @@ static void upsertOrEraseIOSurfaceEntry(
 			if (lo < sr->ioSurfaceCount) {
 				auto& e = sr->ioSurfaceEntries[lo];
 				if (e.binding == binding && e.elementIndex == elemIdx && e.planeIndex == planeIdx) {
-					oldTex = e.mtlTexture;
+					oldEntry = e;
+					erased = true;
 					uint32_t tail = sr->ioSurfaceCount - lo - 1;
 					if (tail > 0) {
 						memmove(&sr->ioSurfaceEntries[lo], &sr->ioSurfaceEntries[lo + 1],
 						        tail * sizeof(MVKDescriptorSetIOSurfaceEntry));
 					}
 					sr->ioSurfaceCount--;
-					VkShaderStageFlags mask = forceBit;
+					VkShaderStageFlags ioMask = forceBit;
+					VkShaderStageFlags swapMask = 0u;
 					for (uint32_t i = 0; i < sr->ioSurfaceCount; i++) {
-						mask |= (sr->ioSurfaceEntries[i].stageFlags & ~kMVKIOSurfForceReaderLockBit);
+						const auto& cur = sr->ioSurfaceEntries[i];
+						const VkShaderStageFlags sf = cur.stageFlags & ~kMVKIOSurfForceReaderLockBit;
+						if (cur.isSwapchainView) { swapMask |= sf; } else { ioMask |= sf; }
 					}
 					sr->ioSurfaceCountHint.store(sr->ioSurfaceCount, std::memory_order_release);
-					sr->ioSurfaceStageMask.store(mask, std::memory_order_release);
+					sr->ioSurfaceStageMask.store(ioMask, std::memory_order_release);
+					sr->swapchainStageMask.store(swapMask, std::memory_order_release);
 				}
 			}
 		}
-		if (oldTex) {
-			[oldTex release];
+		if (erased) {
+			if (oldEntry.isSwapchainView) {
+				sr->recordRevision.store(layout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+			}
+			oldEntry.releasePayload();
 		}
 		return;
 	}
@@ -3180,9 +3222,16 @@ static void upsertOrEraseIOSurfaceEntry(
 		}
 	}
 
-	const VkShaderStageFlags cleanStageFlags = stageFlags & ~kMVKIOSurfForceReaderLockBit;
-	[newTex retain];
-	id<MTLTexture> texToRelease = nil;
+	MVKDescriptorSetIOSurfaceEntry newEntry = candidate;
+	newEntry.binding = binding;
+	newEntry.elementIndex = elemIdx;
+	newEntry.planeIndex = planeIdx;
+	newEntry.stageFlags &= ~kMVKIOSurfForceReaderLockBit;
+	newEntry._pad = 0;
+	newEntry.retainPayload();
+
+	MVKDescriptorSetIOSurfaceEntry entryToRelease = MVKDescriptorSetIOSurfaceEntry::Empty();
+	bool mutatedSwapchain = false;
 	{
 		MVKUnfairLockGuard lock(sr->ioSurfaceLock);
 		mvkRecordIOSurfWriterLockAcquired();
@@ -3202,51 +3251,56 @@ static void upsertOrEraseIOSurfaceEntry(
 		    sr->ioSurfaceEntries[lo].elementIndex == elemIdx &&
 		    sr->ioSurfaceEntries[lo].planeIndex == planeIdx) {
 			auto& e = sr->ioSurfaceEntries[lo];
-			texToRelease = e.mtlTexture;
-			e.mtlTexture = newTex;
-			e.stageFlags = cleanStageFlags;
-			e.isWritable = isWritable;
-			VkShaderStageFlags mask = forceBit;
+			entryToRelease = e;
+			mutatedSwapchain = (e.isSwapchainView != 0) || (newEntry.isSwapchainView != 0);
+			e = newEntry;
+			VkShaderStageFlags ioMask = forceBit;
+			VkShaderStageFlags swapMask = 0u;
 			for (uint32_t i = 0; i < sr->ioSurfaceCount; i++) {
-				mask |= (sr->ioSurfaceEntries[i].stageFlags & ~kMVKIOSurfForceReaderLockBit);
+				const auto& cur = sr->ioSurfaceEntries[i];
+				const VkShaderStageFlags sf = cur.stageFlags & ~kMVKIOSurfForceReaderLockBit;
+				if (cur.isSwapchainView) { swapMask |= sf; } else { ioMask |= sf; }
 			}
 			sr->ioSurfaceCountHint.store(sr->ioSurfaceCount, std::memory_order_release);
-			sr->ioSurfaceStageMask.store(mask, std::memory_order_release);
+			sr->ioSurfaceStageMask.store(ioMask, std::memory_order_release);
+			sr->swapchainStageMask.store(swapMask, std::memory_order_release);
 		} else {
+			bool allocFailed = false;
 			if (sr->ioSurfaceCount == sr->ioSurfaceCapacity) {
 				uint32_t newCap = sr->ioSurfaceCapacity ? sr->ioSurfaceCapacity * 2u : 4u;
 				auto* grown = static_cast<MVKDescriptorSetIOSurfaceEntry*>(
 					std::realloc(sr->ioSurfaceEntries, static_cast<size_t>(newCap) * sizeof(MVKDescriptorSetIOSurfaceEntry)));
 				if (!grown) {
-					texToRelease = newTex;
+					entryToRelease = newEntry;
+					allocFailed = true;
 				} else {
 					sr->ioSurfaceEntries = grown;
 					sr->ioSurfaceCapacity = newCap;
 				}
 			}
-			if (!texToRelease) {
+			if (!allocFailed) {
 				uint32_t tail = sr->ioSurfaceCount - lo;
 				if (tail > 0) {
 					memmove(&sr->ioSurfaceEntries[lo + 1], &sr->ioSurfaceEntries[lo],
 					        tail * sizeof(MVKDescriptorSetIOSurfaceEntry));
 				}
-				sr->ioSurfaceEntries[lo] = {
-					newTex,
-					binding,
-					elemIdx,
-					cleanStageFlags,
-					planeIdx,
-					isWritable,
-					0
-				};
+				sr->ioSurfaceEntries[lo] = newEntry;
 				sr->ioSurfaceCount++;
 				sr->ioSurfaceCountHint.store(sr->ioSurfaceCount, std::memory_order_release);
-				sr->ioSurfaceStageMask.store(sr->ioSurfaceStageMask.load(std::memory_order_relaxed) | cleanStageFlags | forceBit, std::memory_order_release);
+				if (newEntry.isSwapchainView) {
+					sr->swapchainStageMask.fetch_or(newEntry.stageFlags, std::memory_order_release);
+					mutatedSwapchain = true;
+				} else {
+					sr->ioSurfaceStageMask.fetch_or(newEntry.stageFlags | forceBit, std::memory_order_release);
+				}
 			}
 		}
 	}
-	if (texToRelease) {
-		[texToRelease release];
+	if (mutatedSwapchain) {
+		sr->recordRevision.store(layout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+	}
+	if (entryToRelease.hasPayload()) {
+		entryToRelease.releasePayload();
 	}
 }
 
@@ -3261,13 +3315,18 @@ static void syncDescriptorSetIOSurfaceEntries(
 	uint32_t count,
 	MVKPushSamplerRecordsAllocFn pushAllocFn = nullptr,
 	void* pushAllocCtx = nullptr,
-	const MVKResolvedIOSurfTexList* ioSurfCache = nullptr)
+	const MVKResolvedIOSurfTexList* ioSurfCache = nullptr,
+	bool allowIOSurfTrack = true)
 {
-	if (!layout || !set || !count ||
-	    !layout->hasIOSurfaceCandidateBindings() || !layout->getDevice()->hasResidencySet()) {
+	if (!layout || !set || !count || !layout->hasIOSurfaceCandidateBindings()) {
+		return;
+	}
+	MVKDevice* dev = layout->getDevice();
+	if (!dev->hasResidencySet() && !dev->hasAnySwapchainImage()) {
 		return;
 	}
 	assert(layout->argBufMode() != MVKArgumentBufferMode::ArgEncoder);
+	const bool trackIOSurf = allowIOSurfTrack && dev->hasResidencySet();
 
 	const MVKDescriptorBinding* bindingsBegin = layout->bindings().data();
 	const size_t numBindings = layout->bindings().size();
@@ -3305,18 +3364,22 @@ static void syncDescriptorSetIOSurfaceEntries(
 					break;
 				}
 				MVKImageView* imgView = nullptr;
-				bool elemMayHaveIOSurf = true;
+				bool deferSwapchain = false;
+				bool elemMayHaveIOSurf = false;
 				if (hasImageSrc) {
 					const auto* imgInfo = reinterpret_cast<const VkDescriptorImageInfo*>(curSrc + static_cast<size_t>(i) * srcStride);
 					imgView = reinterpret_cast<MVKImageView*>(imgInfo->imageView);
-					elemMayHaveIOSurf = imgView ? imgView->mayHaveIOSurface() : false;
+					deferSwapchain = mvkShouldDeferSwapchainImageView(layout, imgView);
+					elemMayHaveIOSurf = !deferSwapchain && trackIOSurf && (imgView ? imgView->mayHaveIOSurface() : false);
+				} else if (trackIOSurf && hasCPUBuf) {
+					elemMayHaveIOSurf = true;
 				}
-				if (!elemMayHaveIOSurf) {
-					MVKDescriptorSetSamplerRecords* curSR = set->samplerRecords.load(std::memory_order_acquire);
+				if (!deferSwapchain && !elemMayHaveIOSurf) {
+					MVKDescriptorSetSamplerRecords* curSR = set->getColdRecords();
 					if (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0) {
 						for (uint32_t p = 0; p < 3u; p++) {
 							upsertOrEraseIOSurfaceEntry(layout, set, curBind.binding, elemIdx, static_cast<uint8_t>(p),
-							                            0, 0, nil, pushAllocFn, pushAllocCtx);
+							                            MVKDescriptorSetIOSurfaceEntry::Empty(), pushAllocFn, pushAllocCtx);
 						}
 					}
 					continue;
@@ -3331,6 +3394,17 @@ static void syncDescriptorSetIOSurfaceEntries(
 				}
 				elemPlaneCount = std::min<uint32_t>(elemPlaneCount, maxSlots);
 				for (uint32_t p = 0; p < elemPlaneCount; p++) {
+					const uint8_t planeIdx = static_cast<uint8_t>(p);
+					if (deferSwapchain) {
+						upsertOrEraseIOSurfaceEntry(
+							layout, set, curBind.binding, elemIdx, planeIdx,
+							MVKDescriptorSetIOSurfaceEntry::ForSwapchainView(imgView, curBind.binding, elemIdx, curBind.stageFlags, planeIdx, writable),
+							pushAllocFn, pushAllocCtx);
+						if (!pushAllocFn && planeIdx == 0 && imgView) {
+							imgView->prewarmAcquiredSwapchainDrawable();
+						}
+						continue;
+					}
 					id<MTLTexture> tex = nil;
 					if (hasCPUBuf) {
 						const char* elemPtr = set->cpuBuffer + curBind.cpuOffset + elemIdx * cpuStride;
@@ -3340,7 +3414,7 @@ static void syncDescriptorSetIOSurfaceEntries(
 						if (ioSurfCache) {
 							for (size_t k = ioSurfCacheIdx, n = ioSurfCache->size(); k < n; k++) {
 								const auto& entry = (*ioSurfCache)[k];
-								if (entry.view == imgView && entry.plane == static_cast<uint8_t>(p)) {
+								if (entry.view == imgView && entry.plane == planeIdx) {
 									tex = entry.tex;
 									ioSurfCacheIdx = k + 1;
 									foundCached = true;
@@ -3349,19 +3423,21 @@ static void syncDescriptorSetIOSurfaceEntries(
 							}
 						}
 						if (!foundCached) {
-							tex = imgView->getMTLTexture(static_cast<uint8_t>(p));
+							tex = imgView->getMTLTexture(planeIdx);
 						}
 					}
-					upsertOrEraseIOSurfaceEntry(layout, set, curBind.binding, elemIdx, static_cast<uint8_t>(p),
-					                            curBind.stageFlags, writable,
-					                            mvkIsIOSurfaceBackedTexture(tex) ? tex : nil,
-					                            pushAllocFn, pushAllocCtx);
+					id<MTLTexture> ioTex = mvkIsIOSurfaceBackedTexture(tex) ? tex : nil;
+					MVKDescriptorSetIOSurfaceEntry candidate = ioTex
+						? MVKDescriptorSetIOSurfaceEntry::ForIOSurface(ioTex, curBind.binding, elemIdx, curBind.stageFlags, planeIdx, writable)
+						: MVKDescriptorSetIOSurfaceEntry::Empty();
+					upsertOrEraseIOSurfaceEntry(layout, set, curBind.binding, elemIdx, planeIdx,
+					                            candidate, pushAllocFn, pushAllocCtx);
 				}
-				MVKDescriptorSetSamplerRecords* curSR = set->samplerRecords.load(std::memory_order_acquire);
+				MVKDescriptorSetSamplerRecords* curSR = set->getColdRecords();
 				if (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0) {
 					for (uint32_t p = elemPlaneCount; p < 3u; p++) {
 						upsertOrEraseIOSurfaceEntry(layout, set, curBind.binding, elemIdx, static_cast<uint8_t>(p),
-						                            0, 0, nil, pushAllocFn, pushAllocCtx);
+						                            MVKDescriptorSetIOSurfaceEntry::Empty(), pushAllocFn, pushAllocCtx);
 					}
 				}
 			}
@@ -3390,13 +3466,17 @@ static void copyDescriptorSetIOSurfaceEntries(
 	uint32_t origCount)
 {
 	if (!srcLayout || !dstLayout || !srcSet || !dstSet || !origCount ||
-	    !dstLayout->hasIOSurfaceCandidateBindings() || !dstLayout->getDevice()->hasResidencySet()) {
+	    !dstLayout->hasIOSurfaceCandidateBindings()) {
+		return;
+	}
+	MVKDevice* dev = dstLayout->getDevice();
+	if (!dev->hasResidencySet() && !dev->hasAnySwapchainImage()) {
 		return;
 	}
 	assert(dstLayout->argBufMode() != MVKArgumentBufferMode::ArgEncoder);
 
-	const MVKDescriptorSetSamplerRecords* initSrcSR = srcSet->samplerRecords.load(std::memory_order_acquire);
-	const MVKDescriptorSetSamplerRecords* initDstSR = dstSet->samplerRecords.load(std::memory_order_acquire);
+	const MVKDescriptorSetSamplerRecords* initSrcSR = srcSet->getColdRecords();
+	const MVKDescriptorSetSamplerRecords* initDstSR = dstSet->getColdRecords();
 	if ((!initSrcSR || initSrcSR->ioSurfaceCountHint.load(std::memory_order_acquire) == 0) &&
 	    (!initDstSR || initDstSR->ioSurfaceCountHint.load(std::memory_order_acquire) == 0)) {
 		return;
@@ -3431,7 +3511,7 @@ static void copyDescriptorSetIOSurfaceEntries(
 		uint32_t step = std::min(remCount, std::min(sRem, dRem));
 
 		const bool dstCand = mvkIsIOSurfaceCandidateDescriptorType(dBind.descriptorType);
-		const MVKDescriptorSetSamplerRecords* curDstSR = dstSet->samplerRecords.load(std::memory_order_acquire);
+		const MVKDescriptorSetSamplerRecords* curDstSR = dstSet->getColdRecords();
 		if (dstCand || (curDstSR && curDstSR->ioSurfaceCountHint.load(std::memory_order_acquire) > 0)) {
 			const bool srcCand = mvkIsIOSurfaceCandidateDescriptorType(sBind.descriptorType);
 			const uint8_t dstWritable = mvkIsWritableDescriptorType(dBind.descriptorType);
@@ -3444,14 +3524,23 @@ static void copyDescriptorSetIOSurfaceEntries(
 					break;
 				}
 				for (uint8_t p = 0; p < 3u; p++) {
-					id<MTLTexture> srcTex = (dstCand && srcCand)
-						? copyIOSurfaceEntryTextureRetained(srcSet, sBind.binding, sStart + i, p)
-						: nil;
-					upsertOrEraseIOSurfaceEntry(dstLayout, dstSet, dBind.binding, dstElem, p,
-					                            dBind.stageFlags, dstWritable, srcTex, nullptr, nullptr);
-					if (srcTex) {
-						[srcTex release];
+					MVKDescriptorSetIOSurfaceEntry srcHit = (dstCand && srcCand)
+						? copyIOSurfaceEntryRetained(srcSet, sBind.binding, sStart + i, p)
+						: MVKDescriptorSetIOSurfaceEntry::Empty();
+					MVKDescriptorSetIOSurfaceEntry dstEntry = srcHit;
+					if (dstEntry.hasPayload()) {
+						dstEntry.binding = dBind.binding;
+						dstEntry.elementIndex = dstElem;
+						dstEntry.planeIndex = p;
+						dstEntry.stageFlags = dBind.stageFlags & ~kMVKIOSurfForceReaderLockBit;
+						dstEntry.isWritable = dstWritable;
+						dstEntry._pad = 0;
 					}
+					upsertOrEraseIOSurfaceEntry(dstLayout, dstSet, dBind.binding, dstElem, p, dstEntry, nullptr, nullptr);
+					if (dstEntry.hasPayload() && dstEntry.isSwapchainView && p == 0 && dstEntry.swapchainImageView) {
+						dstEntry.swapchainImageView->prewarmAcquiredSwapchainDrawable();
+					}
+					srcHit.releasePayload();
 				}
 			}
 		}
@@ -3477,40 +3566,62 @@ static void writeDescriptorSetBinding(
 	                                 layout->hasGeometryDirectBindBindings() &&
 	                                 !mvkDescTestForceMetal3CPUBuffer() &&
 	                                 (type == MVKDescriptorUpdateSourceType::Image || type == MVKDescriptorUpdateSourceType::ImageSampler);
+	bool sawSwapchainView = false;
 	if (hasCPU && !gsMetal3IOSurfDedup) {
 		char* cpuBuffer = set->cpuBuffer + binding->cpuOffset;
-		writeDescriptorSetCPUBufferDispatch(layout, *binding, cpuBuffer, src, stride, type, start, count);
+		sawSwapchainView |= writeDescriptorSetCPUBufferDispatch(layout, *binding, cpuBuffer, src, stride, type, start, count);
 	}
 	switch (layout->argBufMode()) {
 		case MVKArgumentBufferMode::Off:
 			if (layout->hasSamplerRecordBindings()) {
 				writeDescriptorSetSamplerRecords(layout, binding, const_cast<MVKDescriptorSet*>(set), src, stride, type, start, count);
 			}
+			if (layout->hasIOSurfaceCandidateBindings()) {
+				const MVKDescriptorSetSamplerRecords* curSR = set->getColdRecords();
+				if (__builtin_expect(sawSwapchainView, 0) ||
+				    (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_relaxed) != 0)) {
+					syncDescriptorSetIOSurfaceEntries(layout, binding, const_cast<MVKDescriptorSet*>(set),
+					                                  src, stride, type, start, count,
+					                                  nullptr, nullptr, nullptr, /*allowIOSurfTrack=*/false);
+				}
+			}
 			break; // No GPU buffer
 		case MVKArgumentBufferMode::ArgEncoder:
 			writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::ArgEncoder>(layout, binding, set, src, stride, type, enc, start, count);
 			break;
 		case MVKArgumentBufferMode::Metal3: {
-			const bool syncIOSurf = layout->hasIOSurfaceCandidateBindings() && layout->getDevice()->hasResidencySet();
+			const bool trackIOSurf = layout->hasIOSurfaceCandidateBindings() && layout->getDevice()->hasResidencySet();
 			MVKResolvedIOSurfTexList ioSurfCache;
 			MVKResolvedIOSurfTexList* pIOSurfCache =
-				((gsMetal3IOSurfDedup || (syncIOSurf && !hasCPU)) &&
+				((gsMetal3IOSurfDedup || (trackIOSurf && !hasCPU)) &&
 				 (type == MVKDescriptorUpdateSourceType::Image || type == MVKDescriptorUpdateSourceType::ImageSampler))
 				? &ioSurfCache : nullptr;
-			writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::Metal3    >(layout, binding, set, src, stride, type, enc, start, count, pIOSurfCache);
+			writeDescriptorSetGPUBuffer<MVKArgumentBufferMode::Metal3    >(layout, binding, set, src, stride, type, enc, start, count, pIOSurfCache, &sawSwapchainView);
 			if (gsMetal3IOSurfDedup) {
 				char* cpuBuffer = set->cpuBuffer + binding->cpuOffset;
-				writeDescriptorSetCPUBufferDispatch(layout, *binding, cpuBuffer, src, stride, type, start, count, pIOSurfCache);
+				sawSwapchainView |= writeDescriptorSetCPUBufferDispatch(layout, *binding, cpuBuffer, src, stride, type, start, count, pIOSurfCache);
 			}
 			if (layout->hasSamplerRecordBindings()) {
 				writeDescriptorSetSamplerRecords(layout, binding, const_cast<MVKDescriptorSet*>(set), src, stride, type, start, count);
 			}
-			if (syncIOSurf) {
-				syncDescriptorSetIOSurfaceEntries(layout, binding, const_cast<MVKDescriptorSet*>(set),
-				                                  src, stride, type, start, count,
-				                                  nullptr, nullptr, pIOSurfCache);
+			if (layout->hasIOSurfaceCandidateBindings()) {
+				const MVKDescriptorSetSamplerRecords* curSR = set->getColdRecords();
+				if (trackIOSurf ||
+				    __builtin_expect(sawSwapchainView, 0) ||
+				    (curSR && curSR->ioSurfaceCountHint.load(std::memory_order_relaxed) != 0)) {
+					syncDescriptorSetIOSurfaceEntries(layout, binding, const_cast<MVKDescriptorSet*>(set),
+					                                  src, stride, type, start, count,
+					                                  nullptr, nullptr, pIOSurfCache, trackIOSurf);
+				}
 			}
 			break;
+		}
+	}
+	if (layout->argBufMode() != MVKArgumentBufferMode::ArgEncoder) {
+		if (MVKDescriptorSetSamplerRecords* sr = set->getColdRecords()) {
+			if (__builtin_expect(sr->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+				sr->recordRevision.store(layout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
+			}
 		}
 	}
 }
@@ -3799,7 +3910,7 @@ static void copyDescriptorSetBinding(
 		if (dstInfo && dstInfo->dynamicBindingCount > 0) {
 			MVKDescriptorSet* mutableDstSet = const_cast<MVKDescriptorSet*>(dstSet);
 			MVKDescriptorPool* dstPool = nullptr;
-			const MVKDescriptorSetSamplerRecords* srcSR = srcSet->samplerRecords.load(std::memory_order_acquire);
+			const MVKDescriptorSetSamplerRecords* srcSR = srcSet->getColdRecords();
 			bool copiedDynamicSampler = false;
 			const MVKDescriptorBinding* srcBegin = srcLayout->bindings().data();
 			const size_t srcNumBindings = srcLayout->bindings().size();
@@ -3869,29 +3980,27 @@ static void copyDescriptorSetBinding(
 				if (step == dRem) { dStart = 0; dIdx++; }
 			}
 			if (copiedDynamicSampler) {
-				if (MVKDescriptorSetSamplerRecords* dstSR = mutableDstSet->samplerRecords.load(std::memory_order_acquire)) {
+				if (MVKDescriptorSetSamplerRecords* dstSR = mutableDstSet->getColdRecords()) {
 					dstSR->recordRevision.store(dstLayout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
 				}
 			}
 		}
 	}
-	if (argBufMode == MVKArgumentBufferMode::Metal3 && origCount > 0 &&
-	    dstLayout->hasIOSurfaceCandidateBindings() && dstLayout->getDevice()->hasResidencySet()) {
+	if (argBufMode != MVKArgumentBufferMode::ArgEncoder && origCount > 0 &&
+	    dstLayout->hasIOSurfaceCandidateBindings() &&
+	    (dstLayout->getDevice()->hasResidencySet() || dstLayout->getDevice()->hasAnySwapchainImage())) {
 		copyDescriptorSetIOSurfaceEntries(srcSet->layout, origSrcBinding, srcSet, srcArrayElement,
 		                                  dstLayout, origDstBinding, const_cast<MVKDescriptorSet*>(dstSet),
 		                                  dstArrayElement, origCount);
 	}
 	if (argBufMode == MVKArgumentBufferMode::Metal3 && origCount > 0 &&
 	    dstLayout->hasGeometryDirectBindBindings()) {
-		const MVKDescriptorSetSamplerRecords* srcSR =
-			(srcSet->layout->argBufMode() != MVKArgumentBufferMode::ArgEncoder)
-				? srcSet->samplerRecords.load(std::memory_order_acquire)
-				: nullptr;
+		const MVKDescriptorSetSamplerRecords* srcSR = srcSet->getColdRecords();
 		const bool srcTainted = (srcSR != nullptr) && (srcSR->gsCopyTainted.load(std::memory_order_acquire) != 0);
 		if ((!cpuCopied || srcTainted) &&
 		    !(singleBindingCopy && origDstBinding->cpuLayout == MVKDescriptorCPULayout::None)) {
 			MVKDescriptorSet* mutableDstSet = const_cast<MVKDescriptorSet*>(dstSet);
-			MVKDescriptorSetSamplerRecords* dstSR = mutableDstSet->samplerRecords.load(std::memory_order_acquire);
+			MVKDescriptorSetSamplerRecords* dstSR = mutableDstSet->getColdRecords();
 			if (!dstSR) {
 				if (MVKDescriptorPool* pool = dstLayout->getDevice()->findDescriptorPool(mutableDstSet)) {
 					dstSR = pool->allocateSamplerRecordsForSet(mutableDstSet);
@@ -3900,6 +4009,13 @@ static void copyDescriptorSetBinding(
 			if (dstSR) {
 				dstSR->gsCopyTainted.store(1u, std::memory_order_release);
 				dstLayout->getDevice()->noteGSCopyTaintedSet();
+			}
+		}
+	}
+	if (argBufMode != MVKArgumentBufferMode::ArgEncoder) {
+		if (MVKDescriptorSetSamplerRecords* dstSR = const_cast<MVKDescriptorSet*>(dstSet)->getColdRecords()) {
+			if (__builtin_expect(dstSR->swapchainStageMask.load(std::memory_order_acquire) != 0u, 0)) {
+				dstSR->recordRevision.store(dstLayout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
 			}
 		}
 	}
@@ -4551,8 +4667,9 @@ void mvkUpdateDescriptorSetWithTemplate(VkDescriptorSet set, VkDescriptorUpdateT
 	}
 }
 
-void mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout, uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites) {
+bool mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout, uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites) {
 	assert(layout->argBufMode() == MVKArgumentBufferMode::Off);
+	bool sawSwapchainView = false;
 	for (uint32_t i = 0; i < writeCount; i++) {
 		const VkWriteDescriptorSet& write = pDescriptorWrites[i];
 		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(write.descriptorType);
@@ -4563,12 +4680,14 @@ void mvkPushDescriptorSet(void* dst, MVKDescriptorSetLayout* layout, uint32_t wr
 
 		const MVKDescriptorBinding* binding = layout->getBinding(write.dstBinding);
 		char* target = static_cast<char*>(dst) + binding->cpuOffset;
-		writeDescriptorSetCPUBufferDispatch(layout, *binding, target, src, stride, type, write.dstArrayElement, write.descriptorCount);
+		sawSwapchainView |= writeDescriptorSetCPUBufferDispatch(layout, *binding, target, src, stride, type, write.dstArrayElement, write.descriptorCount);
 	}
+	return sawSwapchainView;
 }
 
-void mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout, MVKDescriptorUpdateTemplate* updateTemplate, const void* pData) {
+bool mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout, MVKDescriptorUpdateTemplate* updateTemplate, const void* pData) {
 	assert(layout->argBufMode() == MVKArgumentBufferMode::Off);
+	bool sawSwapchainView = false;
 
 	for (uint32_t i = 0; i < updateTemplate->getNumberOfEntries(); i++) {
 		const VkDescriptorUpdateTemplateEntry* pEntry = updateTemplate->getEntry(i);
@@ -4577,8 +4696,9 @@ void mvkPushDescriptorSetTemplate(void* dst, MVKDescriptorSetLayout* layout, MVK
 		const MVKDescriptorBinding* binding = layout->getBinding(pEntry->dstBinding);
 		MVKDescriptorUpdateSourceType type = getDescriptorUpdateSourceType(pEntry->descriptorType);
 		char* target = static_cast<char*>(dst) + binding->cpuOffset;
-		writeDescriptorSetCPUBufferDispatch(layout, *binding, target, pCurData, pEntry->stride, type, pEntry->dstArrayElement, pEntry->descriptorCount);
+		sawSwapchainView |= writeDescriptorSetCPUBufferDispatch(layout, *binding, target, pCurData, pEntry->stride, type, pEntry->dstArrayElement, pEntry->descriptorCount);
 	}
+	return sawSwapchainView;
 }
 
 void mvkPushDescriptorSetSamplerRecords(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
@@ -4607,7 +4727,7 @@ void mvkPushDescriptorSetSamplerRecords(MVKDescriptorSet* set, const MVKDescript
 		                                 write.dstArrayElement, write.descriptorCount,
 		                                 allocFn, allocCtx);
 	}
-	if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+	if (MVKDescriptorSetSamplerRecords* sr = set->getColdRecords()) {
 		sr->recordRevision.store(layout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
 	}
 }
@@ -4634,15 +4754,20 @@ void mvkPushDescriptorSetTemplateSamplerRecords(MVKDescriptorSet* set, const MVK
 		                                 pEntry->dstArrayElement, pEntry->descriptorCount,
 		                                 allocFn, allocCtx);
 	}
-	if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+	if (MVKDescriptorSetSamplerRecords* sr = set->getColdRecords()) {
 		sr->recordRevision.store(layout->getDevice()->nextSamplerRecordRevision(), std::memory_order_release);
 	}
 }
 
 void mvkPushDescriptorSetIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
                                           uint32_t writeCount, const VkWriteDescriptorSet* pDescriptorWrites,
-                                          MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx) {
-	if (!layout || !set || !layout->hasIOSurfaceCandidateBindings() || !layout->getDevice()->hasResidencySet()) {
+                                          MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx,
+                                          bool allowIOSurfTrack) {
+	if (!layout || !set || !layout->hasIOSurfaceCandidateBindings()) {
+		return;
+	}
+	MVKDevice* dev = layout->getDevice();
+	if (!dev->hasResidencySet() && !dev->hasAnySwapchainImage()) {
 		return;
 	}
 	for (uint32_t i = 0; i < writeCount; i++) {
@@ -4664,14 +4789,19 @@ void mvkPushDescriptorSetIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescri
 		syncDescriptorSetIOSurfaceEntries(layout, binding, set,
 		                                  src, stride, type,
 		                                  write.dstArrayElement, write.descriptorCount,
-		                                  allocFn, allocCtx);
+		                                  allocFn, allocCtx, nullptr, allowIOSurfTrack);
 	}
 }
 
 void mvkPushDescriptorSetTemplateIOSurfaceEntries(MVKDescriptorSet* set, const MVKDescriptorSetLayout* layout,
                                                   MVKDescriptorUpdateTemplate* updateTemplate, const void* pData,
-                                                  MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx) {
-	if (!layout || !set || !updateTemplate || !layout->hasIOSurfaceCandidateBindings() || !layout->getDevice()->hasResidencySet()) {
+                                                  MVKPushSamplerRecordsAllocFn allocFn, void* allocCtx,
+                                                  bool allowIOSurfTrack) {
+	if (!layout || !set || !updateTemplate || !layout->hasIOSurfaceCandidateBindings()) {
+		return;
+	}
+	MVKDevice* dev = layout->getDevice();
+	if (!dev->hasResidencySet() && !dev->hasAnySwapchainImage()) {
 		return;
 	}
 	for (uint32_t i = 0; i < updateTemplate->getNumberOfEntries(); i++) {
@@ -4689,7 +4819,124 @@ void mvkPushDescriptorSetTemplateIOSurfaceEntries(MVKDescriptorSet* set, const M
 		syncDescriptorSetIOSurfaceEntries(layout, binding, set,
 		                                  pCurData, pEntry->stride, type,
 		                                  pEntry->dstArrayElement, pEntry->descriptorCount,
-		                                  allocFn, allocCtx);
+		                                  allocFn, allocCtx, nullptr, allowIOSurfTrack);
+	}
+}
+
+void mvkPatchMetal3SwapchainEntry(const MVKDescriptorSetLayout* layout,
+                                  uint32_t variableDescriptorCount,
+                                  char* base,
+                                  size_t baseByteSize,
+                                  uint32_t bindingNum,
+                                  uint32_t elemIdx,
+                                  uint8_t planeIdx,
+                                  MTLResourceID resID,
+                                  uint64_t bufAddr) {
+	if (!layout || !base) { return; }
+	const uint32_t bIdx = layout->getBindingIndex(bindingNum);
+	if (bIdx >= layout->bindings().size()) { return; }
+	const MVKDescriptorBinding& b = layout->bindings()[bIdx];
+	const uint32_t maxElem = (b.isVariable() && !layout->isPushDescriptorSetLayout())
+		? variableDescriptorCount : b.descriptorCount;
+	if (elemIdx >= maxElem) { return; }
+	const size_t dstStride = descriptorGPUStrideMetal3(b.gpuLayout);
+	const size_t elemByteOffset = static_cast<size_t>(b.gpuOffset) + static_cast<size_t>(elemIdx) * dstStride;
+	auto writeRes = [&](size_t slotIndex, MTLResourceID rid) {
+		const size_t byteOff = elemByteOffset + slotIndex * sizeof(MVKGPUResource);
+		if (byteOff + sizeof(MVKGPUResource) <= baseByteSize) {
+			reinterpret_cast<MVKGPUResource*>(base + byteOff)->resource = rid;
+		}
+	};
+	auto writeAddr = [&](size_t slotIndex, uint64_t addr) {
+		const size_t byteOff = elemByteOffset + slotIndex * sizeof(MVKGPUResource);
+		if (byteOff + sizeof(MVKGPUResource) <= baseByteSize) {
+			reinterpret_cast<MVKGPUResource*>(base + byteOff)->gpuAddress = addr;
+		}
+	};
+	switch (b.gpuLayout) {
+		case MVKDescriptorGPULayout::Texture:
+		case MVKDescriptorGPULayout::TexSampSoA:
+			if (planeIdx == 0u) { writeRes(0u, resID); }
+			break;
+		case MVKDescriptorGPULayout::TexBufSoA:
+			if (planeIdx == 0u) {
+				writeRes(0u, resID);
+				writeAddr(b.descriptorCount, bufAddr);
+			}
+			break;
+		case MVKDescriptorGPULayout::Tex2SampSoA:
+			if (planeIdx < 2u) { writeRes(static_cast<size_t>(b.descriptorCount) * planeIdx, resID); }
+			break;
+		case MVKDescriptorGPULayout::Tex3SampSoA:
+			if (planeIdx < 3u) { writeRes(static_cast<size_t>(b.descriptorCount) * planeIdx, resID); }
+			break;
+		case MVKDescriptorGPULayout::PlanarTex2SampSoA:
+			if (planeIdx < 2u) { writeRes(planeIdx, resID); }
+			break;
+		case MVKDescriptorGPULayout::PlanarTex3SampSoA:
+			if (planeIdx < 3u) { writeRes(planeIdx, resID); }
+			break;
+		default:
+			break;
+	}
+}
+
+void mvkRebaseMetal3StagedArgBufPointers(const MVKDescriptorSetLayout* layout,
+                                         uint32_t variableDescriptorCount,
+                                         const uint32_t* auxIndices,
+                                         char* stagedBase,
+                                         uint64_t stagedGPUAddr) {
+	if (!layout || !stagedBase) { return; }
+	if (layout->needsSizeBuf()) {
+		*reinterpret_cast<uint64_t*>(stagedBase) = stagedGPUAddr + layout->gpuAuxBaseU64(variableDescriptorCount);
+	}
+	if (auxIndices) {
+		for (const auto& binding : layout->bindings()) {
+			if (binding.gpuLayout == MVKDescriptorGPULayout::OutlinedData) {
+				*reinterpret_cast<uint64_t*>(stagedBase + binding.gpuOffset) = stagedGPUAddr + auxIndices[binding.auxIndex];
+			}
+		}
+	}
+}
+
+void mvkPatchPushArgBufSwapchainEntries(const MVKDescriptorSetLayout* twin,
+                                        char* argBufBase,
+                                        size_t argBufByteSize,
+                                        const MVKDescriptorSetSamplerRecords* sr,
+                                        MVKSmallVector<MVKResolvedSwapchainTex, 2>& outResolved) {
+	if (!twin || !argBufBase || !sr) { return; }
+	struct SwapSnap {
+		MVKRetainedImageView view;
+		uint32_t binding;
+		uint32_t elementIndex;
+		VkShaderStageFlags stageFlags;
+		uint8_t planeIndex;
+		uint8_t isWritable;
+	};
+	MVKSmallVector<SwapSnap, 4> snap;
+	{
+		MVKUnfairLockGuard lock(sr->ioSurfaceLock);
+		for (uint32_t i = 0, n = sr->ioSurfaceCount; i < n; i++) {
+			const auto& e = sr->ioSurfaceEntries[i];
+			if (e.isSwapchainView && e.swapchainImageView) {
+				snap.push_back({ MVKRetainedImageView(e.swapchainImageView),
+				                 e.binding, e.elementIndex, e.stageFlags, e.planeIndex, e.isWritable });
+			}
+		}
+	}
+	for (const auto& s : snap) {
+		id<MTLTexture> tex = nil;
+		MTLResourceID resID = {0};
+		uint64_t bufAddr = 0;
+		if (s.view.get()->tryResolveCurrentSwapchainTexture(s.planeIndex, &tex, &resID, &bufAddr, nullptr) && tex != nil) {
+			mvkPatchMetal3SwapchainEntry(twin, 0u, argBufBase, argBufByteSize,
+			                             s.binding, s.elementIndex, s.planeIndex, resID, bufAddr);
+			outResolved.push_back({ tex, s.binding, s.elementIndex, s.stageFlags, s.planeIndex, s.isWritable });
+		} else {
+			if (tex) { [tex release]; }
+			mvkPatchMetal3SwapchainEntry(twin, 0u, argBufBase, argBufByteSize,
+			                             s.binding, s.elementIndex, s.planeIndex, MTLResourceID{0}, 0);
+		}
 	}
 }
 
@@ -5222,7 +5469,7 @@ MVKDescriptorPool::~MVKDescriptorPool() {
 	if (_device && _device->hasSparseAliasedDescriptorSets() && _descriptorSets.size() > 0) {
 		_device->clearDescriptorSetsSparseAliasedInRange(&_descriptorSets[0].allocated, &_descriptorSets[_descriptorSets.size() - 1].allocated);
 	}
-	if (_device && _device->usesDescriptorSetColdRecords() && _descriptorSets.size() > 0) {
+	if (_device && _samplerRecordArena) {
 		_device->unregisterDescriptorPool(this);
 	}
 	[_gpuBufferObject release];
@@ -5526,7 +5773,7 @@ VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, ui
 					}
 				}
 			}
-			if (MVKDescriptorSetSamplerRecords* sr = set->samplerRecords.load(std::memory_order_acquire)) {
+			if (MVKDescriptorSetSamplerRecords* sr = set->getColdRecords()) {
 				sr->recordRevision.store(_device->nextSamplerRecordRevision(), std::memory_order_release);
 			}
 		}

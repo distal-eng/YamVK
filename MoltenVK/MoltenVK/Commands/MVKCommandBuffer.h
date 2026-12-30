@@ -27,6 +27,7 @@
 #include "MVKCmdPipeline.h"
 #include "MVKQueryPool.h"
 #include "MVKSmallVector.h"
+#include <array>
 #include <unordered_map>
 #include <vector>
 #include <type_traits>
@@ -827,6 +828,21 @@ public:
 	/** MoltenVK (MetalFX): marks that this CB (or an executed secondary CB) contains a MetalFX upscale command. */
 	void recordMetalFXUpscaleCommand() { _hasMetalFXUpscaleCommand = true; }
 
+	/** Marks that this CB (or an executed secondary CB) binds or pushes a deferred swapchain descriptor set. */
+	void recordSwapchainDescriptorBind() { _hasSwapchainDescriptorBind = true; }
+
+	/** Returns true if immediate prefill is active and zero Metal encoders have been opened yet. */
+	inline bool canDemoteImmediatePrefillBeforeFirstEncoder();
+
+	/** Returns true only when PREFILL={1,2,3} tracking is active on this CB (0-cost false on PREFILL=0 primary CBs). */
+	inline bool needsSwapchainPrefillTracking();
+
+	/** Latches demotion from immediate prefill to live submit-time encoding before the first Metal encoder opens. */
+	void requestImmediatePrefillDemotion() { _demoteImmediatePrefill = true; }
+
+	/** Returns true if immediate prefill demotion has been latched for the current command. */
+	bool hasPendingImmediatePrefillDemotion() const { return _demoteImmediatePrefill; }
+
 	MVKCommand* getHeadCommand() const { return _head; }
 	inline MVKCmdBeginRenderingBase* getActiveDynamicRenderingCmd() const { return _activeDynamicRenderingCmd; }
 	bool isImmediateEncoding() const { return _immediateCmdEncoder != nullptr; }
@@ -937,6 +953,46 @@ protected:
 	bool _hasHoistStopper = false;
 	bool _hasGSPipelineBind = false;
 	bool _hasMetalFXUpscaleCommand = false;
+	bool _hasSwapchainDescriptorBind = false;
+	bool _demoteImmediatePrefill = false;
+};
+
+/** Per-CB staged Metal 3 argument buffer for a descriptor set containing deferred swapchain views. */
+struct MVKStagedSwapchainDescriptorSet {
+	const MVKDescriptorSet* set = nullptr;
+	uint64_t recordRevision = 0;
+	const MVKMTLBufferAllocation* stagedAlloc = nullptr;
+	MVKSmallVector<MVKResolvedSwapchainTex, 4> resolvedTextures;
+};
+
+/** Per-CB resolved swapchain textures for an Off/GS direct-bind descriptor set. */
+struct MVKResolvedOffSwapchainSet {
+	const MVKDescriptorSet* set = nullptr;
+	uint64_t recordRevision = 0;
+	MVKSmallVector<MVKResolvedSwapchainTex, 4> resolvedTextures;
+
+	inline const MVKResolvedSwapchainTex* find(uint32_t binding, uint32_t elemIdx, uint8_t planeIdx) const {
+		uint32_t lo = 0u, hi = static_cast<uint32_t>(resolvedTextures.size());
+		while (lo < hi) {
+			uint32_t mid = lo + ((hi - lo) >> 1);
+			const auto& e = resolvedTextures[mid];
+			const bool less = (e.binding != binding)
+				? (e.binding < binding)
+				: ((e.elementIndex != elemIdx) ? (e.elementIndex < elemIdx) : (e.planeIndex < planeIdx));
+			if (less) {
+				lo = mid + 1u;
+			} else {
+				hi = mid;
+			}
+		}
+		if (lo < resolvedTextures.size()) {
+			const auto& e = resolvedTextures[lo];
+			if (e.binding == binding && e.elementIndex == elemIdx && e.planeIndex == planeIdx) {
+				return &e;
+			}
+		}
+		return nullptr;
+	}
 };
 
 
@@ -979,6 +1035,9 @@ public:
 
 	/** Returns the Vulkan API opaque object controlling this object. */
 	MVKVulkanAPIObject* getVulkanAPIObject() override { return _cmdBuffer->getVulkanAPIObject(); };
+
+	/** Returns the Vulkan command buffer being encoded. */
+	MVKCommandBuffer* getCommandBuffer() const { return _cmdBuffer; }
 
 	/** Encode commands from the command buffer onto the Metal command buffer. */
 	void encode(id<MTLCommandBuffer> mtlCmdBuff,
@@ -1195,6 +1254,9 @@ public:
 	bool isPrefillingCommandBuffer() const {
 		return _cmdBuffer && _cmdBuffer->isPrefillingMTLCommandBuffer(_mtlCmdBuffer);
 	}
+
+	/** Returns true while this encoder is encoding a secondary command buffer. */
+	bool isEncodingSecondary() const { return _isEncodingSecondary; }
 
 	/** 
 	 * Returns the current Metal compute encoder for the specified use,
@@ -2124,6 +2186,15 @@ public:
 	void transferRetainedIOSurfaceTexture(id<MTLTexture> retainedTex);
 	inline void flushRetainedIOSurfaceTextures();
 
+	/** Bind/encode-time deferred swapchain descriptor staging & resolution caches (lazy inside DeferredEncodeState). */
+	const MVKStagedSwapchainDescriptorSet* getOrStageSwapchainMetal3Set(const MVKDescriptorSet* set, const MVKDescriptorSetSamplerRecords* sr);
+	int32_t getOrResolveSwapchainOffSet(const MVKDescriptorSet* set, const MVKDescriptorSetSamplerRecords* sr);
+	inline const MVKResolvedOffSwapchainSet* getResolvedOffSwapchainSetAt(int32_t idx) const;
+	void setPushSwapchainTexEntries(uint32_t bindPointIdx, MVKSmallVector<MVKResolvedSwapchainTex, 2>&& entries);
+	inline const MVKSmallVector<MVKResolvedSwapchainTex, 2>* getPushSwapchainTexEntries(uint32_t bindPointIdx) const;
+	inline void clearPushSwapchainTexEntries(uint32_t bindPointIdx);
+	inline void clearStagedSwapchainSets();
+
 	/** MoltenVK (MetalFX): encapsulated command-encoder hooks for MetalFX upscaling. */
 	id<MTLComputeCommandEncoder> beginMetalFXInternalComputeEncoding();
 	void endMetalFXInternalComputeEncoding();
@@ -2309,6 +2380,8 @@ protected:
 	inline void flushPendingQueryHostCopies();
 	void flushPendingQueryHostCopiesSlow();
 	void flushRetainedIOSurfaceTexturesSlow();
+	void clearPushSwapchainTexEntriesSlow(uint32_t bindPointIdx);
+	void clearStagedSwapchainSetsSlow();
 	void flushRetainedMetalFXStateSlow();
 	inline void flushRetainedEmbeddedSlices();
 	void flushRetainedEmbeddedSlicesSlow();
@@ -2484,6 +2557,17 @@ protected:
 		MVKMetalFXCBRetainedState* retainedMetalFXState = nullptr;
 		MVKDescriptorBufferEncoderState* dbState = nullptr;
 		MVKSmallVector<MVKEmbeddedSamplerSlice*, 4>* retainedEmbeddedSlices = nullptr;
+		MVKSmallVector<MVKStagedSwapchainDescriptorSet, 4>* stagedSwapchainSets = nullptr;
+		MVKSmallVector<MVKResolvedOffSwapchainSet, 4>* resolvedOffSwapchainSets = nullptr;
+		std::array<MVKSmallVector<MVKResolvedSwapchainTex, 2>, 3>* pushSwapchainTexEntries = nullptr;
+		MVKSmallVector<id<MTLTexture>, 4>* evictedSwapchainTextures = nullptr;
+
+		inline bool hasSwapchainEncodeCaches() const {
+			return stagedSwapchainSets != nullptr ||
+			       resolvedOffSwapchainSets != nullptr ||
+			       pushSwapchainTexEntries != nullptr ||
+			       evictedSwapchainTextures != nullptr;
+		}
 	};
 	DeferredEncodeState* _pDeferredEncodeState = nullptr;
 	void clearGSIndirectScratchBuffers();
@@ -2725,6 +2809,49 @@ inline void MVKCommandEncoder::flushRetainedIOSurfaceTextures() {
 inline void MVKCommandEncoder::flushRetainedMetalFXState() {
 	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->retainedMetalFXState, 0)) {
 		flushRetainedMetalFXStateSlow();
+	}
+}
+
+inline bool MVKCommandBuffer::canDemoteImmediatePrefillBeforeFirstEncoder() {
+	return _immediateCmdEncoder != nullptr &&
+	       _immediateCmdEncodingContext != nullptr &&
+	       _immediateCmdEncodingContext->faultSummary.totalEncoders == 0 &&
+	       _immediateCmdEncoder->getMTLEncoder() == nil;
+}
+
+inline bool MVKCommandBuffer::needsSwapchainPrefillTracking() {
+	if (canDemoteImmediatePrefillBeforeFirstEncoder()) {
+		return !_demoteImmediatePrefill && _device->hasAnySwapchainImage();
+	}
+	if (_hasSwapchainDescriptorBind) { return false; }
+	if (_prefilledMTLCmdBuffer != nil) {
+		return _device->hasAnySwapchainImage();
+	}
+	return _isSecondary &&
+	       _device->hasAnySwapchainImage() &&
+	       getMVKConfig().prefillMetalCommandBuffers != MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_NO_PREFILL;
+}
+
+inline const MVKResolvedOffSwapchainSet* MVKCommandEncoder::getResolvedOffSwapchainSetAt(int32_t idx) const {
+	if (idx < 0 || !_pDeferredEncodeState || !_pDeferredEncodeState->resolvedOffSwapchainSets) { return nullptr; }
+	const auto& vec = *_pDeferredEncodeState->resolvedOffSwapchainSets;
+	return (static_cast<size_t>(idx) < vec.size()) ? &vec[static_cast<size_t>(idx)] : nullptr;
+}
+
+inline const MVKSmallVector<MVKResolvedSwapchainTex, 2>* MVKCommandEncoder::getPushSwapchainTexEntries(uint32_t bindPointIdx) const {
+	if (bindPointIdx >= 3u || !_pDeferredEncodeState || !_pDeferredEncodeState->pushSwapchainTexEntries) { return nullptr; }
+	return &(*_pDeferredEncodeState->pushSwapchainTexEntries)[bindPointIdx];
+}
+
+inline void MVKCommandEncoder::clearPushSwapchainTexEntries(uint32_t bindPointIdx) {
+	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->pushSwapchainTexEntries, 0)) {
+		clearPushSwapchainTexEntriesSlow(bindPointIdx);
+	}
+}
+
+inline void MVKCommandEncoder::clearStagedSwapchainSets() {
+	if (__builtin_expect(_pDeferredEncodeState && _pDeferredEncodeState->hasSwapchainEncodeCaches(), 0)) {
+		clearStagedSwapchainSetsSlow();
 	}
 }
 

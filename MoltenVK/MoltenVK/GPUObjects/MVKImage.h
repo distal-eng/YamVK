@@ -682,11 +682,18 @@ public:
 
 	VkResult bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset, uint8_t planeIndex) override;
 
-	/** MoltenVK (MetalFX): safely retains the live plane-0 texture while holding a swapchain reference. */
-	virtual id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr) MVK_EXCLUDES(_detachmentLock) {
+	/** MoltenVK: safely retains the live plane-0 texture while holding a swapchain reference. */
+	virtual id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr,
+													  bool onlyIfAcquired = false,
+													  bool* outUnacquired = nullptr) MVK_EXCLUDES(_detachmentLock) {
+		(void)onlyIfAcquired;
 		if (outErr) { *outErr = VK_SUCCESS; }
+		if (outUnacquired) { *outUnacquired = false; }
 		return nil;
 	}
+
+	/** Returns whether this swapchain image has been detached from its owning swapchain. */
+	bool isSwapchainDetached() const MVK_EXCLUDES(_detachmentLock);
 
 
 #pragma mark Construction
@@ -703,7 +710,7 @@ protected:
 
 	void detachSwapchain();
 
-	std::mutex _detachmentLock;
+	mutable std::mutex _detachmentLock;
 	MVKSwapchain* _swapchain;
 	uint32_t _swapchainIndex;
 	bool _hasDescriptorBufferDevice = false;
@@ -762,8 +769,10 @@ public:
 
 	id<MTLTexture> getMTLTexture(uint8_t planeIndex) override;
 
-	/** MoltenVK (MetalFX): safely retains the live drawable/headless plane-0 texture while holding a swapchain reference across acquisition. */
-	id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr) override MVK_EXCLUDES(_drawableLock, _availabilityLock, _detachmentLock);
+	/** MoltenVK: safely retains the live drawable/headless plane-0 texture while holding a swapchain reference across acquisition. */
+	id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr,
+											  bool onlyIfAcquired = false,
+											  bool* outUnacquired = nullptr) override MVK_EXCLUDES(_drawableLock, _availabilityLock, _detachmentLock);
 
 	/** Presents the contained drawable to the OS. */
 	VkResult presentCAMetalDrawable(id<MTLCommandBuffer> mtlCmdBuff, MVKImagePresentInfo& presentInfo);
@@ -826,8 +835,10 @@ public:
 
 	id<MTLTexture> getMTLTexture(uint8_t planeIndex) override;
 
-	/** MoltenVK (MetalFX): safely retains the live peer swapchain image plane-0 texture without UAF/OOB. */
-	id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr) override MVK_EXCLUDES(_detachmentLock);
+	/** MoltenVK: safely retains the live peer swapchain image plane-0 texture without UAF/OOB. */
+	id<MTLTexture> tryRetainCurrentMTLTexture(VkResult* outErr = nullptr,
+											  bool onlyIfAcquired = false,
+											  bool* outUnacquired = nullptr) override MVK_EXCLUDES(_detachmentLock);
 
 	VkResult bindDeviceMemory2(const VkBindImageMemoryInfo* pBindInfo) override;
 
@@ -866,6 +877,7 @@ public:
  * predicted, on the first draft of this comment. Say "scoped lock", never the type.
  */
 struct MVKDeferredPlaneWarning;
+struct MVKDeferredPresentObsRecord;
 
 class MVKImageViewPlane : public MVKBaseDeviceObject {
 
@@ -907,6 +919,8 @@ protected:
     bool usesHeapAliasView(bool* pIs2dViewOf3d = nullptr, bool* pIsBlockTexelView = nullptr);
     bool matchesMTLTextureViewBase(id<MTLTexture> mtlTexture);
     void sweepRotatedViews(id<MTLTexture> keepView);
+    void resolveMTLTextureForBaseLocked(id<MTLTexture> base, id<MTLTexture>* outTex, MTLResourceID* outResID, uint64_t* outBufAddr,
+                                        MVKDeferredPlaneWarning& aliasWarn, MVKDeferredPresentObsRecord& obsRec);
     void resolveMTLTexture(id<MTLTexture>* outTex, MTLResourceID* outResID, uint64_t* outBufAddr);
     VkResult initSwizzledMTLPixelFormat(const VkImageViewCreateInfo* pCreateInfo);
     MVKImageViewPlane(MVKImageView* imageView, uint8_t planeIndex, MTLPixelFormat mtlPixFmt, const VkImageViewCreateInfo* pCreateInfo);
@@ -1000,6 +1014,9 @@ public:
 	/** Returns whether the underlying image may be backed by an IOSurface or swapchain drawable. */
 	inline bool mayHaveIOSurface() const { return _image && _image->mayHaveIOSurface(); }
 
+	/** Returns whether this image view wraps a swapchain image. */
+	inline bool isSwapchainImageView() const { return _image && _image->getIsSwapchainImage(); }
+
 	/**
 	 * Pure-C++ scalar equivalence check for render-pass attachment compatibility
 	 * (same underlying MVKImage, subresource range, texture type, plane formats, swizzle, and minLod).
@@ -1079,6 +1096,16 @@ public:
 	}
 	id<MTLTexture> tryRetainMetalFXMTLTexture(uint8_t planeIndex = 0, uint64_t* outBackingEpoch = nullptr) MVK_EXCLUDES(_lock);
 
+	/** Safely resolves and retains the currently acquired swapchain texture (or derived view) without vending unacquired drawables. */
+	bool tryResolveCurrentSwapchainTexture(uint8_t planeIndex,
+										   id<MTLTexture>* outRetainedTex,
+										   MTLResourceID* outResID = nullptr,
+										   uint64_t* outBufAddr = nullptr,
+										   bool* outUnacquired = nullptr) MVK_EXCLUDES(_lock);
+
+	/** Pre-warms an already-acquired swapchain drawable outside descriptor locks (no-op when unacquired). */
+	void prewarmAcquiredSwapchainDrawable();
+
 	/** MoltenVK (MetalFX): atomic fast-path registry slot hint owned by MVKMetalFXManager. */
 	uint32_t getMetalFXRegistrySlot() const { return _metalFXRegistrySlot.load(std::memory_order_acquire); }
 	void setMetalFXRegistrySlot(uint32_t slot) { _metalFXRegistrySlot.store(slot, std::memory_order_release); }
@@ -1117,7 +1144,7 @@ protected:
     friend MVKImageViewPlane;
     
 	void propagateDebugName() override;
-	void detachMemory();
+	void detachMemory() MVK_EXCLUDES(_lock);
 
     MVKImage* _image;
     MVKSmallVector<MVKImageViewPlane*, 3> _planes;
