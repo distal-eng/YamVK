@@ -8797,6 +8797,7 @@ MVKDevice::MVKDevice(MVKPhysicalDevice* physicalDevice, const VkDeviceCreateInfo
 	_residencyForceSlowFlush = mvkResidencyTestNoDirtyCheck() || mvkResidencyTestObsEnabled();
 #endif
 	_residencySkipHostSignalFlush = mvkResidencyTestSkipHostSignalFlush();
+	_residencySkipPreCommitFlush = mvkResidencyTestSkipPreCommitFlush();
 #endif
 	mvkRefreshSamplerObsLogPath();
 	const char* gpuObsPath = getenv("MVK_PRESENT_OBS_FILE");

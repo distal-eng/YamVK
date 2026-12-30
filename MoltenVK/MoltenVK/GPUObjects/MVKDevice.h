@@ -2377,9 +2377,11 @@ public:
 #endif
 	}
 	bool shouldSkipHostSignalFlush() const { return _residencySkipHostSignalFlush; }
+	bool shouldSkipPreCommitFlush() const { return _residencySkipPreCommitFlush; }
 #else
 	constexpr bool isResidencyForceSlowFlush() const { return false; }
 	constexpr bool shouldSkipHostSignalFlush() const { return false; }
+	constexpr bool shouldSkipPreCommitFlush() const { return false; }
 #endif
 
 	/**
@@ -3198,6 +3200,7 @@ protected:
 #endif
 #if MVK_ENABLE_TEST_KNOBS
 	bool _residencySkipHostSignalFlush = false;
+	bool _residencySkipPreCommitFlush = false;
 #endif
 	std::mutex _sparseLock;
 	dispatch_queue_t _sparseEventQueue MVK_GUARDED_BY(_sparseLock) = nullptr;

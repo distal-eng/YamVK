@@ -644,6 +644,14 @@ inline const char* mvkPersistentCacheObsFile() {
 	return (s && *s) ? s : nullptr;
 }
 
+// Residency pre-commit flush diagnostic toggle (non-static; snapshotted once per device in
+// MVKDevice::MVKDevice()): skips _device->flushResidencySet() in commitActiveMTLCommandBuffer().
+// (Keep >= 5 non-matching lines between consecutive getenv() sites.)
+inline bool mvkResidencyTestSkipPreCommitFlush() {
+	const char* s = getenv("MVK_RESIDENCY_TEST_SKIP_PRECOMMIT_FLUSH");
+	return mvkTestKnobOn(s);
+}
+
 #else
 
 inline constexpr bool mvkMeshTestNilNoOpFrag()             { return false; }
@@ -717,7 +725,8 @@ inline constexpr bool mvkHDRTestOpticalScale1()            { return false; }
 inline constexpr bool mvkHDRTestForceSDRDisplay()          { return false; }
 inline constexpr bool mvkPipeCacheTestFailGeneralAdd()     { return false; }
 inline constexpr bool mvkBinArchTestSkipSha256()           { return false; }
-inline constexpr bool mvkBinArchTestNoShardIsolation()     { return false; }
-inline constexpr const char* mvkPersistentCacheObsFile()   { return nullptr; }
+inline constexpr bool mvkBinArchTestNoShardIsolation()         { return false; }
+inline constexpr const char* mvkPersistentCacheObsFile()       { return nullptr; }
+inline constexpr bool mvkResidencyTestSkipPreCommitFlush()     { return false; }
 
 #endif

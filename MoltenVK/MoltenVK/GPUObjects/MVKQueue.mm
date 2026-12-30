@@ -1635,6 +1635,9 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 
 	// Retrieve the result before committing MTLCommandBuffer, because finish() will destroy this instance.
 	VkResult rslt = mtlCmdBuff ? getConfigurationResult() : VK_ERROR_OUT_OF_POOL_MEMORY;
+	if (mtlCmdBuff && !_device->shouldSkipPreCommitFlush()) {
+		_device->flushResidencySet();
+	}
 	const bool hasUnreadyWait = _hasUnreadyWait;
 	MVKQueue* commitQueue = _queue;
 	if (commitQueue) {
