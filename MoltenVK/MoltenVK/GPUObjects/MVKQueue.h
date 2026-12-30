@@ -288,6 +288,22 @@ public:
 	/** Returns the queue's persistent barrier fence slot state across submissions. */
 	BarrierFenceSlots& getBarrierFenceSlots() { return _barrierFenceSlots; }
 
+	/** Returns cached bitmask of MVKBarrierStage values that commands on this queue family can produce. */
+	uint8_t getSupportedBarrierStageMask() const { return _supportedBarrierStageMask; }
+
+	/** Returns bitmask of MVKBarrierStage canonical slot-0 fences already committed on this queue. */
+	uint8_t getSeededCanonicalFenceMask() const { return _seededCanonicalFenceMask.load(std::memory_order_acquire); }
+
+	/** Publishes canonical slot-0 fence stages committed on this queue's MTLCommandQueue. */
+	void noteSeededCanonicalFences(uint8_t stageMask) {
+		if (stageMask != 0u && (_seededCanonicalFenceMask.load(std::memory_order_relaxed) & stageMask) != stageMask) {
+			_seededCanonicalFenceMask.fetch_or(stageMask, std::memory_order_release);
+		}
+	}
+
+	/** Commits an ephemeral BlitEncoder seeding missing canonical slot-0 fences before an aborted non-empty prefilled CB commit. */
+	void seedCanonicalSlot0FencesBeforeAbortCommit(uint8_t stageMask);
+
 #pragma mark Construction
 	
 	/** Drains pending async execution queue dispatch jobs on this queue. */
@@ -413,6 +429,8 @@ protected:
 	float _priority;
 	VkQueueGlobalPriority _globalPriority;
 	uint32_t _index;
+	std::atomic<uint8_t> _seededCanonicalFenceMask{0};
+	uint8_t _supportedBarrierStageMask = 0x3Fu;
 };
 
 

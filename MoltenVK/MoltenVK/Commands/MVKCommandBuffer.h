@@ -59,12 +59,14 @@ bool mvkOccupancyTestNoUnwaitedSlotRotation();
 
 struct BarrierFenceSlots {
 	static_assert(kMVKBarrierFenceCount <= 64, "pendingByPair/waitExtra bitmasks require kMVKBarrierFenceCount <= 64");
+	static_assert(kMVKBarrierStageCount <= 8, "canonicalSignaledStageMask fits in uint8_t");
 	uint32_t updateDirtyBits = ~0u;
 	uint32_t crossSubmitRotateMask = 0;			/**< Stage bits updated in a prior submission that must rotate before reuse without altering predicate updateDirtyBits. */
 	uint32_t unwaitedStages = 0;				/**< Stage bits with closed producer work not yet waited by a subsequent stage's completion. */
 	uint32_t updatedInSubmissionMask = 0;		/**< Stage bits that rotated/updated a producer fence during the active submission. */
 	uint32_t lastUpdateRotatedMask = 0;			/**< Stage bits whose most recent acquireUpdateSlot() rotated to a fresh slot. */
 	bool objectMeshWaitsOmitted = false;		/**< True when at least one barrier/subpass/event omitted ObjectMesh from broad dst flags while 0 mesh/GS pipelines existed. */
+	uint8_t canonicalSignaledStageMask = 0;		/**< Stage bits whose canonical slot-0 MTLFence has been signaled on this queue. */
 	uint32_t waitedInCurrentEncoder[kMVKBarrierStageCount] = {};
 	uint32_t subsumedByUpdate[kMVKBarrierStageCount] = {};
 	uint32_t transitiveWaitedBy[kMVKBarrierStageCount] = {};
@@ -85,6 +87,7 @@ struct BarrierFenceSlots {
 		updatedInSubmissionMask = 0;
 		lastUpdateRotatedMask = 0;
 		objectMeshWaitsOmitted = false;
+		canonicalSignaledStageMask = 0;
 		for (int i = 0; i < kMVKBarrierStageCount; ++i) {
 			waitedInCurrentEncoder[i] = 0;
 			subsumedByUpdate[i] = 0;
@@ -101,23 +104,26 @@ struct BarrierFenceSlots {
 		}
 	}
 
-	void resetPrefillCanonical() {
+	void resetPrefillCanonical(uint8_t activeStageMask) {
 		updateDirtyBits = ~0u;
 		crossSubmitRotateMask = 0;
 		unwaitedStages = 0;
 		updatedInSubmissionMask = 0;
 		lastUpdateRotatedMask = 0;
 		objectMeshWaitsOmitted = false;
+		const uint8_t effectiveMask = mvkBarrierTestUnsignaledCanonicalSlot0()
+			? static_cast<uint8_t>((1u << kMVKBarrierStageCount) - 1u)
+			: activeStageMask;
 		for (int i = 0; i < kMVKBarrierStageCount; ++i) {
 			waitedInCurrentEncoder[i] = 0;
 			subsumedByUpdate[i] = 0;
 			transitiveWaitedBy[i] = 0;
 			selfWaitedInCurrentEncoder[i] = 0;
 			dominatedByUpdate[i] = 0;
-			update[i] = 0;
+			update[i] = ((effectiveMask & (1u << i)) != 0u) ? 0 : -1;
 			for (int j = 0; j < kMVKBarrierStageCount; ++j) {
 				currentUpdateSubsumesSlots[i][j] = 0;
-				wait[i][j] = 0;
+				wait[i][j] = ((effectiveMask & (1u << j)) != 0u) ? 0 : -1;
 				pendingByPair[i][j] = 0;
 				waitExtra[i][j] = 0;
 			}
@@ -569,7 +575,12 @@ typedef struct MVKCommandEncodingContext {
 		crossStageWaitedComputeSlots = 0;
 	}
 	void resetPrefillCanonical() {
-		fenceSlots.resetPrefillCanonical();
+		fenceSlots.resetPrefillCanonical(fenceSlots.canonicalSignaledStageMask);
+		clearAllEncoderSubsumedSlots();
+		crossStageWaitedComputeSlots = 0;
+	}
+	void resetPrefillCanonical(uint8_t activeStageMask) {
+		fenceSlots.resetPrefillCanonical(activeStageMask);
 		clearAllEncoderSubsumedSlots();
 		crossStageWaitedComputeSlots = 0;
 	}
@@ -681,7 +692,7 @@ typedef struct MVKCommandEncodingContext {
 		return true;
 	}
 
-	void syncFences(MVKDevice *device, id<MTLCommandBuffer> mtlCommandBuffer);
+	void syncFences(MVKDevice *device, id<MTLCommandBuffer> mtlCommandBuffer, uint8_t seedCanonicalStageMask = 0);
 	MVKRenderPass* getRenderPass() { return _renderPass; }
 	MVKFramebuffer* getFramebuffer() { return _framebuffer; }
 	void setRenderingContext(MVKRenderPass* renderPass, MVKFramebuffer* framebuffer);

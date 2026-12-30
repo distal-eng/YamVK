@@ -59,14 +59,17 @@ void MVKCommandEncodingContext::setRenderingContext(MVKRenderPass* renderPass, M
 	_framebuffer = framebuffer;
 }
 
-void MVKCommandEncodingContext::syncFences(MVKDevice *device, id<MTLCommandBuffer> mtlCommandBuffer) {
+void MVKCommandEncodingContext::syncFences(MVKDevice *device, id<MTLCommandBuffer> mtlCommandBuffer, uint8_t seedCanonicalStageMask) {
 	if (!device->hasResidencySet() || !mvkQueue) return;
 
 	// Synchronize all live stage slots (1..63) to canonical slot 0 for prefilled CB handoff
-	// (and when MVK_BARRIER_TEST_SYNC_FENCES=1 restores per-submission slot-0 handoff).
+	// (and when MVK_BARRIER_TEST_SYNC_FENCES=1 restores per-submission slot-0 handoff),
+	// plus one-time canonical slot-0 seeding for stages requested in seedCanonicalStageMask.
 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
 		uint64_t liveMask = fenceSlots.unionLiveSlotsForProducer(i) & ~1ull;
-		if (!liveMask) continue;
+		const uint8_t stageBit = static_cast<uint8_t>(1u << i);
+		const bool needSeed = ((seedCanonicalStageMask & stageBit) != 0u) && ((fenceSlots.canonicalSignaledStageMask & stageBit) == 0u);
+		if (!liveMask && !needSeed) continue;
 
 		auto encoder = [mtlCommandBuffer blitCommandEncoder];
 		// journalIfAny(), not noteMTLEncoderOpened(): these close the command buffer, so with no
@@ -75,17 +78,18 @@ void MVKCommandEncodingContext::syncFences(MVKDevice *device, id<MTLCommandBuffe
 		if (encoder) {
 			faultSummary.noteEncoder(kMVKEncoderCountBlit);
 			if (_journal) { _journal->mtlEncoderCount++; }
+			// Labelled so the X.f line (and an Instruments trace) says what this encoder is. Before
+			// this it was the one unlabelled encoder in every command buffer, up to five times over.
+			device->setMetalObjectLabel(encoder, @"Barrier fence sync BlitEncoder");
+			while (liveMask) {
+				int slot = __builtin_ctzll(liveMask);
+				liveMask &= (liveMask - 1);
+				[encoder waitForFence: mvkQueue->getFence((MVKBarrierStage)i, slot)];
+			}
+			[encoder updateFence: mvkQueue->getFence((MVKBarrierStage)i, 0)];
+			[encoder endEncoding];
+			fenceSlots.canonicalSignaledStageMask |= stageBit;
 		}
-		// Labelled so the X.f line (and an Instruments trace) says what this encoder is. Before
-		// this it was the one unlabelled encoder in every command buffer, up to five times over.
-		device->setMetalObjectLabel(encoder, @"Barrier fence sync BlitEncoder");
-		while (liveMask) {
-			int slot = __builtin_ctzll(liveMask);
-			liveMask &= (liveMask - 1);
-			[encoder waitForFence: mvkQueue->getFence((MVKBarrierStage)i, slot)];
-		}
-		[encoder updateFence: mvkQueue->getFence((MVKBarrierStage)i, 0)];
-		[encoder endEncoding];
 	}
 	onSyncFencesCompleted();
 }
@@ -254,8 +258,10 @@ VkResult MVKCommandBuffer::begin(const VkCommandBufferBeginInfo* pBeginInfo) {
 			if (prefillStyle == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_IMMEDIATE_ENCODING ||
 				prefillStyle == MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS_STYLE_IMMEDIATE_ENCODING_NO_AUTORELEASE ) {
 				_immediateCmdEncodingContext = new MVKCommandEncodingContext;
-				_immediateCmdEncodingContext->mvkQueue = _commandPool->getQueue();
-				_immediateCmdEncodingContext->resetPrefillCanonical();
+				MVKQueue* mvkQueue = _commandPool->getQueue();
+				_immediateCmdEncodingContext->mvkQueue = mvkQueue;
+				const uint8_t prefillMask = mvkQueue ? mvkQueue->getSupportedBarrierStageMask() : static_cast<uint8_t>((1u << kMVKBarrierStageCount) - 1u);
+				_immediateCmdEncodingContext->resetPrefillCanonical(prefillMask);
 				_immediateCmdEncoder = new MVKCommandEncoder(this, prefillStyle);
 				_immediateCmdEncoder->beginEncoding(_prefilledMTLCmdBuffer, _immediateCmdEncodingContext);
 			}
@@ -397,8 +403,10 @@ void MVKCommandBuffer::checkDeferredEncoding() {
 		}
 		@autoreleasepool {
 			MVKCommandEncodingContext encodingContext;
-			encodingContext.mvkQueue = _commandPool->getQueue();
-			encodingContext.resetPrefillCanonical();
+			MVKQueue* mvkQueue = _commandPool->getQueue();
+			encodingContext.mvkQueue = mvkQueue;
+			const uint8_t prefillMask = mvkQueue ? mvkQueue->getSupportedBarrierStageMask() : static_cast<uint8_t>((1u << kMVKBarrierStageCount) - 1u);
+			encodingContext.resetPrefillCanonical(prefillMask);
 			MVKCommandEncoder encoder(this);
 			encoder.encode(_prefilledMTLCmdBuffer, &encodingContext);
 			// barriersUseFences, not isUsingMetalArgumentBuffers: since the fence
@@ -747,6 +755,12 @@ void MVKCommandBuffer::clearPrefilledMTLCommandBuffer() {
 	// causing unexpected side effects. But unfortunately there is nothing else we can do.
 	if (_prefilledMTLCmdBuffer && _prefilledMTLCmdBuffer.status == MTLCommandBufferStatusNotEnqueued) {
 		if (MVKQueue* q = _commandPool ? _commandPool->getQueue(0) : nullptr) {
+			if (_prefillFaultSummary.totalEncoders > 0 && getDevice()->barriersUseFences() && !mvkBarrierTestUnsignaledCanonicalSlot0()) {
+				const uint8_t missing = static_cast<uint8_t>(q->getSupportedBarrierStageMask() & ~q->getSeededCanonicalFenceMask());
+				if (missing != 0u) {
+					q->seedCanonicalSlot0FencesBeforeAbortCommit(missing);
+				}
+			}
 			q->attachCommandBufferErrorHandler(_prefilledMTLCmdBuffer, _prefillFaultSummary);
 		}
 		flushPrefillAsyncCompletions();

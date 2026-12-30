@@ -652,6 +652,17 @@ inline bool mvkResidencyTestSkipPreCommitFlush() {
 	return mvkTestKnobOn(s);
 }
 
+// Barrier canonical slot-0 diagnostic toggle: restores legacy unconditional slot-0 waits
+// across all 6 stages in resetPrefillCanonical() and skips prefill/abort slot-0 seeding.
+// (Keep >= 5 non-matching lines between consecutive getenv() sites.)
+inline bool mvkBarrierTestUnsignaledCanonicalSlot0() {
+	static const bool on = [] {
+		const char* s = getenv("MVK_BARRIER_TEST_UNSIGNALED_CANONICAL_SLOT0");
+		return mvkTestKnobOn(s);
+	}();
+	return on;
+}
+
 #else
 
 inline constexpr bool mvkMeshTestNilNoOpFrag()             { return false; }
@@ -728,5 +739,6 @@ inline constexpr bool mvkBinArchTestSkipSha256()           { return false; }
 inline constexpr bool mvkBinArchTestNoShardIsolation()         { return false; }
 inline constexpr const char* mvkPersistentCacheObsFile()       { return nullptr; }
 inline constexpr bool mvkResidencyTestSkipPreCommitFlush()     { return false; }
+inline constexpr bool mvkBarrierTestUnsignaledCanonicalSlot0() { return false; }
 
 #endif

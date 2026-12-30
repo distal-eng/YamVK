@@ -702,6 +702,29 @@ MVKQueue::MVKQueue(MVKDevice* device, MVKQueueFamily* queueFamily, uint32_t inde
 	_priority = priority;
 	_globalPriority = globalPriority;
 
+	if (_queueFamily && _device) {
+		VkQueueFamilyProperties qfProps = {};
+		_queueFamily->getProperties(&qfProps);
+		uint8_t mask = 0;
+		if (mvkIsAnyFlagEnabled(qfProps.queueFlags, VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+			mask |= static_cast<uint8_t>(1u << kMVKBarrierStageCopy);
+		}
+		if (mvkAreAllFlagsEnabled(qfProps.queueFlags, VK_QUEUE_GRAPHICS_BIT)) {
+			mask |= static_cast<uint8_t>(1u << kMVKBarrierStageVertex) |
+					static_cast<uint8_t>(1u << kMVKBarrierStageFragment);
+			if (_device->getPhysicalDevice()->supportsMeshShaders()) {
+				mask |= static_cast<uint8_t>(1u << kMVKBarrierStageObjectMesh);
+			}
+		}
+		if (mvkAreAllFlagsEnabled(qfProps.queueFlags, VK_QUEUE_COMPUTE_BIT)) {
+			mask |= static_cast<uint8_t>(1u << kMVKBarrierStageCompute);
+			if (getEnabledAccelerationStructureFeatures().accelerationStructure) {
+				mask |= static_cast<uint8_t>(1u << kMVKBarrierStageAccelerationStructure);
+			}
+		}
+		_supportedBarrierStageMask = mask;
+	}
+
 	initName();
 	initExecQueue();
 	initMTLCommandQueue();
@@ -819,6 +842,27 @@ id<MTLFence> MVKQueue::getFence(MVKBarrierStage stage, int index) {
 		}
 	});
 	return _barrierFences[stage][index];
+}
+
+void MVKQueue::seedCanonicalSlot0FencesBeforeAbortCommit(uint8_t stageMask) {
+	if (!_mtlQueue || stageMask == 0u) { return; }
+	@autoreleasepool {
+		id<MTLCommandBuffer> seedCB = [_mtlQueue commandBufferWithUnretainedReferences];
+		if (!seedCB) { return; }
+		setMetalObjectLabel(seedCB, @"MoltenVK Canonical Fence Seed (Abort Prefill)");
+		id<MTLBlitCommandEncoder> seedEnc = [seedCB blitCommandEncoder];
+		if (seedEnc) {
+			setMetalObjectLabel(seedEnc, @"Barrier fence seed BlitEncoder");
+			for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+				if ((stageMask & (1u << i)) != 0u) {
+					[seedEnc updateFence: getFence((MVKBarrierStage)i, 0)];
+				}
+			}
+			[seedEnc endEncoding];
+		}
+		[seedCB commit];
+		if (seedEnc) { noteSeededCanonicalFences(stageMask); }
+	}
 }
 
 // Destroys the execution dispatch queue.
@@ -1469,32 +1513,44 @@ static void mvkAddLongCommandBufferAttributionHandler(id<MTLCommandBuffer> mtlCm
 }
 
 void MVKQueueCommandBufferSubmission::setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, bool isPrefilled) {
-	bool handoff = !MVKCommandEncoder::prefillTestNoHandoff();
+	const bool handoff = isPrefilled && !MVKCommandEncoder::prefillTestNoHandoff();
+	uint8_t missingSeedMask = 0u;
+	if (isPrefilled) {
+		if (_queue) {
+			_encodingContext.fenceSlots.canonicalSignaledStageMask |= _queue->getSeededCanonicalFenceMask();
+		}
+		const uint8_t reqPrefillMask = (_queue && !mvkBarrierTestUnsignaledCanonicalSlot0())
+			? _queue->getSupportedBarrierStageMask()
+			: 0u;
+		missingSeedMask = static_cast<uint8_t>(reqPrefillMask & ~_encodingContext.fenceSlots.canonicalSignaledStageMask);
 
-	// Case B: a prefilled CB arrives first in this submission (`_activeMTLCommandBuffer == nil`),
-	// while persistent live slots (1..63) or a pending MetalFX post-encode MTLEvent remain outstanding
-	// on this queue from an earlier submission. Materialize a live handoff CB before enqueuing the prefilled CB.
-	const bool needFenceHandoff = getDevice()->barriersUseFences() && _encodingContext.fenceSlots.hasAnyLiveSlot();
-	const bool needMetalFXHandoff = (_queue && _queue->hasCommittedMetalFXPostEventSeq());
-	if (isPrefilled && !_activeMTLCommandBuffer && handoff && (needFenceHandoff || needMetalFXHandoff)) {
-		getActiveMTLCommandBuffer();
+		// Case B: a prefilled CB arrives first in this submission (`_activeMTLCommandBuffer == nil`),
+		// while persistent live slots (1..63), unseeded canonical slot-0 fences for supported stages,
+		// or a pending MetalFX post-encode MTLEvent remain outstanding on this queue. Materialize a
+		// live handoff CB before enqueuing the prefilled CB.
+		const bool needFenceHandoff = getDevice()->barriersUseFences() &&
+		                              (_encodingContext.fenceSlots.hasAnyLiveSlot() || missingSeedMask != 0u);
+		const bool needMetalFXHandoff = (_queue && _queue->hasCommittedMetalFXPostEventSeq());
+		if (!_activeMTLCommandBuffer && handoff && (needFenceHandoff || needMetalFXHandoff)) {
+			getActiveMTLCommandBuffer();
+		}
 	}
 
 	if (_activeMTLCommandBuffer) {
 		// Case A / Case C: commit the preceding CB before replacing `_activeMTLCommandBuffer`.
 		// Only sync to canonical slot 0 if a live CB precedes a prefilled CB and wasn't already prefilled.
-		if (isPrefilled && !_activeCBIsPrefilled && handoff && getDevice()->barriersUseFences()) {
-			_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer);
+		if (handoff && !_activeCBIsPrefilled && getDevice()->barriersUseFences()) {
+			_encodingContext.syncFences(getDevice(), _activeMTLCommandBuffer, missingSeedMask);
 			_encodingContext.resetPrefillCanonical();
 		}
 		commitActiveMTLCommandBuffer(false);
-		if (isPrefilled && handoff && _queue && _queue->hasCommittedMetalFXPostEventSeq()) {
+		if (handoff && _queue && _queue->hasCommittedMetalFXPostEventSeq()) {
 			getActiveMTLCommandBuffer();		// creates live handoff CB + emits encodePendingMetalFXPostEventWait
 			commitActiveMTLCommandBuffer(false);
 		}
 	}
 
-	if (isPrefilled && handoff) {
+	if (handoff) {
 		_encodingContext.resetPrefillCanonical();
 	}
 
@@ -1638,9 +1694,13 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 	if (mtlCmdBuff && !_device->shouldSkipPreCommitFlush()) {
 		_device->flushResidencySet();
 	}
+	const uint8_t canonicalSeededMask = _encodingContext.fenceSlots.canonicalSignaledStageMask;
 	const bool hasUnreadyWait = _hasUnreadyWait;
 	MVKQueue* commitQueue = _queue;
 	if (commitQueue) {
+		if (mtlCmdBuff && canonicalSeededMask != 0u) {
+			commitQueue->noteSeededCanonicalFences(canonicalSeededMask);
+		}
 		commitQueue->commitMTL3CommandBuffer(mtlCmdBuff, hasUnreadyWait, pendingMfxSeq);
 	} else {
 		[mtlCmdBuff commit];
